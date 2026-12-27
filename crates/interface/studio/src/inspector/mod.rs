@@ -353,6 +353,19 @@ impl Inspector {
         self.glass_opacity
     }
 
+    /// Scales inner chrome mist opacity (`tracks`, `chips`, `hover washes`,
+    /// `active tabs`) smoothly with `glass_opacity` so controls dissolve
+    /// seamlessly into sheer 0%–20% glass instead of floating as opaque bricks,
+    /// while staying richly grounded at 100% / maximized.
+    #[inline]
+    pub(super) fn mist_alpha(&self, min_alpha: f32, max_alpha: f32) -> f32 {
+        if self.maximized {
+            max_alpha
+        } else {
+            min_alpha + (max_alpha - min_alpha) * self.glass_opacity
+        }
+    }
+
     /// Adjusts Studio glass translucency live (`0.0..=1.0`) across drawer,
     /// header, footer, node graph canvas, and collapsed corner pill.
     pub fn set_glass_opacity(&mut self, opacity: f32) {

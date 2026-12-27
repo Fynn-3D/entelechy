@@ -2197,14 +2197,24 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if accent {
             if hovered {
-                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                Some(crate::theme::scale_alpha_f32(
+                    pal.row_sel_bg,
+                    self.mist_alpha(0.42, 0.82),
+                ))
             } else {
-                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+                Some(crate::theme::scale_alpha_f32(
+                    pal.btn_accent_bg,
+                    self.mist_alpha(0.24, 0.58),
+                ))
             }
         } else if hovered {
-            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+            Some(crate::theme::scale_alpha_f32(
+                pal.btn_hover_bg,
+                self.mist_alpha(0.34, 0.72),
+            ))
         } else {
-            crate::theme::scale_alpha(pal.btn_bg, 2, 5)
+            let rest_a = self.mist_alpha(0.0, 0.28);
+            (rest_a > 0.02).then(|| crate::theme::scale_alpha_f32(pal.btn_bg, rest_a))
         };
         let ink = if accent {
             pal.accent
@@ -2213,7 +2223,9 @@ impl Inspector {
         } else {
             pal.text
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if accent {
             draw_tapered_h(
                 panel,
@@ -2222,6 +2234,15 @@ impl Inspector {
                 w,
                 s,
                 crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        } else if hovered {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.border_accent, 1, 2),
             );
         }
         let text_w = (label.len() as u32 * cell_w * s).min(w.saturating_sub(2 * s));

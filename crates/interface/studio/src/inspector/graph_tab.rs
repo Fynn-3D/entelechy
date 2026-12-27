@@ -334,7 +334,7 @@ impl Inspector {
                     if pv_hov {
                         pal.accent
                     } else {
-                        crate::theme::scale_alpha(pal.ok_bg, 3, 4)
+                        crate::theme::scale_alpha_f32(pal.ok_bg, self.mist_alpha(0.30, 0.72))
                     },
                 );
                 draw_tapered_h(
@@ -470,11 +470,16 @@ impl Inspector {
         let has_focus = sel.is_some() || mod_count > 0;
 
         let bg = if hovered {
-            crate::theme::scale_alpha(pal.row_sel_bg, 3, 4)
+            Some(crate::theme::scale_alpha_f32(
+                pal.row_sel_bg,
+                self.mist_alpha(0.30, 0.68),
+            ))
         } else if has_focus {
-            crate::theme::scale_alpha(pal.header_bg, 1, 2)
+            let a = self.mist_alpha(0.0, 0.32);
+            (a > 0.02).then(|| crate::theme::scale_alpha_f32(pal.header_bg, a))
         } else {
-            crate::theme::scale_alpha(pal.card_bg, 2, 5)
+            let a = self.mist_alpha(0.0, 0.22);
+            (a > 0.02).then(|| crate::theme::scale_alpha_f32(pal.card_bg, a))
         };
         let accent_col = if hovered || sel.is_some() {
             pal.accent
@@ -483,7 +488,9 @@ impl Inspector {
         } else {
             crate::theme::scale_alpha(pal.muted, 1, 3)
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if wide {
             draw_tapered_v(panel, x, y + 4 * s, s, h.saturating_sub(8 * s), accent_col);
             // Status pip at top of vertical rail (accent = node selected/mod, ok = pv active).
@@ -798,12 +805,12 @@ impl Inspector {
                 title_cols,
                 pal.accent,
             );
-            list_y += hdr_h + 4 * s;
+            list_y += hdr_h + 2 * s;
             if let Some(doc) = detail.doc.as_deref()
-                && list_y + 11 * s < pane_bottom
+                && list_y + 10 * s < pane_bottom
             {
                 hud::draw_text_argb(panel, doc, pane_x, list_y, s, max_cols, pal.text);
-                list_y += 11 * s;
+                list_y += 10 * s;
             }
 
             graph
@@ -847,7 +854,7 @@ impl Inspector {
             };
             let hdr_cols = (right_edge.saturating_sub(pane_x) / char_w).max(6) as usize;
             hud::draw_text_argb(panel, &lbl, pane_x, list_y + 2 * s, s, hdr_cols, pal.accent);
-            list_y += hdr_h + 4 * s;
+            list_y += hdr_h + 2 * s;
 
             graph.params.iter().collect()
         };
@@ -861,6 +868,7 @@ impl Inspector {
         } else {
             self.graph_pane_mode
         };
+        let mode_h = 12 * s;
         let params_w = (6 * cell_w + 17) * s;
         let tool_w = (4 * cell_w + 17) * s;
         let kernel_w = (6 * cell_w + 17) * s;
@@ -872,7 +880,7 @@ impl Inspector {
             tab_x,
             list_y,
             params_w,
-            hdr_h,
+            mode_h,
             StudioIcon::Sliders,
             Some("params"),
             s,
@@ -888,7 +896,7 @@ impl Inspector {
                 tab_x,
                 list_y,
                 tool_w,
-                hdr_h,
+                mode_h,
                 StudioIcon::Bolt,
                 Some("tool"),
                 s,
@@ -904,7 +912,7 @@ impl Inspector {
             tab_x,
             list_y,
             kernel_w,
-            hdr_h,
+            mode_h,
             StudioIcon::DocKernel,
             Some("kernel"),
             s,
@@ -931,7 +939,7 @@ impl Inspector {
                     sx,
                     list_y,
                     sw,
-                    hdr_h,
+                    mode_h,
                     s_icon,
                     Some(s_lbl),
                     s,
@@ -940,11 +948,19 @@ impl Inspector {
                 );
             }
         }
+        draw_tapered_h(
+            panel,
+            pane_x,
+            list_y + mode_h + s,
+            pane_w,
+            s,
+            crate::theme::scale_alpha(pal.muted, 1, 7),
+        );
 
         if effective_mode == GraphPaneMode::Tool
             && let Some(ref detail) = selected_detail
         {
-            list_y += hdr_h + 6 * s;
+            list_y += mode_h + 5 * s;
             self.render_tool_pane(
                 panel,
                 session,
@@ -968,7 +984,7 @@ impl Inspector {
             self.layout.visible_param_rows = 0;
 
             let btn_y = list_y;
-            let mut body_top = list_y + hdr_h + 4 * s;
+            let mut body_top = list_y + mode_h + 4 * s;
             if !kview.meta_line.is_empty() && body_top + 10 * s < pane_bottom {
                 hud::draw_text_argb(
                     panel,
@@ -1017,7 +1033,7 @@ impl Inspector {
                 copy_x,
                 btn_y,
                 k_btn_w,
-                hdr_h,
+                mode_h,
                 StudioIcon::Copy,
                 s,
                 false,
@@ -1034,7 +1050,7 @@ impl Inspector {
                         fold_x,
                         btn_y,
                         k_btn_w,
-                        hdr_h,
+                        mode_h,
                         if stats.all_folded {
                             StudioIcon::UnfoldAll
                         } else {
@@ -1057,7 +1073,7 @@ impl Inspector {
                         open_x,
                         btn_y,
                         k_btn_w,
-                        hdr_h,
+                        mode_h,
                         StudioIcon::OpenCapsule,
                         s,
                         false,
@@ -1068,7 +1084,7 @@ impl Inspector {
             return;
         }
 
-        list_y += hdr_h + 4 * s;
+        list_y += mode_h + 4 * s;
 
         let scoped_params: Vec<&entelechy_graph::GraphParam> =
             if self.search_open && !self.search_query.trim().is_empty() {
@@ -1233,7 +1249,7 @@ impl Inspector {
         }
 
         let list_h = pane_bottom.saturating_sub(list_y + info_h + 2 * s);
-        let row_h = 30 * s;
+        let row_h = 24 * s;
         let visible = (list_h / row_h).max(1) as usize;
         self.layout.visible_param_rows = visible;
         let start = self.param_scroll.min(total.saturating_sub(visible));
@@ -1318,22 +1334,71 @@ impl Inspector {
             };
             let val = &val_owned;
 
-            let card_h = row_h.saturating_sub(4 * s);
-            blend_rect_argb(
+            let row_body_h = row_h.saturating_sub(2 * s);
+            let row_rect = Rect {
+                x: ox + pane_x,
+                y: oy + y,
+                w: card_w,
+                h: row_body_h,
+            };
+            let is_editing = self
+                .param_edit
+                .as_ref()
+                .is_some_and(|e| e.node.as_deref() == node_opt && e.name == name);
+            let is_scrubbing = self
+                .scrub
+                .as_ref()
+                .is_some_and(|d| d.node.as_deref() == node_opt && d.name == name);
+            let row_hovered = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
+
+            // Borderless floating row: zero card brick at rest; soft translucent
+            // mist blooms only on hover, active scrub/edit, or AI resonance.
+            if is_scrubbing || is_editing {
+                blend_rect_argb(
+                    panel,
+                    pane_x,
+                    y,
+                    card_w,
+                    row_body_h,
+                    crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.32, 0.64)),
+                );
+            } else if is_ai_flash {
+                blend_rect_argb(
+                    panel,
+                    pane_x,
+                    y,
+                    card_w,
+                    row_body_h,
+                    crate::theme::scale_alpha_f32(pal.ok_bg, self.mist_alpha(0.24, 0.52)),
+                );
+            } else if row_hovered {
+                blend_rect_argb(
+                    panel,
+                    pane_x,
+                    y,
+                    card_w,
+                    row_body_h,
+                    crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.22, 0.48)),
+                );
+            }
+            draw_tapered_h(
                 panel,
-                pane_x,
-                y,
-                card_w,
-                card_h,
-                crate::theme::scale_alpha(pal.card_bg, 3, 5),
+                pane_x + 4 * s,
+                y + row_body_h,
+                card_w.saturating_sub(8 * s),
+                s,
+                crate::theme::scale_alpha(pal.muted, 1, 14),
             );
+
             if is_ai_flash {
                 draw_tapered_v(
                     panel,
                     pane_x,
                     y + s,
                     2 * s,
-                    card_h.saturating_sub(2 * s),
+                    row_body_h.saturating_sub(2 * s),
                     pal.ok,
                 );
             } else if is_overridden {
@@ -1342,35 +1407,44 @@ impl Inspector {
                     pane_x,
                     y + s,
                     2 * s,
-                    card_h.saturating_sub(2 * s),
+                    row_body_h.saturating_sub(2 * s),
                     pal.accent,
                 );
-            } else if node_opt.is_some() {
+            } else if is_scrubbing || is_editing || row_hovered {
                 draw_tapered_v(
                     panel,
                     pane_x,
                     y + 2 * s,
                     s,
-                    card_h.saturating_sub(4 * s),
-                    crate::theme::scale_alpha(pal.muted, 1, 3),
+                    row_body_h.saturating_sub(4 * s),
+                    crate::theme::scale_alpha(pal.accent, 2, 3),
+                );
+            } else if node_opt.is_some() {
+                draw_tapered_v(
+                    panel,
+                    pane_x,
+                    y + 3 * s,
+                    s,
+                    row_body_h.saturating_sub(6 * s),
+                    crate::theme::scale_alpha(pal.muted, 1, 4),
                 );
             }
 
-            let name_x = pane_x + 6 * s;
-            let line1_y = y + 3 * s;
-            let mut right_edge = pane_x + card_w - 4 * s;
+            let name_x = pane_x + 5 * s;
+            let line1_y = y + 2 * s;
+            let mut right_edge = pane_x + card_w - 3 * s;
             if let Some(nid) = node_opt {
                 if can_edit {
-                    let pw = 12 * s;
+                    let pw = 11 * s;
                     let px = right_edge.saturating_sub(pw);
                     self.draw_icon_button(
                         panel,
                         ox,
                         oy,
                         px,
-                        y + 2 * s,
+                        y + s,
                         pw,
-                        11 * s,
+                        10 * s,
                         StudioIcon::Promote,
                         s,
                         false,
@@ -1380,18 +1454,18 @@ impl Inspector {
                             ty: ty_str.clone(),
                         },
                     );
-                    right_edge = px.saturating_sub(3 * s);
+                    right_edge = px.saturating_sub(2 * s);
                     if is_overridden {
-                        let rw = 12 * s;
+                        let rw = 11 * s;
                         let rx = right_edge.saturating_sub(rw);
                         self.draw_icon_button(
                             panel,
                             ox,
                             oy,
                             rx,
-                            y + 2 * s,
+                            y + s,
                             rw,
-                            11 * s,
+                            10 * s,
                             StudioIcon::Reset,
                             s,
                             false,
@@ -1400,54 +1474,134 @@ impl Inspector {
                                 name: name.to_owned(),
                             },
                         );
-                        right_edge = rx.saturating_sub(4 * s);
+                        right_edge = rx.saturating_sub(3 * s);
                     }
                 }
             } else if is_overridden {
-                let rw = 12 * s;
+                let rw = 11 * s;
                 let rx = right_edge.saturating_sub(rw);
                 self.draw_icon_button(
                     panel,
                     ox,
                     oy,
                     rx,
-                    y + 2 * s,
+                    y + s,
                     rw,
-                    11 * s,
+                    10 * s,
                     StudioIcon::Reset,
                     s,
                     false,
                     HitTarget::ParamReset(name.to_owned()),
                 );
-                right_edge = rx.saturating_sub(4 * s);
+                right_edge = rx.saturating_sub(3 * s);
             }
 
             if let Some(swatch_rgb) = vec_color_swatch(val) {
                 let sw = 10 * s;
                 let sx = right_edge.saturating_sub(sw);
-                hud::fill_rect_argb(panel, sx, line1_y, sw, 7 * s, 0xFF00_0000 | swatch_rgb);
+                hud::fill_rect_argb(panel, sx, line1_y, sw, 6 * s, 0xFF00_0000 | swatch_rgb);
+                hud::stroke_rect_argb(panel, sx, line1_y, sw, 6 * s, s, 0x55FF_FFFF);
                 right_edge = sx.saturating_sub(4 * s);
             }
 
-            let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
-            let ty_x = right_edge.saturating_sub(ty_w);
-            hud::draw_text_argb(panel, &ty_str, ty_x, line1_y, s, ty_str.len(), pal.muted);
-
-            let name_cols = (ty_x.saturating_sub(name_x + 4 * s) / char_w).max(4) as usize;
-            let name_ink = if is_ai_flash {
-                pal.ok
-            } else if is_overridden {
-                pal.accent
-            } else if node_opt.is_some() {
-                pal.text
+            let scalar_readout: Option<String> = if is_editing {
+                None
             } else {
-                pal.ivory
+                match val {
+                    Value::Float(f) => Some(format_float(*f)),
+                    Value::Double(d) => Some(format_float(*d as f32)),
+                    Value::Int(i) => Some(format!("{i}")),
+                    _ => None,
+                }
             };
-            hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
 
-            let ctrl_y = y + 13 * s;
-            let ctrl_h = 11 * s;
-            let ctrl_w = card_w.saturating_sub(10 * s);
+            let mut scalar_val_rect: Option<Rect> = None;
+            if let Some(ref readout) = scalar_readout {
+                let val_chars = readout.chars().count();
+                let val_w = ((val_chars as u32) * char_w).min(card_w / 2);
+                let val_x = right_edge.saturating_sub(val_w);
+                let val_ink = if is_ai_flash {
+                    pal.ok
+                } else if is_scrubbing || is_overridden {
+                    pal.accent
+                } else {
+                    pal.ivory
+                };
+                hud::draw_text_argb(
+                    panel,
+                    readout,
+                    val_x,
+                    line1_y,
+                    s,
+                    (val_w / char_w).max(1) as usize,
+                    val_ink,
+                );
+                if can_edit {
+                    scalar_val_rect = Some(Rect {
+                        x: ox + val_x.saturating_sub(2 * s),
+                        y: oy + y,
+                        w: val_w + 4 * s,
+                        h: 10 * s,
+                    });
+                }
+                right_edge = val_x.saturating_sub(4 * s);
+
+                let name_cols = (right_edge.saturating_sub(name_x) / char_w).max(4) as usize;
+                let name_ink = if is_ai_flash {
+                    pal.ok
+                } else if is_overridden {
+                    pal.accent
+                } else if row_hovered || is_scrubbing || node_opt.is_none() {
+                    pal.ivory
+                } else {
+                    pal.text
+                };
+                hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
+
+                // Quiet inline type whisper right beside name when generous width allows.
+                let drawn_name_w = (name.chars().count().min(name_cols) as u32) * char_w;
+                let ty_x = name_x + drawn_name_w + 5 * s;
+                let ty_w = (ty_str.len() as u32) * char_w;
+                if ty_x + ty_w + 2 * s <= right_edge {
+                    hud::draw_text_argb(
+                        panel,
+                        &ty_str,
+                        ty_x,
+                        line1_y,
+                        s,
+                        ty_str.len(),
+                        crate::theme::scale_alpha(pal.muted, 3, 4),
+                    );
+                }
+            } else {
+                let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
+                let ty_x = right_edge.saturating_sub(ty_w);
+                hud::draw_text_argb(
+                    panel,
+                    &ty_str,
+                    ty_x,
+                    line1_y,
+                    s,
+                    ty_str.len(),
+                    crate::theme::scale_alpha(pal.muted, 3, 4),
+                );
+
+                let name_cols = (ty_x.saturating_sub(name_x + 4 * s) / char_w).max(4) as usize;
+                let name_ink = if is_ai_flash {
+                    pal.ok
+                } else if is_overridden {
+                    pal.accent
+                } else if row_hovered || is_editing || node_opt.is_none() {
+                    pal.ivory
+                } else {
+                    pal.text
+                };
+                hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
+            }
+
+            let ctrl_y = y + 11 * s;
+            let ctrl_h = 10 * s;
+            let ctrl_w = card_w.saturating_sub(8 * s);
 
             if let Some(edit) = &self.param_edit
                 && edit.node.as_deref() == node_opt
@@ -1465,7 +1619,7 @@ impl Inspector {
                     ctrl_y,
                     ctrl_w,
                     ctrl_h,
-                    crate::theme::scale_alpha(pal.input_bg, 5, 6),
+                    crate::theme::scale_alpha_f32(pal.input_bg, self.mist_alpha(0.38, 0.80)),
                 );
                 draw_tapered_h(
                     panel,
@@ -1485,7 +1639,7 @@ impl Inspector {
                     panel,
                     &shown,
                     name_x + 3 * s,
-                    ctrl_y + 2 * s,
+                    ctrl_y + s,
                     s,
                     cols,
                     pal.ivory,
@@ -1493,38 +1647,81 @@ impl Inspector {
                 let caret_col = (label_prefix.len() + edit.cursor).min(cols);
                 let caret_x = name_x + 3 * s + caret_col as u32 * char_w;
                 if caret_x + 2 * s < name_x + ctrl_w {
-                    hud::fill_rect_argb(panel, caret_x, ctrl_y + s, 2 * s, 9 * s, pal.accent);
+                    hud::fill_rect_argb(panel, caret_x, ctrl_y + s, 2 * s, 8 * s, pal.accent);
                 }
                 self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
             } else {
                 match val {
                     Value::Bool(b) => {
-                        let pill_w = 42 * s;
+                        let pill_w = 50 * s;
                         let rect = Rect {
                             x: ox + name_x,
                             y: oy + ctrl_y,
                             w: pill_w,
                             h: ctrl_h,
                         };
-                        let bg = if *b {
-                            crate::theme::scale_alpha(pal.ok_bg, 4, 5)
+                        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                        let sw_w = 18 * s;
+                        let sw_h = 8 * s;
+                        let sw_y = ctrl_y + s;
+                        let track_col = if *b {
+                            crate::theme::scale_alpha(pal.ok, if hovered { 2 } else { 1 }, 3)
                         } else {
-                            crate::theme::scale_alpha(pal.btn_bg, 1, 2)
+                            crate::theme::scale_alpha_f32(
+                                pal.track_bg,
+                                self.mist_alpha(
+                                    if hovered { 0.34 } else { 0.22 },
+                                    if hovered { 0.68 } else { 0.52 },
+                                ),
+                            )
                         };
-                        let ink = if *b { pal.ok } else { pal.muted };
-                        blend_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, bg);
-                        if *b {
-                            draw_tapered_h(
-                                panel,
-                                name_x,
-                                ctrl_y + ctrl_h.saturating_sub(s),
-                                pill_w,
-                                s,
-                                crate::theme::scale_alpha(pal.ok, 3, 4),
-                            );
-                        }
+                        blend_rect_argb(panel, name_x, sw_y, sw_w, sw_h, track_col);
+                        draw_tapered_h(
+                            panel,
+                            name_x,
+                            sw_y + sw_h.saturating_sub(s),
+                            sw_w,
+                            s,
+                            if *b {
+                                crate::theme::scale_alpha(pal.ok, 3, 4)
+                            } else if hovered {
+                                crate::theme::scale_alpha(pal.accent, 1, 2)
+                            } else {
+                                0x24FF_FFFF
+                            },
+                        );
+                        let knob = 6 * s;
+                        let kx = if *b {
+                            name_x + sw_w.saturating_sub(knob + s)
+                        } else {
+                            name_x + s
+                        };
+                        let knob_col = if *b {
+                            pal.ok
+                        } else if hovered {
+                            pal.ivory
+                        } else {
+                            pal.muted
+                        };
+                        blend_rect_argb(panel, kx, sw_y + s, knob, knob, knob_col);
+
+                        let ink = if *b {
+                            pal.ok
+                        } else if hovered {
+                            pal.ivory
+                        } else {
+                            pal.muted
+                        };
                         let lbl = if *b { "true" } else { "false" };
-                        hud::draw_text_argb(panel, lbl, name_x + 6 * s, ctrl_y + 2 * s, s, 5, ink);
+                        hud::draw_text_argb(
+                            panel,
+                            lbl,
+                            name_x + sw_w + 5 * s,
+                            ctrl_y + s,
+                            s,
+                            5,
+                            ink,
+                        );
                         if can_edit {
                             let target = match node_opt {
                                 Some(nid) => HitTarget::NodeParamToggleBool {
@@ -1547,10 +1744,12 @@ impl Inspector {
                             ctrl_h,
                             node_opt,
                             name,
-                            format_float(*f),
                             scalar_fill_ratio(*f as f64, default_val),
                             is_ai_flash,
+                            is_overridden,
+                            row_hovered,
                             can_edit,
+                            scalar_val_rect,
                             s,
                         );
                     }
@@ -1565,10 +1764,12 @@ impl Inspector {
                             ctrl_h,
                             node_opt,
                             name,
-                            format_float(*d as f32),
                             scalar_fill_ratio(*d, default_val),
                             is_ai_flash,
+                            is_overridden,
+                            row_hovered,
                             can_edit,
+                            scalar_val_rect,
                             s,
                         );
                     }
@@ -1583,10 +1784,12 @@ impl Inspector {
                             ctrl_h,
                             node_opt,
                             name,
-                            format!("{i}"),
                             scalar_fill_ratio(*i as f64, default_val),
                             is_ai_flash,
+                            is_overridden,
+                            row_hovered,
                             can_edit,
+                            scalar_val_rect,
                             s,
                         );
                     }
@@ -1695,15 +1898,7 @@ impl Inspector {
                     other => {
                         let shown = format!("{other}");
                         let cols = (ctrl_w / char_w).max(6) as usize;
-                        hud::draw_text_argb(
-                            panel,
-                            &shown,
-                            name_x,
-                            ctrl_y + 2 * s,
-                            s,
-                            cols,
-                            pal.text,
-                        );
+                        hud::draw_text_argb(panel, &shown, name_x, ctrl_y + s, s, cols, pal.text);
                     }
                 }
             }
@@ -1735,15 +1930,15 @@ impl Inspector {
         h: u32,
         node: Option<&str>,
         name: &str,
-        value_text: String,
         ratio: f32,
         ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
         can_edit: bool,
+        val_hit_rect: Option<Rect>,
         s: u32,
     ) {
         let pal = self.theme.palette();
-        let (cell_w, _) = hud::glyph_cell();
-        let char_w = cell_w * s;
         let rect = Rect {
             x: ox + x,
             y: oy + y,
@@ -1754,54 +1949,77 @@ impl Inspector {
             .scrub
             .as_ref()
             .is_some_and(|d| d.node.as_deref() == node && d.name == name && d.component.is_none());
-        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let track_hovered = active
+            || self.hover_pos.is_some_and(|(hx, hy)| {
+                rect.contains(hx, hy) || val_hit_rect.is_some_and(|vr| vr.contains(hx, hy))
+            });
+        let hot = track_hovered && can_edit;
 
-        hud::fill_rect_argb(panel, x, y, w, h, pal.track_bg);
-        let fill_w = ((w.saturating_sub(2 * s) as f32) * ratio.clamp(0.0, 1.0)) as u32;
+        // Luminous hairline rail matching the top header opacity slider —
+        // zero opaque rectangular track brick and zero alpha overwrite bugs.
+        let rail_h = if hot || active { 3 * s } else { 2 * s };
+        let track_y = y + h.saturating_sub(rail_h) / 2;
+        let rail_col = if hot || active {
+            0x4AFF_FFFF
+        } else if row_hovered {
+            0x38FF_FFFF
+        } else {
+            0x28FF_FFFF
+        };
+        draw_tapered_h(panel, x, track_y, w, rail_h, rail_col);
+
+        let fill_w = ((w as f32) * ratio.clamp(0.0, 1.0)).round() as u32;
+        let filament_col = if ai_flash {
+            pal.track_fill_ai
+        } else if active || hot {
+            pal.accent
+        } else if overridden || row_hovered {
+            pal.track_fill
+        } else {
+            crate::theme::scale_alpha(pal.track_fill, 4, 5)
+        };
         if fill_w > 0 {
-            let fill_col = if ai_flash {
-                (pal.track_fill_ai & 0x00FF_FFFF) | 0x5800_0000
-            } else {
-                (pal.track_fill & 0x00FF_FFFF) | 0x4400_0000
-            };
-            hud::fill_rect_argb(
-                panel,
-                x + s,
-                y + s,
-                fill_w,
-                h.saturating_sub(2 * s),
-                fill_col,
-            );
-            let tip_x = (x + s + fill_w).saturating_sub(2 * s).max(x + s);
-            hud::fill_rect_argb(
-                panel,
-                tip_x,
-                y + s,
-                2 * s,
-                h.saturating_sub(2 * s),
-                if ai_flash {
-                    pal.track_fill_ai
-                } else {
-                    pal.accent
-                },
-            );
+            if active || hot || ai_flash {
+                blend_rect_argb(
+                    panel,
+                    x,
+                    track_y.saturating_sub(s),
+                    fill_w,
+                    rail_h + 2 * s,
+                    crate::theme::scale_alpha_f32(filament_col, if active { 0.24 } else { 0.16 }),
+                );
+            }
+            blend_rect_argb(panel, x, track_y, fill_w, rail_h, filament_col);
         }
-        if active {
-            draw_tapered_h(panel, x, y + h.saturating_sub(s), w, s, pal.accent);
-        } else if hovered && can_edit {
-            draw_tapered_h(
-                panel,
-                x,
-                y + h.saturating_sub(s),
-                w,
-                s,
-                crate::theme::scale_alpha(pal.border_accent, 3, 4),
-            );
-        }
-        let cols = (w.saturating_sub(8 * s) / char_w).max(4) as usize;
-        hud::draw_text_argb(panel, &value_text, x + 4 * s, y + 2 * s, s, cols, pal.ivory);
+
+        // Tactile luminous vertical pip parked cleanly on the rail.
+        let pip_w = 2 * s;
+        let pip_h = if active {
+            8 * s
+        } else if hot {
+            7 * s
+        } else if row_hovered {
+            6 * s
+        } else {
+            5 * s
+        };
+        let pip_x = x + fill_w
+            .saturating_sub(pip_w / 2)
+            .min(w.saturating_sub(pip_w));
+        let pip_y = y + h.saturating_sub(pip_h) / 2;
+        let pip_col = if ai_flash {
+            pal.track_fill_ai
+        } else if active || hot {
+            pal.ivory
+        } else if overridden || row_hovered {
+            pal.accent
+        } else {
+            crate::theme::scale_alpha(pal.ivory, 3, 4)
+        };
+        blend_rect_argb(panel, pip_x, pip_y, pip_w, pip_h, pip_col);
+
         if can_edit {
-            let target = match node {
+            let make_target = || match node {
                 Some(nid) => HitTarget::NodeParamScrub {
                     node: nid.to_owned(),
                     name: name.to_owned(),
@@ -1812,7 +2030,10 @@ impl Inspector {
                     component: None,
                 },
             };
-            self.layout.hits.push((rect, target));
+            self.layout.hits.push((rect, make_target()));
+            if let Some(vr) = val_hit_rect {
+                self.layout.hits.push((vr, make_target()));
+            }
         }
     }
 
@@ -1833,6 +2054,7 @@ impl Inspector {
         can_edit: bool,
         s: u32,
     ) {
+        const AXIS_COLS: [u32; 4] = [0xFFE0_7A88, 0xFF6C_D8A4, 0xFF70_B4F4, 0xFFC6_8CF4];
         let pal = self.theme.palette();
         let count = values.len().max(1) as u32;
         let gap = 3 * s;
@@ -1851,27 +2073,53 @@ impl Inspector {
                 d.node.as_deref() == node && d.name == name && d.component == Some(idx)
             });
             let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-            blend_rect_argb(
-                panel,
-                cx,
-                y,
-                chip_w,
-                h,
-                crate::theme::scale_alpha(pal.track_bg, 3, 4),
-            );
-            if active || ai_flash || (hovered && can_edit) {
-                let glow = if active {
-                    pal.accent
-                } else if ai_flash {
-                    pal.ok
-                } else {
-                    crate::theme::scale_alpha(pal.border_accent, 3, 4)
-                };
-                draw_tapered_h(panel, cx, y + h.saturating_sub(s), chip_w, s, glow);
+            let axis_col = AXIS_COLS[idx.min(3)];
+
+            let chip_bg = if active {
+                Some(crate::theme::scale_alpha_f32(
+                    pal.row_sel_bg,
+                    self.mist_alpha(0.38, 0.72),
+                ))
+            } else if hovered && can_edit {
+                Some(crate::theme::scale_alpha_f32(
+                    pal.row_hover_bg,
+                    self.mist_alpha(0.28, 0.56),
+                ))
+            } else {
+                let rest_a = self.mist_alpha(0.08, 0.30);
+                (rest_a > 0.02).then(|| crate::theme::scale_alpha_f32(pal.track_bg, rest_a))
+            };
+            if let Some(fill) = chip_bg {
+                blend_rect_argb(panel, cx, y, chip_w, h, fill);
             }
-            let label = format!("{}:{}", component_label(idx), val_str);
-            let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
-            hud::draw_text_argb(panel, &label, cx + 2 * s, y + 2 * s, s, cols, pal.ivory);
+            let glow = if active {
+                pal.accent
+            } else if ai_flash {
+                pal.ok
+            } else if hovered && can_edit {
+                crate::theme::scale_alpha(pal.accent, 3, 4)
+            } else {
+                crate::theme::scale_alpha(axis_col, 2, 5)
+            };
+            draw_tapered_h(panel, cx, y + h.saturating_sub(s), chip_w, s, glow);
+
+            let prefix = format!("{}:", component_label(idx));
+            let ty = y + s;
+            let val_ink = if active { pal.accent } else { pal.ivory };
+            if chip_w >= 4 * char_w + 4 * s {
+                hud::draw_text_argb(panel, &prefix, cx + 2 * s, ty, s, 2, axis_col);
+                let vx = cx + 2 * s + 2 * char_w;
+                let vcols = (cx + chip_w)
+                    .saturating_sub(vx + 2 * s)
+                    .checked_div(char_w)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                hud::draw_text_argb(panel, val_str, vx, ty, s, vcols, val_ink);
+            } else {
+                let label = format!("{prefix}{val_str}");
+                let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
+                hud::draw_text_argb(panel, &label, cx + 2 * s, ty, s, cols, val_ink);
+            }
             if can_edit {
                 let target = match node {
                     Some(nid) => HitTarget::NodeParamScrub {

@@ -5155,3 +5155,105 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     let narrow = insp.render_panel(&session, &info, 160, 220, 1);
     assert!(narrow.width > 0 && narrow.height > 0);
 }
+
+#[test]
+fn param_pane_hairline_scrubbers_melt_into_sheer_glass_without_opaque_bricks() {
+    let mut session = make_param_session();
+    session.set_param("gain", Value::Float(0.25)).unwrap();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_glass_opacity(0.0);
+    let info = InspectorFrameInfo {
+        title: "demo".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let bounds = insp.layout.bounds.expect("drawer bounds");
+
+    let scrub_hits: Vec<Rect> = insp
+        .layout
+        .hits
+        .iter()
+        .filter_map(|(r, t)| match t {
+            HitTarget::ParamScrub {
+                name,
+                component: None,
+            } if name == "gain" => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        scrub_hits.len() >= 2,
+        "scalar param should expose both hairline track and line-1 readout scrub targets"
+    );
+    let track = scrub_hits[0];
+    let readout = scrub_hits[1];
+
+    // 1. Resting scalar row at 0% glass has zero opaque card/track bricks:
+    //    the empty strip above the hairline (y0) stays 0% sheer, the unfilled
+    //    right tail of the hairline is a subtle translucent filament (never
+    //    0xFF solid track_bg), and the filled left quarter glows cleanly.
+    let lx_right = (track.x + track.w - 16).saturating_sub(bounds.x);
+    let lx_left = (track.x + 12).saturating_sub(bounds.x);
+    let ly_top = track.y.saturating_sub(bounds.y);
+    let top_strip_a = (panel.pixels[(ly_top * panel.width + lx_right) as usize] >> 24) & 0xFF;
+    assert_eq!(
+        top_strip_a, 0,
+        "resting scalar row above hairline must stay 0% transparent on sheer glass (got alpha={top_strip_a})"
+    );
+    let ly_mid = (track.y + track.h / 2).saturating_sub(bounds.y);
+    let unfilled_rail_a = (panel.pixels[(ly_mid * panel.width + lx_right) as usize] >> 24) & 0xFF;
+    assert!(
+        unfilled_rail_a > 0 && unfilled_rail_a < 96,
+        "unfilled hairline rail must be a subtle translucent filament, not an opaque brick (got alpha={unfilled_rail_a})"
+    );
+    let filled_rail_a = (panel.pixels[(ly_mid * panel.width + lx_left) as usize] >> 24) & 0xFF;
+    assert!(
+        filled_rail_a > 160,
+        "filled hairline progress filament must glow crisply on sheer glass (got alpha={filled_rail_a})"
+    );
+
+    // 2. Dragging directly on the right-aligned numeric readout scrubs live too.
+    let rx = f64::from(readout.x + readout.w / 2);
+    let ry = f64::from(readout.y + readout.h / 2);
+    assert_eq!(
+        insp.on_mouse_button(
+            rx,
+            ry,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    let moved = insp.on_cursor_moved(rx + 80.0, ry, false, &mut session);
+    assert!(matches!(moved, InspectorAction::ParamChanged { ref name, .. } if name == "gain"));
+    let _ = insp.on_mouse_button(
+        rx + 80.0,
+        ry,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+
+    // 3. Collapsed params rail also melts cleanly into 0% sheer glass at rest.
+    insp.set_graph_params_collapsed(true);
+    let folded = insp.render_panel(&session, &info, 1280, 720, 1);
+    let folded_bounds = insp.layout.bounds.expect("folded drawer bounds");
+    let rail = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleGraphParams).then_some(*r))
+        .expect("collapsed params rail hit target");
+    let rx_in = (rail.x + rail.w - 2).saturating_sub(folded_bounds.x);
+    let ry_in = (rail.y + 3).saturating_sub(folded_bounds.y);
+    let rail_bg_a = (folded.pixels[(ry_in * folded.width + rx_in) as usize] >> 24) & 0xFF;
+    assert_eq!(
+        rail_bg_a, 0,
+        "collapsed params rail must stay sheer at rest on 0% glass (got alpha={rail_bg_a})"
+    );
+}

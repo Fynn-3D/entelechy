@@ -213,13 +213,14 @@ impl Inspector {
                 };
                 let bw = (lbl.chars().count() as u32) * char_w + 10 * s;
                 if bx + bw <= right_edge {
+                    let pill_a = self.mist_alpha(0.14, 0.45);
                     blend_rect_argb(
                         panel,
                         bx,
                         y,
                         bw,
                         bar_h,
-                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                        crate::theme::scale_alpha_f32(pal.pill_bg, pill_a),
                     );
                     draw_tapered_h(
                         panel,
@@ -244,13 +245,14 @@ impl Inspector {
                 let lbl = "LIVE INPUT";
                 let bw = (lbl.len() as u32) * char_w + 14 * s;
                 if bx + bw <= right_edge {
+                    let pill_a = self.mist_alpha(0.14, 0.45);
                     blend_rect_argb(
                         panel,
                         bx,
                         y,
                         bw,
                         bar_h,
-                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                        crate::theme::scale_alpha_f32(pal.pill_bg, pill_a),
                     );
                     draw_tapered_h(
                         panel,
@@ -284,13 +286,14 @@ impl Inspector {
                 let lbl = "STATE <~";
                 let bw = (lbl.len() as u32) * char_w + 10 * s;
                 if bx + bw <= right_edge {
+                    let pill_a = self.mist_alpha(0.14, 0.45);
                     blend_rect_argb(
                         panel,
                         bx,
                         y,
                         bw,
                         bar_h,
-                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                        crate::theme::scale_alpha_f32(pal.pill_bg, pill_a),
                     );
                     draw_tapered_h(
                         panel,
@@ -380,7 +383,7 @@ impl Inspector {
                         y,
                         bw,
                         btn_h,
-                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                        crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32)),
                     );
                 }
                 bx += bw + gap;
@@ -465,7 +468,7 @@ impl Inspector {
                         y,
                         icon_w,
                         btn_h,
-                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                        crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32)),
                     );
                 }
                 bx += icon_w + gap;
@@ -566,7 +569,7 @@ impl Inspector {
                         y,
                         bw,
                         btn_h,
-                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                        crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32)),
                     );
                 }
                 bx += bw + gap;
@@ -613,7 +616,7 @@ impl Inspector {
                         y,
                         pw,
                         pill_h,
-                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                        crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32)),
                     );
                     hud::draw_text_argb(
                         panel,
@@ -817,13 +820,33 @@ impl Inspector {
                         w: chip_w,
                         h: row_h,
                     };
-                    blend_rect_argb(
+                    let chip_active = self.scrub.as_ref().is_some_and(|d| {
+                        d.node.as_deref() == it.node_id
+                            && d.name == it.name
+                            && d.component == Some(ci)
+                    });
+                    let chip_hov = self
+                        .hover_pos
+                        .is_some_and(|(hx, hy)| chip_rect.contains(hx, hy));
+                    let chip_bg = if chip_active {
+                        crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.38, 0.72))
+                    } else if chip_hov && it.can_edit {
+                        crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.26, 0.54))
+                    } else {
+                        crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32))
+                    };
+                    blend_rect_argb(panel, cx, y, chip_w, row_h, chip_bg);
+                    draw_tapered_h(
                         panel,
                         cx,
-                        y,
+                        y + row_h.saturating_sub(s),
                         chip_w,
-                        row_h,
-                        crate::theme::scale_alpha(pal.card_bg, 3, 5),
+                        s,
+                        if chip_active || (chip_hov && it.can_edit) {
+                            *ax_col
+                        } else {
+                            crate::theme::scale_alpha(*ax_col, 2, 5)
+                        },
                     );
                     let txt = format!("{ax}{:.1}", comps[ci].clamp(0.0, 1.0));
                     hud::draw_text_argb(panel, &txt, cx + 2 * s, y + 3 * s, s, 4, *ax_col);
@@ -976,13 +999,39 @@ impl Inspector {
                 );
             }
             let vx = ctrl_x + step_w + 2 * s;
-            blend_rect_argb(
+            let val_rect = Rect {
+                x: ox + vx,
+                y: oy + y,
+                w: val_w,
+                h: row_h,
+            };
+            let val_active = self.scrub.as_ref().is_some_and(|d| {
+                d.node.as_deref() == it.node_id && d.name == it.name && d.component.is_none()
+            });
+            let val_hov = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| val_rect.contains(hx, hy));
+            let val_bg = if val_active {
+                crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.38, 0.72))
+            } else if val_hov && it.can_edit {
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.26, 0.54))
+            } else {
+                crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32))
+            };
+            blend_rect_argb(panel, vx, y, val_w, row_h, val_bg);
+            draw_tapered_h(
                 panel,
                 vx,
-                y,
+                y + row_h.saturating_sub(s),
                 val_w,
-                row_h,
-                crate::theme::scale_alpha(pal.card_bg, 3, 5),
+                s,
+                if val_active {
+                    pal.accent
+                } else if val_hov && it.can_edit {
+                    crate::theme::scale_alpha(pal.accent, 3, 4)
+                } else {
+                    0x26FF_FFFF
+                },
             );
             let num_txt = match it.value {
                 Value::Int(i) => format!("{i}"),
@@ -991,17 +1040,17 @@ impl Inspector {
             };
             let txt_w = (num_txt.len() as u32) * char_w;
             let tx = vx + val_w.saturating_sub(txt_w) / 2;
-            hud::draw_text_argb(panel, &num_txt, tx, y + 4 * s, s, 6, pal.ivory);
+            hud::draw_text_argb(
+                panel,
+                &num_txt,
+                tx,
+                y + 4 * s,
+                s,
+                6,
+                if val_active { pal.accent } else { pal.ivory },
+            );
             if it.can_edit {
-                self.layout.hits.push((
-                    Rect {
-                        x: ox + vx,
-                        y: oy + y,
-                        w: val_w,
-                        h: row_h,
-                    },
-                    scrub_hit,
-                ));
+                self.layout.hits.push((val_rect, scrub_hit));
                 self.draw_button(
                     panel,
                     ox,
@@ -1037,13 +1086,39 @@ impl Inspector {
             let vx = pane_x + pane_w.saturating_sub(val_w);
             let lbl_cols = (vx.saturating_sub(pane_x + 4 * s) / char_w).max(4) as usize;
             hud::draw_text_argb(panel, it.name, pane_x, y + 3 * s, s, lbl_cols, pal.text);
-            blend_rect_argb(
+            let val_rect = Rect {
+                x: ox + vx,
+                y: oy + y,
+                w: val_w,
+                h: row_h,
+            };
+            let val_active = self.scrub.as_ref().is_some_and(|d| {
+                d.node.as_deref() == it.node_id && d.name == it.name && d.component.is_none()
+            });
+            let val_hov = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| val_rect.contains(hx, hy));
+            let val_bg = if val_active {
+                crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.38, 0.72))
+            } else if val_hov && it.can_edit {
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.26, 0.54))
+            } else {
+                crate::theme::scale_alpha_f32(pal.card_bg, self.mist_alpha(0.08, 0.32))
+            };
+            blend_rect_argb(panel, vx, y, val_w, row_h, val_bg);
+            draw_tapered_h(
                 panel,
                 vx,
-                y,
+                y + row_h.saturating_sub(s),
                 val_w,
-                row_h,
-                crate::theme::scale_alpha(pal.card_bg, 3, 5),
+                s,
+                if val_active {
+                    pal.accent
+                } else if val_hov && it.can_edit {
+                    crate::theme::scale_alpha(pal.accent, 3, 4)
+                } else {
+                    0x26FF_FFFF
+                },
             );
             let txt = match &it.value {
                 Value::Float(f) => format!("{f:.3}"),
@@ -1057,7 +1132,7 @@ impl Inspector {
                 y + 3 * s,
                 s,
                 (val_w / char_w).saturating_sub(1).max(3) as usize,
-                pal.ivory,
+                if val_active { pal.accent } else { pal.ivory },
             );
             if it.can_edit {
                 let hit = match it.node_id {
@@ -1071,15 +1146,7 @@ impl Inspector {
                         component: None,
                     },
                 };
-                self.layout.hits.push((
-                    Rect {
-                        x: ox + vx,
-                        y: oy + y,
-                        w: val_w,
-                        h: row_h,
-                    },
-                    hit,
-                ));
+                self.layout.hits.push((val_rect, hit));
             }
             y += row_h + 4 * s;
         }
