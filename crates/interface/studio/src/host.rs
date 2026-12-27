@@ -420,6 +420,7 @@ impl StudioHost {
     pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
         self.modifiers = (shift, ctrl, alt, meta);
         self.inspector.set_modifiers(shift, ctrl || meta);
+        self.inspector.set_alt_held(alt);
     }
 
     /// Enables or disables touch-ergonomic Studio hit radii & gestures
@@ -632,6 +633,7 @@ impl StudioHost {
         self.scene_buttons = 0;
         self.studio_buttons = 0;
         self.modifiers = (false, false, false, false);
+        self.inspector.set_alt_held(false);
         self.sync_cursor_hint();
     }
 
@@ -1828,6 +1830,7 @@ impl StudioHost {
     ) -> StudioKeyResult {
         self.modifiers = (shift, ctrl, alt, meta);
         self.inspector.set_modifiers(shift, ctrl || meta);
+        self.inspector.set_alt_held(alt);
         play.modifiers(shift, ctrl, alt, meta);
         let shortcut = ctrl || meta;
 

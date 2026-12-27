@@ -192,6 +192,10 @@ pub struct ParamUiMeta {
     pub step: Option<f64>,
     /// Declared `enum` variant `(name, int_value)` pairs in declaration order.
     pub enum_variants: Vec<(String, i32)>,
+    /// Declared `struct` type name when the parameter is a named struct (`None` for arrays).
+    pub struct_name: Option<String>,
+    /// Declared `struct` field names in layout order (empty for arrays and scalars).
+    pub struct_fields: Vec<String>,
 }
 
 /// Metadata for a mounted read-only Creation Organ base paired with a

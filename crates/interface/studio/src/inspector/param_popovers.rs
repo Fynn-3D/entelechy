@@ -10,10 +10,11 @@ use entelechy_stage::hud;
 
 use super::helpers::{
     backspace_at, current_node_param_value, current_param_value, delete_at, format_hex_rgba,
-    insert_at, parse_hex_rgba, rgba_to_value, value_to_rgba,
+    insert_at, matrix_cells, parse_hex_rgba, rgba_to_value, value_to_dir3, value_to_rgba,
+    value_to_xy,
 };
 use super::hints::FooterHint;
-use super::param_math_popovers::{DirSpherePopover, MatrixPopover, XyPadPopover};
+use super::param_math_popovers::{DirSpherePopover, MatrixPopover, XyPadPopover, place_popover};
 use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges};
 use super::tool_tab::TOOL_SWATCHES;
 use super::{Inspector, InspectorAction, InspectorCursor, InspectorMouseButton, Rect};
@@ -569,20 +570,13 @@ impl Inspector {
         let pop_h = (filter_h + vis_rows * row_h + pad * 2)
             .min(panel.height.saturating_sub(8 * s).max(24 * s));
 
-        let anchor_lx = dd.anchor.x.saturating_sub(ox);
-        let anchor_ly = dd.anchor.y.saturating_sub(oy);
-        let px = anchor_lx
-            .min(panel.width.saturating_sub(pop_w + 4 * s))
-            .max(4 * s);
-        let below_y = anchor_ly.saturating_add(dd.anchor.h + 2 * s);
-        let fits_below = below_y.saturating_add(pop_h + 4 * s) <= panel.height;
-        let py = if fits_below {
-            below_y
-        } else if anchor_ly >= pop_h + 4 * s {
-            anchor_ly.saturating_sub(pop_h + 2 * s)
-        } else {
-            panel.height.saturating_sub(pop_h + 4 * s).max(4 * s)
-        };
+        let (px, py) = place_popover(
+            dd.anchor,
+            (ox, oy),
+            (pop_w, pop_h),
+            (panel.width, panel.height),
+            s,
+        );
 
         dd.panel_rect = Rect {
             x: ox + px,
@@ -792,19 +786,13 @@ impl Inspector {
         let sv_h = (74 * s).min(max_pop_h.saturating_sub(chrome_h).max(28 * s));
         let pop_h = (chrome_h + sv_h).min(max_pop_h);
 
-        let anchor_lx = cp.anchor.x.saturating_sub(ox);
-        let anchor_ly = cp.anchor.y.saturating_sub(oy);
-        let px = anchor_lx
-            .min(panel.width.saturating_sub(pop_w + 4 * s))
-            .max(4 * s);
-        let below_y = anchor_ly.saturating_add(cp.anchor.h + 3 * s);
-        let py = if below_y.saturating_add(pop_h + 4 * s) <= panel.height {
-            below_y
-        } else if anchor_ly >= pop_h + 4 * s {
-            anchor_ly.saturating_sub(pop_h + 3 * s)
-        } else {
-            panel.height.saturating_sub(pop_h + 4 * s).max(4 * s)
-        };
+        let (px, py) = place_popover(
+            cp.anchor,
+            (ox, oy),
+            (pop_w, pop_h),
+            (panel.width, panel.height),
+            s,
+        );
 
         cp.panel_rect = Rect {
             x: ox + px,
@@ -1378,6 +1366,8 @@ impl Inspector {
         match pop {
             ParamPopover::Dropdown(dd) => {
                 if !dd.panel_rect.contains(ux, uy) {
+                    self.param_popover = None;
+                    self.bump();
                     return None;
                 }
                 let len = dd.filtered().len();
@@ -1393,11 +1383,65 @@ impl Inspector {
                 }
                 Some(InspectorAction::Consumed)
             }
-            ParamPopover::Color(cp) => cp
-                .panel_rect
-                .contains(ux, uy)
-                .then_some(InspectorAction::Consumed),
+            ParamPopover::Color(cp) => {
+                if !cp.panel_rect.contains(ux, uy) {
+                    self.param_popover = None;
+                    self.bump();
+                    return None;
+                }
+                Some(InspectorAction::Consumed)
+            }
             _ => None,
+        }
+    }
+
+    /// Synchronizes an open floating popover in place when its backing parameter
+    /// is reset or mutated externally, keeping its controls visually in lockstep.
+    pub(super) fn sync_popover_value(&mut self, node: Option<&str>, name: &str, value: &Value) {
+        let Some(pop) = self.param_popover.as_mut() else {
+            return;
+        };
+        match pop {
+            ParamPopover::Dropdown(dd) if dd.node.as_deref() == node && dd.name == name => {
+                let v = match value {
+                    Value::Int(i) => *i,
+                    Value::Long(l) => (*l).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    _ => return,
+                };
+                dd.selected_value = v;
+                let filtered = dd.filtered();
+                if let Some(pos) = filtered.iter().position(|(_, iv)| *iv == v) {
+                    dd.highlight_idx = pos;
+                    dd.ensure_highlight_visible(filtered.len());
+                }
+            }
+            ParamPopover::Color(cp) if cp.node.as_deref() == node && cp.name == name => {
+                if let Some((rgba, _, _)) = value_to_rgba(value) {
+                    cp.hex_editing = false;
+                    cp.set_from_rgba(rgba);
+                }
+            }
+            ParamPopover::XyPad(xy) if xy.node.as_deref() == node && xy.name == name => {
+                if let Some((x, y)) = value_to_xy(value) {
+                    xy.x = x;
+                    xy.y = y;
+                }
+            }
+            ParamPopover::DirSphere(ds) if ds.node.as_deref() == node && ds.name == name => {
+                if let Some((dir, _)) = value_to_dir3(value) {
+                    ds.dir = dir;
+                    ds.back_hemi = dir[2] < 0.0;
+                }
+            }
+            ParamPopover::Matrix(mp) if mp.node.as_deref() == node && mp.name == name => {
+                if let Some((dim, _, cells)) = matrix_cells(value)
+                    && dim == mp.dim
+                {
+                    mp.editing = None;
+                    mp.cells = cells;
+                }
+            }
+            _ => {}
         }
     }
 

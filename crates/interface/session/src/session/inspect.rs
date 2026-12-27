@@ -305,10 +305,28 @@ impl Session {
                 .ok()
                 .and_then(|mut d| d.kernels.pop()),
         };
-        let Some(kernel) = kernel else {
-            return crate::KernelUiMeta::default();
-        };
-        extract_kernel_ui_meta(&kernel)
+        let mut meta = kernel
+            .as_ref()
+            .map(extract_kernel_ui_meta)
+            .unwrap_or_default();
+        if let Some(module) = version.module() {
+            for param in &module.manifest.params {
+                if let entelechy_ir::Type::Struct(sid) = param.ty
+                    && let Some(def) = module.structs.get(sid as usize)
+                    && def.element.is_none()
+                    && !def.fields.is_empty()
+                {
+                    let entry = meta.params.entry(param.name.clone()).or_default();
+                    if entry.struct_name.is_none() {
+                        entry.struct_name = Some(def.name.clone());
+                    }
+                    if entry.struct_fields.is_empty() {
+                        entry.struct_fields = def.fields.iter().map(|f| f.name.clone()).collect();
+                    }
+                }
+            }
+        }
+        meta
     }
 
     pub(super) fn feed_field_nodes(&mut self) {

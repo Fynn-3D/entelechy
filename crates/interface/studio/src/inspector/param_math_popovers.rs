@@ -15,7 +15,9 @@ use super::helpers::{
 };
 use super::hints::FooterHint;
 use super::param_popovers::ParamPopover;
-use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges};
+use super::render::{
+    blend_rect_argb, blend_word_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges,
+};
 use super::{Inspector, InspectorAction, InspectorCursor, InspectorMouseButton, Rect};
 
 #[derive(Clone, Debug)]
@@ -141,7 +143,7 @@ fn draw_glass_shell(panel: &mut hud::Panel, rect: Rect, bg: u32, accent: u32, s:
     );
 }
 
-fn place_popover(
+pub(super) fn place_popover(
     anchor: Rect,
     origin: (u32, u32),
     pop_size: (u32, u32),
@@ -151,28 +153,44 @@ fn place_popover(
     let (ox, oy) = origin;
     let (pop_w, pop_h) = pop_size;
     let (panel_w, panel_h) = panel_size;
+    let margin = 4 * s;
     let anchor_lx = anchor.x.saturating_sub(ox);
     let anchor_ly = anchor.y.saturating_sub(oy);
-    let px = anchor_lx
-        .min(panel_w.saturating_sub(pop_w + 4 * s))
-        .max(4 * s);
+    let clamped_x = anchor_lx
+        .min(panel_w.saturating_sub(pop_w + margin))
+        .max(margin);
     let below_y = anchor_ly.saturating_add(anchor.h + 3 * s);
-    let py = if below_y.saturating_add(pop_h + 4 * s) <= panel_h {
-        below_y
-    } else if anchor_ly >= pop_h + 4 * s {
-        anchor_ly.saturating_sub(pop_h + 3 * s)
-    } else {
-        panel_h.saturating_sub(pop_h + 4 * s).max(4 * s)
-    };
-    (px, py)
+    if below_y.saturating_add(pop_h + margin) <= panel_h {
+        return (clamped_x, below_y);
+    }
+    if anchor_ly >= pop_h + margin {
+        return (clamped_x, anchor_ly.saturating_sub(pop_h + 3 * s));
+    }
+    let anchor_cy = anchor_ly.saturating_add(anchor.h / 2);
+    let side_y = anchor_cy
+        .saturating_sub(pop_h / 2)
+        .min(panel_h.saturating_sub(pop_h + margin))
+        .max(margin);
+    let right_x = anchor_lx.saturating_add(anchor.w + 6 * s);
+    if anchor_lx >= pop_w + 6 * s + margin {
+        return (anchor_lx.saturating_sub(pop_w + 6 * s), side_y);
+    }
+    if right_x.saturating_add(pop_w + margin) <= panel_w {
+        return (right_x, side_y);
+    }
+    (
+        clamped_x,
+        panel_h.saturating_sub(pop_h + margin).max(margin),
+    )
 }
 
 #[inline]
-fn argb_from_rgb_f32(r: f32, g: f32, b: f32) -> u32 {
+fn argb_from_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let ab = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
     let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
     let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
     let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    0xFF00_0000 | (rb << 16) | (gb << 8) | bb
+    (ab << 24) | (rb << 16) | (gb << 8) | bb
 }
 
 impl Inspector {
@@ -424,6 +442,23 @@ impl Inspector {
             blend_rect_argb(panel, gx, ax_y, inner_w, s, 0x36FF_FFFF);
         }
 
+        // Delicate corner range telemetry (`+max` top-left, `min` bottom-left).
+        let bound_ink = crate::theme::scale_alpha(pal.muted, 2, 3);
+        let hi_lbl = format_float(xy.max_v as f32);
+        let lo_lbl = format_float(xy.min_v as f32);
+        hud::draw_text_argb(panel, &hi_lbl, gx + 3 * s, gy + 2 * s, s, 7, bound_ink);
+        if pad_h >= 24 * s {
+            hud::draw_text_argb(
+                panel,
+                &lo_lbl,
+                gx + 3 * s,
+                gy + pad_h.saturating_sub(9 * s),
+                s,
+                7,
+                bound_ink,
+            );
+        }
+
         // Current coordinate crosshair filaments + luminous jewel reticle.
         let tx = ((xy.x - xy.min_v) / span).clamp(0.0, 1.0);
         let ty = (1.0 - (xy.y - xy.min_v) / span).clamp(0.0, 1.0);
@@ -614,32 +649,56 @@ impl Inspector {
             let half_w = (rw as f32 - 1.0) * 0.5;
             let half_h = (rh as f32 - 1.0) * 0.5;
             let inv_r = 1.0 / half_w.min(half_h).max(1.0);
+            let aa_band = 1.45 * inv_r;
             for ly in 0..rh {
                 let ny = -(ly as f32 - half_h) * inv_r;
                 let row_base = (y0 + ly) * stride + x0;
                 for lx in 0..rw {
                     let nx = (lx as f32 - half_w) * inv_r;
                     let r2 = nx * nx + ny * ny;
-                    if r2 > 1.0 {
+                    if r2 >= 1.0 + aa_band * 2.0 {
                         continue;
                     }
-                    let nz = (1.0 - r2).sqrt();
+                    let rad = r2.sqrt();
+                    let cov = ((1.0 - rad) / aa_band + 0.5).clamp(0.0, 1.0);
+                    if cov <= 0.001 {
+                        continue;
+                    }
+                    let nz = (1.0 - r2.min(1.0)).sqrt();
                     let ndl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).max(0.0);
                     let fres = (1.0 - nz).powi(3);
-                    let spec = ndl.powi(10);
-                    let grid = if nx.abs() < 0.025 || ny.abs() < 0.025 {
-                        0.08
+                    let spec = ndl.powi(12);
+                    let grid = if nx.abs() < 0.022 || ny.abs() < 0.022 {
+                        0.07
+                    } else if (rad - 0.58).abs() < 0.015 {
+                        0.05
                     } else {
                         0.0
                     };
-                    let base = 0.09 + 0.52 * ndl;
-                    let r = (base * (0.35 + 0.65 * tr) + fres * tr * 0.55 + spec * 0.65 + grid)
+                    let rim_ring = if (rad - 0.96).abs() < 0.04 { 0.16 } else { 0.0 };
+                    let base = 0.09 + 0.54 * ndl;
+                    let r = (base * (0.35 + 0.65 * tr)
+                        + (fres * 0.55 + rim_ring) * tr
+                        + spec * 0.70
+                        + grid)
                         .min(1.0);
-                    let g = (base * (0.35 + 0.65 * tg) + fres * tg * 0.55 + spec * 0.65 + grid)
+                    let g = (base * (0.35 + 0.65 * tg)
+                        + (fres * 0.55 + rim_ring) * tg
+                        + spec * 0.70
+                        + grid)
                         .min(1.0);
-                    let b = (base * (0.35 + 0.65 * tb) + fres * tb * 0.55 + spec * 0.65 + grid)
+                    let b = (base * (0.35 + 0.65 * tb)
+                        + (fres * 0.55 + rim_ring) * tb
+                        + spec * 0.70
+                        + grid)
                         .min(1.0);
-                    panel.pixels[row_base + lx] = argb_from_rgb_f32(r, g, b);
+                    let src = argb_from_rgba_f32(r, g, b, cov);
+                    let slot = &mut panel.pixels[row_base + lx];
+                    *slot = if (src >> 24) >= 255 {
+                        src
+                    } else {
+                        blend_word_argb(*slot, src)
+                    };
                 }
             }
         }
@@ -1008,7 +1067,7 @@ impl Inspector {
                 }
                 Some(FooterHint::active(
                     xy.name.to_ascii_uppercase(),
-                    "drag 2D pad live (Shift = fine) · [0] center · [orig] revert · Esc close",
+                    "drag 2D pad (Shift fine) · wheel zoom range · [0] center · [orig] revert · Esc",
                 ))
             }
             ParamPopover::DirSphere(ds) => {
@@ -1286,11 +1345,16 @@ impl Inspector {
                 }
                 if ds.hemi_rect.contains(ux, uy) {
                     ds.back_hemi = !ds.back_hemi;
-                    ds.dir[2] = if ds.back_hemi {
-                        -ds.dir[2].abs().max(0.05)
-                    } else {
-                        ds.dir[2].abs().max(0.05)
-                    };
+                    let z_mag = ds.dir[2].abs().max(0.08);
+                    ds.dir[2] = if ds.back_hemi { -z_mag } else { z_mag };
+                    let len =
+                        (ds.dir[0] * ds.dir[0] + ds.dir[1] * ds.dir[1] + ds.dir[2] * ds.dir[2])
+                            .sqrt();
+                    if len > 1e-5 {
+                        ds.dir[0] /= len;
+                        ds.dir[1] /= len;
+                        ds.dir[2] /= len;
+                    }
                     let node = ds.node.clone();
                     let name = ds.name.clone();
                     let val = ds.current_value();
@@ -1391,16 +1455,35 @@ impl Inspector {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
         match self.param_popover.as_mut()? {
-            ParamPopover::XyPad(xy) => xy
-                .panel_rect
-                .contains(ux, uy)
-                .then_some(InspectorAction::Consumed),
-            ParamPopover::DirSphere(ds) => ds
-                .panel_rect
-                .contains(ux, uy)
-                .then_some(InspectorAction::Consumed),
+            ParamPopover::XyPad(xy) => {
+                if !xy.panel_rect.contains(ux, uy) {
+                    self.param_popover = None;
+                    self.bump();
+                    return None;
+                }
+                if xy.pad_rect.contains(ux, uy) {
+                    let mid = (xy.min_v + xy.max_v) * 0.5;
+                    let half = ((xy.max_v - xy.min_v) * 0.5).max(0.02);
+                    let factor = if steps > 0 { 0.5 } else { 2.0 };
+                    let next_half = (half * factor).clamp(0.02, 10_000.0);
+                    xy.min_v = mid - next_half;
+                    xy.max_v = mid + next_half;
+                    self.bump();
+                }
+                Some(InspectorAction::Consumed)
+            }
+            ParamPopover::DirSphere(ds) => {
+                if !ds.panel_rect.contains(ux, uy) {
+                    self.param_popover = None;
+                    self.bump();
+                    return None;
+                }
+                Some(InspectorAction::Consumed)
+            }
             ParamPopover::Matrix(mp) => {
                 if !mp.panel_rect.contains(ux, uy) {
+                    self.param_popover = None;
+                    self.bump();
                     return None;
                 }
                 if let Some(&(_, idx)) = mp.cell_rects.iter().find(|(r, _)| r.contains(ux, uy)) {

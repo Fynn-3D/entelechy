@@ -5961,7 +5961,22 @@ output result <- main.result;
         "explicit widget=\"dropdown\" must force Dropdown even for 3 options"
     );
 
-    // Wheel over closed dropdown cycles directly to next option (`idle=0` -> `smile=1`).
+    // Scroll-first ergonomics: plain wheel over closed dropdown must NOT hijack & mutate it;
+    // holding Alt (`Alt+wheel`) explicitly cycles to the next option (`idle=0` -> `smile=1`).
+    let plain_wheel = insp.on_wheel(
+        f64::from(pose_dd.x + 12),
+        f64::from(pose_dd.y + 6),
+        1.0,
+        false,
+        &mut session,
+    );
+    assert_eq!(plain_wheel, InspectorAction::Consumed);
+    assert_eq!(
+        session.params().get("pose"),
+        None,
+        "plain wheel must stay scroll-first and never silently mutate closed dropdowns"
+    );
+    insp.set_alt_held(true);
     let wheel_act = insp.on_wheel(
         f64::from(pose_dd.x + 12),
         f64::from(pose_dd.y + 6),
@@ -5969,6 +5984,7 @@ output result <- main.result;
         false,
         &mut session,
     );
+    insp.set_alt_held(false);
     assert_eq!(
         wheel_act,
         InspectorAction::ParamChanged {
@@ -6518,8 +6534,30 @@ output result <- main.result;
         session.params().get("offset_xy"),
         Some(&Value::Vec2([0.25, -0.5]))
     );
-    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
-    assert!(insp.param_popover.is_none());
+    // Wheel inside XY pad zooms range (`[-2, 2]` -> `[-1, 1]`), and wheel outside dismisses it.
+    let _ = insp.on_wheel(pad_rx - 10.0, pad_ry + 10.0, 1.0, false, &mut session);
+    match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::XyPad(xy)) => {
+            assert!(
+                (xy.max_v - 1.0).abs() < 0.01 && (xy.min_v + 1.0).abs() < 0.01,
+                "wheel up inside XY pad must halve range to [-1, 1], got [{}, {}]",
+                xy.min_v,
+                xy.max_v
+            );
+        }
+        other => panic!("expected XyPad popover after zoom, got {other:?}"),
+    }
+    let _ = insp.on_wheel(
+        f64::from(insp.layout.bounds.expect("bounds").x + 10),
+        f64::from(insp.layout.bounds.expect("bounds").y + 10),
+        -1.0,
+        false,
+        &mut session,
+    );
+    assert!(
+        insp.param_popover.is_none(),
+        "wheel outside open popover must dismiss it so it never detaches on scroll"
+    );
 
     // 5. 3D Direction Sphere Popover drags unit vector, flips hemisphere [+Z/-Z], and reverts.
     let _ = insp.render_panel(&session, &info, 1280, 900, 1);
@@ -6586,7 +6624,14 @@ output result <- main.result;
         &proto,
     );
     match session.params().get("sun_dir") {
-        Some(Value::Vec3([_, _, z])) => assert!(*z < 0.0, "hemisphere flip must negate Z"),
+        Some(Value::Vec3([x, y, z])) => {
+            let len = (x * x + y * y + z * z).sqrt();
+            assert!(*z < 0.0, "hemisphere flip must negate Z");
+            assert!(
+                (len - 1.0).abs() < 0.02,
+                "hemisphere flip must preserve unit norm, len={len}"
+            );
+        }
         other => panic!("expected Vec3 after hemisphere flip, got {other:?}"),
     }
     let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
@@ -6686,7 +6731,15 @@ output result <- main.result;
     }
     let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
 
-    // 7. Record (`struct Spec`) expands inline child fields and edits Bool + Int fields live!
+    // 7. Record (`struct Spec`) resolves real IR struct & field names and expands inline child fields!
+    let spec_meta = insp
+        .lookup_param_ui_meta(&session, None, "spec")
+        .expect("IR struct metadata for `spec`");
+    assert_eq!(spec_meta.struct_name.as_deref(), Some("Spec"));
+    assert_eq!(
+        spec_meta.struct_fields,
+        vec!["enabled".to_owned(), "count".to_owned(), "gain".to_owned()]
+    );
     let _ = insp.render_panel(&session, &info, 1280, 900, 1);
     let rec_btn = insp
         .layout

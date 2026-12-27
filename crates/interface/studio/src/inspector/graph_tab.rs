@@ -18,7 +18,8 @@ use super::helpers::{
 };
 use super::icons::StudioIcon;
 use super::render::{
-    blend_rect_argb, draw_micro_triangle, draw_tapered_h, draw_tapered_v, feather_rect_edges,
+    blend_rect_argb, blend_word_argb, draw_micro_triangle, draw_tapered_h, draw_tapered_v,
+    feather_rect_edges,
 };
 use super::{
     AI_TOUCH_FLASH, CollapsedEdgeSide, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo,
@@ -1138,6 +1139,7 @@ impl Inspector {
                 node_opt: Option<String>,
                 parent_name: String,
                 field_idx: usize,
+                field_name: Option<String>,
                 value: Value,
                 default: Value,
                 can_edit: bool,
@@ -1156,6 +1158,11 @@ impl Inspector {
                         Value::Record(df) => Some(df.as_slice()),
                         _ => None,
                     };
+                    let field_names = selected_detail
+                        .as_ref()
+                        .and_then(|d| d.param_ui_meta.get(&p.name))
+                        .or_else(|| scene_ui_meta.get(&p.name))
+                        .map(|m| m.struct_fields.as_slice());
                     Some((
                         None::<String>,
                         p.name.clone(),
@@ -1168,7 +1175,8 @@ impl Inspector {
                                     .and_then(|df| df.get(i))
                                     .cloned()
                                     .unwrap_or_else(|| v.clone());
-                                (i, v.clone(), d)
+                                let fname = field_names.and_then(|ns| ns.get(i)).cloned();
+                                (i, fname, v.clone(), d)
                             })
                             .collect::<Vec<_>>(),
                     ))
@@ -1194,6 +1202,7 @@ impl Inspector {
                         Value::Record(df) => Some(df.as_slice()),
                         _ => None,
                     };
+                    let field_names = entry.ui_meta.struct_fields.as_slice();
                     Some((
                         Some((*node_id).to_owned()),
                         entry.name.clone(),
@@ -1206,7 +1215,8 @@ impl Inspector {
                                     .and_then(|df| df.get(i))
                                     .cloned()
                                     .unwrap_or_else(|| v.clone());
-                                (i, v.clone(), d)
+                                let fname = field_names.get(i).cloned();
+                                (i, fname, v.clone(), d)
                             })
                             .collect::<Vec<_>>(),
                     ))
@@ -1255,11 +1265,12 @@ impl Inspector {
                         display_items.push(DisplayItem::Param { row, display_name });
                         if let Some((node_opt, parent_name, can_edit, children)) = expanded_children
                         {
-                            for (field_idx, value, default) in children {
+                            for (field_idx, field_name, value, default) in children {
                                 display_items.push(DisplayItem::RecordField {
                                     node_opt: node_opt.clone(),
                                     parent_name: parent_name.clone(),
                                     field_idx,
+                                    field_name,
                                     value,
                                     default,
                                     can_edit,
@@ -1303,11 +1314,12 @@ impl Inspector {
                         display_items.push(DisplayItem::Param { row, display_name });
                         if let Some((node_opt, parent_name, can_edit, children)) = expanded_children
                         {
-                            for (field_idx, value, default) in children {
+                            for (field_idx, field_name, value, default) in children {
                                 display_items.push(DisplayItem::RecordField {
                                     node_opt: node_opt.clone(),
                                     parent_name: parent_name.clone(),
                                     field_idx,
+                                    field_name,
                                     value,
                                     default,
                                     can_edit,
@@ -1325,11 +1337,12 @@ impl Inspector {
                 display_name,
             });
             if let Some((node_opt, parent_name, can_edit, children)) = expanded_children {
-                for (field_idx, value, default) in children {
+                for (field_idx, field_name, value, default) in children {
                     display_items.push(DisplayItem::RecordField {
                         node_opt: node_opt.clone(),
                         parent_name: parent_name.clone(),
                         field_idx,
+                        field_name,
                         value,
                         default,
                         can_edit,
@@ -1864,9 +1877,19 @@ impl Inspector {
                             (124 * s).min((avail_w * 45) / 100) as f32,
                         ) as u32;
                         let label_y = y + row_body_h.saturating_sub(7 * s) / 2;
+                        let label_hit = Rect {
+                            x: ox + name_x,
+                            y: oy + y,
+                            w: label_w,
+                            h: row_body_h,
+                        };
+                        let label_hov = self
+                            .hover_pos
+                            .is_some_and(|(hx, hy)| label_hit.contains(hx, hy));
                         let mut text_x = name_x;
+                        let mut badge_pop_open = false;
                         if let Some(swatch_rgb) = true_color_swatch {
-                            let sw = 10 * s;
+                            let sw = 12 * s;
                             let sy = y + row_body_h.saturating_sub(sw) / 2;
                             let sw_rect = Rect {
                                 x: ox + text_x,
@@ -1875,10 +1898,8 @@ impl Inspector {
                                 h: sw,
                             };
                             let sw_open = self.is_color_popover_open_for(node_opt, name);
-                            let sw_hov = sw_open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = sw_open;
+                            let sw_hov = sw_open || label_hov;
                             hud::fill_rect_argb(
                                 panel,
                                 text_x,
@@ -1904,7 +1925,7 @@ impl Inspector {
                             );
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenColor {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -1914,7 +1935,7 @@ impl Inspector {
                             }
                             text_x += sw + 4 * s;
                         } else if let Some((vx, vy)) = xy_badge {
-                            let sw = 10 * s;
+                            let sw = 12 * s;
                             let sy = y + row_body_h.saturating_sub(sw) / 2;
                             let sw_rect = Rect {
                                 x: ox + text_x,
@@ -1923,16 +1944,14 @@ impl Inspector {
                                 h: sw,
                             };
                             let open = self.is_xy_popover_open_for(node_opt, name);
-                            let hov = open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = open;
+                            let hov = open || label_hov;
                             self.draw_xy_mini_badge(
                                 panel, text_x, sy, sw, vx, vy, ui_meta, open, hov, s,
                             );
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenXyPad {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -1942,7 +1961,7 @@ impl Inspector {
                             }
                             text_x += sw + 4 * s;
                         } else if let Some(dir) = dir_badge {
-                            let sw = 10 * s;
+                            let sw = 12 * s;
                             let sy = y + row_body_h.saturating_sub(sw) / 2;
                             let sw_rect = Rect {
                                 x: ox + text_x,
@@ -1951,14 +1970,12 @@ impl Inspector {
                                 h: sw,
                             };
                             let open = self.is_dir_popover_open_for(node_opt, name);
-                            let hov = open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = open;
+                            let hov = open || label_hov;
                             self.draw_dir_mini_badge(panel, text_x, sy, sw, dir, open, hov, s);
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenDirSphere {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -1970,6 +1987,18 @@ impl Inspector {
                         }
                         let lbl_cols =
                             ((name_x + label_w).saturating_sub(text_x) / char_w).max(3) as usize;
+                        let effective_name_ink = if badge_pop_open {
+                            pal.accent
+                        } else if label_hov
+                            && can_edit
+                            && (true_color_swatch.is_some()
+                                || xy_badge.is_some()
+                                || dir_badge.is_some())
+                        {
+                            pal.ivory
+                        } else {
+                            name_ink
+                        };
                         hud::draw_text_argb(
                             panel,
                             display_name,
@@ -1977,7 +2006,7 @@ impl Inspector {
                             label_y,
                             s,
                             lbl_cols,
-                            name_ink,
+                            effective_name_ink,
                         );
                         let cx = name_x + label_w + 5 * s;
                         let cw = (pane_x + card_w)
@@ -1988,10 +2017,21 @@ impl Inspector {
                         (cx, cy, cw, ch)
                     } else {
                         let line1_y = y + 2 * s;
+                        let right_lim = (pane_x + card_w).saturating_sub(gutter_w + 2 * s);
+                        let label_hit = Rect {
+                            x: ox + name_x,
+                            y: oy + y,
+                            w: right_lim.saturating_sub(name_x),
+                            h: 10 * s,
+                        };
+                        let label_hov = self
+                            .hover_pos
+                            .is_some_and(|(hx, hy)| label_hit.contains(hx, hy));
                         let mut text_x = name_x;
+                        let mut badge_pop_open = false;
                         if let Some(swatch_rgb) = true_color_swatch {
                             let sw = 10 * s;
-                            let sh = 7 * s;
+                            let sh = 8 * s;
                             let sw_rect = Rect {
                                 x: ox + text_x,
                                 y: oy + line1_y,
@@ -1999,10 +2039,8 @@ impl Inspector {
                                 h: sh,
                             };
                             let sw_open = self.is_color_popover_open_for(node_opt, name);
-                            let sw_hov = sw_open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = sw_open;
+                            let sw_hov = sw_open || label_hov;
                             hud::fill_rect_argb(
                                 panel,
                                 text_x,
@@ -2028,7 +2066,7 @@ impl Inspector {
                             );
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenColor {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -2038,7 +2076,7 @@ impl Inspector {
                             }
                             text_x += sw + 4 * s;
                         } else if let Some((vx, vy)) = xy_badge {
-                            let sw = 8 * s;
+                            let sw = 9 * s;
                             let sw_rect = Rect {
                                 x: ox + text_x,
                                 y: oy + line1_y,
@@ -2046,16 +2084,14 @@ impl Inspector {
                                 h: sw,
                             };
                             let open = self.is_xy_popover_open_for(node_opt, name);
-                            let hov = open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = open;
+                            let hov = open || label_hov;
                             self.draw_xy_mini_badge(
                                 panel, text_x, line1_y, sw, vx, vy, ui_meta, open, hov, s,
                             );
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenXyPad {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -2065,7 +2101,7 @@ impl Inspector {
                             }
                             text_x += sw + 4 * s;
                         } else if let Some(dir) = dir_badge {
-                            let sw = 8 * s;
+                            let sw = 9 * s;
                             let sw_rect = Rect {
                                 x: ox + text_x,
                                 y: oy + line1_y,
@@ -2073,14 +2109,12 @@ impl Inspector {
                                 h: sw,
                             };
                             let open = self.is_dir_popover_open_for(node_opt, name);
-                            let hov = open
-                                || self
-                                    .hover_pos
-                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            badge_pop_open = open;
+                            let hov = open || label_hov;
                             self.draw_dir_mini_badge(panel, text_x, line1_y, sw, dir, open, hov, s);
                             if can_edit {
                                 self.layout.hits.push((
-                                    sw_rect,
+                                    label_hit,
                                     HitTarget::ParamOpenDirSphere {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
@@ -2090,7 +2124,6 @@ impl Inspector {
                             }
                             text_x += sw + 4 * s;
                         }
-                        let right_lim = (pane_x + card_w).saturating_sub(gutter_w + 2 * s);
                         let lbl_cols = (right_lim.saturating_sub(text_x) / char_w).max(3) as usize;
                         hud::draw_text_argb(
                             panel,
@@ -2099,7 +2132,7 @@ impl Inspector {
                             line1_y,
                             s,
                             lbl_cols,
-                            name_ink,
+                            if badge_pop_open { pal.accent } else { name_ink },
                         );
                         (name_x, y + 11 * s, card_w.saturating_sub(7 * s), 12 * s)
                     };
@@ -2567,6 +2600,7 @@ impl Inspector {
                                     ctrl_w,
                                     ctrl_h,
                                     &rec_key,
+                                    ui_meta.struct_name.as_deref(),
                                     fields.len(),
                                     is_ai_flash,
                                     is_overridden,
@@ -2582,6 +2616,7 @@ impl Inspector {
                     node_opt,
                     parent_name,
                     field_idx,
+                    field_name,
                     value,
                     default,
                     can_edit,
@@ -2599,6 +2634,7 @@ impl Inspector {
                         node_opt.as_deref(),
                         parent_name.as_str(),
                         *field_idx,
+                        field_name.as_deref(),
                         value,
                         default,
                         *can_edit,
@@ -2682,6 +2718,12 @@ impl Inspector {
                                 }
                                 if existing.enum_variants.is_empty() {
                                     existing.enum_variants = pmeta.enum_variants.clone();
+                                }
+                                if existing.struct_name.is_none() {
+                                    existing.struct_name = pmeta.struct_name.clone();
+                                }
+                                if existing.struct_fields.is_empty() {
+                                    existing.struct_fields = pmeta.struct_fields.clone();
                                 }
                             })
                             .or_insert_with(|| pmeta.clone());
@@ -3888,26 +3930,40 @@ impl Inspector {
         let x1 = x.saturating_add(sw).min(panel.width) as usize;
         let y1 = y.saturating_add(sw).min(panel.height) as usize;
         let stride = panel.width as usize;
+        let aa_band = 1.45 * inv_r;
         for py in y0..y1 {
             let ny = -((py - y0) as f32 - half) * inv_r;
             for px in x0..x1 {
                 let nx = ((px - x0) as f32 - half) * inv_r;
                 let r2 = nx * nx + ny * ny;
-                if r2 > 1.0 {
+                if r2 >= 1.0 + aa_band * 2.0 {
                     continue;
                 }
-                let nz = (1.0 - r2).sqrt();
+                let r = r2.sqrt();
+                let cov = ((1.0 - r) / aa_band + 0.5).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+                let nz = (1.0 - r2.min(1.0)).sqrt();
                 let ndl = (nx * dir[0] + ny * dir[1] + nz * dir[2].abs().max(0.1)).max(0.0);
-                let rim = if r2 > 0.72 && (open || hovered) {
-                    0.45
+                let fres = (1.0 - nz).powi(3);
+                let rim = if r2 > 0.68 && (open || hovered) {
+                    0.48
                 } else {
-                    0.0
+                    fres * 0.28
                 };
                 let b = 0.14 + 0.65 * ndl + rim;
-                let r = ((b * (0.35 + 0.65 * tr)).min(1.0) * 255.0).round() as u32;
-                let g = ((b * (0.35 + 0.65 * tg)).min(1.0) * 255.0).round() as u32;
-                let bl = ((b * (0.35 + 0.65 * tb)).min(1.0) * 255.0).round() as u32;
-                panel.pixels[py * stride + px] = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
+                let red = ((b * (0.35 + 0.65 * tr)).min(1.0) * 255.0).round() as u32;
+                let grn = ((b * (0.35 + 0.65 * tg)).min(1.0) * 255.0).round() as u32;
+                let blu = ((b * (0.35 + 0.65 * tb)).min(1.0) * 255.0).round() as u32;
+                let a = (cov * 255.0).round() as u32;
+                let src = (a << 24) | (red << 16) | (grn << 8) | blu;
+                let slot = &mut panel.pixels[py * stride + px];
+                *slot = if a >= 255 {
+                    src
+                } else {
+                    blend_word_argb(*slot, src)
+                };
             }
         }
         let dot_x = (x as f32 + half + dir[0] * half * 0.72).round().max(0.0) as u32;
@@ -4030,6 +4086,7 @@ impl Inspector {
         w: u32,
         h: u32,
         rec_key: &str,
+        struct_name: Option<&str>,
         field_count: usize,
         ai_flash: bool,
         overridden: bool,
@@ -4073,7 +4130,9 @@ impl Inspector {
                 0x1EFF_FFFF
             },
         );
-        let summary = if field_count == 1 {
+        let summary = if let Some(sn) = struct_name {
+            format!("{sn} · {field_count}")
+        } else if field_count == 1 {
             "{ 1 field }".to_owned()
         } else {
             format!("{{ {field_count} fields }}")
@@ -4130,6 +4189,7 @@ impl Inspector {
         node_opt: Option<&str>,
         parent_name: &str,
         field_idx: usize,
+        field_name: Option<&str>,
         val: &Value,
         default_val: &Value,
         can_edit: bool,
@@ -4193,7 +4253,10 @@ impl Inspector {
             },
         );
 
-        let label = format!("[{field_idx}]");
+        let label = match field_name {
+            Some(fname) if !fname.is_empty() => fname.to_owned(),
+            _ => format!("[{field_idx}]"),
+        };
         let name_x = pane_x + 13 * s;
         let (ctrl_x, ctrl_y, ctrl_w, ctrl_h) = if single_line {
             let avail_w = card_w.saturating_sub(5 * s + gutter_w);
@@ -4202,19 +4265,21 @@ impl Inspector {
                 (124 * s).min((avail_w * 45) / 100) as f32,
             ) as u32;
             let ty = y + row_body_h.saturating_sub(7 * s) / 2;
+            let lbl_cols =
+                ((pane_x + 5 * s + label_w).saturating_sub(name_x) / char_w).max(3) as usize;
             hud::draw_text_argb(
                 panel,
                 &label,
                 name_x,
                 ty,
                 s,
-                label.len(),
+                lbl_cols,
                 if is_overridden || is_scrubbing {
                     pal.accent
                 } else if row_hovered {
                     pal.ivory
                 } else {
-                    pal.muted
+                    pal.text
                 },
             );
             let cx = pane_x + 5 * s + label_w + 5 * s;
@@ -4225,14 +4290,15 @@ impl Inspector {
             let cy = y + row_body_h.saturating_sub(ch) / 2;
             (cx, cy, cw, ch)
         } else {
+            let lbl_cols = (card_w.saturating_sub(15 * s) / char_w).max(3) as usize;
             hud::draw_text_argb(
                 panel,
                 &label,
                 name_x,
                 y + 2 * s,
                 s,
-                label.len(),
-                if is_overridden { pal.accent } else { pal.muted },
+                lbl_cols,
+                if is_overridden { pal.accent } else { pal.text },
             );
             (name_x, y + 11 * s, card_w.saturating_sub(15 * s), 12 * s)
         };

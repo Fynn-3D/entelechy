@@ -651,19 +651,19 @@ impl Inspector {
             ),
             HitTarget::ParamOpenDropdown { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
-                "click to open dropdown · wheel to cycle options",
+                "click to open dropdown · Alt+wheel cycle options",
             ),
             HitTarget::ParamOpenColor { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
-                "click swatch to open HSV / Alpha / #HEX color picker",
+                "click swatch or label to open HSV / Alpha / #HEX color picker",
             ),
             HitTarget::ParamOpenXyPad { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
-                "click pad icon to open 2D XY glass touchpad",
+                "click pad or label to open 2D XY glass touchpad",
             ),
             HitTarget::ParamOpenDirSphere { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
-                "click orb to aim normalized 3D direction sphere",
+                "click orb or label to aim normalized 3D direction sphere",
             ),
             HitTarget::ParamOpenMatrix { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
@@ -685,7 +685,7 @@ impl Inspector {
             ),
             HitTarget::RecordFieldScrub { name, field, .. } => FooterHint::active(
                 format!("{}[{field}]", name.to_ascii_uppercase()),
-                "drag L/R to scrub (Shift = fine) · click to type value",
+                "drag L/R (Shift fine) · Alt+wheel nudge · click to type",
             ),
             HitTarget::ParamToggleBool(name) => FooterHint::active(
                 name.to_ascii_uppercase(),
@@ -709,7 +709,7 @@ impl Inspector {
                 };
                 FooterHint::active(
                     format!("{}{axis}", name.to_ascii_uppercase()),
-                    "drag L/R to scrub (Shift = fine) · click to type value",
+                    "drag L/R (Shift fine) · Alt+wheel nudge · click to type",
                 )
             }
             HitTarget::ParamStepInt { name, delta, .. } => FooterHint::active(
@@ -799,7 +799,7 @@ impl Inspector {
                         node.to_ascii_uppercase(),
                         name.to_ascii_uppercase()
                     ),
-                    "drag L/R to edit node literal (commits on release) · click to type · click [^] to promote",
+                    "drag L/R (commits on release) · Alt+wheel nudge · click type · [^] promote",
                 )
             }
             HitTarget::ParamEditBox => FooterHint::active(

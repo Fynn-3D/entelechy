@@ -220,9 +220,29 @@ fn draw_stroke_keyed_renders_anti_aliased_ink_and_badge_inside_clip() {
 fn wide_cjk_display_columns_and_text_render_cleanly() {
     assert_eq!(char_display_cols('a'), 1);
     assert_eq!(char_display_cols('·'), 1);
+    assert_eq!(char_display_cols('°'), 1);
     assert_eq!(char_display_cols('火'), 2);
     assert_eq!(char_display_cols('，'), 2);
     assert_eq!(str_display_cols("@agent 你好"), 11);
+
+    // Native 5x7 degree glyph must render crisply even without OS font fallback.
+    let mut deg_panel = Panel {
+        width: 40,
+        height: 20,
+        pixels: vec![0xFF10_1218; 40 * 20],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+    draw_text_argb(&mut deg_panel, "°", 4, 4, 2, 4, 0xFFFF_F4D6);
+    let deg_lit = deg_panel
+        .pixels
+        .iter()
+        .filter(|&&p| p != 0xFF10_1218)
+        .count();
+    assert!(
+        deg_lit >= 20,
+        "native 5x7 degree glyph must light pixels directly, got {deg_lit}"
+    );
 
     let mut panel = Panel {
         width: 240,

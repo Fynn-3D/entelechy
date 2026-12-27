@@ -107,6 +107,7 @@ pub struct Inspector {
     space_held: bool,
     shift_held: bool,
     ctrl_held: bool,
+    alt_held: bool,
     touch_mode: bool,
     portrait_auto_folded: bool,
     last_preview_node: Option<String>,
@@ -233,6 +234,7 @@ impl Default for Inspector {
             space_held: false,
             shift_held: false,
             ctrl_held: false,
+            alt_held: false,
             touch_mode: false,
             portrait_auto_folded: false,
             last_preview_node: None,
@@ -613,6 +615,12 @@ impl Inspector {
     pub fn set_modifiers(&mut self, shift: bool, ctrl_or_meta: bool) {
         self.shift_held = shift;
         self.ctrl_held = ctrl_or_meta;
+    }
+
+    /// Synchronizes `Alt/Option` modifier state for opt-in `Alt+wheel` param nudging
+    /// (keeping plain wheel strictly scroll-first over long parameter lists).
+    pub fn set_alt_held(&mut self, held: bool) {
+        self.alt_held = held;
     }
 
     /// Synchronizes `Space` pan-mode hold state for Blender/Pixel-Composer canvas panning.
@@ -1382,6 +1390,7 @@ impl Inspector {
         self.space_held = false;
         self.shift_held = false;
         self.ctrl_held = false;
+        self.alt_held = false;
         if changed {
             self.bump();
         }
