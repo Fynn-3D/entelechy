@@ -696,6 +696,136 @@ impl Inspector {
                 self.set_glass_opacity(super::DEFAULT_GLASS_OPACITY);
                 return InspectorAction::Consumed;
             }
+            // Right-click on any editable parameter widget resets it cleanly to its authored default
+            // (and on an expanded Record child field, resets only that single field).
+            if let Some(hit) = self.layout.hit_test(ux, uy).cloned() {
+                match hit {
+                    HitTarget::RecordFieldToggleBool { node, name, field }
+                    | HitTarget::RecordFieldStepInt {
+                        node, name, field, ..
+                    }
+                    | HitTarget::RecordFieldScrub {
+                        node, name, field, ..
+                    } => {
+                        let parent_cur = match node.as_deref() {
+                            Some(nid) => current_node_param_value(session, nid, &name),
+                            None => current_param_value(session, &name),
+                        };
+                        let parent_def = match node.as_deref() {
+                            Some(nid) => session.graph().and_then(|g| {
+                                let n = g.nodes.iter().find(|n| &*n.id.0 == nid)?;
+                                session.runtime().kernel(&n.kernel).and_then(|kv| {
+                                    kv.manifest()
+                                        .params
+                                        .iter()
+                                        .find(|p| p.name == name)
+                                        .map(|p| p.default.clone())
+                                })
+                            }),
+                            None => session.graph().and_then(|g| {
+                                g.params
+                                    .iter()
+                                    .find(|p| p.name == name)
+                                    .map(|p| p.default.clone())
+                            }),
+                        };
+                        if let (Some(cur), Some(def)) = (parent_cur, parent_def)
+                            && let Some(def_child) = resolve_field_value(&def, Some(field))
+                            && let Some(next_parent) = replace_record_field(&cur, field, def_child)
+                            && value_differs_from_default(&next_parent, &cur)
+                        {
+                            return self.apply_popover_value(
+                                node.as_deref(),
+                                &name,
+                                next_parent,
+                                true,
+                                session,
+                            );
+                        }
+                        return InspectorAction::Consumed;
+                    }
+                    HitTarget::ParamScrub { name, .. }
+                    | HitTarget::ParamToggleBool(name)
+                    | HitTarget::ParamStepInt { name, .. }
+                    | HitTarget::ParamSetInt { name, .. }
+                    | HitTarget::ParamOpenDropdown {
+                        node: None, name, ..
+                    }
+                    | HitTarget::ParamOpenColor {
+                        node: None, name, ..
+                    }
+                    | HitTarget::ParamOpenXyPad {
+                        node: None, name, ..
+                    }
+                    | HitTarget::ParamOpenDirSphere {
+                        node: None, name, ..
+                    }
+                    | HitTarget::ParamOpenMatrix {
+                        node: None, name, ..
+                    }
+                    | HitTarget::ParamToggleFlag {
+                        node: None, name, ..
+                    } => {
+                        let default_val = session.graph().and_then(|g| {
+                            g.params
+                                .iter()
+                                .find(|p| p.name == name)
+                                .map(|p| p.default.clone())
+                        });
+                        if let Some(val) = default_val
+                            && current_param_value(session, &name)
+                                .is_some_and(|cur| value_differs_from_default(&cur, &val))
+                            && session.set_param(&name, val.clone()).is_ok()
+                        {
+                            self.sync_popover_value(None, &name, &val);
+                            self.bump();
+                            return InspectorAction::ParamChanged { name, value: val };
+                        }
+                        return InspectorAction::Consumed;
+                    }
+                    HitTarget::NodeParamScrub { node, name, .. }
+                    | HitTarget::NodeParamToggleBool { node, name }
+                    | HitTarget::NodeParamStepInt { node, name, .. }
+                    | HitTarget::NodeParamSetInt { node, name, .. }
+                    | HitTarget::ParamOpenDropdown {
+                        node: Some(node),
+                        name,
+                        ..
+                    }
+                    | HitTarget::ParamOpenColor {
+                        node: Some(node),
+                        name,
+                        ..
+                    }
+                    | HitTarget::ParamOpenXyPad {
+                        node: Some(node),
+                        name,
+                        ..
+                    }
+                    | HitTarget::ParamOpenDirSphere {
+                        node: Some(node),
+                        name,
+                        ..
+                    }
+                    | HitTarget::ParamOpenMatrix {
+                        node: Some(node),
+                        name,
+                        ..
+                    }
+                    | HitTarget::ParamToggleFlag {
+                        node: Some(node),
+                        name,
+                        ..
+                    } => {
+                        let out = self.graph.reset_node_literal_param(session, &node, &name);
+                        if let Some(val) = current_node_param_value(session, &node, &name) {
+                            self.sync_popover_value(Some(&node), &name, &val);
+                        }
+                        return self.finish_graph_edit(out);
+                    }
+                    _ => {}
+                }
+            }
             if self.graph.cancel_wire_drag() || self.graph.cancel_box_select() {
                 self.bump_canvas();
                 return InspectorAction::Consumed;
@@ -1346,6 +1476,7 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphToggleGroups => {
+                self.param_popover = None;
                 self.graph.toggle_all_groups();
                 self.param_scroll = 0;
                 self.kernel_scroll = 0;
@@ -1379,6 +1510,7 @@ impl Inspector {
                 self.finish_graph_edit(out)
             }
             HitTarget::GraphSelectNode(node_opt) => {
+                self.param_popover = None;
                 if let Some(ref nid) = node_opt {
                     self.auto_focus_tool_for_node(session, nid);
                 }
@@ -1389,6 +1521,7 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphExpandGroup(pfx) => {
+                self.param_popover = None;
                 self.graph.expand_group(&pfx);
                 self.param_scroll = 0;
                 self.kernel_scroll = 0;

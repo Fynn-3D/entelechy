@@ -5,7 +5,7 @@ use entelechy_session::Session;
 
 use super::helpers::{
     backspace_at, current_node_param_value, current_param_value, delete_at, ghost_suffix,
-    insert_at, parse_value_like, replace_component,
+    insert_at, parse_value_like, parse_value_like_with_meta, replace_component,
 };
 use super::{ConsoleLineKind, Inspector, InspectorAction, MAX_CMD_HISTORY};
 
@@ -189,7 +189,7 @@ impl Inspector {
         }
 
         if self.param_edit.is_some() {
-            return self.handle_param_edit_key(key_name, text, shortcut, session);
+            return self.handle_param_edit_key(key_name, text, shortcut, session, clipboard_text);
         }
 
         match key_name {
@@ -806,6 +806,7 @@ impl Inspector {
             _ => {}
         }
         if query_changed {
+            self.param_popover = None;
             self.search_match_idx = 0;
             self.capsule_tree_scroll = 0;
             self.debug_preview_scroll = 0;
@@ -826,6 +827,7 @@ impl Inspector {
         text: Option<&str>,
         shortcut: bool,
         session: &mut Session,
+        clipboard_text: Option<String>,
     ) -> InspectorAction {
         let Some(mut edit) = self.param_edit.take() else {
             return InspectorAction::Consumed;
@@ -841,6 +843,7 @@ impl Inspector {
                     Some(nid) => current_node_param_value(session, nid, &edit.name),
                     None => current_param_value(session, &edit.name),
                 };
+                let ui_meta = self.lookup_param_ui_meta(session, edit.node.as_deref(), &edit.name);
                 let next_val = if let Some(fidx) = edit.record_field {
                     cur_parent.and_then(|parent| {
                         let cur_child = super::helpers::resolve_field_value(&parent, Some(fidx))?;
@@ -853,10 +856,16 @@ impl Inspector {
                 } else if edit.node.is_some() {
                     cur_parent.and_then(|cur| match edit.component {
                         Some(comp) => replace_component(&cur, comp, raw),
-                        None => parse_value_like(raw, &cur, &edit.name).ok(),
+                        None => {
+                            parse_value_like_with_meta(raw, &cur, &edit.name, ui_meta.as_ref()).ok()
+                        }
                     })
                 } else if let Some(comp) = edit.component {
                     cur_parent.and_then(|cur| replace_component(&cur, comp, raw))
+                } else if let Some(cur) = cur_parent.as_ref() {
+                    parse_value_like_with_meta(raw, cur, &edit.name, ui_meta.as_ref())
+                        .ok()
+                        .or_else(|| crate::cmd::parse_param_value(session, &edit.name, raw).ok())
                 } else {
                     crate::cmd::parse_param_value(session, &edit.name, raw).ok()
                 };
@@ -915,18 +924,30 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            "Home" => {
+                edit.cursor = 0;
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "End" => {
+                edit.cursor = edit.input.chars().count();
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
             _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
-                if self.has_working_agent {
-                    self.bump();
-                    return InspectorAction::CancelAgent;
+                let copied = edit.input.clone();
+                self.param_edit = Some(edit);
+                InspectorAction::CopyText(copied)
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                if let Some(pasted) = clipboard_text {
+                    let single_line = pasted.replace(['\r', '\n'], "");
+                    insert_at(&mut edit.input, &mut edit.cursor, &single_line);
                 }
-                if !self.cmd_input.is_empty() {
-                    self.cmd_input.clear();
-                    self.cmd_cursor = 0;
-                    self.cmd_history_pos = None;
-                    self.reset_cmd_selection();
-                    self.bump();
-                }
+                self.param_edit = Some(edit);
+                self.bump();
                 InspectorAction::Consumed
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("u") => {

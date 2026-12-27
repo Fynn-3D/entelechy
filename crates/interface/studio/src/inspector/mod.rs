@@ -434,6 +434,7 @@ impl Inspector {
     /// Toggles compact Tool-Solo mode: hides the Node Graph canvas and docks a
     /// narrow right-edge tool palette (restoring the previous dock on exit).
     pub fn toggle_graph_canvas_solo(&mut self) {
+        self.param_popover = None;
         self.graph_canvas_collapsed = !self.graph_canvas_collapsed;
         self.graph_tool_solo = self.graph_canvas_collapsed;
         if self.graph_canvas_collapsed {

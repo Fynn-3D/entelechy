@@ -13,7 +13,7 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
 use super::code_view::{contains_ci, fnv_str, render_code_viewport};
 use super::helpers::{
-    component_label, flag_option_mask, format_float, matrix_summary, scalar_fill_ratio,
+    component_label, flag_option_mask, format_f64, format_float, matrix_summary, scalar_fill_ratio,
     value_differs_from_default, value_to_dir3, value_to_xy, vec_color_swatch,
 };
 use super::icons::StudioIcon;
@@ -1044,7 +1044,7 @@ impl Inspector {
                 let filtered: Vec<&entelechy_graph::GraphParam> = scoped_params
                     .iter()
                     .copied()
-                    .filter(|p| contains_ci(&p.name, &q) || contains_ci(&p.ty.to_string(), &q))
+                    .filter(|p| contains_ci(&p.name, &q) || contains_ci(&p.ty, &q))
                     .collect();
                 // If a node was matched by node name and none of its param names contain `q`,
                 // keep the selected node's params visible for immediate tweaking.
@@ -1622,7 +1622,7 @@ impl Inspector {
                             (
                                 None,
                                 param.name.as_str(),
-                                param.ty.to_string(),
+                                param.ty.as_str(),
                                 &param.default,
                                 val,
                                 is_ov,
@@ -1648,7 +1648,7 @@ impl Inspector {
                             (
                                 Some(*node_id),
                                 entry.name.as_str(),
-                                entry.ty.clone(),
+                                entry.ty.as_str(),
                                 &entry.default,
                                 live_val,
                                 entry.is_overridden,
@@ -1787,7 +1787,7 @@ impl Inspector {
                                 HitTarget::NodeParamPromote {
                                     node: nid.to_owned(),
                                     name: name.to_owned(),
-                                    ty: ty_str.clone(),
+                                    ty: ty_str.to_owned(),
                                 },
                             );
                             action_right = px.saturating_sub(2 * s);
@@ -1812,7 +1812,7 @@ impl Inspector {
                                 );
                             }
                         }
-                    } else if is_overridden {
+                    } else if is_overridden && can_edit {
                         let rw = 11 * s;
                         let rx = action_right.saturating_sub(rw);
                         self.draw_icon_button(
@@ -2278,8 +2278,12 @@ impl Inspector {
                                 }
                             }
                             Value::Float(f) => {
-                                let (txt, ratio, dial_rad) =
-                                    format_float_semantic(f64::from(*f), default_val, ui_meta_opt);
+                                let (txt, ratio, dial_rad) = format_float_semantic(
+                                    f64::from(*f),
+                                    false,
+                                    default_val,
+                                    ui_meta_opt,
+                                );
                                 self.render_float_capsule(
                                     panel,
                                     ox,
@@ -2303,7 +2307,7 @@ impl Inspector {
                             }
                             Value::Double(d) => {
                                 let (txt, ratio, dial_rad) =
-                                    format_float_semantic(*d, default_val, ui_meta_opt);
+                                    format_float_semantic(*d, true, default_val, ui_meta_opt);
                                 self.render_float_capsule(
                                     panel,
                                     ox,
@@ -2429,9 +2433,7 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    &v.iter()
-                                        .map(|x| format_float(*x as f32))
-                                        .collect::<Vec<_>>(),
+                                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
                                     is_ai_flash,
                                     can_edit,
                                     s,
@@ -2448,9 +2450,7 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    &v.iter()
-                                        .map(|x| format_float(*x as f32))
-                                        .collect::<Vec<_>>(),
+                                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
                                     is_ai_flash,
                                     can_edit,
                                     s,
@@ -2467,9 +2467,7 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    &v.iter()
-                                        .map(|x| format_float(*x as f32))
-                                        .collect::<Vec<_>>(),
+                                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
                                     is_ai_flash,
                                     can_edit,
                                     s,
@@ -4330,10 +4328,16 @@ impl Inspector {
                 s,
                 pal.accent,
             );
+            let label_prefix = edit
+                .component
+                .map(|c| format!("{}: ", component_label(c)))
+                .unwrap_or_default();
+            let shown = format!("{label_prefix}{}", edit.input);
             let cols = (ctrl_w.saturating_sub(8 * s) / char_w).max(4) as usize;
             let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
-            hud::draw_text_argb(panel, &edit.input, ctrl_x + 4 * s, ty, s, cols, pal.ivory);
-            let caret_x = ctrl_x + 4 * s + (edit.cursor.min(cols) as u32) * char_w;
+            hud::draw_text_argb(panel, &shown, ctrl_x + 4 * s, ty, s, cols, pal.ivory);
+            let caret_x =
+                ctrl_x + 4 * s + ((label_prefix.len() + edit.cursor).min(cols) as u32) * char_w;
             if caret_x + 2 * s < ctrl_x + ctrl_w {
                 hud::fill_rect_argb(
                     panel,
@@ -4436,7 +4440,7 @@ impl Inspector {
                     node_opt,
                     parent_name,
                     Some(field_idx),
-                    format_float(*d as f32),
+                    format_f64(*d),
                     scalar_fill_ratio(*d, default_val, None),
                     None,
                     false,
@@ -4511,28 +4515,47 @@ impl Inspector {
                             w: step_w,
                             h: ctrl_h,
                         };
-                        let cap_bg = crate::theme::scale_alpha_f32(
-                            pal.track_bg,
-                            self.mist_alpha(0.10, 0.34),
-                        );
-                        blend_rect_argb(panel, ctrl_x, ctrl_y, step_w, ctrl_h, cap_bg);
-                        blend_rect_argb(panel, inc_x, ctrl_y, step_w, ctrl_h, cap_bg);
+                        let dec_hov = self
+                            .hover_pos
+                            .is_some_and(|(hx, hy)| dec_rect.contains(hx, hy));
+                        let inc_hov = self
+                            .hover_pos
+                            .is_some_and(|(hx, hy)| inc_rect.contains(hx, hy));
+                        let dec_bg = if dec_hov {
+                            crate::theme::scale_alpha_f32(
+                                pal.row_hover_bg,
+                                self.mist_alpha(0.32, 0.64),
+                            )
+                        } else {
+                            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.10, 0.34))
+                        };
+                        let inc_bg = if inc_hov {
+                            crate::theme::scale_alpha_f32(
+                                pal.row_hover_bg,
+                                self.mist_alpha(0.32, 0.64),
+                            )
+                        } else {
+                            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.10, 0.34))
+                        };
+                        blend_rect_argb(panel, ctrl_x, ctrl_y, step_w, ctrl_h, dec_bg);
+                        blend_rect_argb(panel, inc_x, ctrl_y, step_w, ctrl_h, inc_bg);
                         blend_rect_argb(
                             panel,
                             ctrl_x + step_w.saturating_sub(5 * s) / 2,
                             ctrl_y + ctrl_h.saturating_sub(s) / 2,
                             5 * s,
                             s,
-                            pal.muted,
+                            if dec_hov { pal.accent } else { pal.muted },
                         );
                         let px = inc_x + step_w.saturating_sub(5 * s) / 2;
+                        let inc_col = if inc_hov { pal.accent } else { pal.muted };
                         blend_rect_argb(
                             panel,
                             px,
                             ctrl_y + ctrl_h.saturating_sub(s) / 2,
                             5 * s,
                             s,
-                            pal.muted,
+                            inc_col,
                         );
                         blend_rect_argb(
                             panel,
@@ -4540,7 +4563,7 @@ impl Inspector {
                             ctrl_y + ctrl_h.saturating_sub(5 * s) / 2,
                             s,
                             5 * s,
-                            pal.muted,
+                            inc_col,
                         );
                         self.layout.hits.push((
                             dec_rect,
@@ -4610,6 +4633,142 @@ impl Inspector {
                     parent_name,
                     field_idx,
                     &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::DVec2(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::DVec3(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::DVec4(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_f64(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::IVec2(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::IVec3(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::IVec4(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::LVec2(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::LVec3(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
                     can_edit,
                     s,
                 );
@@ -5385,6 +5544,7 @@ fn format_compiled_ir_law(session: &Session, version: &entelechy_kernel::KernelV
 /// returning `(label, fill_ratio, optional_compass_dial_radians)`.
 fn format_float_semantic(
     val: f64,
+    is_double: bool,
     default_val: &Value,
     ui_meta: Option<&entelechy_session::ParamUiMeta>,
 ) -> (String, f32, Option<f32>) {
@@ -5392,12 +5552,24 @@ fn format_float_semantic(
     if widget.eq_ignore_ascii_case("percent") || widget.eq_ignore_ascii_case("pct") || widget == "%"
     {
         let pct = format!("{}%", format_float((val * 100.0) as f32));
-        return (pct, (val as f32).clamp(0.0, 1.0), None);
+        let ratio = if let Some(m) = ui_meta
+            && let (Some(lo), Some(hi)) = (m.min, m.max)
+            && lo.is_finite()
+            && hi.is_finite()
+            && hi > lo
+        {
+            ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+        } else {
+            (val as f32).clamp(0.0, 1.0)
+        };
+        return (pct, ratio, None);
     }
     if widget.eq_ignore_ascii_case("angle") || widget.eq_ignore_ascii_case("deg") {
         let lbl = format!("{}°", format_float(val as f32));
         let ratio = if let Some(m) = ui_meta
             && let (Some(lo), Some(hi)) = (m.min, m.max)
+            && lo.is_finite()
+            && hi.is_finite()
             && hi > lo
         {
             ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
@@ -5411,6 +5583,8 @@ fn format_float_semantic(
         let lbl = format!("{}°", format_float(deg));
         let ratio = if let Some(m) = ui_meta
             && let (Some(lo), Some(hi)) = (m.min, m.max)
+            && lo.is_finite()
+            && hi.is_finite()
             && hi > lo
         {
             ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
@@ -5420,7 +5594,11 @@ fn format_float_semantic(
         return (lbl, ratio, Some(val as f32));
     }
     (
-        format_float(val as f32),
+        if is_double {
+            format_f64(val)
+        } else {
+            format_float(val as f32)
+        },
         scalar_fill_ratio(val, default_val, ui_meta),
         None,
     )

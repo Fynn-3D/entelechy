@@ -6807,3 +6807,428 @@ output result <- main.result;
         ]))
     );
 }
+
+#[test]
+fn param_pane_hardening_edge_cases_and_retina_perf() {
+    use entelechy_session::{Memory, Store};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let store = Arc::new(Memory::default());
+    let root = Path::new("/virtual/studio_harden/scene.esn");
+    let kern = Path::new("/virtual/studio_harden/kernels/harden.ent");
+    store
+        .write(
+            kern,
+            br#"
+struct GeoRec { pos: DVec2; grid: IVec2; gain: Float; }
+
+kernel hd.demo@1 {
+    requires { field.write; }
+    output result: Image;
+
+    param origin_x: Double = 500000.123456789;
+
+    @param(widget = "rad")
+    param yaw_rad: Float = 0.0;
+
+    @param(widget = "readonly")
+    param tel_load: Float = 0.25;
+
+    @color
+    param tint: Vec4 = vec4(0.5, 0.25, 0.75, 0.5);
+
+    @param(widget = "dir")
+    param sun: Vec3 = vec3(0.0, 0.6, 0.8);
+
+    param geo: GeoRec = GeoRec { pos: dvec2(100000.25, -200000.5), grid: ivec2(4, 8), gain: 1.0 };
+
+    compute {
+        return vec4(
+            clamp(float(origin_x) * 1e-7 + yaw_rad + tel_load + tint.r + sun.x + geo.gain * 0.1 + float(geo.grid.x) * 0.01 + float(geo.pos.x) * 1e-7, 0.0, 1.0),
+            tint.g,
+            tint.b,
+            tint.a
+        );
+    }
+}
+"#,
+        )
+        .expect("write kernel");
+    store
+        .write(
+            root,
+            br#"
+use "kernels/harden.ent";
+
+param origin_x: Double = 500000.123456789;
+param yaw_rad: Float = 0.0;
+param tel_load: Float = 0.25;
+param tint: Vec4 = vec4(0.5, 0.25, 0.75, 0.5);
+param sun: Vec3 = vec3(0.0, 0.6, 0.8);
+param geo: GeoRec = GeoRec { pos: dvec2(100000.25, -200000.5), grid: ivec2(4, 8), gain: 1.0 };
+
+node main: hd.demo@1 {
+    domain = vec2(4, 4);
+    origin_x = origin_x;
+    yaw_rad = yaw_rad;
+    tel_load = tel_load;
+    tint = tint;
+    sun = sun;
+    geo = geo;
+}
+output result <- main.result;
+"#,
+        )
+        .expect("write scene");
+
+    let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+    let mut session = Session::open_in(store, root, None, runtime);
+    let _ = session.sync_settled();
+    assert!(
+        session.graph().is_some(),
+        "hardening scene must compile cleanly: {:?}",
+        session.why_no_scene()
+    );
+
+    // 1. NaN / Inf rejection across parse_value_like, replace_component, parse_param_value,
+    //    and NaN detection in value_differs_from_default.
+    assert!(
+        super::helpers::parse_value_like("NaN", &Value::Float(0.0), "x").is_err(),
+        "NaN must be rejected"
+    );
+    assert!(
+        super::helpers::parse_value_like("inf", &Value::Double(0.0), "x").is_err(),
+        "Inf must be rejected"
+    );
+    assert!(
+        super::helpers::replace_component(&Value::Vec2([1.0, 2.0]), 0, "-inf").is_none(),
+        "non-finite vec component must be rejected"
+    );
+    assert!(
+        crate::cmd::parse_param_value(&session, "origin_x", "NaN").is_err(),
+        "CLI param parser must reject NaN"
+    );
+    assert!(super::helpers::value_differs_from_default(
+        &Value::Float(f32::NAN),
+        &Value::Float(0.0)
+    ));
+
+    let info = InspectorFrameInfo {
+        title: "harden".to_owned(),
+        backend: "cpu".to_owned(),
+        ..Default::default()
+    };
+    let proto = info.protocol.clone();
+    let palette = crate::cmd::CommandPalette::default();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Right);
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::First);
+
+    // 2. Readonly param mutated externally must NEVER expose ParamReset.
+    session
+        .set_param("tel_load", Value::Float(0.9))
+        .expect("external telemetry update");
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ParamReset(n) if n == "tel_load")),
+        "readonly telemetry param must never show a Reset button"
+    );
+
+    // 3. Full 64-bit Double precision survives click-to-edit + Ctrl+C (without clearing cmd_input) + Enter!
+    insp.cmd_input = "keep_me".to_owned();
+    let origin_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub { name, .. } if name == "origin_x" => Some(*r),
+            _ => None,
+        })
+        .expect("origin_x capsule");
+    let _ = insp.on_mouse_button(
+        f64::from(origin_rect.x + 12),
+        f64::from(origin_rect.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        f64::from(origin_rect.x + 12),
+        f64::from(origin_rect.y + 6),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let copy_act = insp.on_key_ext("c", None, true, false, &mut session, &palette, None);
+    assert_eq!(
+        insp.cmd_input, "keep_me",
+        "Ctrl+C in param edit must never wipe Session cmd_input"
+    );
+    assert!(
+        matches!(copy_act, InspectorAction::CopyText(ref s) if s == "500000.123456789"),
+        "Double click-to-edit must keep all 64-bit digits, got {copy_act:?}"
+    );
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext(
+        "v",
+        None,
+        true,
+        false,
+        &mut session,
+        &palette,
+        Some("500000.987654321".to_owned()),
+    );
+    let commit_d = insp.on_key_ext("Enter", None, false, false, &mut session, &palette, None);
+    match commit_d {
+        InspectorAction::ParamChanged {
+            name,
+            value: Value::Double(d),
+        } => {
+            assert_eq!(name, "origin_x");
+            assert!(
+                (d - 500_000.987_654_321).abs() < 1e-9,
+                "pasted Double precision must be preserved verbatim, got {d}"
+            );
+        }
+        other => panic!("expected Double commit, got {other:?}"),
+    }
+
+    // 4. Right-clicking a modified scene param resets it cleanly to default.
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let reset_act = insp.on_mouse_button(
+        f64::from(origin_rect.x + 12),
+        f64::from(origin_rect.y + 6),
+        true,
+        InspectorMouseButton::Right,
+        &mut session,
+        &proto,
+    );
+    match reset_act {
+        InspectorAction::ParamChanged {
+            name,
+            value: Value::Double(d),
+        } => {
+            assert_eq!(name, "origin_x");
+            assert!((d - 500_000.123_456_789).abs() < 1e-9);
+        }
+        other => panic!("right-click must reset modified param, got {other:?}"),
+    }
+
+    // 5. `widget = "rad"` converts `90°` -> PI/2 radians!
+    let yaw_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub { name, .. } if name == "yaw_rad" => Some(*r),
+            _ => None,
+        })
+        .expect("yaw_rad capsule");
+    let _ = insp.on_mouse_button(
+        f64::from(yaw_rect.x + 12),
+        f64::from(yaw_rect.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        f64::from(yaw_rect.x + 12),
+        f64::from(yaw_rect.y + 6),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &palette, None);
+    for ch in "90°".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &palette, None);
+    }
+    match insp.on_key_ext("Enter", None, false, false, &mut session, &palette, None) {
+        InspectorAction::ParamChanged {
+            name,
+            value: Value::Float(v),
+        } => {
+            assert_eq!(name, "yaw_rad");
+            assert!(
+                (v - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+                "90° on rad widget must convert to PI/2, got {v}"
+            );
+        }
+        other => panic!("expected rad conversion, got {other:?}"),
+    }
+
+    // 6. Expanded Record with DVec2 + IVec2 exposes interactive child scrub chips AND
+    //    right-clicking one child field resets ONLY that child field!
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let rec_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ToggleRecordParam(k) if k == "rec:scene:geo" => Some(*r),
+            _ => None,
+        })
+        .expect("GeoRec disclosure");
+    let _ = insp.on_mouse_button(
+        f64::from(rec_btn.x + 8),
+        f64::from(rec_btn.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let dvec_x = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::RecordFieldScrub {
+                name,
+                field: 0,
+                component: Some(0),
+                ..
+            } if name == "geo" => Some(*r),
+            _ => None,
+        })
+        .expect("DVec2 child chip inside Record");
+    let ivec_y = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::RecordFieldScrub {
+                name,
+                field: 1,
+                component: Some(1),
+                ..
+            } if name == "geo" => Some(*r),
+            _ => None,
+        })
+        .expect("IVec2 child chip inside Record");
+    insp.set_alt_held(true);
+    let _ = insp.on_wheel(
+        f64::from(dvec_x.x + 6),
+        f64::from(dvec_x.y + 6),
+        1.0,
+        false,
+        &mut session,
+    );
+    let _ = insp.on_wheel(
+        f64::from(ivec_y.x + 6),
+        f64::from(ivec_y.y + 6),
+        1.0,
+        false,
+        &mut session,
+    );
+    insp.set_alt_held(false);
+    // Right-click field 1 (`grid`) -> resets `grid` to (4, 8) while keeping field 0 (`pos`) modified!
+    let _ = insp.on_mouse_button(
+        f64::from(ivec_y.x + 6),
+        f64::from(ivec_y.y + 6),
+        true,
+        InspectorMouseButton::Right,
+        &mut session,
+        &proto,
+    );
+    match session.params().get("geo") {
+        Some(Value::Record(fields)) => {
+            assert_eq!(fields[1], Value::IVec2([4, 8]), "field 1 must reset");
+            assert_ne!(
+                fields[0],
+                Value::DVec2([100_000.25, -200_000.5]),
+                "field 0 must stay modified"
+            );
+        }
+        other => panic!("expected Record, got {other:?}"),
+    }
+
+    // 7. Color Picker wheel over Alpha strip adjusts alpha live!
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let tint_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenColor { name, .. } if name == "tint" => Some(*r),
+            _ => None,
+        })
+        .expect("tint color trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(tint_btn.x + 6),
+        f64::from(tint_btn.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let alpha_r = match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::Color(cp)) => cp.alpha_rect.expect("alpha strip"),
+        other => panic!("expected Color popover, got {other:?}"),
+    };
+    let _ = insp.on_wheel(
+        f64::from(alpha_r.x + 20),
+        f64::from(alpha_r.y + 4),
+        1.0,
+        false,
+        &mut session,
+    );
+    match session.params().get("tint") {
+        Some(Value::Vec4(v)) => assert!(
+            (v[3] - 0.55).abs() < 0.02,
+            "alpha wheel +1 must nudge 0.5 -> 0.55, got {}",
+            v[3]
+        ),
+        other => panic!("expected Vec4 alpha update, got {other:?}"),
+    }
+
+    // 8. Retina (scale = 2) rendering latency check for Color Picker & 3D Dir Sphere popovers.
+    let t_color = Instant::now();
+    for _ in 0..10 {
+        let _ = insp.render_panel(&session, &info, 1440, 900, 2);
+    }
+    let color_ms = t_color.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
+    let _ = insp.render_panel(&session, &info, 1440, 900, 2);
+    let sun_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenDirSphere { name, .. } if name == "sun" => Some(*r),
+            _ => None,
+        })
+        .expect("sun dir trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(sun_btn.x + 6),
+        f64::from(sun_btn.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let t_dir = Instant::now();
+    for _ in 0..10 {
+        let _ = insp.render_panel(&session, &info, 1440, 900, 2);
+    }
+    let dir_ms = t_dir.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    eprintln!(
+        "[PARAM RETINA PERF (debug, 2x)] color_popover={color_ms:.2}ms | dir_sphere_popover={dir_ms:.2}ms"
+    );
+    assert!(
+        color_ms < 80.0 && dir_ms < 80.0,
+        "Retina popover rendering regressed: color={color_ms:.2}ms dir={dir_ms:.2}ms"
+    );
+}

@@ -504,7 +504,11 @@ impl Inspector {
         oy: u32,
         s: u32,
     ) {
-        if self.tab != super::InspectorTab::Graph || self.param_popover.is_none() {
+        if self.tab != super::InspectorTab::Graph
+            || self.graph_pane_mode != super::GraphPaneMode::Params
+            || self.graph_params_collapsed
+            || self.param_popover.is_none()
+        {
             return;
         }
         let Some(mut pop) = self.param_popover.take() else {
@@ -888,7 +892,7 @@ impl Inspector {
         );
         cy += sv_h + gap;
 
-        // 2. Smooth Rainbow Hue Strip.
+        // 2. Smooth Rainbow Hue Strip (cache-linear row 0 render + memcpy rows 1..h).
         let hx0 = ix.min(panel.width) as usize;
         let hx1 = ix.saturating_add(inner_w).min(panel.width) as usize;
         let hy0 = cy.min(panel.height) as usize;
@@ -896,12 +900,16 @@ impl Inspector {
         let hw = hx1.saturating_sub(hx0);
         if hw > 0 && hy1 > hy0 {
             let inv_hw = 360.0 / (hw.saturating_sub(1).max(1) as f32);
+            let src_start = hy0 * stride + hx0;
             for lx in 0..hw {
                 let [r, g, b] = hsv_to_rgb(lx as f32 * inv_hw, 1.0, 1.0);
-                let px_col = rgb_to_argb_u32(r, g, b);
-                for y in hy0..hy1 {
-                    panel.pixels[y * stride + hx0 + lx] = px_col;
-                }
+                panel.pixels[src_start + lx] = rgb_to_argb_u32(r, g, b);
+            }
+            let src_end = src_start + hw;
+            for y in (hy0 + 1)..hy1 {
+                panel
+                    .pixels
+                    .copy_within(src_start..src_end, y * stride + hx0);
             }
         }
         let h_pip_x = ix
@@ -924,7 +932,8 @@ impl Inspector {
         };
         cy += hue_h + gap;
 
-        // 3. Optional Alpha Strip (`Vec4` / `DVec4` colors).
+        // 3. Optional Alpha Strip (`Vec4` / `DVec4` colors): precompute the two
+        // checkerboard row patterns once across `hw` instead of per-pixel float math.
         let curr_rgba = cp.current_rgba();
         if cp.has_alpha {
             let ay0 = cy.min(panel.height) as usize;
@@ -932,21 +941,34 @@ impl Inspector {
             let chk = (4 * s).max(2) as usize;
             if hw > 0 && ay1 > ay0 {
                 let inv_hw = 1.0 / (hw.saturating_sub(1).max(1) as f32);
-                for y in ay0..ay1 {
-                    let cy_cell = (y - ay0) / chk;
-                    for lx in 0..hw {
-                        let cx_cell = lx / chk;
-                        let bg = if (cx_cell + cy_cell).is_multiple_of(2) {
-                            0.36_f32
-                        } else {
-                            0.18_f32
-                        };
-                        let alpha = lx as f32 * inv_hw;
-                        let r = curr_rgba[0] * alpha + bg * (1.0 - alpha);
-                        let g = curr_rgba[1] * alpha + bg * (1.0 - alpha);
-                        let b = curr_rgba[2] * alpha + bg * (1.0 - alpha);
-                        panel.pixels[y * stride + hx0 + lx] = rgb_to_argb_u32(r, g, b);
+                let mut even_row = Vec::with_capacity(hw);
+                let mut odd_row = Vec::with_capacity(hw);
+                for lx in 0..hw {
+                    let alpha = lx as f32 * inv_hw;
+                    let inv_a = 1.0 - alpha;
+                    let cr = curr_rgba[0] * alpha;
+                    let cg = curr_rgba[1] * alpha;
+                    let cb = curr_rgba[2] * alpha;
+                    let light =
+                        rgb_to_argb_u32(cr + 0.36 * inv_a, cg + 0.36 * inv_a, cb + 0.36 * inv_a);
+                    let dark =
+                        rgb_to_argb_u32(cr + 0.18 * inv_a, cg + 0.18 * inv_a, cb + 0.18 * inv_a);
+                    if (lx / chk).is_multiple_of(2) {
+                        even_row.push(light);
+                        odd_row.push(dark);
+                    } else {
+                        even_row.push(dark);
+                        odd_row.push(light);
                     }
+                }
+                for y in ay0..ay1 {
+                    let src = if ((y - ay0) / chk).is_multiple_of(2) {
+                        even_row.as_slice()
+                    } else {
+                        odd_row.as_slice()
+                    };
+                    let dst_start = y * stride + hx0;
+                    panel.pixels[dst_start..dst_start + hw].copy_from_slice(src);
                 }
             }
             let a_pip_x =
@@ -1389,6 +1411,38 @@ impl Inspector {
                     self.bump();
                     return None;
                 }
+                if cp.hue_rect.contains(ux, uy) {
+                    let delta = if shift { 1.0 } else { 5.0 } * steps as f32;
+                    cp.h = (cp.h + delta).rem_euclid(360.0);
+                    cp.hex_editing = false;
+                    cp.sync_hex_text();
+                    let node = cp.node.clone();
+                    let name = cp.name.clone();
+                    let val = cp.current_value();
+                    return Some(self.apply_color_value(
+                        node.as_deref(),
+                        &name,
+                        val,
+                        true,
+                        session,
+                    ));
+                }
+                if cp.alpha_rect.is_some_and(|r| r.contains(ux, uy)) {
+                    let delta = if shift { 0.01 } else { 0.05 } * steps as f32;
+                    cp.a = (cp.a + delta).clamp(0.0, 1.0);
+                    cp.hex_editing = false;
+                    cp.sync_hex_text();
+                    let node = cp.node.clone();
+                    let name = cp.name.clone();
+                    let val = cp.current_value();
+                    return Some(self.apply_color_value(
+                        node.as_deref(),
+                        &name,
+                        val,
+                        true,
+                        session,
+                    ));
+                }
                 Some(InspectorAction::Consumed)
             }
             _ => None,
@@ -1457,7 +1511,7 @@ impl Inspector {
             self.param_popover,
             Some(ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_))
         ) {
-            return self.math_popover_on_key(key_name, text, shortcut, session);
+            return self.math_popover_on_key(key_name, text, shortcut, session, clipboard_text);
         }
         let pop = self.param_popover.take()?;
         match pop {

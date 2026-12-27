@@ -718,9 +718,15 @@ pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Val
         ) {
             let nums: Vec<f64> = inner
                 .split(',')
-                .map(|p| p.trim().parse::<f64>())
+                .map(|p| {
+                    p.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(())
+                })
                 .collect::<Result<_, _>>()
-                .map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+                .map_err(|_| format!("invalid finite vector value `{raw}` for `{name}`"))?;
             match nums.as_slice() {
                 [x, y] => Value::DVec2([*x, *y]),
                 [x, y, z] => Value::DVec3(Box::new([*x, *y, *z])),
@@ -728,9 +734,17 @@ pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Val
                 _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 values")),
             }
         } else {
-            let parts: Result<Vec<f32>, _> =
-                inner.split(',').map(|p| p.trim().parse::<f32>()).collect();
-            let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+            let nums: Vec<f32> = inner
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(())
+                })
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("invalid finite vector value `{raw}` for `{name}`"))?;
             match nums.as_slice() {
                 [x, y] => Value::Vec2([*x, *y]),
                 [x, y, z] => Value::Vec3([*x, *y, *z]),
@@ -749,9 +763,12 @@ pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Val
         Value::Int(i)
     } else if matches!(decl.map(|d| &d.default), Some(Value::Double(_)))
         && let Ok(d) = s.parse::<f64>()
+        && d.is_finite()
     {
         Value::Double(d)
-    } else if let Ok(f) = s.parse::<f32>() {
+    } else if let Ok(f) = s.parse::<f32>()
+        && f.is_finite()
+    {
         Value::Float(f)
     } else {
         return Err(format!(

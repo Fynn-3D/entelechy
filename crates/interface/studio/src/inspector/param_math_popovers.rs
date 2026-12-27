@@ -10,8 +10,8 @@ use entelechy_stage::hud;
 
 use super::helpers::{
     backspace_at, current_node_param_value, current_param_value, delete_at, dir3_to_value,
-    format_float, insert_at, matrix_cells, matrix_from_cells, value_to_dir3, value_to_xy,
-    xy_to_value_like,
+    format_f64, format_float, insert_at, matrix_cells, matrix_from_cells, value_to_dir3,
+    value_to_xy, xy_to_value_like,
 };
 use super::hints::FooterHint;
 use super::param_popovers::ParamPopover;
@@ -546,11 +546,15 @@ impl Inspector {
         draw_mini(panel, xy.zero_rect, zero_x, "0");
         draw_mini(panel, xy.orig_rect, orig_x, "orig");
 
-        let readout = format!(
-            "{} {}",
-            format_float(xy.x as f32),
-            format_float(xy.y as f32)
-        );
+        let readout = if matches!(xy.template, Value::DVec2(_)) {
+            format!("{} {}", format_f64(xy.x), format_f64(xy.y))
+        } else {
+            format!(
+                "{} {}",
+                format_float(xy.x as f32),
+                format_float(xy.y as f32)
+            )
+        };
         let max_cols = (zero_x.saturating_sub(gx + 3 * s) / char_w).max(3) as usize;
         hud::draw_text_argb(
             panel,
@@ -650,32 +654,43 @@ impl Inspector {
             let half_h = (rh as f32 - 1.0) * 0.5;
             let inv_r = 1.0 / half_w.min(half_h).max(1.0);
             let aa_band = 1.45 * inv_r;
+            let inner_r = (1.0 - aa_band * 0.5).max(0.0);
+            let inner_r2 = inner_r * inner_r;
+            let outer_r = 1.0 + aa_band * 0.5;
+            let outer_r2 = outer_r * outer_r;
             for ly in 0..rh {
                 let ny = -(ly as f32 - half_h) * inv_r;
+                let ny2 = ny * ny;
                 let row_base = (y0 + ly) * stride + x0;
                 for lx in 0..rw {
                     let nx = (lx as f32 - half_w) * inv_r;
-                    let r2 = nx * nx + ny * ny;
-                    if r2 >= 1.0 + aa_band * 2.0 {
+                    let r2 = nx * nx + ny2;
+                    if r2 >= outer_r2 {
                         continue;
                     }
-                    let rad = r2.sqrt();
-                    let cov = ((1.0 - rad) / aa_band + 0.5).clamp(0.0, 1.0);
+                    let cov = if r2 <= inner_r2 {
+                        1.0
+                    } else {
+                        ((1.0 - r2.sqrt()) / aa_band + 0.5).clamp(0.0, 1.0)
+                    };
                     if cov <= 0.001 {
                         continue;
                     }
                     let nz = (1.0 - r2.min(1.0)).sqrt();
                     let ndl = (nx * lx_dir + ny * ly_dir + nz * lz_dir).max(0.0);
-                    let fres = (1.0 - nz).powi(3);
-                    let spec = ndl.powi(12);
+                    let omz = 1.0 - nz;
+                    let fres = omz * omz * omz;
+                    let s2 = ndl * ndl;
+                    let s4 = s2 * s2;
+                    let spec = s4 * s4 * s4;
                     let grid = if nx.abs() < 0.022 || ny.abs() < 0.022 {
                         0.07
-                    } else if (rad - 0.58).abs() < 0.015 {
+                    } else if (r2 - 0.3364).abs() < 0.018 {
                         0.05
                     } else {
                         0.0
                     };
-                    let rim_ring = if (rad - 0.96).abs() < 0.04 { 0.16 } else { 0.0 };
+                    let rim_ring = if r2 > 0.85 { 0.16 } else { 0.0 };
                     let base = 0.09 + 0.54 * ndl;
                     let r = (base * (0.35 + 0.65 * tr)
                         + (fres * 0.55 + rim_ring) * tr
@@ -985,6 +1000,8 @@ impl Inspector {
                     && ed.cell_idx == idx
                 {
                     ed.input.clone()
+                } else if mp.is_double {
+                    format_f64(mp.cells[idx])
                 } else {
                     format_float(mp.cells[idx] as f32)
                 };
@@ -1248,7 +1265,11 @@ impl Inspector {
                 ParamPopover::Matrix(mp) if mp.drag.is_some() => {
                     let drag = mp.drag.take()?;
                     if !drag.moved {
-                        let txt = format_float(mp.cells[drag.cell_idx] as f32);
+                        let txt = if mp.is_double {
+                            format_f64(mp.cells[drag.cell_idx])
+                        } else {
+                            format_float(mp.cells[drag.cell_idx] as f32)
+                        };
                         let cursor = txt.chars().count();
                         mp.editing = Some(MatrixCellEdit {
                             cell_idx: drag.cell_idx,
@@ -1514,6 +1535,7 @@ impl Inspector {
         text: Option<&str>,
         shortcut: bool,
         session: &mut Session,
+        clipboard_text: Option<String>,
     ) -> Option<InspectorAction> {
         let pop = self.param_popover.take()?;
         match pop {
@@ -1566,7 +1588,11 @@ impl Inspector {
                             let next_row = next_visual / d;
                             let next_col = next_visual % d;
                             let next_idx = next_col * d + next_row;
-                            let txt = format_float(mp.cells[next_idx] as f32);
+                            let txt = if mp.is_double {
+                                format_f64(mp.cells[next_idx])
+                            } else {
+                                format_float(mp.cells[next_idx] as f32)
+                            };
                             let cursor = txt.chars().count();
                             mp.editing = Some(MatrixCellEdit {
                                 cell_idx: next_idx,
@@ -1619,6 +1645,37 @@ impl Inspector {
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
+                    "Home" => {
+                        ed.cursor = 0;
+                        mp.editing = Some(ed);
+                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.bump();
+                        Some(InspectorAction::Consumed)
+                    }
+                    "End" => {
+                        ed.cursor = ed.input.chars().count();
+                        mp.editing = Some(ed);
+                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.bump();
+                        Some(InspectorAction::Consumed)
+                    }
+                    _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                        if let Some(pasted) = clipboard_text {
+                            let clean: String = pasted
+                                .chars()
+                                .filter(|c| {
+                                    c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')
+                                })
+                                .collect();
+                            if !clean.is_empty() && ed.input.len() + clean.len() <= 22 {
+                                insert_at(&mut ed.input, &mut ed.cursor, &clean);
+                            }
+                        }
+                        mp.editing = Some(ed);
+                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.bump();
+                        Some(InspectorAction::Consumed)
+                    }
                     _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
                         ed.input.clear();
                         ed.cursor = 0;
@@ -1635,7 +1692,7 @@ impl Inspector {
                                     c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')
                                 })
                                 .collect();
-                            if !clean.is_empty() && ed.input.len() + clean.len() <= 14 {
+                            if !clean.is_empty() && ed.input.len() + clean.len() <= 22 {
                                 insert_at(&mut ed.input, &mut ed.cursor, &clean);
                             }
                         }

@@ -144,6 +144,17 @@ pub(super) fn rgba_to_value(rgba: [f32; 4], has_alpha: bool, is_double: bool) ->
 
 /// Parses a user-typed literal and coerces it into `template`'s value shape.
 pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Result<Value, String> {
+    parse_value_like_with_meta(raw, template, name, None)
+}
+
+/// Parses a user-typed literal with optional declarative [`entelechy_session::ParamUiMeta`]
+/// (e.g. converting `90°` / `90deg` to radians when `widget = "rad"`).
+pub(super) fn parse_value_like_with_meta(
+    raw: &str,
+    template: &Value,
+    name: &str,
+    ui_meta: Option<&entelechy_session::ParamUiMeta>,
+) -> Result<Value, String> {
     let s = raw.trim();
     if let Some(pct_str) = s.strip_suffix('%')
         && let Ok(pct) = pct_str.trim().parse::<f64>()
@@ -159,9 +170,13 @@ pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Resul
         && let Ok(deg) = deg_str.trim().parse::<f64>()
         && deg.is_finite()
     {
+        let is_rad = ui_meta
+            .and_then(|m| m.widget.as_deref())
+            .is_some_and(|w| w.eq_ignore_ascii_case("rad"));
+        let val = if is_rad { deg.to_radians() } else { deg };
         return match template {
-            Value::Float(_) => Ok(Value::Float(deg as f32)),
-            Value::Double(_) => Ok(Value::Double(deg)),
+            Value::Float(_) => Ok(Value::Float(val as f32)),
+            Value::Double(_) => Ok(Value::Double(val)),
             _ => Err(format!("angle `{raw}` does not match `{name}` type")),
         };
     }
@@ -210,9 +225,15 @@ pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Resul
         ) {
             let nums: Vec<f64> = inner
                 .split(',')
-                .map(|p| p.trim().parse::<f64>())
+                .map(|p| {
+                    p.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(())
+                })
                 .collect::<Result<_, _>>()
-                .map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+                .map_err(|_| format!("invalid finite vector value `{raw}` for `{name}`"))?;
             match nums.as_slice() {
                 [x, y] => Value::DVec2([*x, *y]),
                 [x, y, z] => Value::DVec3(Box::new([*x, *y, *z])),
@@ -220,9 +241,17 @@ pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Resul
                 _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 values")),
             }
         } else {
-            let parts: Result<Vec<f32>, _> =
-                inner.split(',').map(|p| p.trim().parse::<f32>()).collect();
-            let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+            let nums: Vec<f32> = inner
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(())
+                })
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("invalid finite vector value `{raw}` for `{name}`"))?;
             match nums.as_slice() {
                 [x, y] => Value::Vec2([*x, *y]),
                 [x, y, z] => Value::Vec3([*x, *y, *z]),
@@ -241,9 +270,12 @@ pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Resul
         Value::Int(i)
     } else if matches!(template, Value::Double(_))
         && let Ok(d) = s.parse::<f64>()
+        && d.is_finite()
     {
         Value::Double(d)
-    } else if let Ok(f) = s.parse::<f32>() {
+    } else if let Ok(f) = s.parse::<f32>()
+        && f.is_finite()
+    {
         Value::Float(f)
     } else {
         return Err(format!("cannot parse `{raw}` for `{name}`"));
@@ -282,18 +314,58 @@ pub(super) fn format_float(v: f32) -> String {
     }
 }
 
+pub(super) fn format_f64(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let abs = v.abs();
+    if abs >= 1e9 || (abs > 0.0 && abs < 1e-4) {
+        return format!("{v:.4e}");
+    }
+    let s = if abs >= 1000.0 {
+        format!("{v:.4}")
+    } else if abs >= 100.0 {
+        format!("{v:.3}")
+    } else {
+        format!("{v:.6}")
+    };
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_edit_f64(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    // Preserve full 64-bit precision when editing geodetic or scientific Doubles.
+    let compact = format_f64(v);
+    if compact
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|p| (p - v).abs() <= 1e-12 * v.abs().max(1.0))
+    {
+        compact
+    } else {
+        format!("{v}")
+    }
+}
+
 pub(super) fn format_edit_value(val: &Value, component: Option<usize>) -> String {
     match (val, component) {
         (Value::Float(f), _) => format_float(*f),
-        (Value::Double(d), _) => format_float(*d as f32),
+        (Value::Double(d), _) => format_edit_f64(*d),
         (Value::Int(i), _) => i.to_string(),
         (Value::Long(l), _) => l.to_string(),
         (Value::Vec2(v), Some(i)) if i < 2 => format_float(v[i]),
         (Value::Vec3(v), Some(i)) if i < 3 => format_float(v[i]),
         (Value::Vec4(v), Some(i)) if i < 4 => format_float(v[i]),
-        (Value::DVec2(v), Some(i)) if i < 2 => format_float(v[i] as f32),
-        (Value::DVec3(v), Some(i)) if i < 3 => format_float(v[i] as f32),
-        (Value::DVec4(v), Some(i)) if i < 4 => format_float(v[i] as f32),
+        (Value::DVec2(v), Some(i)) if i < 2 => format_edit_f64(v[i]),
+        (Value::DVec3(v), Some(i)) if i < 3 => format_edit_f64(v[i]),
+        (Value::DVec4(v), Some(i)) if i < 4 => format_edit_f64(v[i]),
         (Value::IVec2(v), Some(i)) if i < 2 => v[i].to_string(),
         (Value::IVec3(v), Some(i)) if i < 3 => v[i].to_string(),
         (Value::IVec4(v), Some(i)) if i < 4 => v[i].to_string(),
@@ -336,45 +408,39 @@ pub(super) fn vec_color_swatch(val: &Value) -> Option<u32> {
 pub(super) fn value_differs_from_default(cur: &Value, default: &Value) -> bool {
     const EPS_F32: f32 = 1e-5;
     const EPS_F64: f64 = 1e-6;
+    let f32_diff = |a: f32, b: f32| {
+        if a.is_nan() || b.is_nan() {
+            a.is_nan() != b.is_nan()
+        } else if a.is_infinite() || b.is_infinite() {
+            a != b
+        } else {
+            (a - b).abs() > EPS_F32
+        }
+    };
+    let f64_diff = |a: f64, b: f64| {
+        if a.is_nan() || b.is_nan() {
+            a.is_nan() != b.is_nan()
+        } else if a.is_infinite() || b.is_infinite() {
+            a != b
+        } else {
+            (a - b).abs() > EPS_F64
+        }
+    };
     match (cur, default) {
-        (Value::Float(a), Value::Float(b)) => (a - b).abs() > EPS_F32,
-        (Value::Double(a), Value::Double(b)) => (a - b).abs() > EPS_F64,
-        (Value::Vec2(a), Value::Vec2(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::Vec3(a), Value::Vec3(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::Vec4(a), Value::Vec4(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::DVec2(a), Value::DVec2(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
-        (Value::DVec3(a), Value::DVec3(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
-        (Value::DVec4(a), Value::DVec4(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
-        (Value::Mat2(a), Value::Mat2(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::Mat3(a), Value::Mat3(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::Mat4(a), Value::Mat4(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
-        }
-        (Value::DMat2(a), Value::DMat2(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
-        (Value::DMat3(a), Value::DMat3(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
-        (Value::DMat4(a), Value::DMat4(b)) => {
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
-        }
+        (Value::Float(a), Value::Float(b)) => f32_diff(*a, *b),
+        (Value::Double(a), Value::Double(b)) => f64_diff(*a, *b),
+        (Value::Vec2(a), Value::Vec2(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::Vec3(a), Value::Vec3(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::Vec4(a), Value::Vec4(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::DVec2(a), Value::DVec2(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
+        (Value::DVec3(a), Value::DVec3(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
+        (Value::DVec4(a), Value::DVec4(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
+        (Value::Mat2(a), Value::Mat2(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::Mat3(a), Value::Mat3(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::Mat4(a), Value::Mat4(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f32_diff(x, y)),
+        (Value::DMat2(a), Value::DMat2(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
+        (Value::DMat3(a), Value::DMat3(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
+        (Value::DMat4(a), Value::DMat4(b)) => a.iter().zip(b.iter()).any(|(&x, &y)| f64_diff(x, y)),
         (Value::Record(a), Value::Record(b)) => {
             a.len() != b.len()
                 || a.iter()
@@ -398,49 +464,44 @@ pub(super) fn matrix_cells(val: &Value) -> Option<(usize, bool, Vec<f64>)> {
     }
 }
 
-/// Rebuilds a `Mat*` / `DMat*` value from column-major `cells`.
+/// Rebuilds a `Mat*` / `DMat*` value from column-major `cells`, preserving exact
+/// finite precision (rounding is applied by scrub/wheel steps, never destructively here).
 pub(super) fn matrix_from_cells(dim: usize, is_double: bool, cells: &[f64]) -> Option<Value> {
-    let q32 = |x: f64| ((x * 1000.0).round() / 1000.0) as f32;
-    let q64 = |x: f64| (x * 1000.0).round() / 1000.0;
+    if cells.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
     match (dim, is_double) {
         (2, false) if cells.len() == 4 => Some(Value::Mat2([
-            q32(cells[0]),
-            q32(cells[1]),
-            q32(cells[2]),
-            q32(cells[3]),
+            cells[0] as f32,
+            cells[1] as f32,
+            cells[2] as f32,
+            cells[3] as f32,
         ])),
         (3, false) if cells.len() == 9 => {
             let mut arr = [0.0f32; 9];
             for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
-                *dst = q32(src);
+                *dst = src as f32;
             }
             Some(Value::Mat3(Box::new(arr)))
         }
         (4, false) if cells.len() == 16 => {
             let mut arr = [0.0f32; 16];
             for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
-                *dst = q32(src);
+                *dst = src as f32;
             }
             Some(Value::Mat4(Box::new(arr)))
         }
         (2, true) if cells.len() == 4 => Some(Value::DMat2(Box::new([
-            q64(cells[0]),
-            q64(cells[1]),
-            q64(cells[2]),
-            q64(cells[3]),
+            cells[0], cells[1], cells[2], cells[3],
         ]))),
         (3, true) if cells.len() == 9 => {
             let mut arr = [0.0f64; 9];
-            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
-                *dst = q64(src);
-            }
+            arr.copy_from_slice(cells);
             Some(Value::DMat3(Box::new(arr)))
         }
         (4, true) if cells.len() == 16 => {
             let mut arr = [0.0f64; 16];
-            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
-                *dst = q64(src);
-            }
+            arr.copy_from_slice(cells);
             Some(Value::DMat4(Box::new(arr)))
         }
         _ => None,
@@ -470,7 +531,14 @@ pub(super) fn matrix_summary(val: &Value) -> Option<String> {
         "identity".to_owned()
     } else if is_diag {
         let diag: Vec<String> = (0..dim)
-            .map(|i| format_float(cells[i * dim + i] as f32))
+            .map(|i| {
+                let v = cells[i * dim + i];
+                if is_double {
+                    format_f64(v)
+                } else {
+                    format_float(v as f32)
+                }
+            })
             .collect();
         format!("diag({})", diag.join(","))
     } else {
@@ -581,15 +649,20 @@ pub(super) fn scalar_fill_ratio(
     default: &Value,
     ui_meta: Option<&entelechy_session::ParamUiMeta>,
 ) -> f32 {
+    if !cur.is_finite() {
+        return 0.0;
+    }
     if let Some(meta) = ui_meta
         && let (Some(lo), Some(hi)) = (meta.min, meta.max)
+        && lo.is_finite()
+        && hi.is_finite()
         && hi > lo
     {
         return ((cur - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
     }
     let def = match default {
-        Value::Float(f) => *f as f64,
-        Value::Double(d) => *d,
+        Value::Float(f) if f.is_finite() => *f as f64,
+        Value::Double(d) if d.is_finite() => *d,
         Value::Int(i) => *i as f64,
         Value::Long(l) => *l as f64,
         _ => 1.0,
@@ -889,60 +962,61 @@ pub(super) fn nudge_value(
 }
 
 pub(super) fn replace_component(cur: &Value, idx: usize, raw: &str) -> Option<Value> {
+    let s = raw.trim();
     match cur {
         Value::Vec2(v) if idx < 2 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f32>().ok().filter(|x| x.is_finite())?;
             Some(Value::Vec2(next))
         }
         Value::Vec3(v) if idx < 3 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f32>().ok().filter(|x| x.is_finite())?;
             Some(Value::Vec3(next))
         }
         Value::Vec4(v) if idx < 4 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f32>().ok().filter(|x| x.is_finite())?;
             Some(Value::Vec4(next))
         }
         Value::DVec2(v) if idx < 2 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f64>().ok().filter(|x| x.is_finite())?;
             Some(Value::DVec2(next))
         }
         Value::DVec3(v) if idx < 3 => {
             let mut next = **v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f64>().ok().filter(|x| x.is_finite())?;
             Some(Value::DVec3(Box::new(next)))
         }
         Value::DVec4(v) if idx < 4 => {
             let mut next = **v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse::<f64>().ok().filter(|x| x.is_finite())?;
             Some(Value::DVec4(Box::new(next)))
         }
         Value::IVec2(v) if idx < 2 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse().ok()?;
             Some(Value::IVec2(next))
         }
         Value::IVec3(v) if idx < 3 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse().ok()?;
             Some(Value::IVec3(next))
         }
         Value::IVec4(v) if idx < 4 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse().ok()?;
             Some(Value::IVec4(next))
         }
         Value::LVec2(v) if idx < 2 => {
             let mut next = *v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse().ok()?;
             Some(Value::LVec2(next))
         }
         Value::LVec3(v) if idx < 3 => {
             let mut next = **v;
-            next[idx] = raw.parse().ok()?;
+            next[idx] = s.parse().ok()?;
             Some(Value::LVec3(Box::new(next)))
         }
         _ => None,
