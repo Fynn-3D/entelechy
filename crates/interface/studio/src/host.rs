@@ -2608,18 +2608,14 @@ mod tests {
                 from_console: true,
             }
         );
-        assert_eq!(
-            host.dispatch_inspector_action(
-                InspectorAction::ToggleFullscreen,
-                &mut session,
-                &mut play,
-                &proto,
-            ),
-            Some(StudioEffect::SetFullscreen {
-                fullscreen: None,
-                from_console: false,
-            })
-        );
+
+        // `:opacity 55` and `:opacity` (reset to 0%) adjust Studio translucency live.
+        let out_op = host.submit_console_command(":opacity 55", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(out_op, true, &mut session, &mut play, &proto);
+        assert!((host.inspector.glass_opacity() - 0.55).abs() < 0.01);
+        let out_reset = host.submit_console_command(":opacity", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(out_reset, true, &mut session, &mut play, &proto);
+        assert_eq!(host.inspector.glass_opacity(), 0.0);
     }
 
     #[test]

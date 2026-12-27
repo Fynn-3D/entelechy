@@ -622,7 +622,7 @@ impl Default for GraphCanvas {
             splice_target: None,
             node_clipboard: Vec::new(),
             touch_mode: false,
-            glass_alpha_scale: 223,
+            glass_alpha_scale: 0,
             static_cache: StaticLayerCache::default(),
         }
     }
@@ -634,10 +634,10 @@ impl GraphCanvas {
         self.mode
     }
 
-    /// Sets the canvas backdrop's alpha multiplier (`0.20..=1.0`, or `1.0` when
+    /// Sets the canvas backdrop's alpha multiplier (`0.0..=1.0`, or `1.0` when
     /// maximized) to match Studio's live adjustable glass opacity.
     pub fn set_glass_opacity(&mut self, opacity: f32) {
-        self.glass_alpha_scale = (opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
+        self.glass_alpha_scale = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 
     /// Enables or disables touch-expanded hit radii for fingers/tablets.

@@ -982,7 +982,6 @@ impl Inspector {
                 | HitTarget::SetDock(_)
                 | HitTarget::ToggleDockBlend
                 | HitTarget::GlassOpacity
-                | HitTarget::ToggleFullscreen
                 | HitTarget::CycleTheme
                 | HitTarget::ToggleMaximize
                 | HitTarget::HeaderDrag
@@ -1024,7 +1023,6 @@ impl Inspector {
                 self.toggle_maximize();
                 InspectorAction::Consumed
             }
-            HitTarget::ToggleFullscreen => InspectorAction::ToggleFullscreen,
             HitTarget::ToggleDockBlend => {
                 self.toggle_dock_blend();
                 InspectorAction::Consumed

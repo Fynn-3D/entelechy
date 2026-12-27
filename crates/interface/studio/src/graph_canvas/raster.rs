@@ -28,26 +28,57 @@ pub(super) const fn blend_word(dst: u32, src: u32) -> u32 {
     if a == 255 {
         return src;
     }
-    let inv = 255 - a;
-    let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
-    let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
-    let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
     let da = dst >> 24;
-    let oa = a + div255(da * inv);
+    if da == 0 {
+        return src;
+    }
+    let inv = 255 - a;
+    if da == 255 {
+        let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
+        let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
+        let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+    let w_dst = div255(da * inv);
+    let oa = a + w_dst;
     let oa_c = if oa > 255 { 255 } else { oa };
+    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * w_dst + oa / 2) / oa;
+    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * w_dst + oa / 2) / oa;
+    let b = ((src & 0xFF) * a + (dst & 0xFF) * w_dst + oa / 2) / oa;
     (oa_c << 24) | (r << 16) | (g << 8) | b
 }
 
 #[inline]
 pub(super) const fn screen_add_word(dst: u32, sr: u32, sg: u32, sb: u32) -> u32 {
-    let da = dst & 0xFF00_0000;
+    let da = dst >> 24;
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
-    let r = dr + div255(sr * (255 - dr));
-    let g = dg + div255(sg * (255 - dg));
-    let b = db + div255(sb * (255 - db));
-    da | (r << 16) | (g << 8) | b
+    let peak = if sr >= sg {
+        if sr >= sb { sr } else { sb }
+    } else if sg >= sb {
+        sg
+    } else {
+        sb
+    };
+    let oa = da + div255(peak * (255 - da));
+    let oa_c = if oa > 255 { 255 } else { oa };
+    let r = if da == 0 {
+        sr
+    } else {
+        dr + div255(sr * (255 - dr))
+    };
+    let g = if da == 0 {
+        sg
+    } else {
+        dg + div255(sg * (255 - dg))
+    };
+    let b = if da == 0 {
+        sb
+    } else {
+        db + div255(sb * (255 - db))
+    };
+    (oa_c << 24) | (r << 16) | (g << 8) | b
 }
 
 #[inline]

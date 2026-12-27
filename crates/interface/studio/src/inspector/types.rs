@@ -299,8 +299,6 @@ pub enum InspectorAction {
     PassThrough,
     /// Event was consumed inside the Inspector; do not forward to the scene.
     Consumed,
-    /// Toggle OS/browser fullscreen on the host Player window (`F11` / header icon).
-    ToggleFullscreen,
     /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
     SelectPreviewNode(Option<String>),
     /// Fork the currently loaded PQ capsule into an editable live overlay.
@@ -446,7 +444,6 @@ pub(super) struct SplitterDrag {
 pub(super) enum HitTarget {
     ToggleCollapsed,
     ToggleMaximize,
-    ToggleFullscreen,
     ToggleDockBlend,
     GlassOpacity,
     CycleTheme,

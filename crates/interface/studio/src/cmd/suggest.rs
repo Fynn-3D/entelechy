@@ -426,15 +426,18 @@ impl CommandPalette {
                         "2-pane split docking: inset Player cleanly beside docked Studio",
                     ),
                     ("max", "toggle full-window maximized Studio Inspector"),
-                    ("soul", "Obsidian Glass + Solar-Gold theme skin"),
-                    ("void", "Abyssal Black + Royal Ultraviolet Amethyst skin"),
+                    (
+                        "soul",
+                        "Abyssal Soul-Black + Royal Ultraviolet Amethyst skin",
+                    ),
+                    ("dark", "Obsidian Dark Glass + Solar-Gold theme skin"),
                     (
                         "anime",
                         "Jet-Black Ink + Neon Sakura-Crimson & Cyber-Cyan skin",
                     ),
                     (
                         "blender",
-                        "Blender 4.x Studio Slate + Selection Orange skin",
+                        "Classic Blender 2.7x Neutral Gray + Selection Orange skin",
                     ),
                 ];
                 ITEMS
@@ -528,10 +531,16 @@ impl CommandPalette {
             }
             "theme" | "skin" => {
                 const THEMES: &[(&str, &str)] = &[
-                    ("soul", "Obsidian Glass + Solar-Gold (default)"),
-                    ("void", "Abyssal Void-Black + Royal Ultraviolet Amethyst"),
+                    (
+                        "soul",
+                        "Abyssal Soul-Black + Royal Ultraviolet Amethyst (default)",
+                    ),
+                    ("dark", "Obsidian Dark Glass + Solar-Gold"),
                     ("anime", "Jet-Black Ink + Neon Sakura-Crimson & Cyber-Cyan"),
-                    ("blender", "Blender 4.x Studio Slate + Selection Orange"),
+                    (
+                        "blender",
+                        "Classic Blender 2.7x Neutral Gray + Selection Orange & Steel Blue",
+                    ),
                 ];
                 THEMES
                     .iter()
@@ -547,10 +556,10 @@ impl CommandPalette {
             }
             "opacity" | "alpha" => {
                 const LEVELS: &[(&str, &str)] = &[
-                    ("35", "ultra-sheer ghost glass over full-viewport Player"),
+                    ("0", "full transparent backdrop over live Player (default)"),
+                    ("30", "sheer ghost glass tint"),
                     ("55", "airy translucent overlay"),
-                    ("72", "balanced medium glass"),
-                    ("88", "deep seamless default (reset)"),
+                    ("80", "deep seamless dark glass"),
                     ("100", "solid studio backdrop"),
                 ];
                 LEVELS

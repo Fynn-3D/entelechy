@@ -236,10 +236,6 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
-            InspectorAction::ToggleFullscreen => Some(StudioEffect::SetFullscreen {
-                fullscreen: None,
-                from_console: false,
-            }),
             InspectorAction::SelectPreviewNode(node_opt) => {
                 let target = node_opt.and_then(|id| {
                     session

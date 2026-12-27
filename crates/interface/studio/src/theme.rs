@@ -1,4 +1,4 @@
-//! Studio Inspector & Node Graph visual theme skins (`soul`, `void`, `anime`, `blender`).
+//! Studio Inspector & Node Graph visual theme skins (`soul`, `dark`, `anime`, `blender`).
 //!
 //! All colors are stored as compile-time constant `0xAARRGGBB` ARGB words and
 //! RGB tuples so theme switching has zero heap allocation and feeds both the
@@ -8,28 +8,31 @@
 /// Built-in Studio Inspector & Node Graph skin presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTheme {
-    /// Default Entelechy Obsidian Glass + Solar-Gold (`黑金魂`).
+    /// Default Abyssal Soul-Black + Royal Ultraviolet Amethyst + Moonlit Lavender.
     #[default]
     Soul,
-    /// Abyssal Void-Black + Royal Ultraviolet Amethyst + Moonlit Lavender (`黑紫魂`).
-    Void,
-    /// Jet-Black Ink + Dark-Anime Neon Crimson/Sakura + Cyber-Cyan (`黑化二次元`).
+    /// Obsidian Dark Glass + Solar-Gold.
+    Dark,
+    /// Jet-Black Ink + Dark-Anime Neon Crimson/Sakura + Cyber-Cyan.
     Anime,
-    /// Authentic Blender 4.x Studio Slate + Selection Orange + Steel Blue (`Blender`).
+    /// Classic Blender 2.7x Neutral Gray + Selection Orange + Steel Blue.
     Blender,
 }
 
 impl InspectorTheme {
     /// All skins in header cycle order.
-    pub const ALL: [Self; 4] = [Self::Soul, Self::Void, Self::Anime, Self::Blender];
+    pub const ALL: [Self; 4] = [Self::Soul, Self::Dark, Self::Anime, Self::Blender];
 
-    /// Parses a skin name or alias (`soul`, `void`, `purple`, `anime`, `cyber`, `blender`, ...).
+    /// Parses a skin name or alias (`soul`, `dark`, `anime`, `blender`, ...).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "soul" | "gold" | "solar" | "obsidian" | "default" => Some(Self::Soul),
-            "void" | "purple" | "violet" | "amethyst" | "zihun" => Some(Self::Void),
-            "anime" | "cyber" | "crimson" | "noir" | "sakura" | "dark" => Some(Self::Anime),
-            "blender" | "slate" | "orange" | "b3d" => Some(Self::Blender),
+            "soul" | "void" | "purple" | "violet" | "amethyst" | "zihun" | "default" => {
+                Some(Self::Soul)
+            }
+            "dark" | "gold" | "solar" | "obsidian" => Some(Self::Dark),
+            "anime" | "cyber" | "crimson" | "noir" | "sakura" => Some(Self::Anime),
+            "blender" | "blender2.7" | "blender27" | "2.7" | "2.7x" | "slate" | "orange"
+            | "b3d" => Some(Self::Blender),
             _ => None,
         }
     }
@@ -38,7 +41,7 @@ impl InspectorTheme {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Soul => "soul",
-            Self::Void => "void",
+            Self::Dark => "dark",
             Self::Anime => "anime",
             Self::Blender => "blender",
         }
@@ -47,8 +50,8 @@ impl InspectorTheme {
     /// Cycles to the next theme skin in [`Self::ALL`].
     pub const fn next(self) -> Self {
         match self {
-            Self::Soul => Self::Void,
-            Self::Void => Self::Anime,
+            Self::Soul => Self::Dark,
+            Self::Dark => Self::Anime,
             Self::Anime => Self::Blender,
             Self::Blender => Self::Soul,
         }
@@ -58,7 +61,7 @@ impl InspectorTheme {
     pub const fn palette(self) -> &'static ThemePalette {
         match self {
             Self::Soul => &SOUL_PALETTE,
-            Self::Void => &VOID_PALETTE,
+            Self::Dark => &DARK_PALETTE,
             Self::Anime => &ANIME_PALETTE,
             Self::Blender => &BLENDER_PALETTE,
         }
@@ -149,7 +152,7 @@ pub struct ThemePalette {
     pub(crate) wisp_accent: (u8, u8, u8),
 }
 
-const SOUL_PALETTE: ThemePalette = ThemePalette {
+const DARK_PALETTE: ThemePalette = ThemePalette {
     glass_bg: 0xE60A_0B0F,
     pill_bg: 0xDC0C_0E14,
     header_bg: 0xF010_1218,
@@ -210,7 +213,7 @@ const SOUL_PALETTE: ThemePalette = ThemePalette {
     wisp_accent: (168, 130, 62),
 };
 
-const VOID_PALETTE: ThemePalette = ThemePalette {
+const SOUL_PALETTE: ThemePalette = ThemePalette {
     glass_bg: 0xE807_050E,
     pill_bg: 0xDC0B_0815,
     header_bg: 0xF00F_0A1A,
@@ -333,62 +336,63 @@ const ANIME_PALETTE: ThemePalette = ThemePalette {
 };
 
 const BLENDER_PALETTE: ThemePalette = ThemePalette {
-    glass_bg: 0xF21D_1D1D,
-    pill_bg: 0xEC24_2424,
-    header_bg: 0xF628_2828,
-    card_bg: 0xF230_3030,
-    row_hover_bg: 0xF43D_3D3D,
-    row_sel_bg: 0xF62F_4566,
-    input_bg: 0xF824_2424,
-    track_bg: 0xFF3C_3C3C,
-    track_fill: 0xFF47_72B3,
-    track_fill_ai: 0xFF63_C768,
-    border_accent: 0xDDF0_8418,
-    border_subtle: 0xCC45_4545,
-    accent: 0xFFFA_9B2E,
-    ivory: 0xFFEC_ECEC,
-    text: 0xFFD4_D4D4,
-    muted: 0xFF96_9696,
-    ok: 0xFF63_C768,
-    ok_bg: 0xEC1B_301D,
-    err: 0xFFE0_5252,
-    err_bg: 0xEC38_1A1A,
-    secondary: 0xFF6B_9EE8,
-    btn_bg: 0xFF38_3838,
-    btn_hover_bg: 0xFF48_4848,
-    btn_accent_bg: 0xFF38_588C,
-    heat_bar: 0x3CF0_8418,
-    heat_bar_active: 0x58FA_9B2E,
-    cosmos_bg: 0xF819_1919,
-    flow_bg: 0xF81D_1D1D,
-    graph_card_fill: 0xF42B_2B2B,
-    graph_card_hover: 0xF838_3838,
-    graph_card_sel: 0xFC3E_2F20,
-    node_input: 0xFF63_C768,
-    node_normal: 0xFF6B_9EE8,
-    node_output: 0xFFE0_5252,
-    wire_normal: 0x998C_8C8C,
-    wire_dim: 0x3054_5454,
-    wire_state: 0xE0FA_9B2E,
-    wire_state_dim: 0x489E_621E,
-    wire_in: 0xE86B_9EE8,
-    wire_out: 0xE8FA_9B2E,
-    wire_ai: 0xE863_C768,
-    grid_dot: 0x3474_7474,
-    star_bg_rgb: 0x00B8_C2D0,
-    star_halo_col: 0x2C78_98C8,
-    tooltip_bg: 0xF622_2222,
-    core_rgb1: (71, 114, 179),
-    core_rgb2: (212, 118, 22),
-    core_pulse_rgb: (106, 148, 210),
-    pulse_normal: (158, 198, 255),
-    pulse_state: (255, 168, 56),
-    pulse_in: (107, 158, 232),
-    pulse_out: (250, 155, 46),
-    pulse_ai: (99, 199, 104),
-    wisp_input: (99, 199, 104),
-    wisp_output: (224, 82, 82),
-    wisp_image: (99, 199, 104),
-    wisp_normal: (71, 114, 179),
-    wisp_accent: (232, 125, 13),
+    // Classic Blender 2.7x neutral cool-gray panels + iconic Selection Orange & Steel Blue.
+    glass_bg: 0xF24A_4A4A,
+    pill_bg: 0xEC54_5454,
+    header_bg: 0xF65C_5C5C,
+    card_bg: 0xF240_4040,
+    row_hover_bg: 0xF458_5858,
+    row_sel_bg: 0xF63F_5B82,
+    input_bg: 0xF838_3838,
+    track_bg: 0xFF4C_4C4C,
+    track_fill: 0xFF56_80C2,
+    track_fill_ai: 0xFF58_D678,
+    border_accent: 0xDDF1_8A1E,
+    border_subtle: 0xCC68_6868,
+    accent: 0xFFFF_A028,
+    ivory: 0xFFFF_FFFF,
+    text: 0xFFE6_E6E6,
+    muted: 0xFFB4_B4B4,
+    ok: 0xFF58_D678,
+    ok_bg: 0xEC24_422A,
+    err: 0xFFEF_5858,
+    err_bg: 0xEC4E_2222,
+    secondary: 0xFF70_A8F0,
+    btn_bg: 0xFF56_5656,
+    btn_hover_bg: 0xFF68_6868,
+    btn_accent_bg: 0xFF47_6E9E,
+    heat_bar: 0x3CF1_8A1E,
+    heat_bar_active: 0x58FF_A028,
+    cosmos_bg: 0xF836_3636,
+    flow_bg: 0xF839_3939,
+    graph_card_fill: 0xF44C_4C4C,
+    graph_card_hover: 0xF85B_5B5B,
+    graph_card_sel: 0xFC58_472E,
+    node_input: 0xFF63_C763,
+    node_normal: 0xFF70_A8F0,
+    node_output: 0xFFE0_6858,
+    wire_normal: 0xAAB4_B4B4,
+    wire_dim: 0x3878_7878,
+    wire_state: 0xE4FF_A028,
+    wire_state_dim: 0x48B8_741E,
+    wire_in: 0xE870_A8F0,
+    wire_out: 0xE8FF_A028,
+    wire_ai: 0xE858_D678,
+    grid_dot: 0x407C_7C7C,
+    star_bg_rgb: 0x00D2_D8E0,
+    star_halo_col: 0x2C80_A8E0,
+    tooltip_bg: 0xF638_3838,
+    core_rgb1: (86, 128, 194),
+    core_rgb2: (241, 138, 30),
+    core_pulse_rgb: (116, 158, 224),
+    pulse_normal: (168, 204, 255),
+    pulse_state: (255, 176, 64),
+    pulse_in: (112, 168, 240),
+    pulse_out: (255, 160, 40),
+    pulse_ai: (88, 214, 120),
+    wisp_input: (99, 199, 99),
+    wisp_output: (224, 104, 88),
+    wisp_image: (88, 214, 120),
+    wisp_normal: (86, 128, 194),
+    wisp_accent: (241, 138, 30),
 };

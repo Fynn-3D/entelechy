@@ -53,8 +53,8 @@ const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
 const GRAPH_WHEEL_COOLDOWN: Duration = Duration::from_millis(120);
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
-pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.875;
-pub(super) const MIN_GLASS_OPACITY: f32 = 0.20;
+pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.0;
+pub(super) const MIN_GLASS_OPACITY: f32 = 0.0;
 
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
 /// owned by `WindowRunner`.
@@ -347,12 +347,12 @@ impl Inspector {
         next
     }
 
-    /// Current Studio glass opacity multiplier in `0.20..=1.00` (default `0.875`).
+    /// Current Studio glass opacity multiplier in `0.0..=1.0` (default `0.0`, full transparent).
     pub fn glass_opacity(&self) -> f32 {
         self.glass_opacity
     }
 
-    /// Adjusts Studio glass translucency live (`0.20..=1.00`) across drawer,
+    /// Adjusts Studio glass translucency live (`0.0..=1.0`) across drawer,
     /// header, footer, node graph canvas, and collapsed corner pill.
     pub fn set_glass_opacity(&mut self, opacity: f32) {
         let clamped = if opacity.is_finite() {

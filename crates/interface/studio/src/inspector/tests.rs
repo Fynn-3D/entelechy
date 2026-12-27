@@ -1093,10 +1093,18 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
     assert_eq!(dbl, InspectorAction::SelectPreviewNode(Some("n".into())));
 
     // 4. Default integrated Overlay docking (Player stays 100% full-viewport),
-    //    seamless borderless alpha feathering (no hard divider line),
-    //    optional 2-pane Split toggle, Fullscreen button, Maximize toggle, and splitter.
+    //    0% full-transparent default glass backdrop, seamless borderless alpha
+    //    feathering when tinted, optional 2-pane Split toggle, and Maximize toggle.
     assert_eq!(insp.dock_blend(), DockBlend::Overlay);
+    assert_eq!(insp.glass_opacity(), 0.0);
     insp.set_dock(InspectorDock::Bottom);
+    let p_clear = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert_eq!(
+        (p_clear.pixels[(16 * p_clear.width + 640) as usize] >> 24) & 0xFF,
+        0,
+        "default 0% glass opacity must keep header/backdrop completely transparent"
+    );
+    insp.set_glass_opacity(0.875);
     let p_ov_bot = insp.render_panel(&session, &info, 1280, 720, 1);
     let top_row_a = (p_ov_bot.pixels[640] >> 24) & 0xFF;
     let body_row_a = (p_ov_bot.pixels[(16 * p_ov_bot.width + 640) as usize] >> 24) & 0xFF;
@@ -1135,26 +1143,9 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
         );
     }
 
-    // Clicking the header Fullscreen button emits ToggleFullscreen.
+    // Clicking the header Overlay/Split blend button switches into 2-pane Split mode.
     insp.set_dock(InspectorDock::Right);
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
-    let fs_btn = insp
-        .layout
-        .hits
-        .iter()
-        .find_map(|(r, t)| matches!(t, HitTarget::ToggleFullscreen).then_some(*r))
-        .expect("fullscreen header button");
-    let fs_act = insp.on_mouse_button(
-        (fs_btn.x + 4) as f64,
-        (fs_btn.y + 4) as f64,
-        true,
-        InspectorMouseButton::Left,
-        &mut session,
-        &info.protocol,
-    );
-    assert_eq!(fs_act, InspectorAction::ToggleFullscreen);
-
-    // Clicking the header Overlay/Split blend button switches into 2-pane Split mode.
     let blend_btn = insp
         .layout
         .hits
@@ -1410,13 +1401,16 @@ fn themes_cycle_via_header_button_and_render_distinct_palettes() {
     };
     insp.open_tab(InspectorTab::Graph);
     assert_eq!(insp.theme(), InspectorTheme::Soul);
-    assert_eq!(InspectorTheme::parse("void"), Some(InspectorTheme::Void));
-    assert_eq!(InspectorTheme::parse("purple"), Some(InspectorTheme::Void));
+    assert_eq!(InspectorTheme::parse("void"), Some(InspectorTheme::Soul));
+    assert_eq!(InspectorTheme::parse("purple"), Some(InspectorTheme::Soul));
+    assert_eq!(InspectorTheme::parse("dark"), Some(InspectorTheme::Dark));
+    assert_eq!(InspectorTheme::parse("gold"), Some(InspectorTheme::Dark));
     assert_eq!(InspectorTheme::parse("anime"), Some(InspectorTheme::Anime));
     assert_eq!(
         InspectorTheme::parse("blender"),
         Some(InspectorTheme::Blender)
     );
+    assert_eq!(InspectorTheme::parse("2.7x"), Some(InspectorTheme::Blender));
 
     let mut rendered_skins = Vec::new();
     for expected in InspectorTheme::ALL {
@@ -1747,7 +1741,7 @@ fn benchmark_retina_ui_paths() {
     let mut mega_insp = Inspector::default();
     mega_insp.open_tab(InspectorTab::Graph);
     mega_insp.set_maximized(true);
-    mega_insp.set_theme(InspectorTheme::Void);
+    mega_insp.set_theme(InspectorTheme::Dark);
     mega_insp.render_into_panel(&mut reused, &mega_session, &info, 2560, 1440, 2);
     let t6 = Instant::now();
     for i in 0..iters {
@@ -4879,11 +4873,15 @@ fn seamless_flat_chrome_feathers_pill_float_and_keeps_idle_scrollbars_trackless(
         ..Default::default()
     };
 
-    // 1. Collapsed corner mini pill dissolves smoothly at its perimeter.
+    // 1. Collapsed corner mini pill defaults to 0% full-transparent backdrop,
+    //    and dissolves smoothly at its perimeter when tinted.
     let mut insp = Inspector {
         open: false,
         ..Default::default()
     };
+    let pill_clear = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert_eq!((pill_clear.pixels[0] >> 24) & 0xFF, 0);
+    insp.set_glass_opacity(0.875);
     let pill = insp.render_panel(&session, &info, 1280, 720, 1);
     let corner_alpha = (pill.pixels[0] >> 24) & 0xFF;
     let center_alpha = (pill.pixels
@@ -5053,8 +5051,13 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     };
     let mut insp = Inspector::default();
     insp.open_tab(InspectorTab::Graph);
+    assert_eq!(insp.glass_opacity(), 0.0);
     let p_default = insp.render_panel(&session, &info, 1280, 720, 1);
     let default_body_a = (p_default.pixels[40 * p_default.width as usize + 40] >> 24) & 0xFF;
+    assert_eq!(
+        default_body_a, 0,
+        "default 0% opacity must render fully transparent backdrop"
+    );
 
     let slider = insp
         .layout
@@ -5063,9 +5066,9 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
         .find_map(|(r, t)| matches!(t, HitTarget::GlassOpacity).then_some(*r))
         .expect("header glass opacity slider");
 
-    // Drag to left edge -> sheer low opacity (~20%).
+    // Drag to right edge -> 100% opaque studio glass.
     let _ = insp.on_mouse_button(
-        f64::from(slider.x + 2),
+        f64::from(slider.x + slider.w - 2),
         f64::from(slider.y + 4),
         true,
         InspectorMouseButton::Left,
@@ -5074,30 +5077,30 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     );
     assert!(insp.is_ui_gesture_active());
     let _ = insp.on_mouse_button(
-        f64::from(slider.x + 2),
+        f64::from(slider.x + slider.w - 2),
         f64::from(slider.y + 4),
         false,
         InspectorMouseButton::Left,
         &mut session,
         &info.protocol,
     );
-    assert!((insp.glass_opacity() - 0.20).abs() < 0.02);
-    let p_sheer = insp.render_panel(&session, &info, 1280, 720, 1);
-    let sheer_body_a = (p_sheer.pixels[40 * p_sheer.width as usize + 40] >> 24) & 0xFF;
+    assert!((insp.glass_opacity() - 1.0).abs() < 0.02);
+    let p_solid = insp.render_panel(&session, &info, 1280, 720, 1);
+    let solid_body_a = (p_solid.pixels[40 * p_solid.width as usize + 40] >> 24) & 0xFF;
     assert!(
-        sheer_body_a < default_body_a / 2,
-        "lowering opacity must proportionally lower panel glass alpha (sheer={sheer_body_a}, default={default_body_a})"
+        solid_body_a > 200,
+        "100% opacity must render full glass alpha (got {solid_body_a})"
     );
 
-    // Wheel up steps opacity by +5%.
+    // Wheel down steps opacity by -5%.
     let _ = insp.on_wheel(
         f64::from(slider.x + 6),
         f64::from(slider.y + 4),
-        1.0,
+        -1.0,
         false,
         &mut session,
     );
-    assert!((insp.glass_opacity() - 0.25).abs() < 0.02);
+    assert!((insp.glass_opacity() - 0.95).abs() < 0.02);
 
     // Layout export/import preserves exact custom glass_opacity.
     let saved = insp.export_layout_state();
@@ -5105,7 +5108,7 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     restored.import_layout_state(&saved);
     assert!((restored.glass_opacity() - insp.glass_opacity()).abs() < 0.01);
 
-    // Right-click resets straight back to default seamless 88%.
+    // Right-click resets straight back to default full-transparent 0%.
     let _ = insp.on_mouse_button(
         f64::from(slider.x + 6),
         f64::from(slider.y + 4),
@@ -5114,5 +5117,5 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
         &mut session,
         &info.protocol,
     );
-    assert!((insp.glass_opacity() - 0.875).abs() < 0.005);
+    assert_eq!(insp.glass_opacity(), 0.0);
 }

@@ -27,8 +27,6 @@ pub(super) enum StudioIcon {
     ChevronRight,
     ChevronDown,
     ChevronUp,
-    Fullscreen,
-    ExitFullscreen,
     // Graph layout modes (4 icons)
     LayoutNebula,
     LayoutRing,
@@ -282,28 +280,6 @@ pub(super) fn draw_icon(
             px(panel, 3, 2, 1, 1);
             px(panel, 4, 3, 1, 1);
             px(panel, 5, 4, 1, 1);
-        }
-        StudioIcon::Fullscreen => {
-            // Four outward corner brackets (enter borderless fullscreen Player).
-            px(panel, 0, 0, 3, 1);
-            px(panel, 0, 1, 1, 2);
-            px(panel, 4, 0, 3, 1);
-            px(panel, 6, 1, 1, 2);
-            px(panel, 0, 4, 1, 2);
-            px(panel, 0, 6, 3, 1);
-            px(panel, 6, 4, 1, 2);
-            px(panel, 4, 6, 3, 1);
-        }
-        StudioIcon::ExitFullscreen => {
-            // Four inward corner brackets (restore windowed Player).
-            px(panel, 2, 0, 1, 3);
-            px(panel, 0, 2, 2, 1);
-            px(panel, 4, 0, 1, 3);
-            px(panel, 5, 2, 2, 1);
-            px(panel, 0, 4, 3, 1);
-            px(panel, 2, 5, 1, 2);
-            px(panel, 4, 4, 3, 1);
-            px(panel, 4, 5, 1, 2);
         }
         StudioIcon::LayoutNebula => {
             // Central diamond star + spiral-arm constellation stars.

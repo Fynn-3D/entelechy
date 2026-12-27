@@ -127,7 +127,7 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         None,
         &[],
         1.25,
-        InspectorTheme::Void,
+        InspectorTheme::Dark,
     );
     let rebuilds_after_initial = canvas.backdrop_rebuilds();
     canvas.set_hovered(Some("sim".into()));
@@ -142,7 +142,7 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         Some("sim"),
         &[("sim".into(), 0.55)],
         1.30,
-        InspectorTheme::Void,
+        InspectorTheme::Dark,
     );
     canvas.select(Some("init".into()));
     canvas.render_into(
@@ -156,7 +156,7 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         Some("init"),
         &[("init".into(), 0.21)],
         1.35,
-        InspectorTheme::Void,
+        InspectorTheme::Dark,
     );
     assert_eq!(
         canvas.backdrop_rebuilds(),
@@ -200,7 +200,7 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         Some("sim"),
         &[],
         1.5,
-        InspectorTheme::Void,
+        InspectorTheme::Dark,
     );
     let init_y = canvas
         .items()

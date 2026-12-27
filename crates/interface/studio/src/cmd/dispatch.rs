@@ -532,16 +532,16 @@ impl CommandPalette {
                         let clean = raw.trim().trim_end_matches('%');
                         let parsed: f32 = clean.parse().map_err(|_| {
                             format!(
-                                "`opacity` takes a number in 20..=100 (or 0.20..=1.0), not `{raw}`"
+                                "`opacity` takes a number in 0..=100 (or 0.0..=1.0), not `{raw}`"
                             )
                         })?;
                         let frac = if parsed > 1.0 { parsed / 100.0 } else { parsed };
                         if !(0.0..=1.0).contains(&frac) {
                             return Err(format!(
-                                "`opacity` must be in 20..=100 (or 0.20..=1.0), got `{raw}`"
+                                "`opacity` must be in 0..=100 (or 0.0..=1.0), got `{raw}`"
                             ));
                         }
-                        Some(format!("opacity:{:.3}", frac.clamp(0.20, 1.0)))
+                        Some(format!("opacity:{:.3}", frac.clamp(0.0, 1.0)))
                     }
                 };
                 Ok(DispatchResult::Inspector(target))

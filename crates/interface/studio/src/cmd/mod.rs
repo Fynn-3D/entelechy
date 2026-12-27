@@ -129,13 +129,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "theme",
-        usage: "theme [soul|void|anime|blender]",
-        summary: "switch Studio Inspector & Node Graph skin (soul, void, anime, blender)",
+        usage: "theme [soul|dark|anime|blender]",
+        summary: "switch Studio Inspector & Node Graph skin (soul, dark, anime, blender 2.7x)",
     },
     CommandSpec {
         name: "opacity",
-        usage: "opacity [20..100]",
-        summary: "adjust Studio glass translucency percentage (or omit to reset to 88%)",
+        usage: "opacity [0..100]",
+        summary: "adjust Studio glass translucency percentage (or omit to reset to 0% transparent)",
     },
     CommandSpec {
         name: "fork",

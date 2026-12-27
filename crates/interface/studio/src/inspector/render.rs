@@ -18,7 +18,8 @@ const fn div255(x: u32) -> u32 {
 }
 
 /// Porter-Duff straight-alpha blend of `src` (`0xAARRGGBB`) over `dst`,
-/// preserving the glass surface's backdrop alpha smoothly without punching holes.
+/// preserving the glass surface's backdrop alpha smoothly without punching holes
+/// or dark-fringing transparent (`alpha = 0`) pixels.
 #[inline]
 pub(super) const fn blend_word_argb(dst: u32, src: u32) -> u32 {
     let sa = src >> 24;
@@ -28,13 +29,23 @@ pub(super) const fn blend_word_argb(dst: u32, src: u32) -> u32 {
     if sa == 255 {
         return src;
     }
-    let inv = 255 - sa;
-    let r = div255(((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * inv);
-    let g = div255(((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv);
-    let b = div255((src & 0xFF) * sa + (dst & 0xFF) * inv);
     let da = dst >> 24;
-    let oa = sa + div255(da * inv);
+    if da == 0 {
+        return src;
+    }
+    let inv = 255 - sa;
+    if da == 255 {
+        let r = div255(((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * inv);
+        let g = div255(((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv);
+        let b = div255((src & 0xFF) * sa + (dst & 0xFF) * inv);
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+    let w_dst = div255(da * inv);
+    let oa = sa + w_dst;
     let oa_c = if oa > 255 { 255 } else { oa };
+    let r = (((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * w_dst + oa / 2) / oa;
+    let g = (((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * w_dst + oa / 2) / oa;
+    let b = ((src & 0xFF) * sa + (dst & 0xFF) * w_dst + oa / 2) / oa;
     (oa_c << 24) | (r << 16) | (g << 8) | b
 }
 
@@ -577,7 +588,7 @@ impl Inspector {
         } else {
             0.0
         };
-        let base_bg = crate::theme::scale_alpha_f32(pal.pill_bg, self.glass_opacity.max(0.50));
+        let base_bg = crate::theme::scale_alpha_f32(pal.pill_bg, self.glass_opacity);
         let mut panel = std::mem::take(out_panel);
         hud::reset_panel(&mut panel, w, h, base_bg, false, Some((ox, oy)));
         if hover_t > 0.01 {
@@ -753,7 +764,11 @@ impl Inspector {
         let overlaid = !is_max;
         let glass_op = if overlaid { self.glass_opacity } else { 1.0 };
         let chrome_op = if overlaid {
-            (self.glass_opacity + 0.04).min(1.0)
+            if self.glass_opacity <= 0.005 {
+                0.0
+            } else {
+                (self.glass_opacity + 0.04).min(1.0)
+            }
         } else {
             1.0
         };
@@ -827,7 +842,7 @@ impl Inspector {
             HitTarget::ToggleCollapsed,
         );
 
-        // Compact geometric Maximize/Restore + Player Fullscreen + 4-way Dock + Overlay/Split Blend + Theme Swatch.
+        // Compact geometric Maximize/Restore + 4-way Dock + Overlay/Split Blend + Theme Swatch + Opacity.
         let dock_btn_w = 13 * s;
         let dock_gap = 2 * s;
         let mut cursor_right = close_x.saturating_sub(4 * s);
@@ -835,28 +850,7 @@ impl Inspector {
         self.draw_maximize_button(
             &mut panel, ox, oy, max_bx, close_y, dock_btn_w, close_h, is_max, s,
         );
-        cursor_right = max_bx.saturating_sub(dock_gap);
-
-        let fs_bx = cursor_right.saturating_sub(dock_btn_w);
-        let fs_icon = if info.fullscreen {
-            StudioIcon::ExitFullscreen
-        } else {
-            StudioIcon::Fullscreen
-        };
-        self.draw_icon_button(
-            &mut panel,
-            ox,
-            oy,
-            fs_bx,
-            close_y,
-            dock_btn_w,
-            close_h,
-            fs_icon,
-            s,
-            info.fullscreen,
-            HitTarget::ToggleFullscreen,
-        );
-        cursor_right = fs_bx.saturating_sub(dock_gap + 2 * s);
+        cursor_right = max_bx.saturating_sub(dock_gap + 2 * s);
 
         let dock_modes = [
             InspectorDock::Left,
@@ -1395,13 +1389,18 @@ impl Inspector {
         let char_w = cell_w * s;
         let pad_x = 8 * s;
 
+        let bar_op = if self.glass_opacity <= 0.005 {
+            0.0
+        } else {
+            (self.glass_opacity + 0.04).min(1.0)
+        };
         hud::fill_rect_argb(
             panel,
             x,
             y,
             w,
             h,
-            crate::theme::scale_alpha_f32(pal.header_bg, (self.glass_opacity + 0.04).min(1.0)),
+            crate::theme::scale_alpha_f32(pal.header_bg, bar_op),
         );
 
         let btn_h = 12 * s;

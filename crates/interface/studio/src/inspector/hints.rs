@@ -192,18 +192,6 @@ impl Inspector {
                 if self.maximized { "RESTORE" } else { "MAX" },
                 "toggle full-window Studio layout · :dock max",
             ),
-            HitTarget::ToggleFullscreen => FooterHint::active(
-                if info.fullscreen {
-                    "EXIT FULL"
-                } else {
-                    "FULLSCREEN"
-                },
-                if info.fullscreen {
-                    "restore windowed Player · F11 / Alt+Enter · :fullscreen"
-                } else {
-                    "borderless fullscreen Player with docked Studio · F11 / Alt+Enter · :fullscreen"
-                },
-            ),
             HitTarget::ToggleDockBlend => match self.dock_blend {
                 DockBlend::Overlay => FooterHint::active(
                     "OVERLAY DOCK",
@@ -216,13 +204,13 @@ impl Inspector {
             },
             HitTarget::CycleTheme => FooterHint::active(
                 format!("THEME · {}", self.theme.label().to_ascii_uppercase()),
-                "cycle Studio skin (soul / void / anime / blender) · :theme",
+                "cycle Studio skin (soul / dark / anime / blender) · :theme",
             ),
             HitTarget::GlassOpacity => {
                 let pct = (self.glass_opacity * 100.0).round() as u32;
                 FooterHint::active(
                     format!("OPACITY · {pct}%"),
-                    "drag or scroll wheel to adjust glass opacity · right-click resets (88%) · :opacity",
+                    "drag or scroll wheel to adjust glass opacity · right-click resets (0%) · :opacity",
                 )
             }
             HitTarget::SetDock(mode) => FooterHint::active(
