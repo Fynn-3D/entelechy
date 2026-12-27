@@ -981,6 +981,14 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
                             Some("min") => pmeta.min = ann_num(&arg.value),
                             Some("max") => pmeta.max = ann_num(&arg.value),
                             Some("step") => pmeta.step = ann_num(&arg.value),
+                            Some("options") | Some("choices") | Some("labels") => {
+                                if let Some(raw) = ann_str(&arg.value) {
+                                    let parsed = parse_param_options(&raw);
+                                    if !parsed.is_empty() {
+                                        pmeta.enum_variants = parsed;
+                                    }
+                                }
+                            }
                             None if pmeta.widget.is_none() => {
                                 pmeta.widget = ann_str(&arg.value);
                             }
@@ -1003,4 +1011,30 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
         }
     }
     meta
+}
+
+/// Parses declarative `@param(options = "auto=-1,idle=0,smile=1")` or
+/// `"low,medium,high"` option strings into `(label, int_value)` pairs.
+fn parse_param_options(raw: &str) -> Vec<(String, i32)> {
+    let mut out = Vec::new();
+    let mut next_val = 0i32;
+    for part in raw.split([',', '|', ';']) {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((label, val_str)) = entry.split_once('=').or_else(|| entry.split_once(':')) {
+            let label = label.trim();
+            if !label.is_empty()
+                && let Ok(v) = val_str.trim().parse::<i32>()
+            {
+                out.push((label.to_owned(), v));
+                next_val = v.saturating_add(1);
+            }
+        } else {
+            out.push((entry.to_owned(), next_val));
+            next_val = next_val.saturating_add(1);
+        }
+    }
+    out
 }

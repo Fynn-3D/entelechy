@@ -39,6 +39,10 @@ impl Inspector {
         self.shift_held = shift;
         let live_hover = self.contains_point(px, py).then_some((ux, uy));
 
+        if let Some(act) = self.popover_on_cursor_moved(px, py, session) {
+            return act;
+        }
+
         if let Some((rx, rw)) = self.opacity_drag {
             self.hover_pos = live_hover;
             let next = self.opacity_from_x(px, rx, rw);
@@ -231,9 +235,13 @@ impl Inspector {
                 drag.moved = true;
             }
             let action = if drag.moved {
-                if let Some(next_val) =
-                    scrub_value(&drag.start_value, drag.component, dx_logical, shift)
-                {
+                if let Some(next_val) = scrub_value(
+                    &drag.start_value,
+                    drag.component,
+                    dx_logical,
+                    shift,
+                    drag.ui_meta.as_ref(),
+                ) {
                     drag.current_value = next_val.clone();
                     if drag.node.is_some() {
                         // Preview smoothly at 60 FPS; commit once atomically into `.esn` on release.
@@ -344,6 +352,10 @@ impl Inspector {
         let is_left = button == InspectorMouseButton::Left;
         let is_middle = button == InspectorMouseButton::Middle;
         let is_right = button == InspectorMouseButton::Right;
+
+        if let Some(act) = self.popover_on_mouse_button(px, py, pressed, button, session) {
+            return act;
+        }
 
         if !pressed {
             self.hover_pos = self
@@ -1136,6 +1148,7 @@ impl Inspector {
                     self.invalidate_disk_capsule_cache();
                 }
                 self.tab = tab;
+                self.param_popover = None;
                 self.search_match_idx = 0;
                 self.cmd_focused = tab == InspectorTab::Session && !self.search_focused;
                 self.bump();
@@ -1453,6 +1466,27 @@ impl Inspector {
                     InspectorAction::Consumed
                 }
             }
+            HitTarget::ToggleParamGroup(group_key) => {
+                self.param_popover = None;
+                if !self.folded_param_groups.remove(&group_key) {
+                    self.folded_param_groups.insert(group_key);
+                }
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamOpenDropdown {
+                node,
+                name,
+                options,
+                anchor,
+            } => {
+                self.open_dropdown_popover(node, name, options, anchor, session);
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamOpenColor { node, name, anchor } => {
+                self.open_color_popover(node, name, anchor, session);
+                InspectorAction::Consumed
+            }
             HitTarget::ParamToggleBool(name) => {
                 let next = match current_param_value(session, &name) {
                     Some(Value::Bool(b)) => Value::Bool(!b),
@@ -1512,6 +1546,7 @@ impl Inspector {
             }
             HitTarget::ParamScrub { name, component } => {
                 if let Some(cur) = current_param_value(session, &name) {
+                    let ui_meta = self.lookup_param_ui_meta(session, None, &name);
                     self.scrub = Some(ScrubDrag {
                         node: None,
                         name,
@@ -1519,6 +1554,7 @@ impl Inspector {
                         start_x: px,
                         start_value: cur.clone(),
                         current_value: cur,
+                        ui_meta,
                         moved: false,
                     });
                     self.bump();
@@ -1716,6 +1752,7 @@ impl Inspector {
                 component,
             } => {
                 if let Some(cur) = current_node_param_value(session, &node, &name) {
+                    let ui_meta = self.lookup_param_ui_meta(session, Some(&node), &name);
                     self.scrub = Some(ScrubDrag {
                         node: Some(node),
                         name,
@@ -1723,6 +1760,7 @@ impl Inspector {
                         start_x: px,
                         start_value: cur.clone(),
                         current_value: cur,
+                        ui_meta,
                         moved: false,
                     });
                     self.bump();
@@ -1873,6 +1911,10 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
+        if let Some(act) = self.popover_on_wheel(px, py, steps) {
+            return act;
+        }
+
         if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GlassOpacity)) {
             let next = self.glass_opacity + (steps as f32) * 0.05;
             self.set_glass_opacity(next);
@@ -1903,17 +1945,90 @@ impl Inspector {
                     return InspectorAction::Consumed;
                 }
             }
+            if let Some(HitTarget::ParamOpenDropdown {
+                node,
+                name,
+                options,
+                ..
+            }) = self.layout.hit_test(ux, uy).cloned()
+                && !options.is_empty()
+            {
+                let cur = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                if let Some(cur_val) = cur {
+                    let cur_i = match cur_val {
+                        Value::Int(i) => i,
+                        Value::Long(l) => l.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                        _ => options[0].1,
+                    };
+                    let idx = options.iter().position(|(_, v)| *v == cur_i).unwrap_or(0) as isize;
+                    let next_idx =
+                        (idx + steps as isize).clamp(0, (options.len() - 1) as isize) as usize;
+                    let next_i = options[next_idx].1;
+                    let next_val = match cur_val {
+                        Value::Long(_) => Value::Long(i64::from(next_i)),
+                        _ => Value::Int(next_i),
+                    };
+                    if let Some(nid) = node {
+                        let out = self
+                            .graph
+                            .set_node_literal_param(session, &nid, &name, next_val);
+                        return self.finish_graph_edit(out);
+                    }
+                    if session.set_param(&name, next_val.clone()).is_ok() {
+                        self.bump();
+                        return InspectorAction::ParamChanged {
+                            name,
+                            value: next_val,
+                        };
+                    }
+                }
+                return InspectorAction::Consumed;
+            }
+            if let Some(HitTarget::ParamSetInt { name, .. }) = self.layout.hit_test(ux, uy).cloned()
+                && let Some(cur) = current_param_value(session, &name)
+            {
+                let ui_meta = self.lookup_param_ui_meta(session, None, &name);
+                if let Some(next_val) = nudge_value(&cur, None, steps, shift, ui_meta.as_ref())
+                    && session.set_param(&name, next_val.clone()).is_ok()
+                {
+                    self.bump();
+                    return InspectorAction::ParamChanged {
+                        name,
+                        value: next_val,
+                    };
+                }
+                return InspectorAction::Consumed;
+            }
+            if let Some(HitTarget::NodeParamSetInt { node, name, .. }) =
+                self.layout.hit_test(ux, uy).cloned()
+                && let Some(cur) = current_node_param_value(session, &node, &name)
+            {
+                let ui_meta = self.lookup_param_ui_meta(session, Some(&node), &name);
+                if let Some(next_val) = nudge_value(&cur, None, steps, shift, ui_meta.as_ref()) {
+                    let out = self
+                        .graph
+                        .set_node_literal_param(session, &node, &name, next_val);
+                    return self.finish_graph_edit(out);
+                }
+                return InspectorAction::Consumed;
+            }
             if let Some(HitTarget::ParamScrub { name, component }) =
                 self.layout.hit_test(ux, uy).cloned()
                 && let Some(cur) = current_param_value(session, &name)
-                && let Some(next_val) = nudge_value(&cur, component, steps, shift)
-                && session.set_param(&name, next_val.clone()).is_ok()
             {
-                self.bump();
-                return InspectorAction::ParamChanged {
-                    name,
-                    value: next_val,
-                };
+                let ui_meta = self.lookup_param_ui_meta(session, None, &name);
+                if let Some(next_val) = nudge_value(&cur, component, steps, shift, ui_meta.as_ref())
+                    && session.set_param(&name, next_val.clone()).is_ok()
+                {
+                    self.bump();
+                    return InspectorAction::ParamChanged {
+                        name,
+                        value: next_val,
+                    };
+                }
             }
             if let Some(HitTarget::NodeParamScrub {
                 node,
@@ -1921,12 +2036,15 @@ impl Inspector {
                 component,
             }) = self.layout.hit_test(ux, uy).cloned()
                 && let Some(cur) = current_node_param_value(session, &node, &name)
-                && let Some(next_val) = nudge_value(&cur, component, steps, shift)
             {
-                let out = self
-                    .graph
-                    .set_node_literal_param(session, &node, &name, next_val);
-                return self.finish_graph_edit(out);
+                let ui_meta = self.lookup_param_ui_meta(session, Some(&node), &name);
+                if let Some(next_val) = nudge_value(&cur, component, steps, shift, ui_meta.as_ref())
+                {
+                    let out = self
+                        .graph
+                        .set_node_literal_param(session, &node, &name, next_val);
+                    return self.finish_graph_edit(out);
+                }
             }
         }
 
@@ -2002,6 +2120,9 @@ impl Inspector {
                         (prev + 1).min(max_scroll)
                     };
                     self.param_scroll = next;
+                    if next != prev {
+                        self.param_popover = None;
+                    }
                     next != prev
                 };
                 if changed {

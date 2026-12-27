@@ -583,7 +583,11 @@ impl Inspector {
         session: &Session,
         info: &InspectorFrameInfo,
     ) -> Option<(u32, u32)> {
-        if !self.open || self.tab != InspectorTab::Graph || self.graph_canvas_collapsed {
+        if !self.open
+            || self.tab != InspectorTab::Graph
+            || self.graph_canvas_collapsed
+            || self.param_popover.is_some()
+        {
             return None;
         }
         let (cy0, cy1) = self.graph.render_cached_viewport(
@@ -611,7 +615,11 @@ impl Inspector {
         panel: &mut hud::Panel,
         anim_time: f32,
     ) -> Option<(u32, u32)> {
-        if !self.open || self.tab != InspectorTab::Graph || self.graph_canvas_collapsed {
+        if !self.open
+            || self.tab != InspectorTab::Graph
+            || self.graph_canvas_collapsed
+            || self.param_popover.is_some()
+        {
             return None;
         }
         self.graph.render_animation_only(panel, anim_time)
@@ -1324,6 +1332,10 @@ impl Inspector {
                 s,
             );
         }
+
+        // Floating glass Parameter Popover (Dropdown / Color Picker) renders
+        // above tab body & scrollbars so it is never clipped by list bounds.
+        self.render_active_param_popover(&mut panel, ox, oy, s);
 
         // ---- Dynamic Bottom Hint Status Bar (hover-responsive + float resize grip) ----
         let footer_y = height.saturating_sub(footer_h + bottom_inset);

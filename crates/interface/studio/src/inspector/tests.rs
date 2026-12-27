@@ -5797,3 +5797,461 @@ fn collapsed_graph_canvas_never_flickers_and_pane_folds_persist_across_scene_swi
         super::PaneCollapse::First
     );
 }
+
+#[test]
+fn param_pane_dropdown_segmented_pills_color_popover_folding_groups_range_and_wide_types() {
+    use entelechy_session::{Memory, Store};
+    use std::path::Path;
+
+    let store = Arc::new(Memory::default());
+    let root = Path::new("/virtual/studio_widgets/scene.esn");
+    let kern = Path::new("/virtual/studio_widgets/kernels/studio_widgets.ent");
+    store
+        .write(
+            kern,
+            br#"
+type Quality = enum { Low, Med, High };
+
+kernel sw.demo@1 {
+    requires { field.write; }
+    output result: Image;
+
+    @group("Pose")
+    @param(options = "auto=-1,idle=0,smile=1,wink=2,surprised=3,angry=4")
+    param pose: Int = 0;
+
+    @group("Pose")
+    param quality: Quality = Quality.Med;
+
+    @param(widget = "dropdown", options = "day=0,dusk=1,night=2")
+    param lighting_preset: Int = 0;
+
+    @color
+    @group("Look")
+    param tint: Vec4 = vec4(0.2, 0.4, 0.8, 0.9);
+
+    @range(0.0, 2.0, 0.25)
+    @group("Look")
+    param exposure: Float = 1.0;
+
+    @param(widget = "button", icon = "reset")
+    param reseed: Int = 0;
+
+    param seed_long: Long = 100;
+    param world_pos: DVec3 = dvec3(1.0, 2.0, 3.0);
+    param grid_dim: LVec2 = lvec2(16, 32);
+
+    compute {
+        let q = float(quality) * 0.1 + float(pose) * 0.01 + float(lighting_preset) * 0.05;
+        let s = float(reseed) * 0.001 + float(seed_long) * 0.0001 + float(world_pos.x) * 0.01 + float(grid_dim.x) * 0.001;
+        return vec4(tint.x * exposure + q + s, tint.y, tint.z, tint.w);
+    }
+}
+"#,
+        )
+        .expect("write kernel");
+    store
+        .write(
+            root,
+            br#"
+use "kernels/studio_widgets.ent";
+
+param pose: Int = 0;
+param quality: Int = 1;
+param lighting_preset: Int = 0;
+param tint: Vec4 = vec4(0.2, 0.4, 0.8, 0.9);
+param exposure: Float = 1.0;
+param reseed: Int = 0;
+param seed_long: Long = 100;
+param world_pos: DVec3 = dvec3(1.0, 2.0, 3.0);
+param grid_dim: LVec2 = lvec2(16, 32);
+
+node main: sw.demo@1 {
+    domain = vec2(8, 8);
+    pose = pose;
+    quality = quality;
+    lighting_preset = lighting_preset;
+    tint = tint;
+    exposure = exposure;
+    reseed = reseed;
+    seed_long = seed_long;
+    world_pos = world_pos;
+    grid_dim = grid_dim;
+}
+output result <- main.result;
+"#,
+        )
+        .expect("write scene");
+
+    let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+    let mut session = Session::open_in(store, root, None, runtime);
+    let _ = session.sync_settled();
+    assert!(
+        session.graph().is_some(),
+        "scene must compile cleanly: {:?}",
+        session.why_no_scene()
+    );
+
+    let info = InspectorFrameInfo {
+        title: "widget_demo".to_owned(),
+        backend: "cpu".to_owned(),
+        ..Default::default()
+    };
+    let proto = info.protocol.clone();
+    let palette = crate::cmd::CommandPalette::default();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Right);
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::First);
+
+    // Render full-height right-docked Params pane so all groups & widgets are visible.
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+
+    // 1. Short 3-option `enum Quality` auto-renders inline Segmented Pills (`ParamSetInt`).
+    let high_pill = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamSetInt {
+                name,
+                value: 2,
+                label,
+            } if name == "quality" && label.eq_ignore_ascii_case("High") => Some(*r),
+            _ => None,
+        })
+        .expect("3-option enum must auto-render inline segmented pills");
+    let act = insp.on_mouse_button(
+        f64::from(high_pill.x + high_pill.w / 2),
+        f64::from(high_pill.y + high_pill.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        act,
+        InspectorAction::ParamChanged {
+            name: "quality".to_owned(),
+            value: Value::Int(2)
+        }
+    );
+
+    // 2. Explicit `widget = "dropdown"` forces Dropdown even on 3 options, and 6-option
+    //    `@param(options = ...)` auto-renders as Dropdown!
+    let pose_dd = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenDropdown { name, options, .. }
+                if name == "pose" && options.len() == 6 =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("6-option @param(options = ...) must render as Dropdown capsule");
+    assert!(
+        insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamOpenDropdown { name, options, .. }
+                if name == "lighting_preset" && options.len() == 3
+        )),
+        "explicit widget=\"dropdown\" must force Dropdown even for 3 options"
+    );
+
+    // Wheel over closed dropdown cycles directly to next option (`idle=0` -> `smile=1`).
+    let wheel_act = insp.on_wheel(
+        f64::from(pose_dd.x + 12),
+        f64::from(pose_dd.y + 6),
+        1.0,
+        false,
+        &mut session,
+    );
+    assert_eq!(
+        wheel_act,
+        InspectorAction::ParamChanged {
+            name: "pose".to_owned(),
+            value: Value::Int(1)
+        }
+    );
+
+    // Click dropdown -> opens floating glass Popover, live-filters with typing, Enter picks!
+    let _ = insp.on_mouse_button(
+        f64::from(pose_dd.x + 12),
+        f64::from(pose_dd.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(insp.wants_keyboard());
+    assert!(!insp.wants_graph_animation());
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let _ = insp.on_key_ext("s", Some("s"), false, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext("u", Some("u"), false, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext("r", Some("r"), false, false, &mut session, &palette, None);
+    let pick_act = insp.on_key_ext("Enter", None, false, false, &mut session, &palette, None);
+    assert_eq!(
+        pick_act,
+        InspectorAction::ParamChanged {
+            name: "pose".to_owned(),
+            value: Value::Int(3)
+        },
+        "typing 'sur' + Enter in Dropdown popover must select `surprised=3`"
+    );
+    assert!(!insp.wants_keyboard(), "popover closes cleanly after pick");
+
+    // 3. Clickable Color Swatch opens Floating Glass HSV + Alpha + #HEX Color Picker!
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let swatch_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenColor { name, .. } if name == "tint" => Some(*r),
+            _ => None,
+        })
+        .expect("@color param must expose clickable swatch trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(swatch_rect.x + 4),
+        f64::from(swatch_rect.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let (sv_cx, sv_cy, orig_cx, orig_cy, hex_cx, hex_cy) = match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::Color(cp)) => (
+            f64::from(cp.sv_rect.x + cp.sv_rect.w - 2),
+            f64::from(cp.sv_rect.y + 2),
+            f64::from(cp.orig_rect.x + 4),
+            f64::from(cp.orig_rect.y + 4),
+            f64::from(cp.hex_rect.x + 6),
+            f64::from(cp.hex_rect.y + 6),
+        ),
+        other => panic!("expected Color popover, got {other:?}"),
+    };
+    // Click top-right of SV square -> vivid full-sat full-value color live!
+    let sv_act = insp.on_mouse_button(
+        sv_cx,
+        sv_cy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(sv_act, InspectorAction::ParamChanged { ref name, .. } if name == "tint"));
+    let _ = insp.on_mouse_button(
+        sv_cx,
+        sv_cy,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    // Click `orig` swatch half -> reverts cleanly to original RGBA!
+    let _ = insp.on_mouse_button(
+        orig_cx,
+        orig_cy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        session.params().get("tint"),
+        Some(&Value::Vec4([0.2, 0.4, 0.8, 0.9]))
+    );
+    // Click `#HEX` field, clear, type `#FF0080CC`, press Enter -> updates RGBA!
+    let _ = insp.on_mouse_button(
+        hex_cx,
+        hex_cy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &palette, None);
+    for ch in "#FF0080CC".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &palette, None);
+    }
+    let hex_act = insp.on_key_ext("Enter", None, false, false, &mut session, &palette, None);
+    match hex_act {
+        InspectorAction::ParamChanged {
+            name,
+            value: Value::Vec4(v),
+        } => {
+            assert_eq!(name, "tint");
+            assert!((v[0] - 1.0).abs() < 0.01);
+            assert!(v[1].abs() < 0.01);
+            assert!((v[2] - 0.502).abs() < 0.01);
+            assert!((v[3] - 0.8).abs() < 0.01);
+        }
+        other => panic!("expected Vec4 hex update, got {other:?}"),
+    }
+    // Escape closes color popover cleanly.
+    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
+    assert!(insp.param_popover.is_none());
+
+    // 4. `@range(0.0, 2.0, 0.25)` clamps and steps continuous scrub cleanly!
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let exp_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub {
+                name,
+                component: None,
+            } if name == "exposure" => Some(*r),
+            _ => None,
+        })
+        .expect("exposure float capsule");
+    let ex = f64::from(exp_rect.x + 20);
+    let ey = f64::from(exp_rect.y + 6);
+    let _ = insp.on_mouse_button(
+        ex,
+        ey,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_cursor_moved(ex + 500.0, ey, false, &mut session);
+    assert_eq!(
+        session.params().get("exposure"),
+        Some(&Value::Float(2.0)),
+        "dragging far right must clamp cleanly to @range max = 2.0"
+    );
+    let _ = insp.on_cursor_moved(ex - 500.0, ey, false, &mut session);
+    assert_eq!(
+        session.params().get("exposure"),
+        Some(&Value::Float(0.0)),
+        "dragging far left must clamp cleanly to @range min = 0.0"
+    );
+    let _ = insp.on_mouse_button(
+        ex,
+        ey,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+
+    // 5. `@param(widget = "button")` renders clickable trigger incrementing `reseed` by +1!
+    let btn_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamStepInt { name, delta: 1, .. } if name == "reseed" => Some(*r),
+            _ => None,
+        })
+        .expect("button widget in Params pane");
+    let btn_act = insp.on_mouse_button(
+        f64::from(btn_rect.x + 8),
+        f64::from(btn_rect.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        btn_act,
+        InspectorAction::ParamChanged {
+            name: "reseed".to_owned(),
+            value: Value::Int(1)
+        }
+    );
+
+    // 6. Wide ABI types (`Long`, `DVec3`, `LVec2`) all expose interactive widgets (not read-only text)!
+    let long_inc = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamStepInt { name, delta: 1, .. } if name == "seed_long" => Some(*r),
+            _ => None,
+        })
+        .expect("Long param must render interactive stepper");
+    let long_act = insp.on_mouse_button(
+        f64::from(long_inc.x + 4),
+        f64::from(long_inc.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        long_act,
+        InspectorAction::ParamChanged {
+            name: "seed_long".to_owned(),
+            value: Value::Long(101)
+        }
+    );
+    assert!(
+        insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamScrub {
+                name,
+                component: Some(2)
+            } if name == "world_pos"
+        )),
+        "DVec3 must render interactive per-axis chips"
+    );
+    assert!(
+        insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamScrub {
+                name,
+                component: Some(1)
+            } if name == "grid_dim"
+        )),
+        "LVec2 must render interactive per-axis chips"
+    );
+
+    // 7. Collapsible `@group("Pose")` header folds child rows and search reveals them again!
+    let pose_group = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ToggleParamGroup(k) if k == "g:pose" => Some(*r),
+            _ => None,
+        })
+        .expect("explicit @group(\"Pose\") header");
+    let _ = insp.on_mouse_button(
+        f64::from(pose_group.x + 8),
+        f64::from(pose_group.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    assert!(
+        !insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamOpenDropdown { name, .. } if name == "pose"
+        )),
+        "folding @group(\"Pose\") must hide child controls cleanly"
+    );
+    // Opening search temporarily surfaces matches inside folded groups.
+    insp.open_search();
+    let _ = insp.on_key_ext("p", Some("p"), false, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext("o", Some("o"), false, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext("s", Some("s"), false, false, &mut session, &palette, None);
+    let _ = insp.on_key_ext("e", Some("e"), false, false, &mut session, &palette, None);
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    assert!(
+        insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamOpenDropdown { name, .. } if name == "pose"
+        )),
+        "active Studio search must surface matching params inside folded groups"
+    );
+}

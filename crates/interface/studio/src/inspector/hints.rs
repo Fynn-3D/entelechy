@@ -28,7 +28,7 @@ pub(super) struct FooterHint {
 }
 
 impl FooterHint {
-    fn active(badge: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(super) fn active(badge: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             badge: badge.into(),
             detail: detail.into(),
@@ -55,6 +55,11 @@ impl Inspector {
     ) -> FooterHint {
         // Active inline typing modes take priority over ambient idle text,
         // while still letting explicit button hovers explain themselves.
+        if let Some((hx, hy)) = self.hover_pos
+            && let Some(pop_hint) = self.popover_hover_hint(hx, hy)
+        {
+            return pop_hint;
+        }
         let hovered = self
             .hover_pos
             .and_then(|(hx, hy)| self.layout.hit_test(hx, hy));
@@ -636,6 +641,18 @@ impl Inspector {
             HitTarget::DetailCardArea => {
                 FooterHint::active("DETAIL", "wheel scroll full event/message content")
             }
+            HitTarget::ToggleParamGroup(group) => FooterHint::active(
+                group.to_ascii_uppercase(),
+                "click to fold or unfold parameter group",
+            ),
+            HitTarget::ParamOpenDropdown { name, .. } => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click to open dropdown · wheel to cycle options",
+            ),
+            HitTarget::ParamOpenColor { name, .. } => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click swatch to open HSV / Alpha / #HEX color picker",
+            ),
             HitTarget::ParamToggleBool(name) => FooterHint::active(
                 name.to_ascii_uppercase(),
                 "click to toggle boolean true / false",

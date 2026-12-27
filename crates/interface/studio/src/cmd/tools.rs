@@ -613,27 +613,124 @@ pub fn tokenize(input: &str) -> Vec<String> {
 /// Parses a user-supplied literal for declared parameter `name` against `session`.
 pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Value, String> {
     let s = raw.trim();
+    let decl = session
+        .graph()
+        .and_then(|g| g.params.iter().find(|p| p.name == name));
+    if let Some(hex) = s.strip_prefix('#') {
+        let bytes = hex.as_bytes();
+        let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+            let h = (hi as char).to_digit(16)? as u8;
+            let l = (lo as char).to_digit(16)? as u8;
+            Some((h << 4) | l)
+        };
+        let round3 = |u: u8| (f32::from(u) / 255.0 * 1000.0).round() / 1000.0;
+        let rgba = match bytes.len() {
+            3 => hex_byte(bytes[0], bytes[0])
+                .zip(hex_byte(bytes[1], bytes[1]))
+                .zip(hex_byte(bytes[2], bytes[2]))
+                .map(|((r, g), b)| [round3(r), round3(g), round3(b), 1.0]),
+            6 => hex_byte(bytes[0], bytes[1])
+                .zip(hex_byte(bytes[2], bytes[3]))
+                .zip(hex_byte(bytes[4], bytes[5]))
+                .map(|((r, g), b)| [round3(r), round3(g), round3(b), 1.0]),
+            8 => hex_byte(bytes[0], bytes[1])
+                .zip(hex_byte(bytes[2], bytes[3]))
+                .zip(hex_byte(bytes[4], bytes[5]))
+                .zip(hex_byte(bytes[6], bytes[7]))
+                .map(|(((r, g), b), a)| [round3(r), round3(g), round3(b), round3(a)]),
+            _ => None,
+        };
+        if let Some([r, g, b, a]) = rgba {
+            return match decl.map(|d| &d.default) {
+                Some(Value::Vec3(_)) | None => Ok(Value::Vec3([r, g, b])),
+                Some(Value::Vec4(cur)) => Ok(Value::Vec4([
+                    r,
+                    g,
+                    b,
+                    if bytes.len() == 8 { a } else { cur[3] },
+                ])),
+                Some(Value::DVec3(_)) => Ok(Value::DVec3(Box::new([
+                    f64::from(r),
+                    f64::from(g),
+                    f64::from(b),
+                ]))),
+                Some(Value::DVec4(cur)) => Ok(Value::DVec4(Box::new([
+                    f64::from(r),
+                    f64::from(g),
+                    f64::from(b),
+                    if bytes.len() == 8 {
+                        f64::from(a)
+                    } else {
+                        cur[3]
+                    },
+                ]))),
+                Some(_) => Err(format!("hex color `{raw}` does not match `{name}` type")),
+            };
+        }
+    }
     let parsed = if s.eq_ignore_ascii_case("true") {
         Value::Bool(true)
     } else if s.eq_ignore_ascii_case("false") {
         Value::Bool(false)
     } else if s.contains(',') {
-        let parts: Result<Vec<f32>, _> = s
-            .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']')
-            .split(',')
-            .map(|p| p.trim().parse::<f32>())
-            .collect();
-        let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
-        match nums.as_slice() {
-            [x, y] => Value::Vec2([*x, *y]),
-            [x, y, z] => Value::Vec3([*x, *y, *z]),
-            [x, y, z, w] => Value::Vec4([*x, *y, *z, *w]),
-            _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 floats")),
+        let inner = s.trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+        if matches!(
+            decl.map(|d| &d.default),
+            Some(Value::LVec2(_) | Value::LVec3(_))
+        ) {
+            let nums: Vec<i64> = inner
+                .split(',')
+                .map(|p| p.trim().parse::<i64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("invalid integer vector `{raw}` for `{name}`"))?;
+            match nums.as_slice() {
+                [x, y] => Value::LVec2([*x, *y]),
+                [x, y, z] => Value::LVec3(Box::new([*x, *y, *z])),
+                _ => {
+                    return Err(format!(
+                        "vector value `{raw}` does not match `{name}` length"
+                    ));
+                }
+            }
+        } else if matches!(
+            decl.map(|d| &d.default),
+            Some(Value::DVec2(_) | Value::DVec3(_) | Value::DVec4(_))
+        ) {
+            let nums: Vec<f64> = inner
+                .split(',')
+                .map(|p| p.trim().parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+            match nums.as_slice() {
+                [x, y] => Value::DVec2([*x, *y]),
+                [x, y, z] => Value::DVec3(Box::new([*x, *y, *z])),
+                [x, y, z, w] => Value::DVec4(Box::new([*x, *y, *z, *w])),
+                _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 values")),
+            }
+        } else {
+            let parts: Result<Vec<f32>, _> =
+                inner.split(',').map(|p| p.trim().parse::<f32>()).collect();
+            let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+            match nums.as_slice() {
+                [x, y] => Value::Vec2([*x, *y]),
+                [x, y, z] => Value::Vec3([*x, *y, *z]),
+                [x, y, z, w] => Value::Vec4([*x, *y, *z, *w]),
+                _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 floats")),
+            }
         }
+    } else if matches!(decl.map(|d| &d.default), Some(Value::Long(_)))
+        && !s.contains('.')
+        && let Ok(l) = s.parse::<i64>()
+    {
+        Value::Long(l)
     } else if let Ok(i) = s.parse::<i32>()
         && !s.contains('.')
     {
         Value::Int(i)
+    } else if matches!(decl.map(|d| &d.default), Some(Value::Double(_)))
+        && let Ok(d) = s.parse::<f64>()
+    {
+        Value::Double(d)
     } else if let Ok(f) = s.parse::<f32>() {
         Value::Float(f)
     } else {
@@ -642,10 +739,7 @@ pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Val
         ));
     };
 
-    if let Some(decl) = session
-        .graph()
-        .and_then(|g| g.params.iter().find(|p| p.name == name))
-    {
+    if let Some(decl) = decl {
         parsed.shaped_like(&decl.default).ok_or_else(|| {
             format!(
                 "param `{name}` is of type {}; `{raw}` does not match",

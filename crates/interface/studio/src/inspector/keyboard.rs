@@ -158,6 +158,12 @@ impl Inspector {
             return InspectorAction::PassThrough;
         }
 
+        if let Some(act) =
+            self.popover_on_key(key_name, text, shortcut, session, clipboard_text.clone())
+        {
+            return act;
+        }
+
         if self.open
             && self.tab == super::InspectorTab::Graph
             && !self.graph_canvas_collapsed
@@ -464,6 +470,9 @@ impl Inspector {
 
     /// Inserts committed IME text into whichever Inspector input box is focused.
     pub fn insert_ime_text(&mut self, text: &str) -> bool {
+        if self.popover_insert_ime(text) {
+            return true;
+        }
         if self.open
             && self.tab == super::InspectorTab::Graph
             && !self.graph_canvas_collapsed

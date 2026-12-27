@@ -333,7 +333,7 @@ pub enum InspectorAction {
     GraphEditRejected(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Rect {
     pub(super) x: u32,
     pub(super) y: u32,
@@ -542,6 +542,18 @@ pub(super) enum HitTarget {
     SelectMention(u64),
     CopyMention(u64),
     DetailCardArea,
+    ToggleParamGroup(String),
+    ParamOpenDropdown {
+        node: Option<String>,
+        name: String,
+        options: Vec<(String, i32)>,
+        anchor: Rect,
+    },
+    ParamOpenColor {
+        node: Option<String>,
+        name: String,
+        anchor: Rect,
+    },
     ParamToggleBool(String),
     ParamReset(String),
     ParamResetAll,
@@ -688,6 +700,7 @@ pub(super) struct ScrubDrag {
     pub(super) start_x: f64,
     pub(super) start_value: Value,
     pub(super) current_value: Value,
+    pub(super) ui_meta: Option<entelechy_session::ParamUiMeta>,
     pub(super) moved: bool,
 }
 

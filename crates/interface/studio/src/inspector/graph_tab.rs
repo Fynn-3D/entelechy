@@ -16,7 +16,9 @@ use super::helpers::{
     component_label, format_float, scalar_fill_ratio, value_differs_from_default, vec_color_swatch,
 };
 use super::icons::StudioIcon;
-use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges};
+use super::render::{
+    blend_rect_argb, draw_micro_triangle, draw_tapered_h, draw_tapered_v, feather_rect_edges,
+};
 use super::{
     AI_TOUCH_FLASH, CollapsedEdgeSide, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo,
     PaneCollapse, Rect, ScrollKind, SplitterKind,
@@ -1111,46 +1113,99 @@ impl Inspector {
             }
         }
 
-        // Automatically group contiguous runs of 2+ parameters sharing an
-        // underscore prefix (`start_*`, `force_*`, `eye_*`, `sun_*`, ...) into
-        // crisp Swiss-grid sections with stripped child labels (zero hardcoding).
+        let scene_ui_meta = self.ensure_scene_param_ui_meta(session);
+        let search_active = self.search_open && !self.search_query.trim().is_empty();
+
+        // Group parameters cleanly:
+        // 1. Honor explicit `@group("...")` / `@param(group = "...")` declarations first.
+        // 2. For ungrouped params, automatically cluster contiguous runs of 2+ params
+        //    sharing an underscore prefix (`start_*`, `force_*`, `eye_*`, ...) and
+        //    strip the redundant prefix on child labels.
+        // Every group header is clickable to fold/unfold (search temporarily shows matches).
         enum DisplayItem<'a> {
             GroupHeader {
+                key: String,
                 title: String,
                 count: usize,
+                folded: bool,
             },
             Param {
                 row: ParamRow<'a>,
                 display_name: &'a str,
             },
         }
-        let mut display_items: Vec<DisplayItem<'_>> = Vec::with_capacity(rows.len() + 4);
+        let row_explicit_group = |row: &ParamRow<'_>| -> Option<String> {
+            let meta = match row {
+                ParamRow::Scene(p) => selected_detail
+                    .as_ref()
+                    .and_then(|d| d.param_ui_meta.get(&p.name))
+                    .or_else(|| scene_ui_meta.get(&p.name)),
+                ParamRow::Node { entry, .. } => Some(&entry.ui_meta),
+            };
+            meta.and_then(|m| m.group.as_deref())
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_owned)
+        };
+        let mut display_items: Vec<DisplayItem<'_>> = Vec::with_capacity(rows.len() + 6);
         let mut queue = std::collections::VecDeque::from(rows);
         while let Some(first) = queue.pop_front() {
-            if let Some((pfx, first_rest)) = split_param_prefix(first.name())
-                && queue
-                    .front()
-                    .and_then(|next| split_param_prefix(next.name()))
-                    .is_some_and(|(next_pfx, _)| next_pfx == pfx)
-            {
-                let mut group_rows = vec![(first, first_rest)];
+            if let Some(exp_group) = row_explicit_group(&first) {
+                let key = format!("g:{}", exp_group.to_ascii_lowercase());
+                let mut group_rows = vec![first];
                 while queue
                     .front()
-                    .and_then(|next| split_param_prefix(next.name()))
-                    .is_some_and(|(next_pfx, _)| next_pfx == pfx)
+                    .and_then(row_explicit_group)
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&exp_group))
                 {
+                    group_rows.push(queue.pop_front().expect("checked front"));
+                }
+                let folded = !search_active && self.folded_param_groups.contains(&key);
+                display_items.push(DisplayItem::GroupHeader {
+                    key,
+                    title: exp_group.to_ascii_uppercase(),
+                    count: group_rows.len(),
+                    folded,
+                });
+                if !folded {
+                    for row in group_rows {
+                        let display_name = row.name();
+                        display_items.push(DisplayItem::Param { row, display_name });
+                    }
+                }
+                continue;
+            }
+            if let Some((pfx, first_rest)) = split_param_prefix(first.name())
+                && queue.front().is_some_and(|next| {
+                    row_explicit_group(next).is_none()
+                        && split_param_prefix(next.name())
+                            .is_some_and(|(next_pfx, _)| next_pfx == pfx)
+                })
+            {
+                let key = format!("p:{}", pfx.to_ascii_lowercase());
+                let mut group_rows = vec![(first, first_rest)];
+                while queue.front().is_some_and(|next| {
+                    row_explicit_group(next).is_none()
+                        && split_param_prefix(next.name())
+                            .is_some_and(|(next_pfx, _)| next_pfx == pfx)
+                }) {
                     let next = queue.pop_front().expect("checked front");
                     let rest = split_param_prefix(next.name())
                         .map(|(_, r)| r)
                         .unwrap_or_else(|| next.name());
                     group_rows.push((next, rest));
                 }
+                let folded = !search_active && self.folded_param_groups.contains(&key);
                 display_items.push(DisplayItem::GroupHeader {
+                    key,
                     title: pfx.to_ascii_uppercase(),
                     count: group_rows.len(),
+                    folded,
                 });
-                for (row, display_name) in group_rows {
-                    display_items.push(DisplayItem::Param { row, display_name });
+                if !folded {
+                    for (row, display_name) in group_rows {
+                        display_items.push(DisplayItem::Param { row, display_name });
+                    }
                 }
                 continue;
             }
@@ -1254,7 +1309,6 @@ impl Inspector {
             return;
         }
 
-        let scene_ui_meta = self.ensure_scene_param_ui_meta(session);
         let list_h = pane_bottom.saturating_sub(list_y + info_h + 2 * s);
         let has_sb_guess = total * (19 * s) as usize > list_h as usize;
         let card_w_est = if has_sb_guess {
@@ -1300,13 +1354,61 @@ impl Inspector {
         let mut y = list_y;
         for item in &display_items[start..end] {
             match item {
-                DisplayItem::GroupHeader { title, count } => {
+                DisplayItem::GroupHeader {
+                    key,
+                    title,
+                    count,
+                    folded,
+                } => {
+                    let hdr_rect = Rect {
+                        x: ox + pane_x,
+                        y: oy + y,
+                        w: card_w,
+                        h: row_h.saturating_sub(s),
+                    };
+                    let hdr_hov = self
+                        .hover_pos
+                        .is_some_and(|(hx, hy)| hdr_rect.contains(hx, hy));
+                    if hdr_hov {
+                        blend_rect_argb(
+                            panel,
+                            pane_x,
+                            y + s,
+                            card_w,
+                            row_h.saturating_sub(2 * s),
+                            crate::theme::scale_alpha_f32(
+                                pal.row_hover_bg,
+                                self.mist_alpha(0.18, 0.42),
+                            ),
+                        );
+                    }
                     let hdr_y = y + row_h.saturating_sub(11 * s);
-                    let gx = pane_x + 4 * s;
+                    let tri_cx = pane_x + 6 * s;
+                    let tri_cy = hdr_y + 3 * s;
+                    let tri_col = if hdr_hov {
+                        pal.ivory
+                    } else if *folded {
+                        pal.accent
+                    } else {
+                        crate::theme::scale_alpha(pal.accent, 3, 4)
+                    };
+                    draw_micro_triangle(
+                        panel,
+                        tri_cx,
+                        tri_cy,
+                        2 * s,
+                        if *folded {
+                            CollapsedEdgeSide::Left
+                        } else {
+                            CollapsedEdgeSide::Top
+                        },
+                        tri_col,
+                    );
+                    let gx = pane_x + 12 * s;
                     let title_w = (title.len() as u32) * char_w;
                     let cnt_txt = format!(" {count}");
                     let cnt_w = (cnt_txt.len() as u32) * char_w;
-                    let max_hdr = card_w.saturating_sub(12 * s);
+                    let max_hdr = card_w.saturating_sub(18 * s);
                     if title_w < max_hdr {
                         hud::draw_text_argb(
                             panel,
@@ -1315,7 +1417,11 @@ impl Inspector {
                             hdr_y,
                             s,
                             title.len(),
-                            crate::theme::scale_alpha(pal.accent, 4, 5),
+                            if hdr_hov {
+                                pal.ivory
+                            } else {
+                                crate::theme::scale_alpha(pal.accent, 4, 5)
+                            },
                         );
                         let after_title = gx + title_w;
                         let line_start = if title_w + cnt_w + 8 * s < max_hdr {
@@ -1340,10 +1446,17 @@ impl Inspector {
                                 hdr_y + 3 * s,
                                 line_end - line_start,
                                 s,
-                                crate::theme::scale_alpha(pal.accent, 1, 4),
+                                if hdr_hov {
+                                    crate::theme::scale_alpha(pal.accent, 2, 4)
+                                } else {
+                                    crate::theme::scale_alpha(pal.accent, 1, 4)
+                                },
                             );
                         }
                     }
+                    self.layout
+                        .hits
+                        .push((hdr_rect, HitTarget::ToggleParamGroup(key.clone())));
                     y += row_h;
                     continue;
                 }
@@ -1395,6 +1508,7 @@ impl Inspector {
                                     d.node.as_deref() == Some(*node_id) && d.name == entry.name
                                 })
                                 .map(|d| d.current_value.clone())
+                                .or_else(|| self.active_color_popover_preview(node_id, &entry.name))
                                 .unwrap_or_else(|| entry.value.clone());
                             (
                                 Some(*node_id),
@@ -1604,8 +1718,19 @@ impl Inspector {
                         let label_y = y + row_body_h.saturating_sub(7 * s) / 2;
                         let mut text_x = name_x;
                         if let Some(swatch_rgb) = true_color_swatch {
-                            let sw = 8 * s;
+                            let sw = 10 * s;
                             let sy = y + row_body_h.saturating_sub(sw) / 2;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + sy,
+                                w: sw,
+                                h: sw,
+                            };
+                            let sw_open = self.is_color_popover_open_for(node_opt, name);
+                            let sw_hov = sw_open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
                             hud::fill_rect_argb(
                                 panel,
                                 text_x,
@@ -1614,8 +1739,32 @@ impl Inspector {
                                 sw,
                                 0xFF00_0000 | swatch_rgb,
                             );
-                            hud::stroke_rect_argb(panel, text_x, sy, sw, sw, s, 0x60FF_FFFF);
-                            text_x += sw + 3 * s;
+                            hud::stroke_rect_argb(
+                                panel,
+                                text_x,
+                                sy,
+                                sw,
+                                sw,
+                                s,
+                                if sw_open {
+                                    pal.accent
+                                } else if sw_hov {
+                                    pal.ivory
+                                } else {
+                                    0x68FF_FFFF
+                                },
+                            );
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenColor {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
                         }
                         let lbl_cols =
                             ((name_x + label_w).saturating_sub(text_x) / char_w).max(3) as usize;
@@ -1639,13 +1788,25 @@ impl Inspector {
                         let line1_y = y + 2 * s;
                         let mut text_x = name_x;
                         if let Some(swatch_rgb) = true_color_swatch {
-                            let sw = 8 * s;
+                            let sw = 10 * s;
+                            let sh = 7 * s;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + line1_y,
+                                w: sw,
+                                h: sh,
+                            };
+                            let sw_open = self.is_color_popover_open_for(node_opt, name);
+                            let sw_hov = sw_open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
                             hud::fill_rect_argb(
                                 panel,
                                 text_x,
                                 line1_y,
                                 sw,
-                                6 * s,
+                                sh,
                                 0xFF00_0000 | swatch_rgb,
                             );
                             hud::stroke_rect_argb(
@@ -1653,11 +1814,27 @@ impl Inspector {
                                 text_x,
                                 line1_y,
                                 sw,
-                                6 * s,
+                                sh,
                                 s,
-                                0x60FF_FFFF,
+                                if sw_open {
+                                    pal.accent
+                                } else if sw_hov {
+                                    pal.ivory
+                                } else {
+                                    0x68FF_FFFF
+                                },
                             );
-                            text_x += sw + 3 * s;
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenColor {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
                         }
                         let right_lim = (pane_x + card_w).saturating_sub(gutter_w + 2 * s);
                         let lbl_cols = (right_lim.saturating_sub(text_x) / char_w).max(3) as usize;
@@ -1853,7 +2030,7 @@ impl Inspector {
                                 );
                             }
                             Value::Int(i) => {
-                                self.render_int_stepper(
+                                self.render_discrete_int_control(
                                     panel,
                                     ox,
                                     oy,
@@ -1863,7 +2040,29 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    *i,
+                                    display_name,
+                                    i64::from(*i),
+                                    ui_meta,
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Long(l) => {
+                                self.render_discrete_int_control(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    display_name,
+                                    *l,
                                     ui_meta,
                                     is_ai_flash,
                                     is_overridden,
@@ -1923,6 +2122,63 @@ impl Inspector {
                                     s,
                                 );
                             }
+                            Value::DVec2(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter()
+                                        .map(|x| format_float(*x as f32))
+                                        .collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::DVec3(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter()
+                                        .map(|x| format_float(*x as f32))
+                                        .collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::DVec4(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter()
+                                        .map(|x| format_float(*x as f32))
+                                        .collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
                             Value::IVec2(v) => {
                                 self.render_vec_chips(
                                     panel,
@@ -1958,6 +2214,40 @@ impl Inspector {
                                 );
                             }
                             Value::IVec4(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::LVec2(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::LVec3(v) => {
                                 self.render_vec_chips(
                                     panel,
                                     ox,
@@ -2038,7 +2328,31 @@ impl Inspector {
                     if let entelechy_graph::ParamValue::Graph(gname) = pval
                         && let Some(pmeta) = kui.params.get(kname)
                     {
-                        map.entry(gname.clone()).or_insert_with(|| pmeta.clone());
+                        map.entry(gname.clone())
+                            .and_modify(|existing: &mut entelechy_session::ParamUiMeta| {
+                                if existing.widget.is_none() {
+                                    existing.widget = pmeta.widget.clone();
+                                }
+                                if existing.icon.is_none() {
+                                    existing.icon = pmeta.icon.clone();
+                                }
+                                if existing.group.is_none() {
+                                    existing.group = pmeta.group.clone();
+                                }
+                                if existing.min.is_none() {
+                                    existing.min = pmeta.min;
+                                }
+                                if existing.max.is_none() {
+                                    existing.max = pmeta.max;
+                                }
+                                if existing.step.is_none() {
+                                    existing.step = pmeta.step;
+                                }
+                                if existing.enum_variants.is_empty() {
+                                    existing.enum_variants = pmeta.enum_variants.clone();
+                                }
+                            })
+                            .or_insert_with(|| pmeta.clone());
                     }
                 }
             }
@@ -2046,6 +2360,26 @@ impl Inspector {
         let arc = Arc::new(map);
         self.scene_param_ui_cache = Some((graph_ptr, runtime_rev, Arc::clone(&arc)));
         arc
+    }
+
+    /// Resolves cached declarative [`entelechy_session::ParamUiMeta`] for either
+    /// a scene parameter (`node == None`) or a node-local parameter (`Some(nid)`).
+    pub(super) fn lookup_param_ui_meta(
+        &mut self,
+        session: &Session,
+        node: Option<&str>,
+        name: &str,
+    ) -> Option<entelechy_session::ParamUiMeta> {
+        if let Some(nid) = node {
+            let graph = session.graph()?;
+            let gnode = graph.nodes.iter().find(|n| &*n.id.0 == nid)?;
+            return session
+                .kernel_ui_meta(&gnode.kernel)
+                .params
+                .get(name)
+                .cloned();
+        }
+        self.ensure_scene_param_ui_meta(session).get(name).cloned()
     }
 
     /// Renders a single-line luminous glass capsule for continuous `Float` / `Double`
@@ -2205,9 +2539,406 @@ impl Inspector {
         }
     }
 
+    /// Routes discrete `Int` / `Long` parameters to the most natural widget:
+    /// - `@param(widget = "button" | "action")` -> single-line trigger button
+    /// - `enum` / `@param(options = ...)` with 2..=4 fitting labels (or `widget = "pills"`) -> inline segmented glass pills
+    /// - `enum` / `@param(options = ...)` with 5+ options, narrow width, or `widget = "dropdown"` -> floating glass dropdown capsule
+    /// - Plain integers -> precision `[ − | value | + ]` stepper + scrub capsule.
+    #[allow(clippy::too_many_arguments)]
+    fn render_discrete_int_control(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        display_name: &str,
+        value: i64,
+        ui_meta: &entelechy_session::ParamUiMeta,
+        ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let widget = ui_meta.widget.as_deref().unwrap_or("");
+        if widget.eq_ignore_ascii_case("button") || widget.eq_ignore_ascii_case("action") {
+            self.render_param_action_button(
+                panel,
+                ox,
+                oy,
+                x,
+                y,
+                w,
+                h,
+                node,
+                name,
+                display_name,
+                ui_meta,
+                can_edit,
+                s,
+            );
+            return;
+        }
+        if !ui_meta.enum_variants.is_empty() {
+            let force_dropdown = widget.eq_ignore_ascii_case("dropdown")
+                || widget.eq_ignore_ascii_case("select")
+                || widget.eq_ignore_ascii_case("combo");
+            let force_pills = widget.eq_ignore_ascii_case("pills")
+                || widget.eq_ignore_ascii_case("segmented")
+                || widget.eq_ignore_ascii_case("tabs");
+            let (cell_w, _) = hud::glyph_cell();
+            let char_w = cell_w * s;
+            let n = ui_meta.enum_variants.len() as u32;
+            let gap = 2 * s;
+            let pill_w = w.saturating_sub(gap * n.saturating_sub(1)) / n.max(1);
+            let all_fit = (2..=4).contains(&n)
+                && pill_w >= 26 * s
+                && ui_meta
+                    .enum_variants
+                    .iter()
+                    .all(|(lbl, _)| (lbl.chars().count() as u32) * char_w + 6 * s <= pill_w);
+            if (force_pills && pill_w >= 20 * s) || (!force_dropdown && all_fit) {
+                self.render_enum_pills(
+                    panel,
+                    ox,
+                    oy,
+                    x,
+                    y,
+                    w,
+                    h,
+                    node,
+                    name,
+                    value,
+                    &ui_meta.enum_variants,
+                    ai_flash,
+                    can_edit,
+                    s,
+                );
+            } else {
+                self.render_enum_dropdown(
+                    panel,
+                    ox,
+                    oy,
+                    x,
+                    y,
+                    w,
+                    h,
+                    node,
+                    name,
+                    value,
+                    &ui_meta.enum_variants,
+                    ai_flash,
+                    overridden,
+                    row_hovered,
+                    can_edit,
+                    s,
+                );
+            }
+            return;
+        }
+        self.render_int_stepper(
+            panel,
+            ox,
+            oy,
+            x,
+            y,
+            w,
+            h,
+            node,
+            name,
+            value,
+            ui_meta,
+            ai_flash,
+            overridden,
+            row_hovered,
+            can_edit,
+            s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_param_action_button(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        display_name: &str,
+        ui_meta: &entelechy_session::ParamUiMeta,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let icon = StudioIcon::for_action_icon(ui_meta.icon.as_deref().unwrap_or(name))
+            .unwrap_or(StudioIcon::Bolt);
+        let target = match node {
+            Some(nid) => HitTarget::NodeParamStepInt {
+                node: nid.to_owned(),
+                name: name.to_owned(),
+                delta: 1,
+                min: None,
+                max: None,
+            },
+            None => HitTarget::ParamStepInt {
+                name: name.to_owned(),
+                delta: 1,
+                min: None,
+                max: None,
+            },
+        };
+        if can_edit {
+            self.draw_icon_label_button(
+                panel,
+                ox,
+                oy,
+                x,
+                y,
+                w,
+                h,
+                icon,
+                Some(display_name),
+                s,
+                false,
+                target,
+            );
+        } else {
+            let pal = self.theme.palette();
+            let (cell_w, _) = hud::glyph_cell();
+            let cols = (w.saturating_sub(6 * s) / (cell_w * s)).max(2) as usize;
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            hud::draw_text_argb(panel, display_name, x + 4 * s, ty, s, cols, pal.muted);
+        }
+    }
+
+    /// Renders inline borderless segmented glass pills for compact 2–4 option enums.
+    #[allow(clippy::too_many_arguments)]
+    fn render_enum_pills(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        value: i64,
+        options: &[(String, i32)],
+        ai_flash: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let n = options.len().max(1) as u32;
+        let gap = 2 * s;
+        let pill_w = w.saturating_sub(gap * (n - 1)) / n;
+
+        for (idx, (label, opt_val)) in options.iter().enumerate() {
+            let px = x + idx as u32 * (pill_w + gap);
+            let pw = if idx + 1 == options.len() {
+                (x + w).saturating_sub(px)
+            } else {
+                pill_w
+            };
+            let rect = Rect {
+                x: ox + px,
+                y: oy + y,
+                w: pw,
+                h,
+            };
+            let active = value == i64::from(*opt_val);
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            let bg = if active {
+                crate::theme::scale_alpha_f32(
+                    pal.row_sel_bg,
+                    self.mist_alpha(
+                        if hovered { 0.44 } else { 0.34 },
+                        if hovered { 0.80 } else { 0.66 },
+                    ),
+                )
+            } else if hovered && can_edit {
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.54))
+            } else {
+                crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.12, 0.34))
+            };
+            blend_rect_argb(panel, px, y, pw, h, bg);
+            if active {
+                draw_tapered_h(
+                    panel,
+                    px,
+                    y + h.saturating_sub(2 * s),
+                    pw,
+                    2 * s,
+                    if ai_flash { pal.ok } else { pal.accent },
+                );
+            } else if hovered && can_edit {
+                draw_tapered_h(
+                    panel,
+                    px,
+                    y + h.saturating_sub(s),
+                    pw,
+                    s,
+                    crate::theme::scale_alpha(pal.accent, 2, 4),
+                );
+            }
+            let max_cols = (pw.saturating_sub(4 * s) / char_w).max(1) as usize;
+            let shown_len = label.chars().count().min(max_cols) as u32;
+            let tx = px + pw.saturating_sub(shown_len * char_w) / 2;
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let ink = if active {
+                if ai_flash { pal.ok } else { pal.accent }
+            } else if hovered && can_edit {
+                pal.ivory
+            } else {
+                pal.text
+            };
+            hud::draw_text_argb(panel, label, tx, ty, s, max_cols, ink);
+            if can_edit {
+                let target = match node {
+                    Some(nid) => HitTarget::NodeParamSetInt {
+                        node: nid.to_owned(),
+                        name: name.to_owned(),
+                        value: *opt_val,
+                        label: label.clone(),
+                    },
+                    None => HitTarget::ParamSetInt {
+                        name: name.to_owned(),
+                        value: *opt_val,
+                        label: label.clone(),
+                    },
+                };
+                self.layout.hits.push((rect, target));
+            }
+        }
+    }
+
+    /// Renders a single-line glass dropdown trigger capsule (`[ active_label  ▾ ]`)
+    /// opening the floating glass Dropdown Popover on click (and cycling on wheel).
+    #[allow(clippy::too_many_arguments)]
+    fn render_enum_dropdown(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        value: i64,
+        options: &[(String, i32)],
+        ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let is_open = self.is_dropdown_open_for(node, name);
+        let hovered = is_open || self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let hot = hovered && can_edit;
+
+        let bg = if is_open {
+            crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.38, 0.72))
+        } else if hot {
+            crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.54))
+        } else {
+            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
+        };
+        blend_rect_argb(panel, x, y, w, h, bg);
+
+        let bottom_col = if ai_flash {
+            pal.ok
+        } else if is_open || hot {
+            pal.accent
+        } else if overridden {
+            crate::theme::scale_alpha(pal.accent, 3, 5)
+        } else if row_hovered {
+            0x32FF_FFFF
+        } else {
+            0x1EFF_FFFF
+        };
+        draw_tapered_h(panel, x, y + h.saturating_sub(s), w, s, bottom_col);
+
+        let active_label = options
+            .iter()
+            .find(|(_, v)| i64::from(*v) == value)
+            .map(|(lbl, _)| lbl.as_str());
+        let display_txt = match active_label {
+            Some(lbl) => lbl.to_owned(),
+            None => format!("{value}"),
+        };
+        let chev_space = 13 * s;
+        let max_cols = (w.saturating_sub(chev_space + 6 * s) / char_w).max(2) as usize;
+        let ty = y + h.saturating_sub(7 * s) / 2;
+        let ink = if ai_flash {
+            pal.ok
+        } else if is_open || overridden {
+            pal.accent
+        } else {
+            pal.ivory
+        };
+        hud::draw_text_argb(panel, &display_txt, x + 5 * s, ty, s, max_cols, ink);
+
+        // Minimalist right-side geometric triangle (`▾` closed, `▴` open).
+        let tri_cx = x + w.saturating_sub(7 * s);
+        let tri_cy = y + h / 2;
+        let tri_col = if is_open || hot {
+            pal.accent
+        } else if overridden {
+            crate::theme::scale_alpha(pal.accent, 3, 4)
+        } else {
+            pal.muted
+        };
+        draw_micro_triangle(
+            panel,
+            tri_cx,
+            tri_cy,
+            2 * s,
+            if is_open {
+                CollapsedEdgeSide::Bottom
+            } else {
+                CollapsedEdgeSide::Top
+            },
+            tri_col,
+        );
+
+        if can_edit {
+            self.layout.hits.push((
+                rect,
+                HitTarget::ParamOpenDropdown {
+                    node: node.map(str::to_owned),
+                    name: name.to_owned(),
+                    options: options.to_vec(),
+                    anchor: rect,
+                },
+            ));
+        }
+    }
+
     /// Renders a precision `[ − |  value  | + ]` tactile stepper + scrub capsule
-    /// for discrete `Int` parameters (honoring `@range(min, max, step)` and
-    /// `enum` variant names when available).
+    /// for discrete `Int` / `Long` parameters (honoring `@range(min, max, step)`).
     #[allow(clippy::too_many_arguments)]
     fn render_int_stepper(
         &mut self,
@@ -2220,7 +2951,7 @@ impl Inspector {
         h: u32,
         node: Option<&str>,
         name: &str,
-        value: i32,
+        value: i64,
         ui_meta: &entelechy_session::ParamUiMeta,
         ai_flash: bool,
         overridden: bool,
@@ -2233,6 +2964,8 @@ impl Inspector {
         let char_w = cell_w * s;
         let min_i = ui_meta.min.map(|v| v.round() as i32);
         let max_i = ui_meta.max.map(|v| v.round() as i32);
+        let min_l = ui_meta.min.map(|v| v.round() as i64);
+        let max_l = ui_meta.max.map(|v| v.round() as i64);
         let step_i = ui_meta.step.map(|v| (v.round() as i32).max(1)).unwrap_or(1);
 
         let show_caps = can_edit && w >= 54 * s;
@@ -2300,22 +3033,7 @@ impl Inspector {
         };
         draw_tapered_h(panel, mid_x, y + h.saturating_sub(s), mid_w, s, bottom_col);
 
-        let enum_lbl = ui_meta
-            .enum_variants
-            .iter()
-            .find(|(_, v)| *v == value)
-            .map(|(n, _)| n.as_str());
-        let num_str = format!("{value}");
-        let display_txt = if let Some(elbl) = enum_lbl {
-            let full = format!("{value} · {elbl}");
-            if (full.chars().count() as u32) * char_w + 6 * s <= mid_w {
-                full
-            } else {
-                num_str
-            }
-        } else {
-            num_str
-        };
+        let display_txt = format!("{value}");
         let max_cols = (mid_w.saturating_sub(4 * s) / char_w).max(1) as usize;
         let shown_len = display_txt.chars().count().min(max_cols) as u32;
         let tx = mid_x + mid_w.saturating_sub(shown_len * char_w) / 2;
@@ -2349,7 +3067,7 @@ impl Inspector {
             let cap_hot =
                 crate::theme::scale_alpha_f32(pal.btn_hover_bg, self.mist_alpha(0.34, 0.70));
 
-            let at_min = min_i.is_some_and(|lo| value <= lo);
+            let at_min = min_l.is_some_and(|lo| value <= lo);
             blend_rect_argb(
                 panel,
                 x,
@@ -2378,7 +3096,7 @@ impl Inspector {
             let my = y + h.saturating_sub(s) / 2;
             blend_rect_argb(panel, mx, my, 5 * s, s, minus_ink);
 
-            let at_max = max_i.is_some_and(|hi| value >= hi);
+            let at_max = max_l.is_some_and(|hi| value >= hi);
             blend_rect_argb(
                 panel,
                 inc_x,
@@ -2623,9 +3341,24 @@ impl Inspector {
             return;
         }
 
+        if self.graph_canvas_collapsed {
+            self.param_scroll = 0;
+            return;
+        }
+
         self.graph.set_search_query(&query);
         let matches = self.graph.search_matches(session, &query);
         if matches.is_empty() {
+            let q_lower = query.to_lowercase();
+            let hits_scene_param = session.graph().is_some_and(|g| {
+                g.params.iter().any(|p| {
+                    contains_ci(&p.name, &q_lower) || contains_ci(&p.ty.to_string(), &q_lower)
+                })
+            });
+            if hits_scene_param && self.graph.selected().is_some() {
+                self.graph.select(None);
+                self.param_scroll = 0;
+            }
             return;
         }
         let len = matches.len();

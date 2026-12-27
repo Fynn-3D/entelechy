@@ -18,6 +18,7 @@ mod icons;
 mod input;
 mod keyboard;
 pub use keyboard::is_global_console_command;
+mod param_popovers;
 pub(crate) mod render;
 mod session_tab;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use crate::theme::InspectorTheme;
 use capsule_tab::{CapsuleSnapshotCache, CapsuleTreeSearchCache};
 use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
+use param_popovers::ParamPopover;
 use types::{
     CollapsedEdgeSide, ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout,
     MotionTargets, PaneCollapse, PanelDrag, PanelResize, ParamInlineEdit, Rect, ResizeEdge,
@@ -114,6 +116,8 @@ pub struct Inspector {
     scene_param_ui_cache: Option<(usize, u64, SceneParamUiMap)>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
+    param_popover: Option<ParamPopover>,
+    folded_param_groups: BTreeSet<String>,
     param_ai_touch: BTreeMap<String, Moment>,
     // Living Capsule X-Ray tab state
     selected_capsule_item: Option<String>,
@@ -237,6 +241,8 @@ impl Default for Inspector {
             scene_param_ui_cache: None,
             scrub: None,
             param_edit: None,
+            param_popover: None,
+            folded_param_groups: BTreeSet::new(),
             param_ai_touch: BTreeMap::new(),
             selected_capsule_item: None,
             capsule_universe: None,
@@ -491,6 +497,7 @@ impl Inspector {
                 }
                 if self.graph_params_collapsed {
                     self.param_edit = None;
+                    self.param_popover = None;
                     self.scrub = None;
                 }
                 self.graph.request_fit();
@@ -551,7 +558,10 @@ impl Inspector {
         self.graph_params_collapsed = false;
         if mode == GraphPaneMode::Kernel {
             self.param_edit = None;
+            self.param_popover = None;
             self.scrub = None;
+        } else if mode == GraphPaneMode::Tool {
+            self.param_popover = None;
         }
         if changed {
             self.bump();
@@ -566,6 +576,7 @@ impl Inspector {
                 self.graph_canvas_collapsed = false;
                 self.graph_tool_solo = false;
                 self.param_edit = None;
+                self.param_popover = None;
                 self.scrub = None;
                 self.splitter_drag = None;
             }
@@ -935,6 +946,9 @@ impl Inspector {
         if self.opacity_drag.is_some() || self.scrub.is_some() {
             return InspectorCursor::ResizeEW;
         }
+        if self.popover_is_dragging() {
+            return InspectorCursor::Crosshair;
+        }
         if let Some(sp) = self.splitter_drag {
             return if sp.wide {
                 InspectorCursor::ResizeEW
@@ -972,6 +986,9 @@ impl Inspector {
         let Some((hx, hy)) = self.hover_pos else {
             return InspectorCursor::Default;
         };
+        if let Some(pop_cursor) = self.popover_cursor_hint(hx, hy) {
+            return pop_cursor;
+        }
         match self.layout.hit_test(hx, hy) {
             Some(HitTarget::ResizeEdge(ResizeEdge::Left | ResizeEdge::Right))
             | Some(HitTarget::PaneSplitter { wide: true, .. })
@@ -1003,6 +1020,7 @@ impl Inspector {
         self.open
             && self.tab == InspectorTab::Graph
             && !self.graph_canvas_collapsed
+            && self.param_popover.is_none()
             && self.splitter_drag.is_none()
             && self.panel_resize.is_none()
     }
@@ -1013,6 +1031,7 @@ impl Inspector {
             && (self.search_focused
                 || self.cmd_focused
                 || self.param_edit.is_some()
+                || self.popover_wants_keyboard()
                 || (self.tab == InspectorTab::Graph
                     && !self.graph_canvas_collapsed
                     && self.graph.picker().is_some()))
@@ -1107,6 +1126,7 @@ impl Inspector {
     /// Whether an active parameter scrub, splitter drag, graph drag, or scrollbar drag is in progress.
     pub fn is_scrubbing(&self) -> bool {
         self.scrub.is_some()
+            || self.popover_is_dragging()
             || self.scroll_drag.is_some()
             || self.graph_drag.is_some()
             || self.graph.wire_drag().is_some()
@@ -1255,6 +1275,7 @@ impl Inspector {
         self.open = true;
         self.tab = tab;
         self.param_edit = None;
+        self.param_popover = None;
         self.scrub = None;
         self.search_focused = false;
         self.search_match_idx = 0;
@@ -1277,6 +1298,7 @@ impl Inspector {
             || self.search_focused
             || self.cmd_focused
             || self.param_edit.is_some()
+            || self.param_popover.is_some()
             || self.scrub.is_some()
             || self.scroll_drag.is_some()
             || self.opacity_drag.is_some()
@@ -1289,6 +1311,7 @@ impl Inspector {
             self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
+            self.param_popover = None;
             self.scrub = None;
             self.scroll_drag = None;
             self.opacity_drag = None;
@@ -1310,12 +1333,14 @@ impl Inspector {
         if self.search_focused
             || self.cmd_focused
             || self.param_edit.is_some()
+            || self.param_popover.is_some()
             || closed_picker
             || closed_menu
         {
             self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
+            self.param_popover = None;
             self.cmd_catalog_forced = false;
             self.bump();
         }
@@ -1325,6 +1350,9 @@ impl Inspector {
     pub fn cancel_drags(&mut self) {
         let mut changed = false;
         changed |= self.scrub.take().is_some();
+        if let Some(ParamPopover::Color(cp)) = &mut self.param_popover {
+            changed |= cp.drag.take().is_some();
+        }
         changed |= self.opacity_drag.take().is_some();
         changed |= self.scroll_drag.take().is_some();
         changed |= self.panel_drag.take().is_some();
@@ -1376,6 +1404,8 @@ impl Inspector {
         self.last_graph_wheel = None;
         self.graph.on_scene_switch();
         self.param_edit = None;
+        self.param_popover = None;
+        self.folded_param_groups.clear();
         self.param_ai_touch.clear();
         self.cmd_selected = 0;
         self.cmd_suggest_scroll = 0;
