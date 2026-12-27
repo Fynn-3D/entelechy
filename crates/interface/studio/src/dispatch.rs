@@ -319,6 +319,21 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
+            InspectorAction::BackdropChanged => {
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
+            InspectorAction::BackdropReset => {
+                self.glide_backdrop_reset();
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
             InspectorAction::CancelAgent => {
                 Some(self.cancel_active_agent_work(None, false, session, play))
             }

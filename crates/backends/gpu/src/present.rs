@@ -71,7 +71,9 @@ impl GpuBackend {
 
 /// Where a picture lands in a window: one rule for the device's presenter
 /// and a CPU blit alike.
-pub use entelechy_rules::placement::{Placement, placement};
+pub use entelechy_rules::placement::{
+    BackdropTransform, PlacedRect, Placement, place_in_viewport, placement,
+};
 
 /// The WGSL that blits a resident pixel storage buffer (`Vec4`, `Vec4 as f16`,
 /// or `Vec4 as unorm8`) onto the surface.
@@ -79,9 +81,9 @@ pub const BLIT: &str = "
 struct Frame {
     // window width, window height, image width, image height
     sizes: vec4<f32>,
-    // placement x, y, width, height
+    // placement x, y, width, height (signed floating-point for Backdrop pan/zoom)
     place: vec4<f32>,
-    // x: 1 when the surface encodes sRGB itself (values are written linear);
+    // x: bit 0 = surface encodes sRGB itself; bit 1 = draw subtle 1px backdrop canvas hairline;
     // y, z: the overlay's width and height, zero for none;
     // w: 1 when the overlay is centered in the window, 0 for anchored
     flags: vec4<f32>,
@@ -95,6 +97,8 @@ struct Frame {
     // z: outer ring radius in physical window pixels;
     // w: opacity in [0, 1] (0 = off)
     mark: vec4<f32>,
+    // x0, y0, x1, y1: physical viewport clip rectangle for the scene image
+    clip: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> image: array<u32>;
@@ -110,10 +114,33 @@ fn vs(@builtin(vertex_index) index: u32) -> Vertex {
 }
 
 fn encode(c: vec3<f32>) -> vec4<f32> {
-    if (frame.flags.x > 0.5) {
+    let fbits = u32(frame.flags.x + 0.5);
+    if ((fbits & 1u) != 0u) {
         return vec4<f32>(select(pow(max(c, vec3<f32>(1e-12)), vec3<f32>(2.2)), vec3<f32>(0.0), c <= vec3<f32>(0.0)), 1.0);
     }
     return vec4<f32>(c, 1.0);
+}
+
+fn sample_pixel(ix: u32, iy: u32, w: u32, enc: u32) -> vec3<f32> {
+    let idx = iy * w + ix;
+    var raw: vec3<f32>;
+    if (enc == 2u) {
+        raw = unpack4x8unorm(image[idx]).rgb;
+    } else if (enc == 1u) {
+        let base_i = idx * 2u;
+        let rg = unpack2x16float(image[base_i]);
+        let ba = unpack2x16float(image[base_i + 1u]);
+        raw = vec3<f32>(rg.x, rg.y, ba.x);
+    } else {
+        let base_i = idx * 4u;
+        raw = vec3<f32>(
+            bitcast<f32>(image[base_i]),
+            bitcast<f32>(image[base_i + 1u]),
+            bitcast<f32>(image[base_i + 2u]),
+        );
+    }
+    let nan = (bitcast<vec3<u32>>(raw) & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u);
+    return clamp(select(raw, vec3<f32>(0.0), nan), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn blend_reticle(base: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
@@ -177,28 +204,38 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(enc_ov.rgb, ov_alpha);
     }
     let p = position.xy - frame.place.xy;
+    let in_clip = position.x >= frame.clip.x
+        && position.y >= frame.clip.y
+        && position.x < frame.clip.z
+        && position.y < frame.clip.w;
     var base = vec3<f32>(0.0, 0.0, 0.0);
-    if (p.x >= 0.0 && p.y >= 0.0 && p.x < frame.place.z && p.y < frame.place.w) {
+    if (in_clip && p.x >= 0.0 && p.y >= 0.0 && p.x < frame.place.z && p.y < frame.place.w) {
         let w = u32(frame.sizes.z);
         let h = u32(frame.sizes.w);
-        let x = min(u32(p.x * frame.sizes.z / frame.place.z), w - 1u);
-        let y = min(u32(p.y * frame.sizes.w / frame.place.w), h - 1u);
-        let idx = y * w + x;
         let enc = u32(frame.extra.x + 0.5);
-        var raw: vec3<f32>;
-        if (enc == 2u) {
-            raw = unpack4x8unorm(image[idx]).rgb;
-        } else if (enc == 1u) {
-            let base_i = idx * 2u;
-            let rg = unpack2x16float(image[base_i]);
-            let ba = unpack2x16float(image[base_i + 1u]);
-            raw = vec3<f32>(rg.x, rg.y, ba.x);
+        if (frame.place.z < frame.sizes.z * 0.999 && w > 1u && h > 1u) {
+            let fx = clamp((p.x + 0.5) * frame.sizes.z / frame.place.z - 0.5, 0.0, frame.sizes.z - 1.0);
+            let fy = clamp((p.y + 0.5) * frame.sizes.w / frame.place.w - 0.5, 0.0, frame.sizes.w - 1.0);
+            let x0 = u32(floor(fx));
+            let y0 = u32(floor(fy));
+            let x1 = min(x0 + 1u, w - 1u);
+            let y1 = min(y0 + 1u, h - 1u);
+            let tx = fx - f32(x0);
+            let ty = fy - f32(y0);
+            let c00 = sample_pixel(x0, y0, w, enc);
+            let c10 = sample_pixel(x1, y0, w, enc);
+            let c01 = sample_pixel(x0, y1, w, enc);
+            let c11 = sample_pixel(x1, y1, w, enc);
+            base = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
         } else {
-            let base_i = idx * 4u;
-            raw = vec3<f32>(bitcast<f32>(image[base_i]), bitcast<f32>(image[base_i + 1u]), bitcast<f32>(image[base_i + 2u]));
+            let x = min(u32(p.x * frame.sizes.z / frame.place.z), w - 1u);
+            let y = min(u32(p.y * frame.sizes.w / frame.place.w), h - 1u);
+            base = sample_pixel(x, y, w, enc);
         }
-        let nan = (bitcast<vec3<u32>>(raw) & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u);
-        base = clamp(select(raw, vec3<f32>(0.0), nan), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (in_clip && (u32(frame.flags.x + 0.5) & 2u) != 0u && frame.place.z > 0.5 && frame.place.w > 0.5) {
+        if (p.x >= -1.0 && p.y >= -1.0 && p.x <= frame.place.z && p.y <= frame.place.w) {
+            base = vec3<f32>(0.16, 0.16, 0.20);
+        }
     }
     var out_c = blend_reticle(base, position.xy);
     if (ov_alpha > 0.0) {
@@ -291,7 +328,7 @@ struct WgpuPresenter {
     overlay_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     srgb: bool,
-    /// Persistent 80-byte uniform buffer for frame placement, overlay, and reticle.
+    /// Persistent 96-byte uniform buffer for frame placement, overlay, reticle, and clip.
     uniform: wgpu::Buffer,
     /// Persistent 16-byte dummy image buffer for blank presentations.
     blank: wgpu::Buffer,
@@ -513,6 +550,103 @@ impl Display {
                     width,
                     height,
                     viewport,
+                    window_width,
+                    window_height,
+                    overlay,
+                );
+                Ok(None)
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            _ => Err("presenter belongs to a different GPU driver".to_string()),
+        }
+    }
+
+    /// Presents an image resident on the device into `viewport` with a 2D
+    /// [`BackdropTransform`] (pan/zoom), cleanly clipping the scene to `viewport`
+    /// while compositing `overlay` over the full window surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_in_view(
+        &self,
+        presenter: &mut Presenter,
+        device: &(dyn Any + Send + Sync),
+        width: u32,
+        height: u32,
+        encoding: Encoding,
+        viewport: Placement,
+        transform: BackdropTransform,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<PlacedRect>, String> {
+        match (&self.0, &mut presenter.0) {
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_in_view(
+                p,
+                device,
+                width,
+                height,
+                encoding,
+                viewport,
+                transform,
+                window_width,
+                window_height,
+                overlay,
+            ),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => {
+                let _ = (viewport, transform);
+                d.present(
+                    p,
+                    device,
+                    width,
+                    height,
+                    encoding,
+                    window_width,
+                    window_height,
+                    overlay,
+                )
+                .map(|opt| opt.map(PlacedRect::from))
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            _ => Err("presenter belongs to a different GPU driver".to_string()),
+        }
+    }
+
+    /// Presents a host-resident RGBA `f32` pixel image into `viewport` with a
+    /// 2D [`BackdropTransform`] (pan/zoom), cleanly clipping to `viewport`
+    /// while compositing `overlay` over the full window surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_pixels_in_view(
+        &self,
+        presenter: &mut Presenter,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        viewport: Placement,
+        transform: BackdropTransform,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<PlacedRect>, String> {
+        match (&self.0, &mut presenter.0) {
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_pixels_in_view(
+                p,
+                pixels,
+                width,
+                height,
+                viewport,
+                transform,
+                window_width,
+                window_height,
+                overlay,
+            ),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
+                let _ = (
+                    pixels,
+                    width,
+                    height,
+                    viewport,
+                    transform,
                     window_width,
                     window_height,
                     overlay,
@@ -811,7 +945,7 @@ impl WgpuDisplay {
             cache: self.passes.pipeline_cache(),
         });
         self.passes.note_pipeline_compiled();
-        let uniform = self.buffer("blit frame", &[0; 80], wgpu::BufferUsages::UNIFORM);
+        let uniform = self.buffer("blit frame", &[0; 96], wgpu::BufferUsages::UNIFORM);
         let blank = self.buffer("blit blank", &[0; 16], wgpu::BufferUsages::STORAGE);
         let overlay = self.buffer("blit overlay", &[0; 16], wgpu::BufferUsages::STORAGE);
         Ok(WgpuPresenter {
@@ -855,18 +989,27 @@ impl WgpuDisplay {
         let buffer = image.buffer.as_ref().ok_or_else(|| {
             "resident compressed texture cannot be presented directly without unpacking".to_string()
         })?;
-        let placement = placement(width, height, window_width, window_height);
+        let placed = placement(width, height, window_width, window_height);
+        let full_clip = Placement {
+            x: 0,
+            y: 0,
+            width: window_width,
+            height: window_height,
+        };
         self.present_buffer(
             presenter,
             ImageSource::Device(image.id, buffer),
             enc,
             width,
             height,
-            placement,
+            PlacedRect::from(placed),
+            full_clip,
+            false,
             window_width,
             window_height,
             overlay,
         )
+        .map(|opt| opt.map(PlacedRect::to_placement))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,6 +1025,35 @@ impl WgpuDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        self.present_in_view(
+            presenter,
+            device,
+            width,
+            height,
+            encoding,
+            viewport,
+            BackdropTransform::IDENTITY,
+            window_width,
+            window_height,
+            overlay,
+        )
+        .map(|opt| opt.map(PlacedRect::to_placement))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_in_view(
+        &self,
+        presenter: &mut WgpuPresenter,
+        device: &(dyn Any + Send + Sync),
+        width: u32,
+        height: u32,
+        encoding: Encoding,
+        viewport: Placement,
+        transform: BackdropTransform,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<PlacedRect>, String> {
         let enc = encoding_code(encoding)?;
         let image = device
             .downcast_ref::<DeviceImage>()
@@ -889,7 +1061,7 @@ impl WgpuDisplay {
         let buffer = image.buffer.as_ref().ok_or_else(|| {
             "resident compressed texture cannot be presented directly without unpacking".to_string()
         })?;
-        let placed = placement_in(width, height, viewport);
+        let placed = place_in_viewport(width, height, viewport, transform);
         self.present_buffer(
             presenter,
             ImageSource::Device(image.id, buffer),
@@ -897,6 +1069,8 @@ impl WgpuDisplay {
             width,
             height,
             placed,
+            viewport,
+            !transform.is_identity(),
             window_width,
             window_height,
             overlay,
@@ -915,6 +1089,33 @@ impl WgpuDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        self.present_pixels_in_view(
+            presenter,
+            pixels,
+            width,
+            height,
+            viewport,
+            BackdropTransform::IDENTITY,
+            window_width,
+            window_height,
+            overlay,
+        )
+        .map(|opt| opt.map(PlacedRect::to_placement))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_pixels_in_view(
+        &self,
+        presenter: &mut WgpuPresenter,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        viewport: Placement,
+        transform: BackdropTransform,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<PlacedRect>, String> {
         if self.is_device_lost() {
             return Err(self.device_lost_error());
         }
@@ -924,7 +1125,7 @@ impl WgpuDisplay {
         if width == 0 || height == 0 || pixels.is_empty() {
             return self
                 .present_blank(presenter, window_width, window_height, overlay)
-                .map(|shown| shown.then(Placement::default));
+                .map(|shown| shown.then(PlacedRect::default));
         }
         let pixel_count = (width as usize)
             .saturating_mul(height as usize)
@@ -971,7 +1172,7 @@ impl WgpuDisplay {
                     .write_buffer(buf, 0, &presenter.host_image_scratch);
             }
         })?;
-        let placed = placement_in(width, height, viewport);
+        let placed = place_in_viewport(width, height, viewport, transform);
         self.present_buffer(
             presenter,
             ImageSource::HostUploaded,
@@ -979,6 +1180,8 @@ impl WgpuDisplay {
             width,
             height,
             placed,
+            viewport,
+            !transform.is_identity(),
             window_width,
             window_height,
             overlay,
@@ -998,7 +1201,9 @@ impl WgpuDisplay {
             0.0,
             0,
             0,
+            PlacedRect::default(),
             Placement::default(),
+            false,
             window_width,
             window_height,
             overlay,
@@ -1014,11 +1219,13 @@ impl WgpuDisplay {
         encoding: f32,
         width: u32,
         height: u32,
-        placement: Placement,
+        placement: PlacedRect,
+        clip: Placement,
+        backdrop_framed: bool,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<Placement>, String> {
+    ) -> Result<Option<PlacedRect>, String> {
         if self.is_device_lost() {
             return Err(self.device_lost_error());
         }
@@ -1033,16 +1240,17 @@ impl WgpuDisplay {
         let mark = overlay
             .and_then(|o| o.reticle)
             .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
-        let frame: [f32; 20] = [
+        let flag_bits = u32::from(presenter.srgb) | (u32::from(backdrop_framed) << 1);
+        let frame: [f32; 24] = [
             window_width as f32,
             window_height as f32,
             width as f32,
             height as f32,
-            placement.x as f32,
-            placement.y as f32,
-            placement.width as f32,
-            placement.height as f32,
-            presenter.srgb as u8 as f32,
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+            flag_bits as f32,
             overlay.map_or(0.0, |o| o.width as f32),
             overlay.map_or(0.0, |o| o.height as f32),
             overlay.map_or(0.0, |o| f32::from(u8::from(o.centered))),
@@ -1054,13 +1262,17 @@ impl WgpuDisplay {
             mark[1],
             mark[2],
             mark[3],
+            clip.x as f32,
+            clip.y as f32,
+            clip.x.saturating_add(clip.width) as f32,
+            clip.y.saturating_add(clip.height) as f32,
         ];
         let Some(texture) = self.acquire_surface_texture(presenter, window_width, window_height)?
         else {
             return Ok(None);
         };
         let submitted = self.run_guarded(|| {
-            let mut frame_bytes = [0u8; 80];
+            let mut frame_bytes = [0u8; 96];
             for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
                 *chunk = v.to_le_bytes();
             }
@@ -1284,7 +1496,7 @@ impl WgpuDisplay {
             while presenter.tile_uniforms.len() < total_slots {
                 presenter.tile_uniforms.push(self.buffer(
                     "blit tile frame",
-                    &[0; 80],
+                    &[0; 96],
                     wgpu::BufferUsages::UNIFORM,
                 ));
                 presenter.tile_bind_groups.push(None);
@@ -1296,7 +1508,7 @@ impl WgpuDisplay {
                 let mark = rt
                     .reticle
                     .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
-                let frame: [f32; 20] = [
+                let frame: [f32; 24] = [
                     window_width as f32,
                     window_height as f32,
                     rt.width as f32,
@@ -1317,8 +1529,12 @@ impl WgpuDisplay {
                     mark[1],
                     mark[2],
                     mark[3],
+                    rt.cell.x as f32,
+                    rt.cell.y as f32,
+                    rt.cell.x.saturating_add(rt.cell.width) as f32,
+                    rt.cell.y.saturating_add(rt.cell.height) as f32,
                 ];
-                let mut frame_bytes = [0u8; 80];
+                let mut frame_bytes = [0u8; 96];
                 for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
                     *chunk = v.to_le_bytes();
                 }
@@ -1363,7 +1579,7 @@ impl WgpuDisplay {
             {
                 let ov_idx = resolved.len();
                 let (ox, oy) = o.origin.map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
-                let frame: [f32; 20] = [
+                let frame: [f32; 24] = [
                     window_width as f32,
                     window_height as f32,
                     0.0,
@@ -1384,8 +1600,12 @@ impl WgpuDisplay {
                     0.0,
                     0.0,
                     0.0,
+                    0.0,
+                    0.0,
+                    window_width as f32,
+                    window_height as f32,
                 ];
-                let mut frame_bytes = [0u8; 80];
+                let mut frame_bytes = [0u8; 96];
                 for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
                     *chunk = v.to_le_bytes();
                 }
@@ -1752,9 +1972,9 @@ mod tests {
             (Encoding::Unorm8, &unorm8_words),
         ] {
             let code = encoding_code(enc).unwrap();
-            let frame: [f32; 20] = [
+            let frame: [f32; 24] = [
                 2.0, 1.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, code, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0,
             ];
             let frame_bytes: Vec<u8> = frame.iter().flat_map(|v| v.to_le_bytes()).collect();
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1950,9 +2170,9 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        let frame: [f32; 20] = [
+        let frame: [f32; 24] = [
             3.0, 1.0, 3.0, 1.0, 0.0, 0.0, 3.0, 1.0, 0.0, 3.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 1.0,
         ];
         let frame_bytes: Vec<u8> = frame.iter().flat_map(|v| v.to_le_bytes()).collect();
 

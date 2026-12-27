@@ -3,7 +3,7 @@
 //! [`entelechy_studio::host::StudioHost`].
 
 use entelechy_gpu::present::{Overlay, Reticle};
-use entelechy_stage::{Placement, Play, View};
+use entelechy_stage::{PlacedRect, Play, View};
 
 #[cfg(feature = "studio")]
 use super::clock;
@@ -57,7 +57,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         win_w: u32,
         win_h: u32,
         scale_px: u32,
-        place: Placement,
+        place: impl Into<PlacedRect>,
     ) {
         let out_sz = if self.last_size != (0, 0) {
             self.last_size
@@ -82,7 +82,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         _win_w: u32,
         _win_h: u32,
         _scale_px: u32,
-        _place: Placement,
+        _place: impl Into<PlacedRect>,
     ) {
     }
 

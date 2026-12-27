@@ -1189,7 +1189,7 @@ impl Inspector {
             let secs = info.protocol.busy_elapsed_s.unwrap_or(0);
             format!("@{busy} {secs}s · {ms_tag}")
         } else {
-            match &info.protocol.listen_addr {
+            let base = match &info.protocol.listen_addr {
                 Some(addr) => {
                     let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
                     format!(":{port} · {ms_tag}")
@@ -1197,6 +1197,11 @@ impl Inspector {
                 None if info.protocol.serving => format!("live · {ms_tag}"),
                 None if info.pen_active => format!("pen · {ms_tag}"),
                 None => ms_tag,
+            };
+            if let Some(pct) = info.backdrop_zoom_pct {
+                format!("bg {pct}% · {base}")
+            } else {
+                base
             }
         };
         let label = match self.dock {

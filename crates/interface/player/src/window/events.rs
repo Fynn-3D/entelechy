@@ -605,7 +605,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
         {
             let now_s = self.play.now();
             let mark_alive = self.play.attention().mark(now_s).is_some();
-            if mark_alive || self.studio.pen_has_mark_label() {
+            if mark_alive
+                || self.studio.pen_has_mark_label()
+                || self.studio.is_backdrop_gliding(self.play.is_standalone())
+            {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(16));
                 return;
             }

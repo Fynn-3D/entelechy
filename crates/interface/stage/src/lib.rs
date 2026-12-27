@@ -79,7 +79,10 @@ pub fn preview_port_and_kind(session: &Session, node: &NodeId) -> (String, Previ
     ("result".to_owned(), PreviewKind::Other)
 }
 
-pub use entelechy_rules::placement::{Placement, placement};
+pub use entelechy_rules::placement::{
+    BackdropTransform, MAX_BACKDROP_ZOOM, MIN_BACKDROP_ZOOM, PlacedRect, Placement,
+    place_in_viewport, placement, zoom_for_native_1_to_1,
+};
 pub use pad::{Pad, PadAxis, PadButton};
 
 use entelechy_session::Session;
@@ -148,6 +151,43 @@ pub fn to_output_unbounded(
     [
         (window_x - placement.x as f32) * width as f32 / placement.width as f32,
         (window_y - placement.y as f32) * height as f32 / placement.height as f32,
+    ]
+}
+
+/// Maps a window position through a signed [`PlacedRect`] (supporting Backdrop
+/// pan/zoom) to unbounded output pixel coordinates.
+pub fn to_output_rect_unbounded(
+    rect: PlacedRect,
+    window_x: f32,
+    window_y: f32,
+    width: u32,
+    height: u32,
+) -> [f32; 2] {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return [window_x, window_y];
+    }
+    [
+        (window_x - rect.x) * width as f32 / rect.width,
+        (window_y - rect.y) * height as f32 / rect.height,
+    ]
+}
+
+/// Maps a window position through a signed [`PlacedRect`] to clamped output
+/// pixel coordinates.
+pub fn to_output_rect(
+    rect: PlacedRect,
+    window_x: f32,
+    window_y: f32,
+    width: u32,
+    height: u32,
+) -> [f32; 2] {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let [x, y] = to_output_rect_unbounded(rect, window_x, window_y, width, height);
+    [
+        x.clamp(0.0, width.saturating_sub(1) as f32),
+        y.clamp(0.0, height.saturating_sub(1) as f32),
     ]
 }
 
@@ -242,6 +282,62 @@ pub fn present_into(
         }
     }
     placed
+}
+
+/// CPU presentation into `clip` with an explicit signed [`PlacedRect`]
+/// (supporting Blender-style Backdrop pan/zoom), clipping strictly to `clip`
+/// without touching pixels outside it.
+#[allow(clippy::too_many_arguments)]
+pub fn present_into_transformed(
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    clip: Placement,
+    rect: PlacedRect,
+    target_width: u32,
+    target_height: u32,
+    frame: &mut [u32],
+) -> PlacedRect {
+    if width == 0
+        || height == 0
+        || clip.width == 0
+        || clip.height == 0
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || pixels.is_empty()
+    {
+        return PlacedRect::default();
+    }
+    let cx0 = clip.x.min(target_width);
+    let cy0 = clip.y.min(target_height);
+    let cx1 = clip.x.saturating_add(clip.width).min(target_width);
+    let cy1 = clip.y.saturating_add(clip.height).min(target_height);
+    let x0 = (rect.x.floor() as i32).max(cx0 as i32) as u32;
+    let y0 = (rect.y.floor() as i32).max(cy0 as i32) as u32;
+    let x1 = ((rect.x + rect.width).ceil() as i32)
+        .min(cx1 as i32)
+        .max(x0 as i32) as u32;
+    let y1 = ((rect.y + rect.height).ceil() as i32)
+        .min(cy1 as i32)
+        .max(y0 as i32) as u32;
+    let inv_w = width as f32 / rect.width;
+    let inv_h = height as f32 / rect.height;
+    let max_sx = width.saturating_sub(1);
+    let max_sy = height.saturating_sub(1);
+    for py in y0..y1 {
+        let sy = ((((py as f32 + 0.5) - rect.y) * inv_h).floor() as i32).clamp(0, max_sy as i32)
+            as usize;
+        let row = &pixels[sy * width as usize..(sy + 1) * width as usize];
+        let target_row = py as usize * target_width as usize;
+        for px in x0..x1 {
+            let sx = ((((px as f32 + 0.5) - rect.x) * inv_w).floor() as i32).clamp(0, max_sx as i32)
+                as usize;
+            let [r, g, b, _] = row[sx];
+            let channel = |v: f32| u32::from(entelechy_formats::byte(v));
+            frame[target_row + px as usize] = (channel(r) << 16) | (channel(g) << 8) | channel(b);
+        }
+    }
+    rect
 }
 
 /// The browser's code for a key, by the key's name or the character it
@@ -433,6 +529,7 @@ pub struct Play {
     cursor: (f32, f32),
     pointer_roaming: bool,
     placement: Placement,
+    placed_rect: PlacedRect,
     shown_size: (u32, u32),
     /// The node shown instead of the graph's picture.
     preview: Option<NodeId>,
@@ -529,6 +626,7 @@ impl Play {
             cursor: (0.0, 0.0),
             pointer_roaming: false,
             placement: Placement::default(),
+            placed_rect: PlacedRect::default(),
             shown_size: (0, 0),
             preview: None,
             standalone: false,
@@ -1049,7 +1147,7 @@ impl Play {
     /// Active AI reticle geometry mapped to physical window pixels, if any.
     pub fn active_reticle(&self) -> Option<attention::ActiveMark> {
         self.attention
-            .active_mark(&self.placement, self.shown_size, (self.clock)())
+            .active_mark_rect(&self.placed_rect, self.shown_size, (self.clock)())
     }
 
     /// Places a live visual AI attention reticle (with optional short label and
@@ -1185,6 +1283,11 @@ impl Play {
     /// Last presented picture placement in physical window pixels.
     pub fn placement(&self) -> Placement {
         self.placement
+    }
+
+    /// Last presented signed floating-point picture rectangle (including Backdrop pan/zoom).
+    pub fn placed_rect(&self) -> PlacedRect {
+        self.placed_rect
     }
 
     fn attention_point(&self) -> attention::AttentionPoint {
@@ -1447,7 +1550,7 @@ impl Play {
                 } else if mark_alive
                     && let Some(active) =
                         self.attention
-                            .active_mark(&self.placement, self.shown_size, begun)
+                            .active_mark_rect(&self.placed_rect, self.shown_size, begun)
                     && let Some(label) = self.attention.mark(begun).and_then(|m| m.label.as_deref())
                 {
                     let scale = view.scale.round().max(1.0) as u32;
@@ -1748,11 +1851,42 @@ impl Play {
             .presented(std::time::Duration::from_secs_f64(presenting.max(0.0)));
     }
 
+    /// Records how the device showed the picture using a signed [`PlacedRect`]
+    /// (supporting Backdrop pan/zoom).
+    pub fn placed_in(
+        &mut self,
+        rect: Option<PlacedRect>,
+        size: (u32, u32),
+        path: &str,
+        downloaded: bool,
+        presenting: f64,
+    ) {
+        self.landed_rect(rect, size);
+        path.clone_into(&mut self.path);
+        if downloaded {
+            self.downloads += 1;
+        }
+        self.stats
+            .presented(std::time::Duration::from_secs_f64(presenting.max(0.0)));
+    }
+
     /// Records the picture's placement (`None`: unchanged) and size,
     /// which map the pointer.
     pub fn landed(&mut self, placement: Option<Placement>, size: (u32, u32)) {
         if let Some(placement) = placement {
             self.placement = placement;
+            self.placed_rect = PlacedRect::from(placement);
+        }
+        self.shown_size = size;
+        self.update_pointer();
+    }
+
+    /// Records a signed floating-point [`PlacedRect`] (including Backdrop pan/zoom)
+    /// and updates pointer mapping accordingly.
+    pub fn landed_rect(&mut self, rect: Option<PlacedRect>, size: (u32, u32)) {
+        if let Some(rect) = rect {
+            self.placed_rect = rect;
+            self.placement = rect.to_placement();
         }
         self.shown_size = size;
         self.update_pointer();
@@ -1782,12 +1916,12 @@ impl Play {
 
     fn update_pointer(&mut self) {
         let map = if self.pointer_roaming {
-            to_output_unbounded
+            to_output_rect_unbounded
         } else {
-            to_output
+            to_output_rect
         };
         self.input.pointer = map(
-            &self.placement,
+            self.placed_rect,
             self.cursor.0,
             self.cursor.1,
             self.shown_size.0,

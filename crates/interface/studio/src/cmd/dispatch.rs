@@ -546,6 +546,39 @@ impl CommandPalette {
                 };
                 Ok(DispatchResult::Inspector(target))
             }
+            "backdrop" | "bg" => {
+                let target = match args.first() {
+                    None => Some("backdrop:fit".to_owned()),
+                    Some(raw) => {
+                        let lower = raw.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "fit" | "reset" | "home") {
+                            Some("backdrop:fit".to_owned())
+                        } else if matches!(lower.as_str(), "1:1" | "native" | "pixel") {
+                            Some("backdrop:1:1".to_owned())
+                        } else {
+                            let is_pct = lower.ends_with('%');
+                            let clean = lower.trim_end_matches('%');
+                            let parsed: f32 = clean.parse().map_err(|_| {
+                                format!(
+                                    "`backdrop` takes `fit`, `1:1`, or a zoom percentage like `200%`, not `{raw}`"
+                                )
+                            })?;
+                            let zoom = if is_pct || parsed > 16.0 {
+                                parsed / 100.0
+                            } else {
+                                parsed
+                            };
+                            if !(0.10..=16.0).contains(&zoom) {
+                                return Err(format!(
+                                    "`backdrop` zoom must be between 10% and 1600%, got `{raw}`"
+                                ));
+                            }
+                            Some(format!("backdrop:{zoom:.4}"))
+                        }
+                    }
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
             "graph" | "nebula" => {
                 let target = match args.first().map(|s| s.to_ascii_lowercase()) {
                     Some(ref s) if s == "params" || s == "param" => {

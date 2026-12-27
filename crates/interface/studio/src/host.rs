@@ -6,9 +6,10 @@
 //! 3D-occlusion viewport throttling, keyboard shortcut routing, and `:inspector`
 //! command execution — eliminating duplicate host glue across desktop and web.
 
+use entelechy_kernel::clock::{Moment, now as clock_now};
 use entelechy_session::{Session, StageFrame};
 use entelechy_stage::attention::PenColor;
-use entelechy_stage::{self as play, Placement, Play, View, hud};
+use entelechy_stage::{self as play, BackdropTransform, PlacedRect, Placement, Play, View, hud};
 
 use crate::cmd::{CommandOutcome, CommandPalette};
 use crate::graph_canvas::GraphLayoutMode;
@@ -214,6 +215,7 @@ struct InspectorStaticKey {
     param_count: usize,
     overrides_sig: u64,
     capsule_sig: u64,
+    backdrop_zoom_pct: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +230,7 @@ struct PenOverlayKey {
     width: u32,
     height: u32,
     scale: u32,
-    place: Placement,
+    place: [i32; 4],
     pen_rev: u64,
     universe: Option<String>,
     cmd_rev: u64,
@@ -266,9 +268,22 @@ pub struct StudioHost {
     cursor: InspectorCursor,
     cursor_pos: (f64, f64),
     modifiers: (bool, bool, bool, bool),
-    pen_drag: Option<(Placement, (u32, u32))>,
+    pen_drag: Option<(PlacedRect, (u32, u32))>,
     frozen_resize_dims: Option<[f32; 2]>,
     fullscreen: bool,
+    /// Presentation-only Blender-style 2D Backdrop pan/zoom transform.
+    backdrop: BackdropTransform,
+    /// Optional smooth damped Backdrop glide target `(target, last_tick)`.
+    backdrop_glide: Option<(BackdropTransform, Moment)>,
+    /// Active Backdrop drag `(start_x, start_y, start_pan_x, start_pan_y, button_which)`.
+    backdrop_drag: Option<(f64, f64, f32, f32, u8)>,
+    /// Last known scene viewport `(scene_vp)` for cursor-anchored zoom.
+    last_backdrop_vp: Placement,
+    /// Last known scene output resolution `(w, h)` for `:backdrop 1:1`.
+    last_output_size: (u32, u32),
+    /// Monotonic counter bumped on every Backdrop transform change.
+    backdrop_rev: u64,
+    last_seen_backdrop_rev: u64,
     /// Bitmask (`1 << which`) of mouse buttons pressed inside the live scene
     /// (outside Studio) and not yet released, ensuring Studio never swallows
     /// their matching release or steals pointer moves mid-scene-drag.
@@ -313,9 +328,150 @@ impl StudioHost {
             pen_drag: None,
             frozen_resize_dims: None,
             fullscreen: false,
+            backdrop: BackdropTransform::IDENTITY,
+            backdrop_glide: None,
+            backdrop_drag: None,
+            last_backdrop_vp: Placement::default(),
+            last_output_size: (0, 0),
+            backdrop_rev: 0,
+            last_seen_backdrop_rev: 0,
             scene_buttons: 0,
             studio_buttons: 0,
         }
+    }
+
+    /// Current presentation-only Player Backdrop 2D pan/zoom transform
+    /// (always [`BackdropTransform::IDENTITY`] in standalone/suppressed mode).
+    #[inline]
+    pub fn backdrop_transform(&self, suppressed: bool) -> BackdropTransform {
+        if self.is_active(suppressed) {
+            self.backdrop
+        } else {
+            BackdropTransform::IDENTITY
+        }
+    }
+
+    /// Non-default Backdrop zoom percentage (`Some(pct)` when panned or zoomed
+    /// away from 100% Fit; `None` at resting default).
+    #[inline]
+    pub fn backdrop_zoom_pct(&self, suppressed: bool) -> Option<u32> {
+        let t = self.backdrop_transform(suppressed);
+        if t.is_identity() {
+            None
+        } else {
+            Some((t.zoom * 100.0).round().max(1.0) as u32)
+        }
+    }
+
+    /// True while a smooth Backdrop reset/1:1 glide is settling.
+    #[inline]
+    pub fn is_backdrop_gliding(&self) -> bool {
+        self.backdrop_glide.is_some()
+    }
+
+    /// Returns `true` if the Backdrop transform changed since the previous check
+    /// (used to trigger lightweight GPU re-presents even when paused/resting).
+    #[inline]
+    pub fn take_backdrop_changed(&mut self) -> bool {
+        let changed = self.backdrop_rev != self.last_seen_backdrop_rev;
+        self.last_seen_backdrop_rev = self.backdrop_rev;
+        changed
+    }
+
+    /// Immediately sets the Backdrop transform (cancelling any glide).
+    pub fn set_backdrop_transform(&mut self, next: BackdropTransform) {
+        let clean = next.sanitized();
+        let clean = if clean.is_identity() {
+            BackdropTransform::IDENTITY
+        } else {
+            clean
+        };
+        self.backdrop_glide = None;
+        if self.backdrop != clean {
+            self.backdrop = clean;
+            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+        }
+    }
+
+    /// Starts a smooth damped glide toward `target` (falls back to immediate set
+    /// when monotonic host clock is unavailable).
+    pub fn glide_backdrop_to(&mut self, target: BackdropTransform) {
+        let clean = target.sanitized();
+        let clean = if clean.is_identity() {
+            BackdropTransform::IDENTITY
+        } else {
+            clean
+        };
+        if self.backdrop == clean {
+            self.backdrop_glide = None;
+            return;
+        }
+        if let Some(now) = clock_now() {
+            self.backdrop_glide = Some((clean, now));
+        } else {
+            self.set_backdrop_transform(clean);
+        }
+    }
+
+    /// Starts a smooth damped glide back to default 100% Fit Backdrop.
+    pub fn glide_backdrop_reset(&mut self) {
+        self.glide_backdrop_to(BackdropTransform::IDENTITY);
+    }
+
+    /// Advances any active Backdrop camera glide; returns `true` if Backdrop moved.
+    pub fn tick_backdrop(&mut self, suppressed: bool) -> bool {
+        if !self.is_active(suppressed) {
+            self.backdrop_glide = None;
+            return false;
+        }
+        let Some((target, prev)) = self.backdrop_glide else {
+            return false;
+        };
+        let Some(now) = clock_now() else {
+            self.set_backdrop_transform(target);
+            return true;
+        };
+        let dt = now.since(prev).as_secs_f32().clamp(0.008, 0.08);
+        let alpha = 1.0 - (-dt * 22.0).exp();
+        self.backdrop.pan_x += (target.pan_x - self.backdrop.pan_x) * alpha;
+        self.backdrop.pan_y += (target.pan_y - self.backdrop.pan_y) * alpha;
+        self.backdrop.zoom += (target.zoom - self.backdrop.zoom) * alpha;
+        let settled = (target.pan_x - self.backdrop.pan_x).abs() < 0.35
+            && (target.pan_y - self.backdrop.pan_y).abs() < 0.35
+            && (target.zoom - self.backdrop.zoom).abs() < 0.002;
+        if settled {
+            self.backdrop = target;
+            self.backdrop_glide = None;
+        } else {
+            self.backdrop_glide = Some((target, now));
+        }
+        self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+        true
+    }
+
+    fn backdrop_viewport_center(&self, play: &Play) -> (f32, f32) {
+        let vp = self.last_backdrop_vp;
+        if vp.width > 0 && vp.height > 0 {
+            (
+                vp.x as f32 + vp.width as f32 * 0.5,
+                vp.y as f32 + vp.height as f32 * 0.5,
+            )
+        } else {
+            let win = play.attention().window();
+            (win[0].max(1.0) * 0.5, win[1].max(1.0) * 0.5)
+        }
+    }
+
+    fn zoom_backdrop_at_cursor(&mut self, factor: f32, play: &Play) {
+        let (cx, cy) = self.backdrop_viewport_center(play);
+        let next = self.backdrop.zoom_at(
+            self.cursor_pos.0 as f32,
+            self.cursor_pos.1 as f32,
+            factor,
+            cx,
+            cy,
+        );
+        self.set_backdrop_transform(next);
     }
 
     /// Whether the host Player window is currently in OS/browser fullscreen mode.
@@ -394,7 +550,11 @@ impl StudioHost {
     /// Updates cached cursor shape from [`Inspector::cursor_hint`] and returns
     /// whether it changed.
     pub fn sync_cursor_hint(&mut self) -> bool {
-        let next = self.inspector.cursor_hint();
+        let next = if self.backdrop_drag.is_some() {
+            InspectorCursor::Grabbing
+        } else {
+            self.inspector.cursor_hint()
+        };
         if next != self.cursor {
             self.cursor = next;
             true
@@ -562,6 +722,10 @@ impl StudioHost {
             self.inspector_dirty_rows = None;
             self.pen_overlay = None;
             self.pen_drag = None;
+            self.backdrop_drag = None;
+            self.backdrop_glide = None;
+            self.backdrop = BackdropTransform::IDENTITY;
+            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
             self.frozen_resize_dims = None;
             self.scene_buttons = 0;
             self.studio_buttons = 0;
@@ -583,6 +747,10 @@ impl StudioHost {
         self.inspector_dirty_rows = None;
         self.pen_overlay = None;
         self.pen_drag = None;
+        self.backdrop_drag = None;
+        self.backdrop_glide = None;
+        self.backdrop = BackdropTransform::IDENTITY;
+        self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
         self.studio_buttons = 0;
@@ -628,6 +796,7 @@ impl StudioHost {
         if self.pen_drag.take().is_some() {
             let _ = play.pen_end();
         }
+        self.backdrop_drag = None;
         self.inspector.cancel_drags();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
@@ -843,7 +1012,9 @@ impl StudioHost {
                     || self.inspector.wants_seam_breathing())
                     && !paused)
                 || self.inspector.has_active_flash()
-                || self.inspector.is_ui_gesture_active())
+                || self.inspector.is_ui_gesture_active()
+                || self.backdrop_glide.is_some()
+                || self.backdrop_drag.is_some())
     }
 
     /// Whether Studio requires an unlocked cursor (drawer, palette, or Atom Pen active).
@@ -1042,6 +1213,12 @@ impl StudioHost {
         };
         let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
         let stage_worlds = st.total_branches.max(1);
+        let backdrop_zoom_pct = self.backdrop_zoom_pct(suppressed);
+        self.last_backdrop_vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+        let out_sz = play.output_size();
+        if out_sz != (0, 0) {
+            self.last_output_size = out_sz;
+        }
         let key = InspectorOverlayKey {
             base: InspectorStaticKey {
                 width: win_w,
@@ -1071,6 +1248,7 @@ impl StudioHost {
                 param_count,
                 overrides_sig,
                 capsule_sig,
+                backdrop_zoom_pct,
             },
             canvas_rev: self.inspector.canvas_revision(),
             graph_tick,
@@ -1111,6 +1289,7 @@ impl StudioHost {
                     preview_node: play.preview_node().map(ToString::to_string),
                     stats: play.stats_snapshot(),
                     anim_time,
+                    backdrop_zoom_pct,
                     ..Default::default()
                 };
                 if let Some(dirty) = self
@@ -1172,6 +1351,7 @@ impl StudioHost {
             stage_worlds,
             anim_time,
             host_now,
+            backdrop_zoom_pct,
         };
         let mut panel = self
             .inspector_overlay
@@ -1245,18 +1425,19 @@ impl StudioHost {
         win_w: u32,
         win_h: u32,
         scale_px: u32,
-        place: Placement,
+        place: impl Into<PlacedRect>,
         out_sz: (u32, u32),
     ) {
         if suppressed || win_w == 0 || win_h == 0 {
             self.pen_overlay = None;
             return;
         }
+        let place = place.into();
         let active_u = active_universe_name(session);
         let now_s = play.now();
         let mark_label_info = play
             .attention()
-            .active_mark(&place, out_sz, now_s)
+            .active_mark_rect(&place, out_sz, now_s)
             .and_then(|active| {
                 let label = play.attention().mark(now_s)?.label.as_ref()?.clone();
                 Some((active, label))
@@ -1297,7 +1478,12 @@ impl StudioHost {
             width: win_w,
             height: win_h,
             scale: scale_px,
-            place,
+            place: [
+                place.x.round() as i32,
+                place.y.round() as i32,
+                place.width.round() as i32,
+                place.height.round() as i32,
+            ],
             pen_rev: play.pen_revision(),
             universe: active_u.clone(),
             cmd_rev,
@@ -1322,7 +1508,7 @@ impl StudioHost {
             let pts: Vec<(f32, f32)> = stroke
                 .points
                 .iter()
-                .map(|pt| pt.to_window(&place))
+                .map(|pt| pt.to_window_rect(place))
                 .collect();
             hud::draw_stroke_keyed(
                 &mut panel,
@@ -1344,7 +1530,7 @@ impl StudioHost {
                 let pts: Vec<(f32, f32)> = active
                     .points
                     .iter()
-                    .map(|pt| pt.to_window(&place))
+                    .map(|pt| pt.to_window_rect(place))
                     .collect();
                 hud::draw_stroke_keyed(
                     &mut panel,
@@ -1492,14 +1678,27 @@ impl StudioHost {
         if self.scene_buttons != 0 {
             return Some(InspectorAction::PassThrough);
         }
+        // Active Blender-style Player Backdrop drag (`Alt+Middle` anywhere or
+        // `Alt+Left` on bare Player area) pans the backdrop smoothly 1:1.
+        if let Some((sx, sy, spx, spy, _)) = self.backdrop_drag {
+            let next = BackdropTransform {
+                pan_x: spx + (f64::from(x) - sx) as f32,
+                pan_y: spy + (f64::from(y) - sy) as f32,
+                zoom: self.backdrop.zoom,
+            };
+            self.set_backdrop_transform(next);
+            self.sync_cursor_hint();
+            play.wake();
+            return Some(InspectorAction::BackdropChanged);
+        }
         if let Some((place, out_size)) = self.pen_drag {
-            let [ox, oy] = play::to_output(&place, x, y, out_size.0, out_size.1);
-            let inside = place.width > 0
-                && place.height > 0
-                && x >= place.x as f32
-                && y >= place.y as f32
-                && x < (place.x + place.width) as f32
-                && y < (place.y + place.height) as f32;
+            let [ox, oy] = play::to_output_rect(place, x, y, out_size.0, out_size.1);
+            let inside = place.width > 0.0
+                && place.height > 0.0
+                && x >= place.x
+                && y >= place.y
+                && x < place.x + place.width
+                && y < place.y + place.height;
             let pt = play::attention::AttentionPoint::from_output(ox, oy, out_size, inside);
             play.pen_move_at(pt);
             return Some(InspectorAction::Consumed);
@@ -1565,6 +1764,11 @@ impl StudioHost {
         //    Studio and NEVER leak an orphan mouse-up into the scene.
         if !down && (self.studio_buttons & bit) != 0 {
             self.studio_buttons &= !bit;
+            if self.backdrop_drag.is_some_and(|(_, _, _, _, b)| b == which) {
+                self.backdrop_drag = None;
+                self.sync_cursor_hint();
+                return StudioButtonResult::Inspector(InspectorAction::BackdropChanged);
+            }
             if which == 0 && self.pen_drag.take().is_some() {
                 let _ = play.pen_end();
                 return StudioButtonResult::Inspector(InspectorAction::Consumed);
@@ -1635,6 +1839,33 @@ impl StudioHost {
             self.cmd.close();
             play.wake();
             StudioButtonResult::Inspector(InspectorAction::Consumed)
+        } else if active
+            && down
+            && self.modifiers.2
+            && !self.modifiers.1
+            && !self.modifiers.3
+            && !session.stage_is_active()
+            && (which == 2
+                || (which == 0
+                    && !self
+                        .inspector
+                        .contains_point(self.cursor_pos.0, self.cursor_pos.1)))
+        {
+            // Blender Compositor Backdrop pan: `Alt+Middle-Drag` works anywhere
+            // (even straight through translucent Studio/Node Graph), and
+            // `Alt+Left-Drag` works on bare Player area outside Studio.
+            self.last_backdrop_vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            self.backdrop_glide = None;
+            self.backdrop_drag = Some((
+                self.cursor_pos.0,
+                self.cursor_pos.1,
+                self.backdrop.pan_x,
+                self.backdrop.pan_y,
+                which,
+            ));
+            self.sync_cursor_hint();
+            play.wake();
+            StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
         } else if !down && which == 0 && self.pen_drag.take().is_some() {
             let _ = play.pen_end();
             StudioButtonResult::Inspector(InspectorAction::Consumed)
@@ -1692,21 +1923,26 @@ impl StudioHost {
                         session,
                         fallback_size,
                     ) {
-                        Some((hit.image, hit.size, hit.universe, hit.focus_changed))
+                        Some((
+                            PlacedRect::from(hit.image),
+                            hit.size,
+                            hit.universe,
+                            hit.focus_changed,
+                        ))
                     } else {
                         let sz = if fallback_size != (0, 0) {
                             fallback_size
                         } else {
                             play.output_size()
                         };
-                        Some((play.placement(), sz, active_universe_name(session), false))
+                        Some((play.placed_rect(), sz, active_universe_name(session), false))
                     };
                     if let Some((place, sz, u, focus_changed)) = target
-                        && place.width > 0
-                        && place.height > 0
+                        && place.width > 0.0
+                        && place.height > 0.0
                     {
-                        let [ox, oy] = play::to_output(
-                            &place,
+                        let [ox, oy] = play::to_output_rect(
+                            place,
                             self.cursor_pos.0 as f32,
                             self.cursor_pos.1 as f32,
                             sz.0,
@@ -1778,6 +2014,19 @@ impl StudioHost {
         if self.is_active(suppressed) {
             if self.cmd.is_open() {
                 return Some(InspectorAction::Consumed);
+            }
+            // Blender Compositor Backdrop zoom: `Alt+Wheel` anywhere except
+            // directly over a parameter slider row (where `Alt+Wheel` nudges values).
+            if self.modifiers.2
+                && !self.modifiers.1
+                && !self.modifiers.3
+                && !session.stage_is_active()
+                && !self.inspector.is_hovering_param_row()
+                && y.abs() > 1e-4
+            {
+                let factor = if y > 0.0 { 1.15_f32 } else { 1.0 / 1.15 };
+                self.zoom_backdrop_at_cursor(factor, play);
+                return Some(InspectorAction::BackdropChanged);
             }
             let action = self.inspector.on_wheel(
                 self.cursor_pos.0,
@@ -2014,9 +2263,11 @@ impl StudioHost {
                 && !repeat
                 && name == "Escape"
                 && (self.studio_buttons != 0
+                    || self.backdrop_drag.is_some()
                     || self.inspector.is_ui_gesture_active()
                     || self.inspector.is_param_scrubbing())
             {
+                self.backdrop_drag = None;
                 self.inspector.cancel_drags();
                 self.frozen_resize_dims = None;
                 self.studio_buttons = 0;
@@ -2025,6 +2276,59 @@ impl StudioHost {
                 return StudioKeyResult::Consumed {
                     release_pointer: false,
                 };
+            }
+
+            // Blender-style Backdrop hotkeys (`Alt+Home` / `Alt+0` fit reset,
+            // `Alt+1` crisp 1:1 native pixels, `Alt+=` / `Alt+-` zoom in/out).
+            if down && alt && !shortcut && !session.stage_is_active() {
+                let handled = match name {
+                    "Home" | "0" | "Digit0" => {
+                        self.glide_backdrop_reset();
+                        self.cmd.show_toast("backdrop: 100% fit", false);
+                        true
+                    }
+                    "1" | "Digit1" => {
+                        let sz = play.output_size();
+                        let vp = if self.last_backdrop_vp.width > 0
+                            && self.last_backdrop_vp.height > 0
+                        {
+                            self.last_backdrop_vp
+                        } else {
+                            let w = play.attention().window();
+                            Placement {
+                                x: 0,
+                                y: 0,
+                                width: w[0].round().max(1.0) as u32,
+                                height: w[1].round().max(1.0) as u32,
+                            }
+                        };
+                        let z = play::zoom_for_native_1_to_1(sz.0, sz.1, vp);
+                        self.glide_backdrop_to(BackdropTransform {
+                            pan_x: 0.0,
+                            pan_y: 0.0,
+                            zoom: z,
+                        });
+                        let pct = (z * 100.0).round() as u32;
+                        self.cmd
+                            .show_toast(format!("backdrop: 1:1 native ({pct}%)"), false);
+                        true
+                    }
+                    "=" | "+" | "Equal" => {
+                        self.zoom_backdrop_at_cursor(1.25, play);
+                        true
+                    }
+                    "-" | "Minus" => {
+                        self.zoom_backdrop_at_cursor(1.0 / 1.25, play);
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    play.wake();
+                    return StudioKeyResult::Consumed {
+                        release_pointer: false,
+                    };
+                }
             }
 
             // `Space` hold in `GRAPH` tab enables Blender/Pixel-Composer hand-panning.
@@ -2301,6 +2605,35 @@ impl StudioHost {
                 || raw.eq_ignore_ascii_case("full")
             {
                 self.inspector.toggle_maximize();
+            } else if let Some(rest) = raw.strip_prefix("backdrop:") {
+                if rest == "fit" {
+                    self.glide_backdrop_reset();
+                    self.cmd.show_toast("backdrop: 100% fit", false);
+                } else if rest == "1:1" {
+                    let vp = self.last_backdrop_vp;
+                    let out = self.last_output_size;
+                    let z = if vp.width > 0 && vp.height > 0 && out.0 > 0 && out.1 > 0 {
+                        play::zoom_for_native_1_to_1(out.0, out.1, vp)
+                    } else {
+                        1.0
+                    };
+                    self.glide_backdrop_to(BackdropTransform {
+                        pan_x: 0.0,
+                        pan_y: 0.0,
+                        zoom: z,
+                    });
+                    let pct = (z * 100.0).round() as u32;
+                    self.cmd
+                        .show_toast(format!("backdrop: 1:1 native ({pct}%)"), false);
+                } else if let Ok(z) = rest.parse::<f32>() {
+                    self.glide_backdrop_to(BackdropTransform {
+                        pan_x: self.backdrop.pan_x,
+                        pan_y: self.backdrop.pan_y,
+                        zoom: z,
+                    });
+                    let pct = (z * 100.0).round() as u32;
+                    self.cmd.show_toast(format!("backdrop: {pct}%"), false);
+                }
             } else if let Some(rest) = raw.strip_prefix("opacity:") {
                 let next = if rest == "reset" {
                     crate::inspector::DEFAULT_GLASS_OPACITY
@@ -3016,5 +3349,135 @@ mod tests {
         host.on_scene_switch();
         assert!(host.inspector.is_graph_canvas_solo());
         assert!(!host.inspector.wants_graph_animation());
+    }
+
+    #[test]
+    fn blender_style_backdrop_pan_zoom_commands_reset_glide_and_standalone_guard() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), EMPTY_STAGE.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+        host.inspector.open_tab(InspectorTab::Graph);
+        play.landed_rect(
+            Some(PlacedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            }),
+            (640, 360),
+        );
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+        assert!(host.backdrop_transform(false).is_identity());
+        assert_eq!(host.backdrop_zoom_pct(false), None);
+
+        // 1. `Alt+Middle-Drag` works straight through the open Studio panel without leaking.
+        host.set_modifiers(false, false, true, false);
+        let _ = host.handle_pointer(400.0, 520.0, false, &mut session, &mut play);
+        let down = host.handle_button(
+            2,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (640, 360),
+            0.1,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(
+            down,
+            StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+        );
+        assert_eq!(host.cursor(), InspectorCursor::Grabbing);
+        let mv = host.handle_pointer(520.0, 460.0, false, &mut session, &mut play);
+        assert_eq!(mv, Some(InspectorAction::BackdropChanged));
+        let up = host.handle_button(
+            2,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (640, 360),
+            0.2,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(
+            up,
+            StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+        );
+        let panned = host.backdrop_transform(false);
+        assert!((panned.pan_x - 120.0).abs() < 0.5 && (panned.pan_y + 60.0).abs() < 0.5);
+        assert_eq!(host.backdrop_zoom_pct(false), Some(100));
+
+        // 2. `Alt+Wheel` performs cursor-anchored zoom even while hovering Graph canvas.
+        let wh = host.handle_wheel(1.0, false, &mut session, &play);
+        assert_eq!(wh, Some(InspectorAction::BackdropChanged));
+        assert!(host.backdrop_transform(false).zoom > 1.10);
+
+        // 3. Standalone (`suppressed = true`) always returns IDENTITY & hides badge.
+        assert!(host.backdrop_transform(true).is_identity());
+        assert_eq!(host.backdrop_zoom_pct(true), None);
+
+        // 4. `Alt+Home` glides smoothly back to 100% Fit and settles to 0% idle CPU.
+        let reset_key = host.handle_key_ext(
+            "Home",
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(reset_key, StudioKeyResult::Consumed { .. }));
+        for _ in 0..160 {
+            if !host.tick_backdrop(false) {
+                break;
+            }
+        }
+        assert!(!host.is_backdrop_gliding());
+        assert!(host.backdrop_transform(false).is_identity());
+
+        // 5. `:backdrop 250%` command glides cleanly to 2.5x zoom; scene switch resets cleanly.
+        let out = host.submit_console_command("backdrop 250%", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(out, true, &mut session, &mut play, &proto);
+        for _ in 0..160 {
+            if !host.tick_backdrop(false) {
+                break;
+            }
+        }
+        assert!((host.backdrop_transform(false).zoom - 2.5).abs() < 0.01);
+        host.on_scene_switch();
+        assert!(host.backdrop_transform(false).is_identity());
     }
 }

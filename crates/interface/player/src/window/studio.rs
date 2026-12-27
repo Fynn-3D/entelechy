@@ -298,6 +298,61 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn backdrop_transform(
+        &self,
+        standalone: bool,
+    ) -> entelechy_stage::BackdropTransform {
+        #[cfg(feature = "studio")]
+        {
+            self.host.backdrop_transform(standalone)
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            entelechy_stage::BackdropTransform::IDENTITY
+        }
+    }
+
+    #[inline]
+    pub(super) fn tick_backdrop(&mut self, standalone: bool) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.host.tick_backdrop(standalone)
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_backdrop_changed(&mut self, standalone: bool) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.is_active(standalone) && self.host.take_backdrop_changed()
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_backdrop_gliding(&self, standalone: bool) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.is_active(standalone) && self.host.is_backdrop_gliding()
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            false
+        }
+    }
+
+    #[inline]
     pub(super) fn has_active_flash(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {

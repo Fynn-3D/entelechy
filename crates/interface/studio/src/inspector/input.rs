@@ -1576,6 +1576,7 @@ impl Inspector {
                 self.bump_canvas();
                 InspectorAction::Consumed
             }
+            HitTarget::BackdropReset => InspectorAction::BackdropReset,
             HitTarget::GraphToggleGroups => {
                 self.param_popover = None;
                 self.graph.toggle_all_groups();

@@ -50,6 +50,8 @@ pub fn is_global_console_command(raw: &str) -> bool {
             | "theme"
             | "skin"
             | "dock"
+            | "backdrop"
+            | "bg"
             | "inspector"
             | "studio"
             | "help"

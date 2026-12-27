@@ -1058,6 +1058,34 @@ impl Inspector {
             && self.panel_resize.is_none()
     }
 
+    /// Whether the pointer is currently hovering a scrubbable or stepped
+    /// parameter control (so `Alt+Wheel` continues nudging that parameter while
+    /// `Alt+Wheel` everywhere else zooms the Player Backdrop).
+    pub fn is_hovering_param_row(&self) -> bool {
+        if !self.open || self.param_popover.is_some() {
+            return self.param_popover.is_some();
+        }
+        let Some((hx, hy)) = self.hover_pos else {
+            return false;
+        };
+        matches!(
+            self.layout.hit_test(hx, hy),
+            Some(
+                HitTarget::ParamScrub { .. }
+                    | HitTarget::NodeParamScrub { .. }
+                    | HitTarget::RecordFieldScrub { .. }
+                    | HitTarget::ParamStepInt { .. }
+                    | HitTarget::NodeParamStepInt { .. }
+                    | HitTarget::RecordFieldStepInt { .. }
+                    | HitTarget::ParamOpenDropdown { .. }
+                    | HitTarget::ParamOpenColor { .. }
+                    | HitTarget::ParamOpenXyPad { .. }
+                    | HitTarget::ParamOpenDirSphere { .. }
+                    | HitTarget::ParamOpenMatrix { .. }
+            )
+        )
+    }
+
     /// Whether the Inspector currently owns keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
         self.open

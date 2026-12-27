@@ -9,9 +9,11 @@ use std::time::Instant;
 use entelechy_gpu::present::{Overlay, Reticle, Tile};
 #[cfg(feature = "software-blit")]
 use entelechy_stage as play;
+#[cfg(feature = "studio")]
+use entelechy_stage::Placement;
 #[cfg(all(feature = "software-blit", feature = "studio"))]
 use entelechy_stage::hud;
-use entelechy_stage::{Frame, Placement, View};
+use entelechy_stage::{Frame, PlacedRect, View, place_in_viewport};
 
 use super::{WindowHooks, WindowRunner, clock, should_download_after_present_error};
 
@@ -41,11 +43,13 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.reconcile_audio_before_frame();
         let view = self.view();
         let standalone = self.play.is_standalone();
+        let backdrop_glided = self.studio.tick_backdrop(standalone);
+        let backdrop_changed = backdrop_glided | self.studio.take_backdrop_changed(standalone);
         let cmd_changed = self.refresh_cmd_overlay(view);
         let insp_rev_before = self.studio.insp_rev(standalone);
         #[cfg(feature = "studio")]
         let insp_user_changed = if self.studio_active() {
-            self.studio.take_inspector_user_changed()
+            self.studio.take_inspector_user_changed() || backdrop_changed
         } else {
             false
         };
@@ -65,7 +69,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 standalone,
                 &self.session,
                 &self.play,
-                insp_changed || cmd_changed,
+                insp_changed || cmd_changed || backdrop_changed,
                 insp_user_changed,
                 self.hooks.is_serving(),
                 audio_active,
@@ -74,7 +78,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             ) {
                 let (placement, _, _) = self.show(output);
                 if placement.is_some() {
-                    self.play.landed(placement, self.last_size);
+                    self.play.landed_rect(placement, self.last_size);
                 }
                 return None;
             }
@@ -86,12 +90,15 @@ impl<H: WindowHooks> WindowRunner<H> {
         match frame {
             Frame::Wait => {
                 if self.last_output.is_some()
-                    && (insp_changed || cmd_changed || self.studio.cmd_open(standalone))
+                    && (insp_changed
+                        || cmd_changed
+                        || backdrop_changed
+                        || self.studio.cmd_open(standalone))
                 {
                     if let Some(output) = self.last_output {
                         let (placement, _, _) = self.show(output);
                         if placement.is_some() {
-                            self.play.landed(placement, self.last_size);
+                            self.play.landed_rect(placement, self.last_size);
                         }
                     }
                 } else if self.play.panel().is_some() && self.show_blank_overlay() {
@@ -101,7 +108,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             Frame::Failed => {
                 let placement = self.show_failed();
-                self.play.landed(placement, self.last_size);
+                self.play.landed_rect(placement, self.last_size);
                 None
             }
             Frame::Shown(shown) => {
@@ -118,7 +125,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     Some(prev) => prev * 0.70 + full_ms * 0.30,
                     None => full_ms,
                 });
-                self.play.placed(
+                self.play.placed_in(
                     placement,
                     self.last_size,
                     path,
@@ -324,7 +331,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             .as_ref()
             .map(|w| (w.inner_size(), w.scale_factor().round().max(1.0) as u32));
         if let Some((size, scale_px)) = win_info {
-            let place = self.play.placement();
+            let place = self.play.placed_rect();
             self.refresh_pen_overlay(size.width, size.height, scale_px, place);
         }
         if let (Some(window), Some(presenter), Some(display)) =
@@ -344,13 +351,13 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.blit().is_some()
     }
 
-    fn show_failed(&mut self) -> Option<Placement> {
+    fn show_failed(&mut self) -> Option<PlacedRect> {
         let win_info = self
             .window
             .as_ref()
             .map(|w| (w.inner_size(), w.scale_factor().round().max(1.0) as u32));
         if let Some((size, scale_px)) = win_info {
-            let place = self.play.placement();
+            let place = self.play.placed_rect();
             self.refresh_pen_overlay(size.width, size.height, scale_px, place);
         }
         let vp_opt = self.window.as_ref().map(|w| {
@@ -358,6 +365,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             let scale_px = w.scale_factor().round().max(1.0) as u32;
             self.scene_viewport(size.width, size.height, scale_px)
         });
+        let backdrop = self.studio.backdrop_transform(self.play.is_standalone());
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
@@ -373,13 +381,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
                 window.pre_present_notify();
-                if let Ok(placement) = display.present_in(
+                if let Ok(placement) = display.present_in_view(
                     presenter,
                     device,
                     width,
                     height,
                     encoding,
                     vp,
+                    backdrop,
                     size.width,
                     size.height,
                     overlay,
@@ -405,7 +414,8 @@ impl<H: WindowHooks> WindowRunner<H> {
     fn show(
         &mut self,
         output: entelechy_kernel::Handle,
-    ) -> (Option<Placement>, &'static str, bool) {
+    ) -> (Option<PlacedRect>, &'static str, bool) {
+        let backdrop = self.studio.backdrop_transform(self.play.is_standalone());
         let dev_dims = self
             .window
             .as_ref()
@@ -415,9 +425,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let scale_px = w.scale_factor().round().max(1.0) as u32;
                 let vp = self.scene_viewport(size.width, size.height, scale_px);
                 let place = if vp.width > 0 && vp.height > 0 {
-                    entelechy_gpu::present::placement_in(width, height, vp)
+                    place_in_viewport(width, height, vp, backdrop)
                 } else {
-                    Placement::default()
+                    PlacedRect::default()
                 };
                 (size, scale_px, vp, place)
             });
@@ -452,20 +462,21 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.studio.mark_inspector_uploaded();
                     }
                     self.last_size = (width, height);
-                    return (Some(Placement::default()), "inspector maximized", false);
+                    return (Some(PlacedRect::default()), "inspector maximized", false);
                 }
                 let result = {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
                     let display = self.display.as_ref().expect("checked");
                     window.pre_present_notify();
-                    display.present_in(
+                    display.present_in_view(
                         presenter,
                         device,
                         width,
                         height,
                         encoding,
                         vp,
+                        backdrop,
                         size.width,
                         size.height,
                         overlay,
@@ -493,18 +504,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                 }
             }
             if vp.width == 0 || vp.height == 0 {
-                self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
+                self.refresh_pen_overlay(size.width, size.height, scale_px, PlacedRect::default());
                 let window = self.window.as_ref().expect("checked");
                 let presenter = self.presenter.as_mut().expect("checked");
                 let display = self.display.as_ref().expect("checked");
                 let overlay = Self::build_overlay(&self.studio, &self.play);
                 window.pre_present_notify();
                 let _ = display.present_blank(presenter, size.width, size.height, overlay);
-                return (Some(Placement::default()), "inspector maximized", false);
+                return (Some(PlacedRect::default()), "inspector maximized", false);
             }
             if let Ok(image) = self.session.picture(output) {
                 let (w, h) = (image.width(), image.height());
-                let place = entelechy_gpu::present::placement_in(w, h, vp);
+                let place = place_in_viewport(w, h, vp, backdrop);
                 self.refresh_pen_overlay(size.width, size.height, scale_px, place);
                 let result = {
                     let window = self.window.as_ref().expect("checked");
@@ -512,12 +523,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let display = self.display.as_ref().expect("checked");
                     let overlay = Self::build_overlay(&self.studio, &self.play);
                     window.pre_present_notify();
-                    display.present_pixels_in(
+                    display.present_pixels_in_view(
                         presenter,
                         image.pixels(),
                         w,
                         h,
                         vp,
+                        backdrop,
                         size.width,
                         size.height,
                         overlay,
@@ -540,7 +552,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
-            self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
+            self.refresh_pen_overlay(size.width, size.height, scale_px, PlacedRect::default());
             let window = self.window.as_ref().expect("checked");
             let presenter = self.presenter.as_mut().expect("checked");
             let display = self.display.as_ref().expect("checked");
@@ -552,7 +564,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             {
                 self.studio.mark_inspector_uploaded();
             }
-            return (Some(Placement::default()), "blank with overlay", false);
+            return (Some(PlacedRect::default()), "blank with overlay", false);
         }
         let downloaded = match self.session.picture(output) {
             Ok(image) => {
@@ -566,7 +578,7 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     #[cfg(feature = "software-blit")]
-    fn blit(&mut self) -> Option<Placement> {
+    fn blit(&mut self) -> Option<PlacedRect> {
         if self.presenter.is_some() && self.last_frame.is_none() {
             return None;
         }
@@ -580,16 +592,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             )
         };
         let vp = self.scene_viewport(win_size.width, win_size.height, scale_px);
+        let backdrop = self.studio.backdrop_transform(self.play.is_standalone());
         let planned_place = if vp.width > 0 && vp.height > 0 {
-            let inner = play::placement(self.last_size.0, self.last_size.1, vp.width, vp.height);
-            Placement {
-                x: vp.x.saturating_add(inner.x),
-                y: vp.y.saturating_add(inner.y),
-                width: inner.width,
-                height: inner.height,
-            }
+            place_in_viewport(self.last_size.0, self.last_size.1, vp, backdrop)
         } else {
-            Placement::default()
+            PlacedRect::default()
         };
         self.refresh_pen_overlay(win_size.width, win_size.height, scale_px, planned_place);
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
@@ -613,17 +620,18 @@ impl<H: WindowHooks> WindowRunner<H> {
             .as_ref()
             .map_or(&[][..], entelechy_kernel::Image::pixels);
         let placement = if vp.width > 0 && vp.height > 0 {
-            play::present_into(
+            play::present_into_transformed(
                 pixels,
                 self.last_size.0,
                 self.last_size.1,
                 vp,
+                planned_place,
                 size.width,
                 size.height,
                 &mut buffer,
             )
         } else {
-            Placement::default()
+            PlacedRect::default()
         };
         self.studio.stamp_cpu_pixels(
             &self.play,
@@ -637,7 +645,7 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     #[cfg(not(feature = "software-blit"))]
-    fn blit(&mut self) -> Option<Placement> {
+    fn blit(&mut self) -> Option<PlacedRect> {
         None
     }
 }

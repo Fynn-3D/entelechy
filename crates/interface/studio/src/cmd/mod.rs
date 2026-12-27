@@ -138,6 +138,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "adjust Studio glass translucency percentage (or omit to reset to 20% default)",
     },
     CommandSpec {
+        name: "backdrop",
+        usage: "backdrop [fit|1:1|reset|<pct>]",
+        summary: "pan/zoom Player backdrop view (Alt+Mid-Drag pan, Alt+Wheel zoom, Alt+Home reset)",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

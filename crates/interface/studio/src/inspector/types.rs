@@ -290,6 +290,9 @@ pub struct InspectorFrameInfo {
     pub anim_time: f32,
     /// Host clock timestamp (`play.now()`) in seconds for live mention timers.
     pub host_now: f64,
+    /// Non-default Player Backdrop zoom percentage (`Some(pct)` when panned or
+    /// zoomed away from 100% Fit; `None` at resting default for zero UI noise).
+    pub backdrop_zoom_pct: Option<u32>,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -331,6 +334,10 @@ pub enum InspectorAction {
     },
     /// A Node Graph topology edit was refused cleanly without harming the running scene.
     GraphEditRejected(String),
+    /// Player Backdrop 2D pan/zoom changed interactively (requests lightweight re-present).
+    BackdropChanged,
+    /// User clicked the Backdrop status badge to smoothly reset Backdrop to 100% Fit.
+    BackdropReset,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -526,6 +533,7 @@ pub(super) enum HitTarget {
     GraphKernelArea,
     GraphLayout(GraphLayoutMode),
     GraphFit,
+    BackdropReset,
     GraphToggleGroups,
     GraphToggleLabels,
     GraphAddNode,

@@ -13,7 +13,7 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 use super::render::draw_tapered_v;
 use super::{
     DockBlend, GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
-    InspectorTab, PaneCollapse, ResizeEdge, ScrollKind, SplitterKind,
+    InspectorTab, PaneCollapse, Rect, ResizeEdge, ScrollKind, SplitterKind,
 };
 
 /// Resolved two-tone content for the bottom Hint bar.
@@ -388,6 +388,10 @@ impl Inspector {
             HitTarget::GraphFit => {
                 FooterHint::active("FIT VIEW", "center and frame entire graph · :graph fit")
             }
+            HitTarget::BackdropReset => FooterHint::active(
+                "BACKDROP",
+                "click or Alt+Home to reset Player backdrop · Alt+Mid-Drag pan · Alt+Wheel zoom",
+            ),
             HitTarget::GraphAddNode => FooterHint::active(
                 "ADD NODE",
                 "browse Catalog Kernels & preset graphs to place on canvas · Tab / Shift+A",
@@ -897,7 +901,18 @@ impl Inspector {
 
         hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, m.h, m.bg_argb);
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
-        let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
+        let bg_badge_str = info.backdrop_zoom_pct.map(|pct| format!("bg {pct}% ↺"));
+        let bg_badge_w = bg_badge_str
+            .as_ref()
+            .map_or(0, |t| (hud::str_display_cols(t) as u32) * char_w + 10 * s);
+        let total_right_reserve = right_reserve
+            + if bg_badge_w > 0 {
+                bg_badge_w + 6 * s
+            } else {
+                0
+            };
+        let avail_w =
+            (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + total_right_reserve + 4 * s);
         let max_cols = (avail_w / char_w) as usize;
         if max_cols > 0 {
             let badge_cols = hud::str_display_cols(&hint.badge).min(max_cols.min(20));
@@ -930,7 +945,7 @@ impl Inspector {
                 );
                 let detail_x = sep_x + 5 * s;
                 let detail_cols = (m.chrome_x + m.chrome_w)
-                    .saturating_sub(detail_x + right_reserve + 4 * s)
+                    .saturating_sub(detail_x + total_right_reserve + 4 * s)
                     / char_w;
                 if detail_cols >= 3 {
                     let detail_col = if hint.active { pal.ivory } else { pal.muted };
@@ -944,6 +959,68 @@ impl Inspector {
                         detail_col,
                     );
                 }
+            }
+        }
+
+        if let Some(bg_txt) = bg_badge_str
+            && bg_badge_w + right_reserve + 8 * s < m.chrome_w
+        {
+            let bx = (m.chrome_x + m.chrome_w).saturating_sub(right_reserve + bg_badge_w + 4 * s);
+            let by = m.y + 2 * s;
+            let bh = m.h.saturating_sub(3 * s).max(10 * s);
+            let hovered = self.layout.bounds.is_some_and(|b| {
+                self.hover_pos.is_some_and(|(hx, hy)| {
+                    Rect {
+                        x: b.x + bx,
+                        y: b.y + by,
+                        w: bg_badge_w,
+                        h: bh,
+                    }
+                    .contains(hx, hy)
+                })
+            });
+            super::render::blend_rect_argb(
+                panel,
+                bx,
+                by,
+                bg_badge_w,
+                bh,
+                crate::theme::scale_alpha_f32(
+                    pal.row_sel_bg,
+                    if hovered {
+                        0.72
+                    } else {
+                        self.mist_alpha(0.32, 0.56)
+                    },
+                ),
+            );
+            super::render::draw_tapered_h(
+                panel,
+                bx + 2 * s,
+                by + bh.saturating_sub(s),
+                bg_badge_w.saturating_sub(4 * s),
+                s,
+                crate::theme::scale_alpha_f32(pal.accent, if hovered { 0.85 } else { 0.45 }),
+            );
+            hud::draw_text_argb(
+                panel,
+                &bg_txt,
+                bx + 5 * s,
+                m.y + 4 * s,
+                s,
+                hud::str_display_cols(&bg_txt),
+                if hovered { pal.ivory } else { pal.accent },
+            );
+            if !only_if_changed && let Some(b) = self.layout.bounds {
+                self.layout.hits.push((
+                    Rect {
+                        x: b.x + bx,
+                        y: b.y + by,
+                        w: bg_badge_w,
+                        h: bh,
+                    },
+                    HitTarget::BackdropReset,
+                ));
             }
         }
 

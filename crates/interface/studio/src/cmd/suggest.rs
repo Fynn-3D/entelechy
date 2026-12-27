@@ -574,6 +574,29 @@ impl CommandPalette {
                     })
                     .collect()
             }
+            "backdrop" | "bg" => {
+                const MODES: &[(&str, &str)] = &[
+                    (
+                        "fit",
+                        "smoothly reset Player backdrop to 100% Fit (Alt+Home)",
+                    ),
+                    ("1:1", "view crisp 1:1 native scene pixels (Alt+1)"),
+                    ("50%", "zoom Player backdrop out to 50%"),
+                    ("200%", "inspect Player backdrop at 200%"),
+                    ("400%", "pixel-inspect Player backdrop at 400%"),
+                ];
+                MODES
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("backdrop {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("backdrop {t}")),
+                        quick_exec: Some(format!("backdrop {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
             "serve" | "listen" | "mcp" => {
                 const PORTS: &[(&str, &str)] = &[
                     ("7788", "default local TCP/WS Creation Protocol port"),

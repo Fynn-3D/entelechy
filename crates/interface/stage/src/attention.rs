@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use entelechy_rules::placement::Placement;
+use entelechy_rules::placement::{PlacedRect, Placement};
 
 /// Maximum number of recent semantic interaction events retained in memory.
 pub const MAX_ATTENTION_EVENTS: usize = 16;
@@ -99,10 +99,12 @@ impl AttentionPoint {
 
     /// Reprojects this point into physical window coordinates inside `place`.
     pub fn to_window(self, place: &Placement) -> (f32, f32) {
-        (
-            place.x as f32 + self.u * place.width as f32,
-            place.y as f32 + self.v * place.height as f32,
-        )
+        self.to_window_rect(PlacedRect::from(*place))
+    }
+
+    /// Reprojects this point into physical window coordinates inside signed `rect`.
+    pub fn to_window_rect(self, rect: PlacedRect) -> (f32, f32) {
+        (rect.x + self.u * rect.width, rect.y + self.v * rect.height)
     }
 }
 
@@ -1169,19 +1171,30 @@ impl Attention {
         output_size: (u32, u32),
         now: f64,
     ) -> Option<ActiveMark> {
+        self.active_mark_rect(&PlacedRect::from(*placement), output_size, now)
+    }
+
+    /// Computes the live screen-space reticle geometry for signed `rect`
+    /// (supporting Backdrop pan/zoom) and `output_size` at host clock `now`.
+    pub fn active_mark_rect(
+        &self,
+        rect: &PlacedRect,
+        output_size: (u32, u32),
+        now: f64,
+    ) -> Option<ActiveMark> {
         let mark = self.mark.as_ref()?;
         if let Some(end) = mark.expires_at
             && now >= end
         {
             return None;
         }
-        if placement.width == 0 || placement.height == 0 {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
         }
         let w = output_size.0.max(1) as f32;
         let h = output_size.1.max(1) as f32;
-        let x = placement.x as f32 + (mark.point.x + 0.5) * placement.width as f32 / w;
-        let y = placement.y as f32 + (mark.point.y + 0.5) * placement.height as f32 / h;
+        let x = rect.x + (mark.point.x + 0.5) * rect.width / w;
+        let y = rect.y + (mark.point.y + 0.5) * rect.height / h;
         let age = (now - mark.created_at).max(0.0);
         let fade_in = (age / 0.14).clamp(0.0, 1.0);
         let fade_out = match mark.expires_at {
