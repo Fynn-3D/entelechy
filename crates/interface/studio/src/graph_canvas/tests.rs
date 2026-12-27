@@ -2253,10 +2253,16 @@ fn graph_soul_polish_glass_cards_retina_font_zero_drag_l0_align_guides_and_edge_
         "0% glass Flow card must render true frosted glass (not opaque 0xF0), got alpha={card_a}"
     );
 
-    // 3. Dragging a node in Flow (and Nebula) causes ZERO L0 backdrop rebuilds during drag!
+    // 3. Dragging a node in Flow causes ZERO L0 backdrop rebuilds AND live-repaints L1!
     let bd_before_flow = canvas.backdrop_rebuilds();
+    let rect_before_drag = canvas
+        .local_hits()
+        .iter()
+        .find(|h| h.id == "init")
+        .expect("init hit before drag")
+        .rect;
     for _ in 0..5 {
-        canvas.drag_nodes_by_snapped("init", 4.0, 2.0, 1, false);
+        canvas.drag_nodes_by_snapped("init", 12.0, 6.0, 1, false);
         canvas.render_into(
             &mut panel,
             &session,
@@ -2271,11 +2277,41 @@ fn graph_soul_polish_glass_cards_retina_font_zero_drag_l0_align_guides_and_edge_
             InspectorTheme::Soul,
         );
     }
+    let rect_during_drag = canvas
+        .local_hits()
+        .iter()
+        .find(|h| h.id == "init")
+        .expect("init hit during drag")
+        .rect;
+    assert_ne!(
+        rect_during_drag.0, rect_before_drag.0,
+        "L1 graph layer MUST live-repaint moved card on every drag frame"
+    );
+    assert_ne!(
+        rect_during_drag.1, rect_before_drag.1,
+        "L1 graph layer MUST live-repaint moved card Y on every drag frame"
+    );
     canvas.set_node_dragging(false);
     assert_eq!(
         canvas.backdrop_rebuilds(),
         bd_before_flow,
         "dragging nodes in Flow must never rebuild L0 dot-grid backdrop"
+    );
+
+    // 3b. `Alt`-drag 16-unit grid snap accumulates small deltas instead of sticking at 0.
+    let x_before_snap = canvas.items.iter().find(|i| i.id == "init").unwrap().x;
+    for _ in 0..12 {
+        canvas.drag_nodes_by_snapped("init", 2.0, 0.0, 1, true);
+    }
+    let x_after_snap = canvas.items.iter().find(|i| i.id == "init").unwrap().x;
+    canvas.set_node_dragging(false);
+    assert!(
+        (x_after_snap - x_before_snap).abs() >= 15.5,
+        "small incremental Alt-drags must accumulate across 16-unit grid steps ({x_before_snap} -> {x_after_snap})"
+    );
+    assert!(
+        (x_after_snap / 16.0 - (x_after_snap / 16.0).round()).abs() < 1e-3,
+        "Alt-snapped X must land cleanly on a 16-unit grid line, got {x_after_snap}"
     );
 
     // 4. Multi-node alignment (horizontal & vertical) aligns selected node centers cleanly.

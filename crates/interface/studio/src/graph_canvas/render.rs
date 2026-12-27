@@ -144,6 +144,7 @@ impl GraphCanvas {
         }
         let key = StaticLayerKey {
             backdrop,
+            drag_rev: self.drag_rev,
             selected: self.selected.clone(),
             selected_sig,
             hovered: self.hovered.clone(),

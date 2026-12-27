@@ -408,6 +408,7 @@ pub(super) struct BackdropKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StaticLayerKey {
     pub(super) backdrop: BackdropKey,
+    pub(super) drag_rev: u64,
     pub(super) selected: Option<String>,
     pub(super) selected_sig: u64,
     pub(super) hovered: Option<String>,
@@ -576,6 +577,10 @@ pub struct GraphCanvas {
     /// True while a pointer is actively dragging node(s), suppressing redundant
     /// L0 nebula backdrop rebuilds until release.
     pub(super) node_dragging: bool,
+    /// Unsnapped `(id, start_x, start_y)` anchor positions for the active node drag.
+    pub(super) drag_raw_anchor: Vec<(String, f32, f32)>,
+    /// Unsnapped accumulated world-space `(dx, dy)` delta for the active node drag.
+    pub(super) drag_raw_accum: (f32, f32),
     /// Optional world-space X/Y alignment guide coordinates shown subtly while
     /// dragging a card in `Flow` / `Seed` mode.
     pub(super) align_guide_x: Option<f32>,
@@ -639,6 +644,8 @@ impl Default for GraphCanvas {
             touch_mode: false,
             glass_alpha_scale: 51,
             node_dragging: false,
+            drag_raw_anchor: Vec::new(),
+            drag_raw_accum: (0.0, 0.0),
             align_guide_x: None,
             align_guide_y: None,
             hud_fit_rect: (0, 0, 0, 0),
@@ -951,11 +958,13 @@ impl GraphCanvas {
     }
 
     /// Marks active node drag state so L0 backdrop stays cached during dragging
-    /// and smart alignment guides clear cleanly on release.
+    /// and smart alignment guides / unsnapped drag accumulators clear on release.
     pub fn set_node_dragging(&mut self, active: bool) {
         if self.node_dragging != active {
             self.node_dragging = active;
             if !active {
+                self.drag_raw_anchor.clear();
+                self.drag_raw_accum = (0.0, 0.0);
                 self.align_guide_x = None;
                 self.align_guide_y = None;
                 // Trigger one clean L0 nebula refresh on release if nodes moved.
@@ -1225,6 +1234,8 @@ impl GraphCanvas {
         self.wire_cut = None;
         self.splice_target = None;
         self.node_dragging = false;
+        self.drag_raw_anchor.clear();
+        self.drag_raw_accum = (0.0, 0.0);
         self.align_guide_x = None;
         self.align_guide_y = None;
         self.hud_fit_rect = (0, 0, 0, 0);
@@ -1268,6 +1279,8 @@ impl GraphCanvas {
         self.wire_cut = None;
         self.splice_target = None;
         self.node_dragging = false;
+        self.drag_raw_anchor.clear();
+        self.drag_raw_accum = (0.0, 0.0);
         self.align_guide_x = None;
         self.align_guide_y = None;
         self.hud_fit_rect = (0, 0, 0, 0);
@@ -1381,8 +1394,9 @@ impl GraphCanvas {
         self.drag_nodes_by_snapped(primary_id, dx_px, dy_px, scale, false);
     }
 
-    /// Moves `primary_id` (and multi-selection) with optional 16-unit grid snap
-    /// (`snap_grid = true`, e.g. `Alt`-drag) and smart Flow/Seed alignment guides.
+    /// Moves `primary_id` (and multi-selection) with an unsnapped drag accumulator
+    /// so `Alt` 16-unit grid snap and Flow/Seed magnetic alignment guides never
+    /// stick or lose small per-frame mouse deltas.
     pub fn drag_nodes_by_snapped(
         &mut self,
         primary_id: &str,
@@ -1391,63 +1405,117 @@ impl GraphCanvas {
         scale: u32,
         snap_grid: bool,
     ) {
+        let needs_anchor = !self.node_dragging
+            || self.drag_raw_anchor.is_empty()
+            || !self
+                .drag_raw_anchor
+                .iter()
+                .any(|(id, _, _)| id == primary_id);
+        if needs_anchor {
+            self.drag_raw_anchor.clear();
+            self.drag_raw_accum = (0.0, 0.0);
+            if self.selected_set.len() > 1 && self.selected_set.contains(primary_id) {
+                for it in &self.items {
+                    if self.selected_set.contains(&it.id) {
+                        self.drag_raw_anchor.push((it.id.clone(), it.x, it.y));
+                    }
+                }
+            } else if let Some(it) = self.items.iter().find(|it| it.id == primary_id) {
+                self.drag_raw_anchor.push((it.id.clone(), it.x, it.y));
+            }
+        }
         self.node_dragging = true;
         self.cam_glide = None;
-        if self.selected_set.len() > 1 && self.selected_set.contains(primary_id) {
-            self.align_guide_x = None;
-            self.align_guide_y = None;
-            let ids: Vec<String> = self.selected_set.iter().cloned().collect();
-            for id in ids {
-                self.drag_node_by(&id, dx_px, dy_px, scale);
-            }
+
+        let Some(&(_, anchor_x, anchor_y)) = self
+            .drag_raw_anchor
+            .iter()
+            .find(|(id, _, _)| id == primary_id)
+        else {
             return;
-        }
-        self.drag_node_by(primary_id, dx_px, dy_px, scale);
-        self.align_guide_x = None;
-        self.align_guide_y = None;
-        if !matches!(self.mode, GraphLayoutMode::Flow | GraphLayoutMode::Seed) {
-            return;
-        }
+        };
         let Some(p_idx) = self.items.iter().position(|it| it.id == primary_id) else {
             return;
         };
-        if snap_grid {
-            let it = &mut self.items[p_idx];
-            it.x = (it.x / 16.0).round() * 16.0;
-            it.y = (it.y / 16.0).round() * 16.0;
-            if it.kind == GraphNodeKind::Draft {
-                if let Some(d) = self.draft_nodes.iter_mut().find(|d| d.id == it.id) {
-                    d.world_x = it.x;
-                    d.world_y = it.y;
+        let pw = self.items[p_idx].w;
+        let ph = self.items[p_idx].h;
+
+        let denom = (self.zoom * scale.max(1) as f32).max(MIN_EFF_SCALE) as f64;
+        self.drag_raw_accum.0 += (dx_px / denom) as f32;
+        self.drag_raw_accum.1 += (dy_px / denom) as f32;
+
+        let raw_x = anchor_x + self.drag_raw_accum.0;
+        let raw_y = anchor_y + self.drag_raw_accum.1;
+        self.align_guide_x = None;
+        self.align_guide_y = None;
+
+        let (mut target_x, mut target_y) = if snap_grid {
+            ((raw_x / 16.0).round() * 16.0, (raw_y / 16.0).round() * 16.0)
+        } else {
+            (raw_x, raw_y)
+        };
+
+        let single_card_mode = matches!(self.mode, GraphLayoutMode::Flow | GraphLayoutMode::Seed)
+            && self.drag_raw_anchor.len() == 1;
+        if single_card_mode {
+            let pcx = target_x + pw * 0.5;
+            let pcy = target_y + ph * 0.5;
+            let snap_tol = if snap_grid { 0.75 } else { 5.0 };
+            let mut best_x: Option<(f32, f32)> = None;
+            let mut best_y: Option<(f32, f32)> = None;
+            for (idx, other) in self.items.iter().enumerate() {
+                if idx == p_idx {
+                    continue;
                 }
-            } else {
-                self.node_offsets.insert(
-                    (self.mode, it.id.clone()),
-                    (it.x - it.base_x, it.y - it.base_y),
-                );
+                let ocx = other.x + other.w * 0.5;
+                let ocy = other.y + other.h * 0.5;
+                let dx = (pcx - ocx).abs();
+                let dy = (pcy - ocy).abs();
+                if dx <= snap_tol && best_x.is_none_or(|(bd, _)| dx < bd) {
+                    best_x = Some((dx, ocx));
+                }
+                if dy <= snap_tol && best_y.is_none_or(|(bd, _)| dy < bd) {
+                    best_y = Some((dy, ocy));
+                }
+            }
+            if let Some((_, ocx)) = best_x {
+                if !snap_grid {
+                    target_x = ocx - pw * 0.5;
+                }
+                self.align_guide_x = Some(ocx);
+            }
+            if let Some((_, ocy)) = best_y {
+                if !snap_grid {
+                    target_y = ocy - ph * 0.5;
+                }
+                self.align_guide_y = Some(ocy);
             }
         }
-        let pcx = self.items[p_idx].x + self.items[p_idx].w * 0.5;
-        let pcy = self.items[p_idx].y + self.items[p_idx].h * 0.5;
-        let mut best_x: Option<(f32, f32)> = None;
-        let mut best_y: Option<(f32, f32)> = None;
-        for (idx, other) in self.items.iter().enumerate() {
-            if idx == p_idx {
-                continue;
-            }
-            let ocx = other.x + other.w * 0.5;
-            let ocy = other.y + other.h * 0.5;
-            let dx = (pcx - ocx).abs();
-            let dy = (pcy - ocy).abs();
-            if dx <= 5.0 && best_x.is_none_or(|(bd, _)| dx < bd) {
-                best_x = Some((dx, ocx));
-            }
-            if dy <= 5.0 && best_y.is_none_or(|(bd, _)| dy < bd) {
-                best_y = Some((dy, ocy));
+
+        let applied_dx = target_x - anchor_x;
+        let applied_dy = target_y - anchor_y;
+        let anchors: Vec<(String, f32, f32)> = self.drag_raw_anchor.clone();
+        for (id, sx, sy) in anchors {
+            let nx = sx + applied_dx;
+            let ny = sy + applied_dy;
+            if let Some(it) = self.items.iter_mut().find(|n| n.id == id) {
+                it.x = nx;
+                it.y = ny;
+                if it.kind == GraphNodeKind::Draft {
+                    it.base_x = nx;
+                    it.base_y = ny;
+                    if let Some(d) = self.draft_nodes.iter_mut().find(|d| d.id == id) {
+                        d.world_x = nx;
+                        d.world_y = ny;
+                    }
+                } else {
+                    self.node_offsets
+                        .insert((self.mode, id), (nx - it.base_x, ny - it.base_y));
+                }
             }
         }
-        self.align_guide_x = best_x.map(|(_, cx)| cx);
-        self.align_guide_y = best_y.map(|(_, cy)| cy);
+        self.drag_rev = self.drag_rev.wrapping_add(1);
+        self.needs_fit = false;
     }
 
     /// Active marquee box selection rectangle, if currently dragging.
