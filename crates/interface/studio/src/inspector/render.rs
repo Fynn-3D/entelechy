@@ -1440,8 +1440,13 @@ impl Inspector {
                 } else {
                     side_feather
                 };
+                // Whisper ambient accent aurora along the docked drag edge even at
+                // rest (~24%), blooming seamlessly to full brightness on hover/drag.
+                const IDLE_EDGE_GLOW: f32 = 0.24;
                 let edge_intensity = if self.motion.ticked_by_host {
-                    self.motion.edge_hover + 0.42 * self.motion.edge_drag
+                    IDLE_EDGE_GLOW
+                        + (1.0 - IDLE_EDGE_GLOW) * self.motion.edge_hover
+                        + 0.42 * self.motion.edge_drag
                 } else if resize_hot {
                     if self.panel_resize.is_some() {
                         1.42
@@ -1449,7 +1454,7 @@ impl Inspector {
                         1.0
                     }
                 } else {
-                    0.0
+                    IDLE_EDGE_GLOW
                 };
                 if edge_intensity > 0.01 {
                     draw_dock_edge_glow(
@@ -1734,44 +1739,35 @@ impl Inspector {
             .hover_pos
             .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
         let hot = dragging || hovered;
-        let glow_t = if hot {
-            if self.motion.ticked_by_host {
-                self.motion.splitter_hot.max(0.18)
-            } else {
-                1.0
-            }
+        // Whisper ambient accent highlight even at rest (~28%), blooming smoothly
+        // to full luminance on hover/drag using the exact same feathered glow language.
+        const IDLE_SPLITTER_GLOW: f32 = 0.28;
+        let glow_t = if self.motion.ticked_by_host {
+            IDLE_SPLITTER_GLOW + (1.0 - IDLE_SPLITTER_GLOW) * self.motion.splitter_hot
+        } else if hot {
+            1.0
         } else {
-            0.0
+            IDLE_SPLITTER_GLOW
         };
+        let core_t = if hot { (2 * s).max(1) } else { s.max(1) };
         if wide {
             let div_x = x + w / 2;
-            if glow_t > 0.02 {
-                draw_tapered_v(
-                    panel,
-                    div_x.saturating_sub(2 * s),
-                    y + 2 * s,
-                    (4 * s).max(2),
-                    h.saturating_sub(4 * s),
-                    crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
-                );
-                draw_tapered_v(
-                    panel,
-                    div_x.saturating_sub(s / 2),
-                    y + 4 * s,
-                    (2 * s).max(1),
-                    h.saturating_sub(8 * s),
-                    crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
-                );
-            } else {
-                draw_tapered_v(
-                    panel,
-                    div_x,
-                    y + 8 * s,
-                    s,
-                    h.saturating_sub(16 * s),
-                    crate::theme::scale_alpha(pal.muted, 1, 6),
-                );
-            }
+            draw_tapered_v(
+                panel,
+                div_x.saturating_sub(2 * s),
+                y + 2 * s,
+                (4 * s).max(2),
+                h.saturating_sub(4 * s),
+                crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
+            );
+            draw_tapered_v(
+                panel,
+                div_x.saturating_sub(core_t / 2),
+                y + 4 * s,
+                core_t,
+                h.saturating_sub(8 * s),
+                crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
+            );
             // Hover-only whisper bidirectional fold chevrons flanking the center grab zone
             // (never covering the exact center so drag and double-click stay unobstructed).
             if hovered && !dragging && h >= 56 * s {
@@ -1820,33 +1816,22 @@ impl Inspector {
             }
         } else {
             let div_y = y + h / 2;
-            if glow_t > 0.02 {
-                draw_tapered_h(
-                    panel,
-                    x + 2 * s,
-                    div_y.saturating_sub(2 * s),
-                    w.saturating_sub(4 * s),
-                    (4 * s).max(2),
-                    crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
-                );
-                draw_tapered_h(
-                    panel,
-                    x + 4 * s,
-                    div_y.saturating_sub(s / 2),
-                    w.saturating_sub(8 * s),
-                    (2 * s).max(1),
-                    crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
-                );
-            } else {
-                draw_tapered_h(
-                    panel,
-                    x + 8 * s,
-                    div_y,
-                    w.saturating_sub(16 * s),
-                    s,
-                    crate::theme::scale_alpha(pal.muted, 1, 6),
-                );
-            }
+            draw_tapered_h(
+                panel,
+                x + 2 * s,
+                div_y.saturating_sub(2 * s),
+                w.saturating_sub(4 * s),
+                (4 * s).max(2),
+                crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
+            );
+            draw_tapered_h(
+                panel,
+                x + 4 * s,
+                div_y.saturating_sub(core_t / 2),
+                w.saturating_sub(8 * s),
+                core_t,
+                crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
+            );
             if hovered && !dragging && w >= 56 * s {
                 let mid_x = x + w / 2;
                 let btn_w = 12 * s;
@@ -1963,13 +1948,13 @@ impl Inspector {
             }
         }
 
-        // 2. Gossamer tapered light filament running gracefully along the collapsed border.
+        // 2. Gossamer tapered accent filament running gracefully along the collapsed border.
         let line_col = if hovered {
             crate::theme::scale_alpha(pal.accent, 4, 5)
         } else if has_status {
             crate::theme::scale_alpha(pal.accent, 2, 5)
         } else {
-            crate::theme::scale_alpha(pal.muted, 1, 4)
+            crate::theme::scale_alpha(pal.accent, 1, 4)
         };
         let line_t = if hovered { (2 * s).max(1) } else { s };
         match side {

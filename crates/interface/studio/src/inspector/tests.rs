@@ -4935,12 +4935,17 @@ fn seamless_flat_chrome_feathers_pill_float_and_keeps_idle_scrollbars_trackless(
     );
 
     // 4. Unified seamless edge across Overlay and Split, zero short idle grip bar,
-    //    and smooth full-edge gradient highlight when hovering the drag edge.
+    //    subtle ambient accent aurora even at rest, and smooth bloom on hover.
     let top_row_mid = idle_panel.pixels[10 * idle_panel.width as usize + 640];
     let top_row_quarter = idle_panel.pixels[10 * idle_panel.width as usize + 320];
+    let top_row_corner = idle_panel.pixels[10 * idle_panel.width as usize + 2];
     assert_eq!(
         top_row_mid, top_row_quarter,
         "idle docked feather band must be uniform with no centered short grip bar"
+    );
+    assert_ne!(
+        top_row_mid, top_row_corner,
+        "idle drag edge must carry a subtle tapered accent highlight tapering toward corners"
     );
     insp.set_dock_blend(DockBlend::Split);
     let split_panel = insp.render_panel(&session, &info, 1280, 720, 1);
