@@ -560,6 +560,20 @@ impl Inspector {
                 }
                 InspectorAction::Consumed
             }
+            "Home" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_home();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "End" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_end();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
             "Backspace" => {
                 if let Some(p) = self.graph.picker_mut() {
                     p.backspace();
@@ -659,6 +673,12 @@ impl Inspector {
                 Some(self.finish_graph_edit(out))
             }
             "Delete" | "Backspace" if !shortcut => {
+                if let Some(edge) = self.graph.hovered_edge().cloned() {
+                    let out = self
+                        .graph
+                        .disconnect_input(session, &edge.to_node, &edge.to_port);
+                    return Some(self.finish_graph_edit(out));
+                }
                 if self.graph.selected().is_none() && self.graph.selected_set().is_empty() {
                     return None;
                 }
@@ -666,7 +686,11 @@ impl Inspector {
                 Some(self.finish_graph_edit(out))
             }
             _ if !shortcut && !shift && key_name.eq_ignore_ascii_case("f") => {
-                self.graph.focus_selection();
+                if self.motion.ticked_by_host {
+                    self.graph.glide_focus_selection();
+                } else {
+                    self.graph.focus_selection();
+                }
                 self.bump_canvas();
                 Some(InspectorAction::Consumed)
             }

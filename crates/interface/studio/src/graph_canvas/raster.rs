@@ -492,25 +492,6 @@ pub(super) fn draw_celestial_star(
     }
 }
 
-pub(super) fn draw_radial_glow(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    intensity: f32,
-) {
-    let step = if radius > 160.0 {
-        4
-    } else if radius > 64.0 {
-        2
-    } else {
-        1
-    };
-    draw_radial_glow_step(panel, clip, cx, cy, radius, rgb, intensity, step);
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_radial_glow_step(
     panel: &mut hud::Panel,
@@ -635,6 +616,218 @@ pub(super) fn fill_clipped_rect(
         (cy1 - cy0) as u32,
         col,
     );
+}
+
+/// True Porter-Duff alpha-blended clipped rectangle for frosted-glass node
+/// cards, translucent marquee boxes, and floating tooltips (never punches
+/// opaque holes through underlying wires or dot-grid).
+pub(super) fn blend_clipped_rect(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    col: u32,
+) {
+    let sa = col >> 24;
+    if sa == 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if sa == 255 {
+        fill_clipped_rect(panel, clip, x0, y0, x1, y1, col);
+        return;
+    }
+    let cx0 = x0.max(clip.x0).max(0);
+    let cy0 = y0.max(clip.y0).max(0);
+    let cx1 = x1.min(clip.x1).min(panel.width as i32);
+    let cy1 = y1.min(clip.y1).min(panel.height as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let inv = 255 - sa;
+    let sr_a = ((col >> 16) & 0xFF) * sa;
+    let sg_a = ((col >> 8) & 0xFF) * sa;
+    let sb_a = (col & 0xFF) * sa;
+    let stride = panel.width as usize;
+    let x0u = cx0 as usize;
+    let x1u = cx1 as usize;
+    for y in cy0..cy1 {
+        let base = (y as usize) * stride;
+        let row = &mut panel.pixels[base + x0u..base + x1u];
+        for px in row {
+            let dst = *px;
+            let da = dst >> 24;
+            if da == 255 {
+                let r = div255(sr_a + ((dst >> 16) & 0xFF) * inv);
+                let g = div255(sg_a + ((dst >> 8) & 0xFF) * inv);
+                let b = div255(sb_a + (dst & 0xFF) * inv);
+                *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            } else if da == 0 {
+                *px = col;
+            } else {
+                let w_dst = div255(da * inv);
+                let oa = sa + w_dst;
+                let oa_c = if oa > 255 { 255 } else { oa };
+                let recip = RECIP_U16[oa_c as usize];
+                let r = ((sr_a + ((dst >> 16) & 0xFF) * w_dst) * recip + 32768) >> 16;
+                let g = ((sg_a + ((dst >> 8) & 0xFF) * w_dst) * recip + 32768) >> 16;
+                let b = ((sb_a + (dst & 0xFF) * w_dst) * recip + 32768) >> 16;
+                *px = (oa_c << 24)
+                    | ((if r > 255 { 255 } else { r }) << 16)
+                    | ((if g > 255 { 255 } else { g }) << 8)
+                    | (if b > 255 { 255 } else { b });
+            }
+        }
+    }
+}
+
+/// Draws a horizontally tapered luminous hairline clipped cleanly to `clip`
+/// (fading smoothly to zero alpha at both endpoints, matching Studio's flat-chrome grammar).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_tapered_h_clipped(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    h: i32,
+    col: u32,
+) {
+    let base_a = col >> 24;
+    let w = x1 - x0;
+    if base_a < 4 || w <= 0 || h <= 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let cy0 = y0.max(clip.y0).max(0);
+    let cy1 = (y0 + h).min(clip.y1).min(panel.height as i32);
+    let cx0 = x0.max(clip.x0).max(0);
+    let cx1 = x1.min(clip.x1).min(panel.width as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let rgb = col & 0x00FF_FFFF;
+    let fade = (w / 4).clamp(4, 26);
+    let stride = panel.width as usize;
+    for x in cx0..cx1 {
+        let edge_d = (x - x0).min(x1 - 1 - x);
+        let a = if edge_d < fade {
+            (base_a * (edge_d as u32 + 1)) / (fade as u32 + 1)
+        } else {
+            base_a
+        };
+        if a < 4 {
+            continue;
+        }
+        let src = (a << 24) | rgb;
+        let ux = x as usize;
+        for y in cy0..cy1 {
+            let idx = (y as usize) * stride + ux;
+            panel.pixels[idx] = blend_word(panel.pixels[idx], src);
+        }
+    }
+}
+
+/// Draws a vertically tapered luminous energy bar clipped cleanly to `clip`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_tapered_v_clipped(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    y1: i32,
+    col: u32,
+) {
+    let base_a = col >> 24;
+    let h = y1 - y0;
+    if base_a < 4 || w <= 0 || h <= 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let cx0 = x0.max(clip.x0).max(0);
+    let cx1 = (x0 + w).min(clip.x1).min(panel.width as i32);
+    let cy0 = y0.max(clip.y0).max(0);
+    let cy1 = y1.min(clip.y1).min(panel.height as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let rgb = col & 0x00FF_FFFF;
+    let fade = (h / 4).clamp(3, 18);
+    let stride = panel.width as usize;
+    for y in cy0..cy1 {
+        let edge_d = (y - y0).min(y1 - 1 - y);
+        let a = if edge_d < fade {
+            (base_a * (edge_d as u32 + 1)) / (fade as u32 + 1)
+        } else {
+            base_a
+        };
+        if a < 4 {
+            continue;
+        }
+        let src = (a << 24) | rgb;
+        let base = (y as usize) * stride;
+        for x in cx0..cx1 {
+            let idx = base + x as usize;
+            panel.pixels[idx] = blend_word(panel.pixels[idx], src);
+        }
+    }
+}
+
+/// Draws a crisp anti-aliased jewel status indicator dot (`pv` / `<~` / `img`)
+/// with a subtle specular highlight center.
+pub(super) fn draw_glow_dot(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    col: u32,
+) {
+    let base_a = ((col >> 24) & 0xFF) as f32;
+    if base_a < 6.0 || radius < 0.8 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let rgb = col & 0x00FF_FFFF;
+    let outer = radius + 0.7;
+    let outer2 = outer * outer;
+    let core2 = (radius * 0.45) * (radius * 0.45);
+    let x0 = (cx - outer).floor() as i32;
+    let x1 = (cx + outer).ceil() as i32;
+    let y0 = (cy - outer).floor() as i32;
+    let y1 = (cy + outer).ceil() as i32;
+    let x_min = clip.x0.max(0);
+    let y_min = clip.y0.max(0);
+    let x_max = clip.x1.min(panel.width as i32) - 1;
+    let y_max = clip.y1.min(panel.height as i32) - 1;
+    let stride = panel.width as usize;
+    for y in y0.max(y_min)..=y1.min(y_max) {
+        let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        let row = (y as usize) * stride;
+        for x in x0.max(x_min)..=x1.min(x_max) {
+            let dx = x as f32 + 0.5 - cx;
+            let d2 = dx * dx + dy2;
+            if d2 >= outer2 {
+                continue;
+            }
+            let cov = if d2 <= core2 {
+                1.0
+            } else {
+                ((outer - d2.sqrt()) / 0.85).clamp(0.0, 1.0)
+            };
+            let a = (cov * base_a) as u32;
+            if a >= 6 {
+                let src = if d2 <= core2 {
+                    let hi = ((a * 35 / 100) << 24) | 0x00FF_FBF0;
+                    blend_word((a << 24) | rgb, hi)
+                } else {
+                    (a << 24) | rgb
+                };
+                let idx = row + x as usize;
+                panel.pixels[idx] = blend_word(panel.pixels[idx], src);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,7 +957,7 @@ fn draw_fast_line(
     }
 }
 
-fn draw_aa_segment(
+pub(super) fn draw_aa_segment(
     panel: &mut hud::Panel,
     clip: ClipRect,
     p0: (f32, f32),

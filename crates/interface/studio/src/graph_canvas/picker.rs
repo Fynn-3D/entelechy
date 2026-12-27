@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use entelechy_session::Session;
 use entelechy_stage::hud;
 
-use crate::inspector::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
+use crate::inspector::render::{
+    blend_rect_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges,
+};
 use crate::theme::InspectorTheme;
 
 use super::PortDirection;
@@ -18,7 +20,7 @@ use super::PortDirection;
 use super::edit::normalize_field_type;
 use super::edit::{
     NodeSpawnSpec, WireSpawnContext, field_types_compatible, format_manifest_port_type,
-    spawn_subtitle,
+    port_type_color, spawn_subtitle,
 };
 
 const MAX_PICKER_ROWS: usize = 8;
@@ -277,6 +279,13 @@ pub enum ContextMenuAction {
     DeleteSelected,
     /// Expand a folded subgraph prefix.
     ExpandGroup(String),
+    /// Align 2+ selected nodes along their shared horizontal (`true`) or vertical (`false`) center.
+    AlignSelected {
+        /// `true` aligns centers horizontally (same Y row); `false` vertically (same X column).
+        horizontal: bool,
+    },
+    /// Smoothly center and frame the currently selected node(s) (`F`).
+    FocusSelection,
     /// Reset manual node offsets and re-fit the active graph layout cleanly.
     ResetLayout,
 }
@@ -433,6 +442,16 @@ impl NodePicker {
         if self.cursor < len {
             self.cursor += 1;
         }
+    }
+
+    /// Moves caret to start of search query (`Home`).
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Moves caret to end of search query (`End`).
+    pub fn move_end(&mut self) {
+        self.cursor = self.query.chars().count();
     }
 
     /// Moves selection up by one row.
@@ -681,19 +700,38 @@ impl NodePicker {
             .max(3 * s);
         self.box_rect = (bx, by, box_w, box_h);
 
+        // Unified floating frosted-glass shell (soft halo + feather + top/bottom tapered filaments).
+        let halo = 2 * s;
+        blend_rect_argb(
+            panel,
+            (vx + bx).saturating_sub(halo),
+            (vy + by).saturating_sub(halo),
+            box_w + halo * 2,
+            box_h + halo * 2,
+            0x3600_0000,
+        );
         blend_rect_argb(
             panel,
             vx + bx,
             vy + by,
             box_w,
             box_h,
-            crate::theme::scale_alpha(pal.glass_bg, 15, 16),
+            crate::theme::scale_alpha(pal.glass_bg, 7, 8),
+        );
+        feather_rect_edges(panel, vx + bx, vy + by, box_w, box_h, 2 * s, 0x0000_0000);
+        draw_tapered_h(
+            panel,
+            vx + bx + 3 * s,
+            vy + by,
+            box_w.saturating_sub(6 * s),
+            s,
+            crate::theme::scale_alpha(pal.accent, 3, 5),
         );
         draw_tapered_h(
             panel,
-            vx + bx + 2 * s,
-            vy + by,
-            box_w.saturating_sub(4 * s),
+            vx + bx + 3 * s,
+            vy + by + box_h.saturating_sub(s),
+            box_w.saturating_sub(6 * s),
             s,
             crate::theme::scale_alpha(pal.accent, 2, 5),
         );
@@ -881,7 +919,28 @@ impl NodePicker {
                 let sig_w = sig_cols as u32 * char_w;
                 let right_x = inner_x + inner_w.saturating_sub(sig_w + 3 * s);
 
-                let left_cols = (right_x.saturating_sub(inner_x + 6 * s) / char_w).max(6) as usize;
+                // Compact Field-type color jewel pip indicating primary output domain.
+                let pip_col = if !entry.outputs.is_empty() {
+                    port_type_color(&entry.out_norm_ty(0), pal)
+                } else {
+                    pal.muted
+                };
+                let pip_sz = 3 * s;
+                blend_rect_argb(
+                    panel,
+                    inner_x + 4 * s,
+                    ry + row_h.saturating_sub(pip_sz) / 2,
+                    pip_sz,
+                    pip_sz,
+                    if m.compatible {
+                        pip_col
+                    } else {
+                        crate::theme::scale_alpha(pip_col, 1, 3)
+                    },
+                );
+
+                let text_x = inner_x + 10 * s;
+                let left_cols = (right_x.saturating_sub(text_x + 3 * s) / char_w).max(6) as usize;
                 let title_col = if is_sel {
                     pal.accent
                 } else if !m.compatible {
@@ -892,7 +951,7 @@ impl NodePicker {
                 hud::draw_text_argb(
                     panel,
                     &left_txt,
-                    inner_x + 4 * s,
+                    text_x,
                     ry + 3 * s,
                     s,
                     left_cols,
@@ -1039,19 +1098,38 @@ impl GraphContextMenu {
             .max(2 * s);
         self.box_rect = (bx, by, box_w, box_h);
 
+        // Unified floating frosted-glass shell (soft halo + feather + top/bottom tapered filaments).
+        let halo = 2 * s;
+        blend_rect_argb(
+            panel,
+            (vx + bx).saturating_sub(halo),
+            (vy + by).saturating_sub(halo),
+            box_w + halo * 2,
+            box_h + halo * 2,
+            0x3600_0000,
+        );
         blend_rect_argb(
             panel,
             vx + bx,
             vy + by,
             box_w,
             box_h,
-            crate::theme::scale_alpha(pal.glass_bg, 15, 16),
+            crate::theme::scale_alpha(pal.glass_bg, 7, 8),
+        );
+        feather_rect_edges(panel, vx + bx, vy + by, box_w, box_h, 2 * s, 0x0000_0000);
+        draw_tapered_h(
+            panel,
+            vx + bx + 3 * s,
+            vy + by,
+            box_w.saturating_sub(6 * s),
+            s,
+            crate::theme::scale_alpha(pal.accent, 3, 5),
         );
         draw_tapered_h(
             panel,
-            vx + bx + 2 * s,
-            vy + by,
-            box_w.saturating_sub(4 * s),
+            vx + bx + 3 * s,
+            vy + by + box_h.saturating_sub(s),
+            box_w.saturating_sub(6 * s),
             s,
             crate::theme::scale_alpha(pal.accent, 2, 5),
         );

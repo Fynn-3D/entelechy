@@ -162,8 +162,9 @@ impl Inspector {
             if let Some(bounds) = self.layout.bounds {
                 let lx = (px - bounds.x as f64).max(0.0);
                 let ly = (py - bounds.y as f64).max(0.0);
-                self.graph
-                    .update_wire_drag(lx, ly, self.layout.scale.max(1));
+                let s = self.layout.scale.max(1);
+                let _ = self.graph.nudge_edge_auto_pan(lx, ly, s);
+                self.graph.update_wire_drag(lx, ly, s);
                 self.bump_canvas();
             }
             return InspectorAction::Consumed;
@@ -204,7 +205,8 @@ impl Inspector {
                 let dx = px - drag.last_px;
                 let dy = py - drag.last_py;
                 if let Some(id) = &drag.node_id {
-                    self.graph.drag_nodes_by(id, dx, dy, s);
+                    self.graph
+                        .drag_nodes_by_snapped(id, dx, dy, s, self.alt_held);
                     if self.graph.selected_set().len() <= 1 || !self.graph.is_selected(id) {
                         self.graph.update_splice_target(id);
                     } else {
@@ -547,6 +549,7 @@ impl Inspector {
                 && self.graph_drag.as_ref().is_some_and(|d| !d.middle_pan)
                 && let Some(drag) = self.graph_drag.take()
             {
+                self.graph.set_node_dragging(false);
                 let splice_edge = self.graph.take_splice_target();
                 if !drag.moved {
                     match drag.node_id {
@@ -966,6 +969,31 @@ impl Inspector {
                                         },
                                     });
                                 }
+                                if multi_count > 1 {
+                                    items.push(ContextMenuItem {
+                                        label: "align horizontal".to_owned(),
+                                        accent: false,
+                                        action: ContextMenuAction::AlignSelected {
+                                            horizontal: true,
+                                        },
+                                    });
+                                    items.push(ContextMenuItem {
+                                        label: "align vertical".to_owned(),
+                                        accent: false,
+                                        action: ContextMenuAction::AlignSelected {
+                                            horizontal: false,
+                                        },
+                                    });
+                                }
+                                items.push(ContextMenuItem {
+                                    label: if multi_count > 1 {
+                                        "focus selection (f)".to_owned()
+                                    } else {
+                                        "focus node (f)".to_owned()
+                                    },
+                                    accent: false,
+                                    action: ContextMenuAction::FocusSelection,
+                                });
                                 if !node_hit.id.contains('.') {
                                     items.push(ContextMenuItem {
                                         label: if multi_count > 1 {
@@ -1388,6 +1416,15 @@ impl Inspector {
                     let lx = ux.saturating_sub(bounds.x);
                     let ly = uy.saturating_sub(bounds.y);
                     let s = self.layout.scale.max(1);
+                    if self.graph.hit_test_hud_fit(lx, ly) {
+                        if self.motion.ticked_by_host {
+                            self.graph.glide_fit();
+                        } else {
+                            self.graph.request_fit();
+                        }
+                        self.bump_canvas();
+                        return InspectorAction::Consumed;
+                    }
                     if let Some(port) = self.graph.hit_test_port(lx, ly, s).cloned() {
                         self.graph.begin_wire_drag(port);
                         self.bump_canvas();
@@ -1471,7 +1508,11 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphFit => {
-                self.graph.request_fit();
+                if self.motion.ticked_by_host {
+                    self.graph.glide_fit();
+                } else {
+                    self.graph.request_fit();
+                }
                 self.bump_canvas();
                 InspectorAction::Consumed
             }
@@ -2602,6 +2643,21 @@ impl Inspector {
                 self.param_scroll = 0;
                 self.kernel_scroll = 0;
                 self.bump();
+                InspectorAction::Consumed
+            }
+            ContextMenuAction::AlignSelected { horizontal } => {
+                if self.graph.align_selected(horizontal) {
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            ContextMenuAction::FocusSelection => {
+                if self.motion.ticked_by_host {
+                    self.graph.glide_focus_selection();
+                } else {
+                    self.graph.focus_selection();
+                }
+                self.bump_canvas();
                 InspectorAction::Consumed
             }
             ContextMenuAction::ResetLayout => {

@@ -1384,6 +1384,7 @@ impl Inspector {
         changed |= self.panel_resize.take().is_some();
         changed |= self.splitter_drag.take().is_some();
         changed |= self.graph_drag.take().is_some();
+        self.graph.set_node_dragging(false);
         changed |= self.graph.cancel_wire_drag();
         changed |= self.graph.cancel_box_select();
         changed |= self.graph.cancel_wire_cut();

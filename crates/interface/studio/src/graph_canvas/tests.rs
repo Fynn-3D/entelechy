@@ -2176,3 +2176,174 @@ fn fit_frames_every_node_of_dense_graph_across_all_four_modes_in_short_drawer() 
         }
     }
 }
+
+#[test]
+fn graph_soul_polish_glass_cards_retina_font_zero_drag_l0_align_guides_and_edge_del() {
+    let session = make_graph_session();
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel::default();
+
+    // 1. Retina 2x font crispness: at `scale = 2` and `zoom = 1.0`, `text_scale` MUST be 2 (not 1).
+    canvas.set_mode(GraphLayoutMode::Flow);
+    canvas.set_glass_opacity(0.0);
+    canvas.zoom = 1.0;
+    canvas.needs_fit = false;
+    hud::reset_panel(&mut panel, 1280, 720, 0x0000_0000, false, None);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        1280,
+        720,
+        2,
+        None,
+        &[],
+        0.0,
+        InspectorTheme::Soul,
+    );
+    assert_eq!(
+        canvas.static_cache.text_scale, 2,
+        "2x Retina at zoom=1.0 must render native 2x typography"
+    );
+    // Zooming out below 0.72 gracefully steps down to half-scale LOD.
+    canvas.zoom = 0.5;
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        1280,
+        720,
+        2,
+        None,
+        &[],
+        0.0,
+        InspectorTheme::Soul,
+    );
+    assert_eq!(canvas.static_cache.text_scale, 1);
+
+    // 2. Frosted-glass Flow cards stay genuinely translucent (alpha < 220) at 0% Studio glass.
+    canvas.zoom = 1.0;
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        1280,
+        720,
+        1,
+        None,
+        &[],
+        0.0,
+        InspectorTheme::Soul,
+    );
+    let init_hit = canvas
+        .local_hits()
+        .iter()
+        .find(|h| h.id == "init")
+        .expect("init card")
+        .rect;
+    let mid_x = (init_hit.0 + init_hit.2 / 2) as usize;
+    let mid_y = (init_hit.1 + init_hit.3 - 3) as usize;
+    let card_px = panel.pixels[mid_y * 1280 + mid_x];
+    let card_a = card_px >> 24;
+    assert!(
+        (80..220).contains(&card_a),
+        "0% glass Flow card must render true frosted glass (not opaque 0xF0), got alpha={card_a}"
+    );
+
+    // 3. Dragging a node in Flow (and Nebula) causes ZERO L0 backdrop rebuilds during drag!
+    let bd_before_flow = canvas.backdrop_rebuilds();
+    for _ in 0..5 {
+        canvas.drag_nodes_by_snapped("init", 4.0, 2.0, 1, false);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            1280,
+            720,
+            1,
+            None,
+            &[],
+            0.0,
+            InspectorTheme::Soul,
+        );
+    }
+    canvas.set_node_dragging(false);
+    assert_eq!(
+        canvas.backdrop_rebuilds(),
+        bd_before_flow,
+        "dragging nodes in Flow must never rebuild L0 dot-grid backdrop"
+    );
+
+    // 4. Multi-node alignment (horizontal & vertical) aligns selected node centers cleanly.
+    canvas.select_all();
+    assert!(canvas.align_selected(true));
+    let ys: Vec<f32> = canvas.items.iter().map(|it| it.y + it.h * 0.5).collect();
+    assert!(
+        ys.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+        "horizontal alignment must equalize node centers Y: {ys:?}"
+    );
+    assert!(canvas.align_selected(false));
+    let xs: Vec<f32> = canvas.items.iter().map(|it| it.x + it.w * 0.5).collect();
+    assert!(
+        xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+        "vertical alignment must equalize node centers X: {xs:?}"
+    );
+
+    // 5. Smart alignment guides activate within 5 units and clear on drag release.
+    canvas.select(Some("init".to_owned()));
+    canvas.drag_nodes_by_snapped("init", 0.5, 0.0, 1, false);
+    assert!(
+        canvas.align_guide_x.is_some(),
+        "dragging aligned node must illuminate vertical alignment guide"
+    );
+    canvas.set_node_dragging(false);
+    assert!(canvas.align_guide_x.is_none() && canvas.align_guide_y.is_none());
+
+    // 6. Micro-HUD Fit badge renders in bottom-right corner and responds to hit test.
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        1280,
+        720,
+        1,
+        None,
+        &[],
+        0.0,
+        InspectorTheme::Soul,
+    );
+    let (hx, hy, hw, hh) = canvas.hud_fit_rect;
+    assert!(hw > 20 && hh > 6, "bottom-right micro-HUD pill must render");
+    assert!(canvas.hit_test_hud_fit(hx + hw / 2, hy + hh / 2));
+
+    // 7. Wire drag near canvas edge triggers edge auto-pan.
+    let cam_before = canvas.camera_center();
+    if let Some(port) = canvas.local_port_hits().first().cloned() {
+        canvas.begin_wire_drag(port);
+        assert!(
+            canvas.nudge_edge_auto_pan(4.0, 360.0, 1),
+            "dragging wire near left edge must auto-pan camera"
+        );
+        assert!(canvas.camera_center().0 < cam_before.0);
+        let _ = canvas.cancel_wire_drag();
+    }
+
+    // 8. Damped camera glide (`glide_fit`) computes target & settles cleanly via `step_camera_glide`.
+    canvas.pan_by(120.0, 80.0, 1);
+    canvas.glide_fit();
+    assert!(canvas.is_camera_gliding());
+    for _ in 0..160 {
+        if !canvas.step_camera_glide() {
+            break;
+        }
+    }
+    assert!(
+        !canvas.is_camera_gliding(),
+        "camera glide must settle cleanly to 0% CPU resting state"
+    );
+}

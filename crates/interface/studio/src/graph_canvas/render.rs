@@ -20,10 +20,11 @@ use crate::theme::InspectorTheme;
 use super::edit::{field_types_compatible, port_type_color};
 use super::layout::fnv1a_step;
 use super::raster::{
-    ClipRect, accum_nebula_glow, blend_pixel, composite_nebula_backdrop, cubic_intersects_clip,
-    draw_celestial_star, draw_cubic_bezier, draw_cubic_pulse, draw_orbital_ring, draw_quad_bezier,
-    draw_quad_pulse, draw_radial_glow, draw_radial_glow_step, fill_clipped_rect,
-    quad_intersects_clip, stroke_clipped_rect,
+    ClipRect, accum_nebula_glow, blend_clipped_rect, blend_pixel, blend_word,
+    composite_nebula_backdrop, cubic_intersects_clip, draw_aa_segment, draw_celestial_star,
+    draw_cubic_bezier, draw_cubic_pulse, draw_glow_dot, draw_orbital_ring, draw_quad_bezier,
+    draw_quad_pulse, draw_radial_glow_step, draw_tapered_h_clipped, draw_tapered_v_clipped,
+    fill_clipped_rect, quad_intersects_clip, stroke_clipped_rect,
 };
 use super::{
     AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarOrbiter, CachedStarTooltip,
@@ -60,6 +61,7 @@ impl GraphCanvas {
 
         if self.needs_fit {
             self.fit_to_viewport(vw, vh, s);
+            self.cam_glide = None;
             self.needs_fit = false;
         }
 
@@ -96,6 +98,21 @@ impl GraphCanvas {
             h
         };
 
+        // Flow/Seed dot-grid is completely invariant to node dragging (0 L0 rebuilds!);
+        // Nebula/Ring keeps L0 nebula clouds stable while actively dragging and settles on release.
+        let backdrop_drag_rev = match self.mode {
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => 0,
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => {
+                if self.node_dragging {
+                    self.static_cache
+                        .backdrop_key
+                        .as_ref()
+                        .map_or(self.drag_rev, |k| k.drag_rev)
+                } else {
+                    self.drag_rev
+                }
+            }
+        };
         let backdrop = BackdropKey {
             vw,
             vh,
@@ -104,7 +121,7 @@ impl GraphCanvas {
             theme,
             glass_alpha_scale: self.glass_alpha_scale,
             layout_sig: self.layout_sig,
-            drag_rev: self.drag_rev,
+            drag_rev: backdrop_drag_rev,
             cam_x_bits: self.cam_x.to_bits(),
             cam_y_bits: self.cam_y.to_bits(),
             zoom_bits: self.zoom.to_bits(),
@@ -671,20 +688,36 @@ impl GraphCanvas {
         }
 
         let focus_id = self.selected.as_deref().or(self.hovered.as_deref());
+        // Precompute focused node + direct upstream/downstream lineage for subtle
+        // Houdini-style focus dimming on unrelated nodes in dense graphs.
+        let mut lineage_ids: HashSet<&str> = HashSet::new();
+        if let Some(fid) = focus_id {
+            lineage_ids.insert(fid);
+            for sid in &self.selected_set {
+                lineage_ids.insert(sid.as_str());
+            }
+            for e in &self.edges {
+                if e.to == fid || self.selected_set.contains(&e.to) {
+                    lineage_ids.insert(e.from.as_str());
+                }
+                if e.from == fid || self.selected_set.contains(&e.from) {
+                    lineage_ids.insert(e.to.as_str());
+                }
+            }
+        }
         // Nebula & Ring ALWAYS stay celestial stars across every zoom distance (never boxes);
-        // Flow & Seed render crisp engineering DAG cards with port connectors.
+        // Flow & Seed render crisp frosted-glass DAG cards with port connectors.
         let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
         let star_near_t = ((self.zoom - 0.48) / 1.05).clamp(0.0, 1.0);
-        let dense_edges = self.edges.len() > 60;
         let ambient_pulse_stride = (self.edges.len() / MAX_AMBIENT_PULSES).max(1);
 
-        // 2. Anti-aliased Bezier edges + cache visible edge curves for 24 Hz living pulses.
+        // 2. Anti-aliased Bezier edges (tinted by source Field port type) + 24 Hz living pulses.
         for (edge_idx, e) in self.edges.iter().enumerate() {
             let (Some(a), Some(b)) = (self.items.get(e.from_idx), self.items.get(e.to_idx)) else {
                 continue;
             };
-            let is_in = focus_id == Some(e.to.as_str());
-            let is_out = focus_id == Some(e.from.as_str());
+            let is_in = focus_id == Some(e.to.as_str()) || self.selected_set.contains(&e.to);
+            let is_out = focus_id == Some(e.from.as_str()) || self.selected_set.contains(&e.from);
             let is_connected = is_in || is_out;
             let is_hov_edge = self.hovered_edge.as_ref().is_some_and(|he| {
                 he.from_node == e.from
@@ -695,6 +728,15 @@ impl GraphCanvas {
             let ai_edge = (!a.kernel.is_empty() && active_ai_kernels.contains(a.kernel.as_str()))
                 || (!b.kernel.is_empty() && active_ai_kernels.contains(b.kernel.as_str()));
             let hero_edge = is_connected || is_hov_edge || e.state || e.is_draft || ai_edge;
+
+            // Semantic Field type tint from the producing output port (`Image` green,
+            // `Grid` cyan, `Rows` amber, `Volume` violet) blended harmoniously with theme.
+            let port_tint = a
+                .out_ports
+                .iter()
+                .find(|p| p.name == e.from_port)
+                .or_else(|| a.out_ports.first())
+                .map(|p| port_type_color(&p.norm_ty, pal));
 
             let col = if is_hov_edge {
                 pal.accent
@@ -709,29 +751,45 @@ impl GraphCanvas {
             } else if ai_edge {
                 pal.wire_ai
             } else if is_in {
-                pal.wire_in
+                port_tint
+                    .map(|pt| mix_argb_rgb(pal.wire_in, pt, 55))
+                    .unwrap_or(pal.wire_in)
             } else if is_out {
-                pal.wire_out
+                port_tint
+                    .map(|pt| mix_argb_rgb(pal.wire_out, pt, 55))
+                    .unwrap_or(pal.wire_out)
             } else if focus_id.is_some() {
                 pal.wire_dim
             } else {
-                pal.wire_normal
+                port_tint
+                    .map(|pt| mix_argb_rgb(pal.wire_normal, pt, 38))
+                    .unwrap_or(pal.wire_normal)
             };
 
             let thickness = if is_hov_edge {
-                (2.1 * sf).max(2.0)
+                (2.2 * sf).max(2.0)
             } else if hero_edge || e.count > 1 {
-                (1.4 * sf).max(1.0)
+                (1.5 * sf).max(1.2)
             } else {
                 (1.0 * sf).max(1.0)
             };
-            let fast_wire = (dense_edges || (cosmic_stars && self.zoom < 0.55)) && !hero_edge;
+            // Fast zero-sqrt Xiaolin-Wu path for non-hero ambient wires keeps 2x Retina pan
+            // silky-smooth while hero/focused/state/hovered wires get full analytical capsules.
+            let fast_wire = !hero_edge;
             let dashed = e.state || e.is_draft;
 
             let pulse_rgb = if e.state {
                 pal.pulse_state
             } else if ai_edge {
                 pal.pulse_ai
+            } else if let Some(pt) = port_tint
+                && (is_connected || focus_id.is_none())
+            {
+                (
+                    ((pt >> 16) & 0xFF) as u8,
+                    ((pt >> 8) & 0xFF) as u8,
+                    (pt & 0xFF) as u8,
+                )
             } else if is_in {
                 pal.pulse_in
             } else if is_out {
@@ -1073,7 +1131,10 @@ impl GraphCanvas {
                 HashMap::new()
             };
         let (cell_w, _) = hud::glyph_cell();
-        let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
+        // Match Studio's native `s` text clarity at normal zoom (`>= 0.72`) on Retina
+        // displays instead of shrinking to 1x ants; degrade gracefully to half-scale LOD
+        // only when genuinely zoomed out.
+        let text_scale = if self.zoom >= 0.72 { s } else { (s / 2).max(1) };
         self.static_cache.text_scale = text_scale;
         let t_char_w = cell_w * text_scale;
         let twinkle_stride = (self.items.len() / MAX_AMBIENT_TWINKLES).max(1);
@@ -1096,6 +1157,13 @@ impl GraphCanvas {
             let search_active = !self.search_query.is_empty();
             let is_search_hit = search_active && Self::item_matches_query(it, &self.search_query);
             let search_dimmed = search_active && !is_search_hit && !is_sel && !is_hov;
+            let lineage_dimmed = !search_active
+                && focus_id.is_some()
+                && !lineage_ids.contains(it.id.as_str())
+                && !is_pv
+                && !is_ai
+                && it.kind != GraphNodeKind::Draft;
+            let dimmed = search_dimmed || lineage_dimmed;
 
             let accent = if is_sel || is_ai || is_search_hit {
                 pal.accent
@@ -1156,7 +1224,13 @@ impl GraphCanvas {
                     ((accent >> 8) & 0xFF) as u8,
                     (accent & 0xFF) as u8,
                 );
-                let alpha = if search_dimmed { 0.34 } else { 0.96 };
+                let alpha = if search_dimmed {
+                    0.34
+                } else if lineage_dimmed {
+                    0.52
+                } else {
+                    0.96
+                };
                 draw_celestial_star(
                     panel,
                     clip,
@@ -1533,13 +1607,24 @@ impl GraphCanvas {
                 continue;
             }
 
-            let fill = if is_sel || is_search_hit {
+            let base_fill = if is_sel || is_search_hit {
                 pal.graph_card_sel
             } else if is_hov {
                 pal.graph_card_hover
             } else {
                 pal.graph_card_fill
             };
+            // Seamless frosted-glass breathing opacity: stays legible at 0% sheer Studio
+            // while letting the 3D viewport and underlying wires gently breathe through.
+            let glass_t = f32::from(self.glass_alpha_scale) / 255.0;
+            let card_alpha = if is_sel || is_hov || is_search_hit {
+                0.70 + 0.24 * glass_t
+            } else if dimmed {
+                0.34 + 0.26 * glass_t
+            } else {
+                0.54 + 0.34 * glass_t
+            };
+            let fill = crate::theme::scale_alpha_f32(base_fill, card_alpha);
 
             let hx0 = rx0.max(clip.x0) as u32;
             let hy0 = ry0.max(clip.y0) as u32;
@@ -1553,26 +1638,26 @@ impl GraphCanvas {
                 });
             }
 
-            if is_sel || is_pv || is_ai || is_search_hit || (!search_dimmed && it.has_memory) {
+            if is_sel || is_pv || is_ai || is_search_hit || (!dimmed && it.has_memory) {
                 let glow_rgb = if is_pv && !is_sel && !is_search_hit {
                     pal.wisp_image
                 } else {
                     pal.wisp_accent
                 };
-                let glow_r = (sw.max(sh) * 0.72).max(20.0 * sf);
+                let glow_r = (sw.max(sh) * 0.68).max(18.0 * sf);
                 let base_int = if is_sel || is_ai || is_search_hit {
-                    0.22
+                    0.20
                 } else if is_pv {
-                    0.16
+                    0.15
                 } else {
-                    0.09
+                    0.08
                 };
-                draw_radial_glow(panel, clip, star_cx, star_cy, glow_r, glow_rgb, base_int);
+                draw_radial_glow_step(panel, clip, star_cx, star_cy, glow_r, glow_rgb, base_int, 2);
                 if is_sel || is_pv || is_ai || item_idx % twinkle_stride == 0 {
                     self.static_cache.twinkles.push(CachedTwinkle {
                         x: star_cx,
                         y: star_cy,
-                        radius: glow_r * 0.62,
+                        radius: glow_r * 0.58,
                         rgb: glow_rgb,
                         intensity: base_int * 0.45,
                         phase: it.phase,
@@ -1581,27 +1666,79 @@ impl GraphCanvas {
                 }
             }
 
-            // Fill clipped card body + left semantic stripe + border (dashed for draft nodes).
-            fill_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, fill);
-            let stripe_w = (2 * s).max(1) as i32;
-            fill_clipped_rect(
+            // Soft exterior L-shaped glass drop shadow (avoids double-blending
+            // behind the translucent card interior and saves ~95% shadow fills).
+            let sh_off = (2 * s) as i32;
+            let sh_col = if dimmed { 0x1600_0000 } else { 0x2E00_0000 };
+            blend_clipped_rect(panel, clip, rx1, ry0 + sh_off, rx1 + sh_off, ry1, sh_col);
+            blend_clipped_rect(
                 panel,
                 clip,
-                rx0,
-                ry0,
-                (rx0 + stripe_w).min(rx1),
+                rx0 + sh_off,
                 ry1,
-                accent,
+                rx1 + sh_off,
+                ry1 + sh_off,
+                sh_col,
             );
-            let border = if is_sel || is_pv || is_ai || is_hov || it.kind == GraphNodeKind::Draft {
+
+            // Single-pass disjoint frosted-glass header mist + card body so every
+            // pixel inside a card is alpha-blended at most once.
+            let card_h_px = (ry1 - ry0).max(0);
+            let hdr_band_h = ((22.0 * eff_scale).round() as i32).min(card_h_px / 2);
+            if hdr_band_h >= (12 * s) as i32
+                && (!it.in_ports.is_empty() || !it.out_ports.is_empty())
+            {
+                let hdr_tint = if is_sel || is_search_hit {
+                    (accent & 0x00FF_FFFF) | 0x2200_0000
+                } else {
+                    0x1E00_0000
+                };
+                let hdr_fill = blend_word(fill, hdr_tint);
+                blend_clipped_rect(panel, clip, rx0, ry0, rx1, ry0 + hdr_band_h, hdr_fill);
+                blend_clipped_rect(panel, clip, rx0, ry0 + hdr_band_h, rx1, ry1, fill);
+            } else {
+                blend_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, fill);
+            }
+
+            // Left tapered semantic energy bar + tapered glass top/bottom filaments
+            // (zero harsh 4-sided box frames at rest; drafts keep unmistakable dashed outline).
+            let stripe_w = (2 * s).max(1) as i32;
+            let stripe_col = if dimmed {
+                crate::theme::scale_alpha(accent, 1, 2)
+            } else {
                 accent
-            } else {
-                (accent & 0x00FF_FFFF) | 0x6600_0000
             };
+            draw_tapered_v_clipped(panel, clip, rx0, ry0, stripe_w, ry1, stripe_col);
+
             if it.kind == GraphNodeKind::Draft {
-                draw_dashed_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+                draw_dashed_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, accent);
             } else {
-                stroke_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+                let top_fil = if is_sel || is_ai || is_search_hit {
+                    accent
+                } else if is_pv {
+                    pal.ok
+                } else if is_hov {
+                    (accent & 0x00FF_FFFF) | 0xCC00_0000
+                } else if dimmed {
+                    (accent & 0x00FF_FFFF) | 0x2400_0000
+                } else {
+                    (accent & 0x00FF_FFFF) | 0x5200_0000
+                };
+                let bot_fil = if is_sel || is_pv || is_ai || is_hov {
+                    (top_fil & 0x00FF_FFFF) | 0x8800_0000
+                } else {
+                    0x22FF_FFFF
+                };
+                draw_tapered_h_clipped(panel, clip, rx0 + stripe_w, ry0, rx1, s as i32, top_fil);
+                draw_tapered_h_clipped(
+                    panel,
+                    clip,
+                    rx0 + stripe_w,
+                    ry1 - s as i32,
+                    rx1,
+                    s as i32,
+                    bot_fil,
+                );
             }
 
             // Render interactive typed port sockets (`Flow`: left/right rows, `Seed`: bottom/top)
@@ -1610,6 +1747,9 @@ impl GraphCanvas {
             let show_port_names = self.mode == GraphLayoutMode::Flow
                 && eff_scale >= 0.45 * sf
                 && (self.show_labels || is_hov || is_sel || is_draft);
+            let show_seed_port_names = self.mode == GraphLayoutMode::Seed
+                && self.zoom >= 0.58
+                && (is_hov || is_sel || is_draft);
             let sock_r = (3.1 * eff_scale.clamp(0.65 * sf, 1.45 * sf)).clamp(2.2 * sf, 5.2 * sf);
             let card_mid_x = (rx0 + rx1) / 2;
 
@@ -1766,6 +1906,40 @@ impl GraphCanvas {
                                 }
                             }
                         }
+                    } else if show_seed_port_names {
+                        // Compact Seed-mode port tags tucked just outside top/bottom sockets
+                        // when hovering, selecting, or wiring a draft node.
+                        let slot_w = (sw / count.max(1) as f32) as u32;
+                        let max_cols =
+                            (slot_w.saturating_sub(2 * s) / t_char_w).clamp(2, 7) as usize;
+                        let draw_cols = p.name.chars().count().min(max_cols);
+                        let lw = (draw_cols as u32) * t_char_w;
+                        let lx = (psx.round() as i32 - (lw / 2) as i32).clamp(
+                            clip.x0 + s as i32,
+                            (clip.x1 - lw as i32 - s as i32).max(clip.x0),
+                        );
+                        let ly = match dir {
+                            PortDirection::Input => (psy + r + 2.0 * sf).round() as i32,
+                            PortDirection::Output => {
+                                (psy - r - (8 * text_scale) as f32 - 2.0 * sf).round() as i32
+                            }
+                        };
+                        if draw_cols >= 2
+                            && ly >= clip.y0
+                            && ly + (8 * text_scale) as i32 <= clip.y1
+                            && lx + lw as i32 <= clip.x1
+                        {
+                            let p_col = if is_hov_port || is_compat_target {
+                                pal.ivory
+                            } else if hollow {
+                                pal.accent
+                            } else {
+                                pal.muted
+                            };
+                            hud::draw_text_argb(
+                                panel, &p.name, lx as u32, ly as u32, text_scale, draw_cols, p_col,
+                            );
+                        }
                     }
 
                     if is_hov_port {
@@ -1791,43 +1965,31 @@ impl GraphCanvas {
                 }
             }
 
-            // Tiny status indicator pips on top-right corner (pv = ok, state <~ = accent).
-            let mut pip_x = rx1 - (5 * s) as i32;
-            let pip_y = ry0 + (4 * s) as i32;
-            let pip_sz = (3 * s) as i32;
-            if is_pv && pip_x > rx0 + stripe_w {
-                fill_clipped_rect(
-                    panel,
-                    clip,
-                    pip_x,
-                    pip_y,
-                    pip_x + pip_sz,
-                    pip_y + pip_sz,
-                    pal.ok,
-                );
-                pip_x -= (5 * s) as i32;
+            // Luminous anti-aliased jewel status indicator dots on top-right corner
+            // (`pv` emerald, `<~` state accent, `img` soft green).
+            let dot_r = (2.1 * sf).clamp(1.6, 4.2);
+            let mut dot_x = rx1 as f32 - 5.5 * sf;
+            let dot_y = ry0 as f32 + 5.5 * sf;
+            if is_pv && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {
+                draw_glow_dot(panel, clip, dot_x, dot_y, dot_r, pal.ok);
+                dot_x -= 6.5 * sf;
             }
-            if it.has_memory && pip_x > rx0 + stripe_w {
-                fill_clipped_rect(
-                    panel,
-                    clip,
-                    pip_x,
-                    pip_y,
-                    pip_x + pip_sz,
-                    pip_y + pip_sz,
-                    pal.accent,
-                );
-                pip_x -= (5 * s) as i32;
+            if it.has_memory && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {
+                draw_glow_dot(panel, clip, dot_x, dot_y, dot_r, pal.accent);
+                dot_x -= 6.5 * sf;
             }
-            if it.is_image && it.kind == GraphNodeKind::Node && !is_pv && pip_x > rx0 + stripe_w {
-                fill_clipped_rect(
+            if it.is_image
+                && it.kind == GraphNodeKind::Node
+                && !is_pv
+                && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf
+            {
+                draw_glow_dot(
                     panel,
                     clip,
-                    pip_x,
-                    pip_y,
-                    pip_x + pip_sz,
-                    pip_y + pip_sz,
-                    (pal.ok & 0x00FF_FFFF) | 0x9900_0000,
+                    dot_x,
+                    dot_y,
+                    dot_r * 0.85,
+                    (pal.ok & 0x00FF_FFFF) | 0xA600_0000,
                 );
             }
 
@@ -1854,6 +2016,8 @@ impl GraphCanvas {
                     pal.accent
                 } else if is_pv || is_hov {
                     pal.ivory
+                } else if dimmed {
+                    pal.muted
                 } else {
                     pal.text
                 };
@@ -2073,9 +2237,9 @@ impl GraphCanvas {
                     py = (star_cy - tip.base_r * 1.75 - pill_h as f32 - 4.0 * sf).round() as i32;
                 }
                 if py >= clip.y0 && py + pill_h as i32 <= clip.y1 && px + pill_w as i32 <= clip.x1 {
-                    // Subtle translucent cosmic veil + glowing accent top hairline (no box border!).
-                    let veil = (pal.tooltip_bg & 0x00FF_FFFF) | 0xA800_0000;
-                    fill_clipped_rect(
+                    // True alpha-blended translucent cosmic veil + tapered accent filament.
+                    let veil = (pal.tooltip_bg & 0x00FF_FFFF) | 0xBE00_0000;
+                    blend_clipped_rect(
                         panel,
                         clip,
                         px,
@@ -2084,13 +2248,13 @@ impl GraphCanvas {
                         py + pill_h as i32,
                         veil,
                     );
-                    fill_clipped_rect(
+                    draw_tapered_h_clipped(
                         panel,
                         clip,
-                        px + pad_h as i32,
+                        px + 2 * text_scale as i32,
                         py,
-                        px + pill_w as i32 - pad_h as i32,
-                        py + text_scale as i32,
+                        px + pill_w as i32 - 2 * text_scale as i32,
+                        text_scale as i32,
                         (tip.border_col & 0x00FF_FFFF) | 0xDD00_0000,
                     );
                     let lbl_x = px as u32 + (pill_w.saturating_sub(lbl_cols as u32 * t_char_w)) / 2;
@@ -2256,8 +2420,8 @@ impl GraphCanvas {
             let by1 = (oy + bs.start_cy.max(bs.cur_cy)).round() as i32;
             if bx1 > bx0 + 2 && by1 > by0 + 2 {
                 let fill = (pal.accent & 0x00FF_FFFF) | 0x2600_0000;
-                let border = (pal.accent & 0x00FF_FFFF) | 0xD800_0000;
-                fill_clipped_rect(panel, clip, bx0, by0, bx1, by1, fill);
+                let border = (pal.accent & 0x00FF_FFFF) | 0xC800_0000;
+                blend_clipped_rect(panel, clip, bx0, by0, bx1, by1, fill);
                 stroke_clipped_rect(panel, clip, bx0, by0, bx1, by1, s as i32, border);
 
                 let lx0 = bs.start_cx.min(bs.cur_cx);
@@ -2271,18 +2435,56 @@ impl GraphCanvas {
                         && (ry as f32) <= ly1
                         && ((ry + rh) as f32) >= ly0
                     {
-                        stroke_clipped_rect(
+                        draw_tapered_h_clipped(
                             panel,
                             clip,
                             vx as i32 + rx as i32,
                             vy as i32 + ry as i32,
                             vx as i32 + (rx + rw) as i32,
-                            vy as i32 + (ry + rh) as i32,
+                            s as i32,
+                            pal.accent,
+                        );
+                        draw_tapered_h_clipped(
+                            panel,
+                            clip,
+                            vx as i32 + rx as i32,
+                            vy as i32 + (ry + rh) as i32 - s as i32,
+                            vx as i32 + (rx + rw) as i32,
                             s as i32,
                             pal.accent,
                         );
                     }
                 }
+            }
+        }
+
+        // 5c2. Subtle smart alignment guide filaments while dragging a card in Flow / Seed.
+        if self.node_dragging && (self.align_guide_x.is_some() || self.align_guide_y.is_some()) {
+            let eff_scale = (self.zoom * sf).max(MIN_EFF_SCALE);
+            let guide_col = (pal.accent & 0x00FF_FFFF) | 0x7A00_0000;
+            if let Some(gx_w) = self.align_guide_x {
+                let sx = (ox + vw as f32 * 0.5 + (gx_w - self.cam_x) * eff_scale).round() as i32;
+                draw_tapered_v_clipped(
+                    panel,
+                    clip,
+                    sx,
+                    clip.y0 + 8 * s as i32,
+                    s as i32,
+                    clip.y1 - 8 * s as i32,
+                    guide_col,
+                );
+            }
+            if let Some(gy_w) = self.align_guide_y {
+                let sy = (oy + vh as f32 * 0.5 + (gy_w - self.cam_y) * eff_scale).round() as i32;
+                draw_tapered_h_clipped(
+                    panel,
+                    clip,
+                    clip.x0 + 8 * s as i32,
+                    sy,
+                    clip.x1 - 8 * s as i32,
+                    s as i32,
+                    guide_col,
+                );
             }
         }
 
@@ -2311,6 +2513,61 @@ impl GraphCanvas {
                     pal.err,
                     (1.8 * sf).max(1.5),
                     sf,
+                );
+            }
+        }
+
+        // 5e. Whisper-subtle bottom-right zoom & graph stats micro-HUD badge (click to Fit).
+        self.hud_fit_rect = (0, 0, 0, 0);
+        if !self.items.is_empty() && vw >= 120 * s && vh >= 48 * s {
+            let zoom_pct = (self.zoom * 100.0).round() as u32;
+            let sel_n = self.selected_set.len();
+            let hud_txt = if sel_n > 1 {
+                format!("{sel_n} sel · {zoom_pct}%")
+            } else {
+                format!("{zoom_pct}% · {}n", self.items.len())
+            };
+            let (cell_w, _) = hud::glyph_cell();
+            let cw = cell_w * s;
+            let pad_h = 5 * s;
+            let pill_w = (hud_txt.chars().count() as u32) * cw + pad_h * 2;
+            let pill_h = 11 * s;
+            if pill_w + 12 * s < vw {
+                let lx = vw.saturating_sub(pill_w + 6 * s);
+                let ly = vh.saturating_sub(pill_h + 5 * s);
+                self.hud_fit_rect = (lx, ly, pill_w, pill_h);
+                let px0 = (vx + lx) as i32;
+                let py0 = (vy + ly) as i32;
+                blend_clipped_rect(
+                    panel,
+                    clip,
+                    px0,
+                    py0,
+                    px0 + pill_w as i32,
+                    py0 + pill_h as i32,
+                    (pal.glass_bg & 0x00FF_FFFF) | 0x6E00_0000,
+                );
+                draw_tapered_h_clipped(
+                    panel,
+                    clip,
+                    px0 + 2 * s as i32,
+                    py0 + pill_h as i32 - s as i32,
+                    px0 + pill_w as i32 - 2 * s as i32,
+                    s as i32,
+                    if sel_n > 1 {
+                        (pal.accent & 0x00FF_FFFF) | 0x8800_0000
+                    } else {
+                        0x30FF_FFFF
+                    },
+                );
+                hud::draw_text_argb(
+                    panel,
+                    &hud_txt,
+                    vx + lx + pad_h,
+                    vy + ly + 2 * s,
+                    s,
+                    hud_txt.chars().count(),
+                    if sel_n > 1 { pal.accent } else { pal.muted },
                 );
             }
         }
@@ -2612,43 +2869,32 @@ fn draw_polyline_highlight(
     thickness: f32,
     sf: f32,
 ) {
-    let rad = (thickness * 0.5).max(0.8);
     let rgb = (
         ((col >> 16) & 0xFF) as u8,
         ((col >> 8) & 0xFF) as u8,
         (col & 0xFF) as u8,
     );
+    let halo_col = (col & 0x00FF_FFFF) | 0x4800_0000;
     for win in pts.windows(2) {
         let a = (ox + win[0].0, oy + win[0].1);
         let b = (ox + win[1].0, oy + win[1].1);
-        let dist = (b.0 - a.0).hypot(b.1 - a.1);
-        let steps = (dist / (1.0 * sf).max(1.0)).ceil().max(1.0) as usize;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let px = a.0 + (b.0 - a.0) * t;
-            let py = a.1 + (b.1 - a.1) * t;
-            let r_i = rad.ceil() as i32;
-            let ix0 = px.round() as i32;
-            let iy0 = py.round() as i32;
-            for dy in -r_i..=r_i {
-                for dx in -r_i..=r_i {
-                    let d = (dx as f32).hypot(dy as f32);
-                    if d <= rad + 0.5 {
-                        let aa = ((rad + 0.5 - d).clamp(0.0, 1.0) * 235.0) as u32;
-                        blend_pixel(
-                            panel,
-                            ix0 + dx,
-                            iy0 + dy,
-                            clip,
-                            (aa << 24) | (col & 0x00FF_FFFF),
-                        );
-                    }
-                }
-            }
-        }
-        if steps > 2 {
-            let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
-            draw_radial_glow_step(panel, clip, mid.0, mid.1, 6.0 * sf, rgb, 0.25, 2);
-        }
+        // Smooth analytical anti-aliased wire glow + core stroke (zero beaded artifacts).
+        draw_aa_segment(panel, clip, a, b, halo_col, thickness * 2.2);
+        draw_aa_segment(panel, clip, a, b, col, thickness);
     }
+    if let Some(&(mx, my)) = pts.get(pts.len() / 2) {
+        draw_radial_glow_step(panel, clip, ox + mx, oy + my, 7.0 * sf, rgb, 0.28, 2);
+    }
+}
+
+/// Blends the RGB channels of `tint` into `base` by `tint_pct` (`0..=100`),
+/// preserving `base`'s alpha channel so theme contrast stays balanced.
+#[inline]
+const fn mix_argb_rgb(base: u32, tint: u32, tint_pct: u32) -> u32 {
+    let inv = 100 - tint_pct;
+    let a = base & 0xFF00_0000;
+    let r = (((base >> 16) & 0xFF) * inv + ((tint >> 16) & 0xFF) * tint_pct) / 100;
+    let g = (((base >> 8) & 0xFF) * inv + ((tint >> 8) & 0xFF) * tint_pct) / 100;
+    let b = ((base & 0xFF) * inv + (tint & 0xFF) * tint_pct) / 100;
+    a | (r << 16) | (g << 8) | b
 }

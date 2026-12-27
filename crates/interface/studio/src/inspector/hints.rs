@@ -476,14 +476,20 @@ impl Inspector {
                     FooterHint::active(
                         "WIRE",
                         format!(
-                            "{}.{} -> {}.{} · right-click disconnect",
+                            "{}.{} -> {}.{} · Del or right-click disconnect",
                             he.from_node, he.from_port, he.to_node, he.to_port
                         ),
                     )
+                } else if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, self.hover_pos)
+                    && self
+                        .graph
+                        .hit_test_hud_fit(hx.saturating_sub(bounds.x), hy.saturating_sub(bounds.y))
+                {
+                    FooterHint::active("FIT VIEW", "click to frame entire Node Graph · F")
                 } else {
                     FooterHint::active(
                         "CANVAS",
-                        "left-drag box-select · mid/space-drag pan · tab/rclick add · ctrl+rdrag cut",
+                        "drag box-select · mid/space pan · Alt+drag grid-snap · tab add · ctrl+rdrag cut",
                     )
                 }
             }

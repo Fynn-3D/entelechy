@@ -7232,3 +7232,93 @@ output result <- main.result;
         "Retina popover rendering regressed: color={color_ms:.2}ms dir={dir_ms:.2}ms"
     );
 }
+
+#[test]
+fn graph_canvas_hover_edge_delete_and_hud_fit_click() {
+    use entelechy_session::{Memory, Store};
+    use std::path::Path;
+
+    let store = Arc::new(Memory::default());
+    let root = Path::new("/virtual/graph_edge_del/scene.esn");
+    let kern = Path::new("/virtual/graph_edge_del/kernels/chain.ent");
+    store
+        .write(
+            kern,
+            b"kernel ch.src@1 {\n\
+              requires { field.write; }\n\
+              output result: Image;\n\
+              compute { return vec4(0.2, 0.4, 0.8, 1.0); }\n\
+            }\n\
+            kernel ch.pass@1 {\n\
+              requires { field.read; field.write; }\n\
+              input img: Image;\n\
+              output result: Image;\n\
+              compute { return sample(img); }\n\
+            }\n",
+        )
+        .expect("write kernel");
+    store
+        .write(
+            root,
+            b"use \"kernels/chain.ent\";\n\
+              node a: ch.src@1 { domain = vec2(8, 8); }\n\
+              node b: ch.pass@1 { img <- a.result; domain = vec2(8, 8); }\n\
+              node leaf: ch.pass@1 { img <- a.result; domain = vec2(8, 8); }\n\
+              output result <- b.result;\n",
+        )
+        .expect("write scene");
+
+    let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+    let mut session = Session::open_in(store, root, None, runtime);
+    let _ = session.sync_settled();
+
+    let info = InspectorFrameInfo {
+        title: "edge_del".to_owned(),
+        backend: "cpu".to_owned(),
+        ..Default::default()
+    };
+    let proto = info.protocol.clone();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_graph_mode(crate::graph_canvas::GraphLayoutMode::Flow);
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+
+    // 1. Clicking the bottom-right micro-HUD Fit badge re-frames the graph cleanly.
+    let bounds = insp.layout.bounds.expect("drawer bounds");
+    let (vx, vy, _, _) = insp.graph.viewport();
+    insp.graph.pan_by(180.0, 90.0, 1);
+    let cam_panned = insp.graph.camera_center();
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let (hx, hy, hw, hh) = insp.graph.hud_fit_rect;
+    assert!(hw > 16 && hh > 6, "micro-HUD Fit badge must render");
+    let _ = insp.on_mouse_button(
+        f64::from(bounds.x + vx + hx + hw / 2),
+        f64::from(bounds.y + vy + hy + hh / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let cam_fit = insp.graph.camera_center();
+    assert!(
+        (cam_fit.0 - cam_panned.0).abs() > 20.0,
+        "clicking micro-HUD Fit badge must recenter camera"
+    );
+
+    // 2. Pressing `Delete` while hovering a leaf wire disconnects it cleanly!
+    let edge = insp
+        .graph
+        .local_edge_hits()
+        .iter()
+        .find(|e| e.to_node == "leaf" && e.to_port == "img")
+        .cloned()
+        .expect("wire into leaf.img");
+    insp.graph.select(None);
+    insp.graph.set_hovered_edge(Some(edge));
+    let del = insp.on_graph_shortcut("Delete", false, false, &mut session);
+    assert!(
+        matches!(del, Some(InspectorAction::GraphEdited { .. })),
+        "Delete over hovered wire must disconnect it cleanly, got {del:?}"
+    );
+}

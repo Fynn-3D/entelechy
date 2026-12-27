@@ -573,6 +573,18 @@ pub struct GraphCanvas {
     /// opacity (`255` when maximized / opaque) so the canvas backdrop blends
     /// seamlessly with the outer drawer.
     pub(super) glass_alpha_scale: u8,
+    /// True while a pointer is actively dragging node(s), suppressing redundant
+    /// L0 nebula backdrop rebuilds until release.
+    pub(super) node_dragging: bool,
+    /// Optional world-space X/Y alignment guide coordinates shown subtly while
+    /// dragging a card in `Flow` / `Seed` mode.
+    pub(super) align_guide_x: Option<f32>,
+    pub(super) align_guide_y: Option<f32>,
+    /// Canvas-local bounds `(x, y, w, h)` of the bottom-right zoom/stats micro-HUD
+    /// badge (clickable to Fit graph cleanly).
+    pub(super) hud_fit_rect: (u32, u32, u32, u32),
+    /// Optional damped camera glide target `(target_x, target_y, target_zoom, last_tick)`.
+    pub(super) cam_glide: Option<(f32, f32, f32, Moment)>,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
     pub(super) static_cache: StaticLayerCache,
 }
@@ -626,6 +638,11 @@ impl Default for GraphCanvas {
             node_clipboard: Vec::new(),
             touch_mode: false,
             glass_alpha_scale: 51,
+            node_dragging: false,
+            align_guide_x: None,
+            align_guide_y: None,
+            hud_fit_rect: (0, 0, 0, 0),
+            cam_glide: None,
             static_cache: StaticLayerCache::default(),
         }
     }
@@ -664,6 +681,7 @@ impl GraphCanvas {
             self.mode = mode;
             self.layout_sig = 0;
             self.cached_graph = None;
+            self.cam_glide = None;
             self.needs_fit = true;
             self.invalidate_caches();
         }
@@ -732,6 +750,7 @@ impl GraphCanvas {
             }
         }
         self.drag_rev = self.drag_rev.wrapping_add(1);
+        self.cam_glide = None;
         self.needs_fit = true;
         self.invalidate_caches();
     }
@@ -782,6 +801,7 @@ impl GraphCanvas {
         } else if self.zoom < 0.72 {
             self.zoom = 0.72;
         }
+        self.cam_glide = None;
         self.needs_fit = false;
         self.static_cache.key = None;
     }
@@ -803,7 +823,250 @@ impl GraphCanvas {
 
     /// Schedules framing the whole graph cleanly inside the viewport on next render.
     pub fn request_fit(&mut self) {
+        self.cam_glide = None;
         self.needs_fit = true;
+    }
+
+    /// Computes the `(cam_x, cam_y, zoom)` framing target for either the selected
+    /// node(s) (`selection_only = true`) or the entire graph.
+    pub(super) fn compute_frame_target(&self, selection_only: bool) -> Option<(f32, f32, f32)> {
+        let (_, _, vw, vh) = self.viewport;
+        if self.items.is_empty() || vw == 0 || vh == 0 {
+            return None;
+        }
+        let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut count = 0usize;
+        for it in &self.items {
+            if selection_only && !self.is_selected(&it.id) {
+                continue;
+            }
+            if cosmic_stars {
+                let cx = it.x + it.w * 0.5;
+                let cy = it.y + it.h * 0.5;
+                min_x = min_x.min(cx);
+                min_y = min_y.min(cy);
+                max_x = max_x.max(cx);
+                max_y = max_y.max(cy);
+            } else {
+                min_x = min_x.min(it.x);
+                min_y = min_y.min(it.y);
+                max_x = max_x.max(it.x + it.w);
+                max_y = max_y.max(it.y + it.h);
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return if selection_only {
+                self.compute_frame_target(false)
+            } else {
+                None
+            };
+        }
+        let s = self.static_cache.scale.max(1) as f32;
+        let (bw, bh, pad_x, pad_y) = if cosmic_stars {
+            (
+                (max_x - min_x).max(80.0),
+                (max_y - min_y).max(60.0),
+                (36.0 * s).min(vw as f32 * 0.18),
+                (28.0 * s).min(vh as f32 * 0.18),
+            )
+        } else {
+            let min_w = if selection_only { 160.0 } else { 120.0 };
+            let min_h = if selection_only { 96.0 } else { 80.0 };
+            (
+                (max_x - min_x).max(min_w),
+                (max_y - min_y).max(min_h),
+                (24.0 * s).min(vw as f32 * 0.16) + 5.0 * s,
+                (20.0 * s).min(vh as f32 * 0.16) + 5.0 * s,
+            )
+        };
+        let avail_w = (vw as f32 - pad_x * 2.0).max(24.0 * s) / s;
+        let avail_h = (vh as f32 - pad_y * 2.0).max(24.0 * s) / s;
+        let tx = (min_x + max_x) * 0.5;
+        let ty = (min_y + max_y) * 0.5;
+        let tz = (avail_w / bw).min(avail_h / bh).clamp(MIN_GRAPH_ZOOM, 1.35);
+        Some((tx, ty, tz))
+    }
+
+    /// Starts a smooth 130ms damped camera glide to frame the whole graph (falling
+    /// back to immediate fit when viewport is not initialized yet).
+    pub fn glide_fit(&mut self) {
+        if let (Some((tx, ty, tz)), Some(now)) = (self.compute_frame_target(false), clock_now()) {
+            self.needs_fit = false;
+            self.cam_glide = Some((tx, ty, tz, now));
+        } else {
+            self.request_fit();
+        }
+    }
+
+    /// Starts a smooth damped camera glide to frame the current selection (or whole graph).
+    pub fn glide_focus_selection(&mut self) {
+        if let (Some((tx, ty, tz)), Some(now)) = (self.compute_frame_target(true), clock_now()) {
+            self.needs_fit = false;
+            self.cam_glide = Some((tx, ty, tz, now));
+        } else {
+            self.focus_selection();
+        }
+    }
+
+    /// Advances any active camera glide smoothly; returns `true` when camera moved.
+    pub fn step_camera_glide(&mut self) -> bool {
+        let Some((tx, ty, tz, prev)) = self.cam_glide else {
+            return false;
+        };
+        let Some(now) = clock_now() else {
+            self.cam_x = tx;
+            self.cam_y = ty;
+            self.zoom = tz;
+            self.cam_glide = None;
+            return true;
+        };
+        let dt = now.since(prev).as_secs_f32().clamp(0.008, 0.08);
+        let alpha = 1.0 - (-dt * 22.0).exp();
+        self.cam_x += (tx - self.cam_x) * alpha;
+        self.cam_y += (ty - self.cam_y) * alpha;
+        self.zoom += (tz - self.zoom) * alpha;
+        let settled = (tx - self.cam_x).abs() < 0.4
+            && (ty - self.cam_y).abs() < 0.4
+            && (tz - self.zoom).abs() < 0.002;
+        if settled {
+            self.cam_x = tx;
+            self.cam_y = ty;
+            self.zoom = tz;
+            self.cam_glide = None;
+        } else {
+            self.cam_glide = Some((tx, ty, tz, now));
+        }
+        self.static_cache.key = None;
+        true
+    }
+
+    /// True while a smooth camera glide is still settling.
+    pub fn is_camera_gliding(&self) -> bool {
+        self.cam_glide.is_some()
+    }
+
+    /// Marks active node drag state so L0 backdrop stays cached during dragging
+    /// and smart alignment guides clear cleanly on release.
+    pub fn set_node_dragging(&mut self, active: bool) {
+        if self.node_dragging != active {
+            self.node_dragging = active;
+            if !active {
+                self.align_guide_x = None;
+                self.align_guide_y = None;
+                // Trigger one clean L0 nebula refresh on release if nodes moved.
+                if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
+                    self.static_cache.backdrop_key = None;
+                }
+            }
+        }
+    }
+
+    /// Aligns all currently selected nodes (2+) horizontally (shared center Y)
+    /// or vertically (shared center X). Returns `true` when any node moved.
+    pub fn align_selected(&mut self, horizontal: bool) -> bool {
+        if self.selected_set.len() < 2 {
+            return false;
+        }
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for it in &self.items {
+            if self.selected_set.contains(&it.id) {
+                sum += if horizontal {
+                    it.y + it.h * 0.5
+                } else {
+                    it.x + it.w * 0.5
+                };
+                count += 1;
+            }
+        }
+        if count < 2 {
+            return false;
+        }
+        let target = sum / count as f32;
+        let mut moved = false;
+        for it in &mut self.items {
+            if !self.selected_set.contains(&it.id) {
+                continue;
+            }
+            if horizontal {
+                let ny = target - it.h * 0.5;
+                if (ny - it.y).abs() > 0.25 {
+                    it.y = ny;
+                    moved = true;
+                }
+            } else {
+                let nx = target - it.w * 0.5;
+                if (nx - it.x).abs() > 0.25 {
+                    it.x = nx;
+                    moved = true;
+                }
+            }
+            if it.kind == GraphNodeKind::Draft {
+                if let Some(draft) = self.draft_nodes.iter_mut().find(|d| d.id == it.id) {
+                    draft.world_x = it.x;
+                    draft.world_y = it.y;
+                }
+            } else {
+                self.node_offsets.insert(
+                    (self.mode, it.id.clone()),
+                    (it.x - it.base_x, it.y - it.base_y),
+                );
+            }
+        }
+        if moved {
+            self.drag_rev = self.drag_rev.wrapping_add(1);
+            self.static_cache.key = None;
+        }
+        moved
+    }
+
+    /// Gently auto-pans the camera when an active wire drag approaches within
+    /// 22 logical pixels of the canvas viewport edges; returns `true` if panned.
+    pub fn nudge_edge_auto_pan(&mut self, lx: f64, ly: f64, scale: u32) -> bool {
+        if self.wire_drag.is_none() {
+            return false;
+        }
+        let (vx, vy, vw, vh) = self.viewport;
+        let sf = scale.max(1) as f64;
+        let edge = 22.0 * sf;
+        if (vw as f64) <= edge * 3.0 || (vh as f64) <= edge * 3.0 {
+            return false;
+        }
+        let cx = lx - vx as f64;
+        let cy = ly - vy as f64;
+        let mut dx_px = 0.0f64;
+        let mut dy_px = 0.0f64;
+        let speed = 7.0 * sf;
+        if cx < edge {
+            dx_px = ((edge - cx) / edge).clamp(0.0, 1.0) * speed;
+        } else if cx > vw as f64 - edge {
+            dx_px = -((cx - (vw as f64 - edge)) / edge).clamp(0.0, 1.0) * speed;
+        }
+        if cy < edge {
+            dy_px = ((edge - cy) / edge).clamp(0.0, 1.0) * speed;
+        } else if cy > vh as f64 - edge {
+            dy_px = -((cy - (vh as f64 - edge)) / edge).clamp(0.0, 1.0) * speed;
+        }
+        if dx_px.abs() > 0.25 || dy_px.abs() > 0.25 {
+            self.pan_by(dx_px, dy_px, scale);
+            self.static_cache.key = None;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when panel-local `(lx, ly)` hits the bottom-right micro-HUD Fit badge.
+    pub fn hit_test_hud_fit(&self, lx: u32, ly: u32) -> bool {
+        let Some((cx, cy)) = self.panel_to_canvas(lx, ly) else {
+            return false;
+        };
+        let (rx, ry, rw, rh) = self.hud_fit_rect;
+        rw > 0 && rh > 0 && cx >= rx && cy >= ry && cx < rx + rw && cy < ry + rh
     }
 
     /// Whether node names are currently visible across all 4 layout modes
@@ -867,6 +1130,7 @@ impl GraphCanvas {
         }
         self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
         self.layout_sig = 0;
+        self.cam_glide = None;
         self.needs_fit = true;
         self.invalidate_caches();
     }
@@ -879,6 +1143,7 @@ impl GraphCanvas {
             }
             self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
             self.layout_sig = 0;
+            self.cam_glide = None;
             self.needs_fit = true;
             self.invalidate_caches();
         }
@@ -890,6 +1155,7 @@ impl GraphCanvas {
             self.selected = Some(format!("grp:{prefix}"));
             self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
             self.layout_sig = 0;
+            self.cam_glide = None;
             self.needs_fit = true;
             self.invalidate_caches();
         }
@@ -911,6 +1177,9 @@ impl GraphCanvas {
     /// returns `true` when visual state changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self.step_camera_glide() {
+            changed = true;
+        }
         if self.catalog_index.poll() {
             changed = true;
         }
@@ -955,6 +1224,11 @@ impl GraphCanvas {
         self.box_select = None;
         self.wire_cut = None;
         self.splice_target = None;
+        self.node_dragging = false;
+        self.align_guide_x = None;
+        self.align_guide_y = None;
+        self.hud_fit_rect = (0, 0, 0, 0);
+        self.cam_glide = None;
     }
 
     /// Resets transient selection and camera state after a scene switch.
@@ -993,6 +1267,11 @@ impl GraphCanvas {
         self.box_select = None;
         self.wire_cut = None;
         self.splice_target = None;
+        self.node_dragging = false;
+        self.align_guide_x = None;
+        self.align_guide_y = None;
+        self.hud_fit_rect = (0, 0, 0, 0);
+        self.cam_glide = None;
         self.node_clipboard.clear();
         self.invalidate_caches();
     }
@@ -1025,6 +1304,7 @@ impl GraphCanvas {
         let denom = (self.zoom * scale.max(1) as f32).max(MIN_EFF_SCALE) as f64;
         self.cam_x -= (dx_px / denom) as f32;
         self.cam_y -= (dy_px / denom) as f32;
+        self.cam_glide = None;
         self.needs_fit = false;
     }
 
@@ -1058,6 +1338,7 @@ impl GraphCanvas {
         let new_scale = (self.zoom * s).max(MIN_EFF_SCALE);
         self.cam_x = wx - (lx as f32 - cx) / new_scale;
         self.cam_y = wy - (ly as f32 - cy) / new_scale;
+        self.cam_glide = None;
         self.needs_fit = false;
     }
 
@@ -1097,14 +1378,76 @@ impl GraphCanvas {
     /// Moves `primary_id` (and every other node currently in `selected_set` when
     /// `primary_id` is part of a multi-selection) by `(dx_px, dy_px)` physical pixels.
     pub fn drag_nodes_by(&mut self, primary_id: &str, dx_px: f64, dy_px: f64, scale: u32) {
+        self.drag_nodes_by_snapped(primary_id, dx_px, dy_px, scale, false);
+    }
+
+    /// Moves `primary_id` (and multi-selection) with optional 16-unit grid snap
+    /// (`snap_grid = true`, e.g. `Alt`-drag) and smart Flow/Seed alignment guides.
+    pub fn drag_nodes_by_snapped(
+        &mut self,
+        primary_id: &str,
+        dx_px: f64,
+        dy_px: f64,
+        scale: u32,
+        snap_grid: bool,
+    ) {
+        self.node_dragging = true;
+        self.cam_glide = None;
         if self.selected_set.len() > 1 && self.selected_set.contains(primary_id) {
+            self.align_guide_x = None;
+            self.align_guide_y = None;
             let ids: Vec<String> = self.selected_set.iter().cloned().collect();
             for id in ids {
                 self.drag_node_by(&id, dx_px, dy_px, scale);
             }
-        } else {
-            self.drag_node_by(primary_id, dx_px, dy_px, scale);
+            return;
         }
+        self.drag_node_by(primary_id, dx_px, dy_px, scale);
+        self.align_guide_x = None;
+        self.align_guide_y = None;
+        if !matches!(self.mode, GraphLayoutMode::Flow | GraphLayoutMode::Seed) {
+            return;
+        }
+        let Some(p_idx) = self.items.iter().position(|it| it.id == primary_id) else {
+            return;
+        };
+        if snap_grid {
+            let it = &mut self.items[p_idx];
+            it.x = (it.x / 16.0).round() * 16.0;
+            it.y = (it.y / 16.0).round() * 16.0;
+            if it.kind == GraphNodeKind::Draft {
+                if let Some(d) = self.draft_nodes.iter_mut().find(|d| d.id == it.id) {
+                    d.world_x = it.x;
+                    d.world_y = it.y;
+                }
+            } else {
+                self.node_offsets.insert(
+                    (self.mode, it.id.clone()),
+                    (it.x - it.base_x, it.y - it.base_y),
+                );
+            }
+        }
+        let pcx = self.items[p_idx].x + self.items[p_idx].w * 0.5;
+        let pcy = self.items[p_idx].y + self.items[p_idx].h * 0.5;
+        let mut best_x: Option<(f32, f32)> = None;
+        let mut best_y: Option<(f32, f32)> = None;
+        for (idx, other) in self.items.iter().enumerate() {
+            if idx == p_idx {
+                continue;
+            }
+            let ocx = other.x + other.w * 0.5;
+            let ocy = other.y + other.h * 0.5;
+            let dx = (pcx - ocx).abs();
+            let dy = (pcy - ocy).abs();
+            if dx <= 5.0 && best_x.is_none_or(|(bd, _)| dx < bd) {
+                best_x = Some((dx, ocx));
+            }
+            if dy <= 5.0 && best_y.is_none_or(|(bd, _)| dy < bd) {
+                best_y = Some((dy, ocy));
+            }
+        }
+        self.align_guide_x = best_x.map(|(_, cx)| cx);
+        self.align_guide_y = best_y.map(|(_, cy)| cy);
     }
 
     /// Active marquee box selection rectangle, if currently dragging.
