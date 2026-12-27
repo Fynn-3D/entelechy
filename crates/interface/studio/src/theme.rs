@@ -75,6 +75,14 @@ pub(crate) const fn scale_alpha(argb: u32, num: u32, den: u32) -> u32 {
     (clamped << 24) | (argb & 0x00FF_FFFF)
 }
 
+/// Scales the 8-bit alpha channel of an `0xAARRGGBB` word by `factor` in `0.0..=1.0`.
+#[inline]
+pub(crate) fn scale_alpha_f32(argb: u32, factor: f32) -> u32 {
+    let a = ((argb >> 24) & 0xFF) as f32;
+    let scaled = (a * factor.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u32;
+    (scaled << 24) | (argb & 0x00FF_FFFF)
+}
+
 /// Complete color specification shared by the Studio Inspector and Node Graph.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {

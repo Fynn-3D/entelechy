@@ -284,24 +284,26 @@ pub(super) fn feather_panel_perimeter(panel: &mut hud::Panel, fx: u32, fy: u32) 
     }
 }
 
-/// Highlights a docked resize edge on hover/drag with a smooth 2D gradient
-/// (cubic fade across the feathered edge band and smoothstep taper toward
-/// both ends), replacing any hard border line or short centered grip pill.
+/// Highlights a docked resize edge on hover/drag (or AI co-creation pulse)
+/// with a smooth 2D gradient (cubic fade across the feathered edge band and
+/// smoothstep taper toward both ends), replacing any hard border line or
+/// short centered grip pill.
 fn draw_dock_edge_glow(
     panel: &mut hud::Panel,
     dock: InspectorDock,
     feather: u32,
     s: u32,
     accent: u32,
-    dragging: bool,
+    intensity: f32,
 ) {
-    if feather == 0 || panel.width == 0 || panel.height == 0 {
+    let intensity = intensity.clamp(0.0, 1.5);
+    if feather == 0 || panel.width == 0 || panel.height == 0 || intensity < 0.01 {
         return;
     }
     let w = panel.width as usize;
     let h = panel.height as usize;
     let rgb = accent & 0x00FF_FFFF;
-    let peak_a = if dragging { 210.0_f32 } else { 148.0_f32 };
+    let peak_a = (152.0_f32 * intensity).min(220.0);
     let inner_spill = (3 * s) as usize;
     let f_us = feather as usize;
 
@@ -443,6 +445,12 @@ impl Inspector {
             panel.pixels.clear();
             return;
         }
+        // In synchronous headless/test renders where `tick()` was not invoked,
+        // settle hover/drag motion envelopes directly onto their targets.
+        if !self.motion.ticked_by_host {
+            let targets = self.motion_targets();
+            self.motion.snap(targets);
+        }
 
         if !self.open {
             self.render_collapsed_pill(panel, info, win_w, win_h, s);
@@ -562,14 +570,26 @@ impl Inspector {
         let hovered = self
             .hover_pos
             .is_some_and(|(hx, hy)| bounds.contains(hx, hy));
-        let bg = if hovered {
-            crate::theme::scale_alpha(pal.row_sel_bg, 7, 8)
+        let hover_t = if self.motion.ticked_by_host {
+            self.motion.pill_hover
+        } else if hovered {
+            1.0
         } else {
-            crate::theme::scale_alpha(pal.pill_bg, 7, 8)
+            0.0
         };
-
+        let base_bg = crate::theme::scale_alpha(pal.pill_bg, 7, 8);
         let mut panel = std::mem::take(out_panel);
-        hud::reset_panel(&mut panel, w, h, bg, false, Some((ox, oy)));
+        hud::reset_panel(&mut panel, w, h, base_bg, false, Some((ox, oy)));
+        if hover_t > 0.01 {
+            blend_rect_argb(
+                &mut panel,
+                0,
+                0,
+                w,
+                h,
+                crate::theme::scale_alpha_f32(pal.row_sel_bg, 0.55 * hover_t),
+            );
+        }
         let mut tx = pad_x;
         if has_dot {
             let dot_col = if info.pen_active {
@@ -580,17 +600,41 @@ impl Inspector {
             hud::fill_rect_argb(&mut panel, tx, 6 * s, 5 * s, 5 * s, dot_col);
             tx += dot_space;
         }
-        let text_col = if hovered { pal.ivory } else { pal.accent };
+        let text_col = if hover_t > 0.45 {
+            pal.ivory
+        } else {
+            pal.accent
+        };
         hud::draw_text_argb(&mut panel, &label, tx, 5 * s, s, label.len(), text_col);
         feather_panel_perimeter(&mut panel, 3 * s, 2 * s);
-        if hovered || info.protocol.serving || info.pen_active {
+        let ai_t = self.motion.ai_pulse;
+        if ai_t > 0.02 {
+            let ai_col = if self.motion.ai_pulse_ok {
+                pal.ok
+            } else {
+                pal.err
+            };
+            draw_tapered_h(
+                &mut panel,
+                2 * s,
+                h.saturating_sub(2 * s),
+                w.saturating_sub(4 * s),
+                (2 * s).min(h),
+                crate::theme::scale_alpha_f32(ai_col, 0.85 * ai_t),
+            );
+        } else if hover_t > 0.02 || info.protocol.serving || info.pen_active {
+            let glow_t = if info.protocol.serving || info.pen_active {
+                0.45_f32.max(0.75 * hover_t)
+            } else {
+                0.75 * hover_t
+            };
             draw_tapered_h(
                 &mut panel,
                 3 * s,
                 h.saturating_sub(2 * s),
                 w.saturating_sub(6 * s),
                 s,
-                crate::theme::scale_alpha(pal.accent, 3, 5),
+                crate::theme::scale_alpha_f32(pal.accent, glow_t),
             );
         }
         *out_panel = panel;
@@ -1203,12 +1247,26 @@ impl Inspector {
                     s,
                     crate::theme::scale_alpha(pal.accent, 3, 5),
                 );
+            } else if self.motion.ai_pulse > 0.02 {
+                let ai_col = if self.motion.ai_pulse_ok {
+                    pal.ok
+                } else {
+                    pal.err
+                };
+                draw_tapered_h(
+                    &mut panel,
+                    6 * s,
+                    2 * s,
+                    width.saturating_sub(12 * s),
+                    (2 * s).min(height),
+                    crate::theme::scale_alpha_f32(ai_col, 0.72 * self.motion.ai_pulse),
+                );
             }
         }
 
         // Dissolve the outer docked boundary smoothly from 0% alpha into the
-        // panel glass in both Overlay and Split modes. On hover/drag, highlight
-        // the full drag edge with a smooth 2D gradient glow (no short grip bar).
+        // panel glass in both Overlay and Split modes. On hover/drag (or AI
+        // co-creation resonance), smoothly fade the full-edge gradient glow.
         if docked {
             match visual_dock {
                 InspectorDock::Bottom if top_feather > 0 => {
@@ -1259,20 +1317,48 @@ impl Inspector {
                 }
                 _ => {}
             }
-            if resize_hot && active_drag.is_none() {
+            if active_drag.is_none() {
                 let feather = if visual_dock == InspectorDock::Bottom {
                     top_feather
                 } else {
                     side_feather
                 };
-                draw_dock_edge_glow(
-                    &mut panel,
-                    visual_dock,
-                    feather,
-                    s,
-                    pal.accent,
-                    self.panel_resize.is_some(),
-                );
+                let edge_intensity = if self.motion.ticked_by_host {
+                    self.motion.edge_hover + 0.42 * self.motion.edge_drag
+                } else if resize_hot {
+                    if self.panel_resize.is_some() {
+                        1.42
+                    } else {
+                        1.0
+                    }
+                } else {
+                    0.0
+                };
+                if edge_intensity > 0.01 {
+                    draw_dock_edge_glow(
+                        &mut panel,
+                        visual_dock,
+                        feather,
+                        s,
+                        pal.accent,
+                        edge_intensity,
+                    );
+                }
+                if self.motion.ai_pulse > 0.02 {
+                    let ai_col = if self.motion.ai_pulse_ok {
+                        pal.ok
+                    } else {
+                        pal.err
+                    };
+                    draw_dock_edge_glow(
+                        &mut panel,
+                        visual_dock,
+                        feather,
+                        s,
+                        ai_col,
+                        0.68 * self.motion.ai_pulse,
+                    );
+                }
             }
         }
 
@@ -1525,19 +1611,35 @@ impl Inspector {
             || self
                 .hover_pos
                 .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+        let glow_t = if hot {
+            if self.motion.ticked_by_host {
+                self.motion.splitter_hot.max(0.18)
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        };
         if wide {
             let div_x = x + w / 2;
-            if hot {
+            if glow_t > 0.02 {
+                draw_tapered_v(
+                    panel,
+                    div_x.saturating_sub(2 * s),
+                    y + 2 * s,
+                    (4 * s).max(2),
+                    h.saturating_sub(4 * s),
+                    crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
+                );
                 draw_tapered_v(
                     panel,
                     div_x.saturating_sub(s / 2),
                     y + 4 * s,
                     (2 * s).max(1),
                     h.saturating_sub(8 * s),
-                    crate::theme::scale_alpha(pal.accent, 3, 4),
+                    crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
                 );
             } else {
-                // Seamless flat idle breath: faint tapered hairline fading to 0 at both ends.
                 draw_tapered_v(
                     panel,
                     div_x,
@@ -1549,14 +1651,22 @@ impl Inspector {
             }
         } else {
             let div_y = y + h / 2;
-            if hot {
+            if glow_t > 0.02 {
+                draw_tapered_h(
+                    panel,
+                    x + 2 * s,
+                    div_y.saturating_sub(2 * s),
+                    w.saturating_sub(4 * s),
+                    (4 * s).max(2),
+                    crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
+                );
                 draw_tapered_h(
                     panel,
                     x + 4 * s,
                     div_y.saturating_sub(s / 2),
                     w.saturating_sub(8 * s),
                     (2 * s).max(1),
-                    crate::theme::scale_alpha(pal.accent, 3, 4),
+                    crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
                 );
             } else {
                 draw_tapered_h(
@@ -1616,14 +1726,37 @@ impl Inspector {
         let hovered = self
             .hover_pos
             .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+        let vis = if dragging {
+            1.0
+        } else if self.motion.ticked_by_host {
+            if hovered {
+                self.motion.scroll_vis.max(0.25)
+            } else {
+                self.motion.scroll_vis
+            }
+        } else if hovered {
+            1.0
+        } else {
+            0.0
+        };
 
-        if dragging || hovered {
-            // Soft tapered track glow only while interacting.
-            draw_tapered_v(panel, x + s / 2, y, (2 * s).max(1), h, 0x22FF_FFFF);
+        if vis > 0.04 {
+            draw_tapered_v(
+                panel,
+                x + s / 2,
+                y,
+                (2 * s).max(1),
+                h,
+                crate::theme::scale_alpha_f32(0x24FF_FFFF, vis),
+            );
             let (tw, tx, thumb_col) = if dragging {
                 (3 * s, x, crate::theme::scale_alpha(pal.accent, 7, 8))
             } else {
-                (2 * s, x + s / 2, crate::theme::scale_alpha(pal.ivory, 3, 4))
+                (
+                    (2 * s).max(1),
+                    x + s / 2,
+                    crate::theme::scale_alpha_f32(pal.ivory, 0.28 + 0.50 * vis),
+                )
             };
             draw_tapered_v(panel, tx, thumb_y_local, tw, thumb_h, thumb_col);
         } else {
@@ -1678,7 +1811,7 @@ impl Inspector {
                 y,
                 w,
                 h,
-                crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4),
+                crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3),
             );
             draw_tapered_h(
                 panel,
@@ -1687,15 +1820,6 @@ impl Inspector {
                 w,
                 s,
                 crate::theme::scale_alpha(pal.accent, 3, 4),
-            );
-        } else {
-            blend_rect_argb(
-                panel,
-                x,
-                y,
-                w,
-                h,
-                crate::theme::scale_alpha(pal.btn_bg, 1, 3),
             );
         }
 
@@ -1732,14 +1856,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if maximized {
             if hovered {
-                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                Some(crate::theme::scale_alpha(pal.row_sel_bg, 5, 6))
             } else {
-                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+                Some(crate::theme::scale_alpha(pal.btn_accent_bg, 1, 2))
             }
         } else if hovered {
-            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+            Some(crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3))
         } else {
-            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+            None
         };
         let ink = if maximized {
             pal.accent
@@ -1748,7 +1872,9 @@ impl Inspector {
         } else {
             pal.muted
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if maximized {
             draw_tapered_h(
                 panel,
@@ -1797,14 +1923,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if active {
             if hovered {
-                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                Some(crate::theme::scale_alpha(pal.row_sel_bg, 5, 6))
             } else {
-                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+                Some(crate::theme::scale_alpha(pal.btn_accent_bg, 1, 2))
             }
         } else if hovered {
-            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+            Some(crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3))
         } else {
-            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+            None
         };
         let ink = if active {
             pal.accent
@@ -1813,7 +1939,9 @@ impl Inspector {
         } else {
             pal.muted
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if active {
             draw_tapered_h(
                 panel,
@@ -1873,14 +2001,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if overlay {
             if hovered {
-                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                Some(crate::theme::scale_alpha(pal.row_sel_bg, 5, 6))
             } else {
-                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+                Some(crate::theme::scale_alpha(pal.btn_accent_bg, 1, 2))
             }
         } else if hovered {
-            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+            Some(crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3))
         } else {
-            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+            None
         };
         let ink = if overlay {
             pal.accent
@@ -1889,7 +2017,9 @@ impl Inspector {
         } else {
             pal.muted
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if overlay {
             draw_tapered_h(
                 panel,

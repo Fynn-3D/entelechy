@@ -37,9 +37,9 @@ use capsule_tab::{CapsuleSnapshotCache, CapsuleTreeSearchCache};
 use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
 use types::{
-    ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize,
-    ParamInlineEdit, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag,
-    SplitterDrag, SplitterKind, StreamEntry,
+    ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout, MotionTargets, PanelDrag,
+    PanelResize, ParamInlineEdit, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics,
+    ScrubDrag, SplitterDrag, SplitterKind, StreamEntry, UiMotion,
 };
 pub use types::{
     ConsoleLineKind, DockBlend, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
@@ -159,6 +159,8 @@ pub struct Inspector {
     /// When false (default), multi-universe `SESSION` follows the focused
     /// universe just like `GRAPH` and `DEBUG`; when true, shows all universes.
     session_scope_all: bool,
+    /// Self-settling damped micro-motion envelopes (0% CPU when resting).
+    motion: UiMotion,
 }
 
 impl Default for Inspector {
@@ -265,6 +267,7 @@ impl Default for Inspector {
             has_working_agent: false,
             session_universe: None,
             session_scope_all: false,
+            motion: UiMotion::default(),
         }
     }
 }
@@ -764,7 +767,8 @@ impl Inspector {
     /// Pulses node stars matching `kernel_id` when AI publishes or composes a kernel.
     pub fn mark_kernel_touched(&mut self, kernel_id: impl Into<String>) {
         self.graph.mark_kernel_touched(kernel_id);
-        self.bump_canvas();
+        self.motion.pulse_ai(true);
+        self.bump();
     }
 
     /// Switches the Inspector docking placement and ensures the panel is open.
@@ -974,10 +978,62 @@ impl Inspector {
         self.canvas_revision
     }
 
-    /// Whether any AI-touched param or node flash timer is still active.
+    fn motion_targets(&self) -> MotionTargets {
+        let now = clock_now();
+        let hover_edge = self.hover_pos.is_some_and(|(hx, hy)| {
+            self.layout
+                .hits
+                .iter()
+                .any(|(r, t)| matches!(t, HitTarget::ResizeEdge(_)) && r.contains(hx, hy))
+        });
+        let hover_splitter = self.hover_pos.is_some_and(|(hx, hy)| {
+            self.layout
+                .hits
+                .iter()
+                .any(|(r, t)| matches!(t, HitTarget::PaneSplitter { .. }) && r.contains(hx, hy))
+        });
+        let hover_scroll = self.hover_pos.is_some_and(|(hx, hy)| {
+            self.layout
+                .hits
+                .iter()
+                .any(|(r, t)| matches!(t, HitTarget::Scrollbar(_)) && r.contains(hx, hy))
+        });
+        let hover_pill = !self.open
+            && self
+                .layout
+                .bounds
+                .is_some_and(|b| self.hover_pos.is_some_and(|(hx, hy)| b.contains(hx, hy)));
+        let drag_edge = self.panel_resize.is_some();
+        let drag_splitter = self.splitter_drag.is_some();
+        let drag_scroll = self.scroll_drag.is_some();
+        let hold_scroll = self.motion.scroll_hold_active(now);
+        MotionTargets {
+            edge_hover: if self.open && (hover_edge || drag_edge) {
+                1.0
+            } else {
+                0.0
+            },
+            edge_drag: if self.open && drag_edge { 1.0 } else { 0.0 },
+            splitter_hot: if self.open && (hover_splitter || drag_splitter) {
+                1.0
+            } else {
+                0.0
+            },
+            scroll_vis: if self.open && (hover_scroll || drag_scroll || hold_scroll) {
+                1.0
+            } else {
+                0.0
+            },
+            pill_hover: if hover_pill { 1.0 } else { 0.0 },
+            agent_working: self.has_working_agent,
+        }
+    }
+
+    /// Whether any AI-touched param, node flash, or micro-motion envelope is still active.
     pub fn has_active_flash(&self) -> bool {
         let now = clock_now();
         self.graph.has_active_flash()
+            || self.motion.is_active(self.motion_targets(), now)
             || now.is_some_and(|now| {
                 self.param_ai_touch
                     .values()
@@ -985,19 +1041,30 @@ impl Inspector {
             })
     }
 
-    /// Prunes expired AI-touch flashes and bumps revisions when visual state changes.
+    /// Advances damped UI micro-motion, prunes expired AI-touch flashes, and
+    /// bumps revisions only when visual state actually changed.
     pub fn tick(&mut self) {
+        let now = clock_now();
+        let targets = self.motion_targets();
+        let dt_s = match (self.motion.last_tick, now) {
+            (Some(prev), Some(curr)) => curr.since(prev).as_secs_f32(),
+            _ => 1.0 / 60.0,
+        };
+        self.motion.last_tick = now;
+        self.motion.ticked_by_host = true;
+        let motion_changed = self.motion.advance(targets, dt_s);
+
         let graph_changed = self.graph.tick();
         let mut param_changed = false;
         if !self.param_ai_touch.is_empty()
-            && let Some(now) = clock_now()
+            && let Some(now) = now
         {
             let before = self.param_ai_touch.len();
             self.param_ai_touch
                 .retain(|_, at| now.since(*at) < AI_TOUCH_FLASH);
             param_changed = self.param_ai_touch.len() != before;
         }
-        if param_changed {
+        if param_changed || motion_changed {
             self.bump();
         } else if graph_changed {
             self.bump_canvas();
@@ -1573,6 +1640,7 @@ impl Inspector {
         if let Some(now) = clock_now() {
             self.param_ai_touch.insert(name.into(), now);
         }
+        self.motion.pulse_ai(true);
         self.bump();
     }
 
@@ -1626,6 +1694,7 @@ impl Inspector {
                 self.stream.pop_front();
             }
             self.cmd_scroll_from_bottom = 0;
+            self.motion.pulse_ai(ok);
         }
         self.protocol_events.push_front(ev);
         while self.protocol_events.len() > MAX_PROTOCOL_EVENTS {

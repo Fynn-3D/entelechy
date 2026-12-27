@@ -1897,6 +1897,7 @@ impl Inspector {
                     next != prev
                 };
                 if changed {
+                    self.motion.poke_scroll();
                     self.bump();
                 }
             }
@@ -1931,6 +1932,7 @@ impl Inspector {
                     next != prev
                 };
                 if changed {
+                    self.motion.poke_scroll();
                     self.bump();
                 }
             }
@@ -1946,6 +1948,7 @@ impl Inspector {
                 } else {
                     self.debug_preview_scroll = (self.debug_preview_scroll + 1).min(max_scroll);
                 }
+                self.motion.poke_scroll();
                 self.bump();
             }
             InspectorTab::Session => {
@@ -1996,6 +1999,7 @@ impl Inspector {
                         self.cmd_scroll_from_bottom = self.cmd_scroll_from_bottom.saturating_sub(2);
                     }
                 }
+                self.motion.poke_scroll();
                 self.bump();
             }
         }

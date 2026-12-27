@@ -741,14 +741,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if accent {
             if hovered {
-                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                Some(crate::theme::scale_alpha(pal.row_sel_bg, 5, 6))
             } else {
-                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+                Some(crate::theme::scale_alpha(pal.btn_accent_bg, 1, 2))
             }
         } else if hovered {
-            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+            Some(crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3))
         } else {
-            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+            None
         };
         let ink = if accent {
             pal.accent
@@ -757,7 +757,9 @@ impl Inspector {
         } else {
             pal.muted
         };
-        blend_rect_argb(panel, x, y, w, h, bg);
+        if let Some(fill) = bg {
+            blend_rect_argb(panel, x, y, w, h, fill);
+        }
         if accent {
             draw_tapered_h(
                 panel,

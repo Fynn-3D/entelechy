@@ -4976,3 +4976,69 @@ fn seamless_flat_chrome_feathers_pill_float_and_keeps_idle_scrollbars_trackless(
         "gradient highlight must taper smoothly toward the far ends"
     );
 }
+
+#[test]
+fn damped_micro_motion_glides_on_hover_wheel_ai_pulse_and_settles_to_zero_cpu() {
+    let mut session = make_param_session();
+    let info = InspectorFrameInfo {
+        title: "motion".into(),
+        backend: "gpu".into(),
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+
+    // At rest, micro-motion consumes zero redraw wakeups.
+    assert!(
+        !insp.has_active_flash(),
+        "idle inspector must not keep requesting redraws"
+    );
+
+    // Hovering the top resize edge wakes the damped envelope and glides smoothly to 1.0.
+    let edge_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Top)).then_some(*r))
+        .expect("bottom dock top resize edge");
+    let _ = insp.on_cursor_moved(
+        f64::from(edge_rect.x + edge_rect.w / 2),
+        f64::from(edge_rect.y + 4),
+        false,
+        &mut session,
+    );
+    assert!(insp.has_active_flash());
+    let targets = insp.motion_targets();
+    assert!(insp.motion.advance(targets, 0.016));
+    assert!(
+        insp.motion.edge_hover > 0.2 && insp.motion.edge_hover < 0.9,
+        "single 16ms frame must smoothly glide instead of snapping ({})",
+        insp.motion.edge_hover
+    );
+    for _ in 0..30 {
+        insp.motion.advance(targets, 0.016);
+    }
+    assert_eq!(insp.motion.edge_hover, 1.0);
+    assert!(
+        !insp.has_active_flash(),
+        "settled hover envelope must return to zero idle CPU wakeups"
+    );
+
+    // AI protocol edit triggers the co-creation resonance pulse, which decays back to 0.
+    insp.push_protocol_event("compose", "@claude", "sky.ent", true, "reloaded", 1.1);
+    assert_eq!(insp.motion.ai_pulse, 1.0);
+    assert!(insp.has_active_flash());
+    insp.open = false;
+    let pill = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(pill.width > 0 && pill.height > 0);
+    let rest_targets = insp.motion_targets();
+    for _ in 0..160 {
+        insp.motion.advance(rest_targets, 0.020);
+    }
+    assert_eq!(insp.motion.ai_pulse, 0.0);
+    assert!(
+        !insp.has_active_flash(),
+        "settled AI resonance pulse must return cleanly to 0% idle CPU"
+    );
+}

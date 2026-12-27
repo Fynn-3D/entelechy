@@ -1,6 +1,9 @@
 //! Public and internal data types for the collapsible Studio Inspector.
 
+use std::time::Duration;
+
 use entelechy_kernel::Value;
+use entelechy_kernel::clock::Moment;
 use entelechy_stage::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
@@ -653,4 +656,137 @@ pub(super) struct ParamInlineEdit {
     pub(super) component: Option<usize>,
     pub(super) input: String,
     pub(super) cursor: usize,
+}
+
+/// Target states for Studio's self-settling micro-motion envelopes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MotionTargets {
+    pub(super) edge_hover: f32,
+    pub(super) edge_drag: f32,
+    pub(super) splitter_hot: f32,
+    pub(super) scroll_vis: f32,
+    pub(super) pill_hover: f32,
+    pub(super) agent_working: bool,
+}
+
+/// Self-settling exponential micro-motion envelopes for seamless Studio UI
+/// transitions. Steps in [`super::Inspector::tick`] only while envelopes are
+/// gliding and snaps cleanly to rest so idle frames cost zero redraws.
+#[derive(Clone, Debug)]
+pub(super) struct UiMotion {
+    pub(super) edge_hover: f32,
+    pub(super) edge_drag: f32,
+    pub(super) splitter_hot: f32,
+    pub(super) scroll_vis: f32,
+    pub(super) pill_hover: f32,
+    pub(super) ai_pulse: f32,
+    pub(super) ai_pulse_ok: bool,
+    pub(super) scroll_active_at: Option<Moment>,
+    pub(super) last_tick: Option<Moment>,
+    pub(super) ticked_by_host: bool,
+}
+
+impl Default for UiMotion {
+    fn default() -> Self {
+        Self {
+            edge_hover: 0.0,
+            edge_drag: 0.0,
+            splitter_hot: 0.0,
+            scroll_vis: 0.0,
+            pill_hover: 0.0,
+            ai_pulse: 0.0,
+            ai_pulse_ok: true,
+            scroll_active_at: None,
+            last_tick: None,
+            ticked_by_host: false,
+        }
+    }
+}
+
+impl UiMotion {
+    const SCROLL_HOLD: Duration = Duration::from_millis(650);
+    const SNAP_EPS: f32 = 0.008;
+
+    /// Records a mouse-wheel scroll so scrollbars fade in smoothly and exhale
+    /// back into ghost lines after [`Self::SCROLL_HOLD`].
+    pub(super) fn poke_scroll(&mut self) {
+        self.scroll_active_at = entelechy_kernel::clock::now();
+    }
+
+    /// Triggers a living co-creation resonance pulse along the glass edge / mini pill.
+    pub(super) fn pulse_ai(&mut self, ok: bool) {
+        self.ai_pulse = 1.0;
+        self.ai_pulse_ok = ok;
+    }
+
+    /// Whether a recent wheel scroll is still holding scrollbars softly revealed.
+    pub(super) fn scroll_hold_active(&self, now: Option<Moment>) -> bool {
+        matches!(
+            (self.scroll_active_at, now),
+            (Some(at), Some(n)) if n.since(at) < Self::SCROLL_HOLD
+        )
+    }
+
+    /// Whether any envelope is still gliding toward its target (or holding open).
+    pub(super) fn is_active(&self, t: MotionTargets, now: Option<Moment>) -> bool {
+        let ai_target = if t.agent_working { 0.42 } else { 0.0 };
+        (self.edge_hover - t.edge_hover).abs() >= Self::SNAP_EPS
+            || (self.edge_drag - t.edge_drag).abs() >= Self::SNAP_EPS
+            || (self.splitter_hot - t.splitter_hot).abs() >= Self::SNAP_EPS
+            || (self.scroll_vis - t.scroll_vis).abs() >= Self::SNAP_EPS
+            || (self.pill_hover - t.pill_hover).abs() >= Self::SNAP_EPS
+            || (self.ai_pulse - ai_target).abs() >= Self::SNAP_EPS
+            || self.scroll_hold_active(now)
+    }
+
+    /// Advances all envelopes by `dt_s` seconds with asymmetric exponential
+    /// damping (snappy wake, silky exhale). Returns `true` if any visible
+    /// envelope changed.
+    pub(super) fn advance(&mut self, t: MotionTargets, dt_s: f32) -> bool {
+        let dt = dt_s.clamp(0.004, 0.06);
+        let step = |cur: &mut f32, target: f32, tau_up: f32, tau_dn: f32| -> bool {
+            let diff = target - *cur;
+            if diff.abs() < Self::SNAP_EPS {
+                if (*cur - target).abs() > f32::EPSILON {
+                    *cur = target;
+                    return true;
+                }
+                return false;
+            }
+            let tau = if diff > 0.0 { tau_up } else { tau_dn };
+            let alpha = 1.0 - (-dt / tau).exp();
+            let next = *cur + diff * alpha;
+            let snapped = if (target - next).abs() < Self::SNAP_EPS {
+                target
+            } else {
+                next
+            };
+            let moved = (snapped - *cur).abs() > 0.002;
+            *cur = snapped;
+            moved
+        };
+
+        let mut changed = false;
+        changed |= step(&mut self.edge_hover, t.edge_hover, 0.042, 0.088);
+        changed |= step(&mut self.edge_drag, t.edge_drag, 0.036, 0.080);
+        changed |= step(&mut self.splitter_hot, t.splitter_hot, 0.042, 0.088);
+        changed |= step(&mut self.scroll_vis, t.scroll_vis, 0.048, 0.135);
+        changed |= step(&mut self.pill_hover, t.pill_hover, 0.045, 0.095);
+        let ai_target = if t.agent_working { 0.42 } else { 0.0 };
+        changed |= step(&mut self.ai_pulse, ai_target, 0.080, 0.340);
+        changed
+    }
+
+    /// Snaps hover/drag envelopes directly to targets for synchronous headless
+    /// renders where [`super::Inspector::tick`] was not called.
+    pub(super) fn snap(&mut self, t: MotionTargets) {
+        self.edge_hover = t.edge_hover;
+        self.edge_drag = t.edge_drag;
+        self.splitter_hot = t.splitter_hot;
+        self.scroll_vis = t.scroll_vis;
+        self.pill_hover = t.pill_hover;
+        if t.agent_working && self.ai_pulse < 0.42 {
+            self.ai_pulse = 0.42;
+        }
+    }
 }
