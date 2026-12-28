@@ -615,6 +615,24 @@ impl CommandPalette {
                     })
                     .collect()
             }
+            "prove" | "proof" | "opt" | "egraph" => {
+                let mut rows = Vec::new();
+                if let Some(graph) = session.graph() {
+                    for node in &graph.nodes {
+                        let id = node.id.to_string();
+                        if id.to_ascii_lowercase().contains(&needle) {
+                            rows.push(PaletteRow {
+                                primary: format!("{base} {id}"),
+                                detail: format!("kernel {}", node.kernel),
+                                completion: Some(format!("{base} {id}")),
+                                quick_exec: Some(format!("{base} {id}")),
+                                active: false,
+                            });
+                        }
+                    }
+                }
+                rows
+            }
             "probe" | "eyedrop" | "pixel" => {
                 const MODES: &[(&str, &str)] = &[
                     ("on", "arm live HDR pixel probe over Player canvas (Alt+I)"),

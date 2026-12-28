@@ -949,6 +949,66 @@ impl Inspector {
                 );
                 body_top += 11 * s;
             }
+            // Frosted Proof-Carrying Certificate card when this Kernel has been proved.
+            if let Some(ref detail) = selected_detail
+                && let (Some(kid), Some(generation)) = (&detail.kernel, detail.generation)
+                && let Some(proof) = self.proof_cache.get(kid, generation).cloned()
+            {
+                let has_eg = proof.egraph_line.is_some();
+                let card_h = if has_eg { 34 * s } else { 24 * s };
+                if body_top + card_h + 16 * s < pane_bottom {
+                    let is_ok = proof.badge == crate::graph_canvas::ProofBadge::Proved;
+                    let accent_col = if is_ok { pal.ok } else { pal.node_output };
+                    blend_rect_argb(
+                        panel,
+                        pane_x,
+                        body_top,
+                        pane_w,
+                        card_h,
+                        crate::theme::scale_alpha(pal.card_bg, 2, 5),
+                    );
+                    draw_tapered_v(panel, pane_x, body_top, 2 * s, card_h, accent_col);
+                    super::icons::draw_icon(
+                        panel,
+                        pane_x + 6 * s,
+                        body_top + 3 * s,
+                        s,
+                        accent_col,
+                        StudioIcon::Shield,
+                    );
+                    let p_cols = max_cols.saturating_sub(3);
+                    hud::draw_text_argb(
+                        panel,
+                        &proof.detail_line,
+                        pane_x + 16 * s,
+                        body_top + 3 * s,
+                        s,
+                        p_cols,
+                        accent_col,
+                    );
+                    hud::draw_text_argb(
+                        panel,
+                        &proof.bounds_line,
+                        pane_x + 6 * s,
+                        body_top + 13 * s,
+                        s,
+                        max_cols.saturating_sub(1),
+                        pal.ivory,
+                    );
+                    if let Some(eg) = &proof.egraph_line {
+                        hud::draw_text_argb(
+                            panel,
+                            eg,
+                            pane_x + 6 * s,
+                            body_top + 23 * s,
+                            s,
+                            max_cols.saturating_sub(1),
+                            pal.secondary,
+                        );
+                    }
+                    body_top += card_h + 4 * s;
+                }
+            }
             let code_h = pane_bottom.saturating_sub(body_top);
             let stats = render_code_viewport(
                 self,
@@ -1030,6 +1090,51 @@ impl Inspector {
                         s,
                         false,
                         HitTarget::OpenCapsuleItem(rel.clone()),
+                    );
+                    k_right = open_x.saturating_sub(3 * s);
+                }
+            }
+            if let Some(ref detail) = selected_detail
+                && detail.kind == GraphNodeKind::Node
+                && detail.kernel.is_some()
+            {
+                let opt_x = k_right.saturating_sub(k_btn_w);
+                if opt_x > mode_strip_end + 3 * s {
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        opt_x,
+                        btn_y,
+                        k_btn_w,
+                        mode_h,
+                        StudioIcon::Bolt,
+                        s,
+                        false,
+                        HitTarget::OptimizeNode(detail.id.clone()),
+                    );
+                    k_right = opt_x.saturating_sub(3 * s);
+                }
+                let prove_x = k_right.saturating_sub(k_btn_w);
+                if prove_x > mode_strip_end + 3 * s {
+                    let proved = detail
+                        .kernel
+                        .as_deref()
+                        .zip(detail.generation)
+                        .and_then(|(k, g)| self.proof_cache.get(k, g))
+                        .is_some_and(|p| p.badge == crate::graph_canvas::ProofBadge::Proved);
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        prove_x,
+                        btn_y,
+                        k_btn_w,
+                        mode_h,
+                        StudioIcon::Shield,
+                        s,
+                        proved,
+                        HitTarget::ProveNode(detail.id.clone()),
                     );
                 }
             }

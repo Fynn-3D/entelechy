@@ -20,6 +20,7 @@ mod keyboard;
 pub use keyboard::is_global_console_command;
 mod param_math_popovers;
 mod param_popovers;
+mod proof_cache;
 pub(crate) mod render;
 mod session_tab;
 #[cfg(test)]
@@ -115,6 +116,7 @@ pub struct Inspector {
     param_scroll: usize,
     kernel_scroll: usize,
     kernel_view_cache: Option<Arc<KernelViewCache>>,
+    proof_cache: proof_cache::ProofCache,
     scene_param_ui_cache: Option<(usize, u64, SceneParamUiMap)>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
@@ -247,6 +249,7 @@ impl Default for Inspector {
             param_scroll: 0,
             kernel_scroll: 0,
             kernel_view_cache: None,
+            proof_cache: proof_cache::ProofCache::default(),
             scene_param_ui_cache: None,
             scrub: None,
             param_edit: None,
@@ -1461,12 +1464,121 @@ impl Inspector {
         self.frame_wave.rev()
     }
 
+    /// Returns the cached [`crate::graph_canvas::ProofBadge`] for `node_id`.
+    #[inline]
+    pub fn proof_badge(&self, node_id: &str) -> crate::graph_canvas::ProofBadge {
+        self.graph.proof_badge(node_id)
+    }
+
+    /// Selects or clears the active node in the Node Graph canvas.
+    pub fn select_graph_node(&mut self, node_id: Option<&str>) {
+        self.graph.select(node_id.map(str::to_owned));
+        self.bump();
+    }
+
+    /// Runs static proof-carrying interval analysis on one named node (or every
+    /// compute node in the active graph when `target` is `None`), caching
+    /// [`ProofCertificate`] summaries and lighting up Node Graph proof jewels.
+    pub fn prove_nodes(
+        &mut self,
+        session: &entelechy_session::Session,
+        target: Option<&str>,
+    ) -> Result<String, String> {
+        let graph = session
+            .graph()
+            .ok_or_else(|| "no active graph loaded".to_owned())?;
+        if let Some(name) = target {
+            let node = graph
+                .nodes
+                .iter()
+                .find(|n| n.id.0.as_str() == name)
+                .ok_or_else(|| format!("node `{name}` not found in graph"))?;
+            let cert = self.proof_cache.prove(session, &node.kernel)?.clone();
+            for other in &graph.nodes {
+                if other.kernel == node.kernel {
+                    self.graph.set_proof_badge(&other.id.0, cert.badge);
+                }
+            }
+            self.bump();
+            return Ok(format!(
+                "{}: {} · {}",
+                node.id, cert.detail_line, cert.bounds_line
+            ));
+        }
+
+        let mut proved_ok = 0usize;
+        let mut caution = 0usize;
+        let mut total = 0usize;
+        for node in &graph.nodes {
+            if session.runtime().kernel(&node.kernel).is_none() {
+                continue;
+            }
+            if let Ok(cert) = self.proof_cache.prove(session, &node.kernel) {
+                let badge = cert.badge;
+                self.graph.set_proof_badge(&node.id.0, badge);
+                total += 1;
+                match badge {
+                    crate::graph_canvas::ProofBadge::Proved => proved_ok += 1,
+                    crate::graph_canvas::ProofBadge::Caution => caution += 1,
+                    crate::graph_canvas::ProofBadge::Unchecked => {}
+                }
+            }
+        }
+        self.bump();
+        if total == 0 {
+            Err("no provable IR kernels in active graph".to_owned())
+        } else {
+            Ok(format!(
+                "proved {total} node(s): {proved_ok} safe · {caution} caution"
+            ))
+        }
+    }
+
+    /// Runs E-Graph equality-saturation optimization with formal equivalence
+    /// proof and atomic hot-swap on `target` (or the currently selected node).
+    pub fn optimize_node_egraph(
+        &mut self,
+        session: &mut entelechy_session::Session,
+        target: Option<&str>,
+    ) -> Result<String, String> {
+        let node_name = target
+            .map(str::to_owned)
+            .or_else(|| self.graph.selected().map(str::to_owned))
+            .ok_or_else(|| "select a compute node or pass `:opt <node>`".to_owned())?;
+        let (kernel_id, siblings): (entelechy_kernel::KernelId, Vec<String>) = {
+            let graph = session
+                .graph()
+                .ok_or_else(|| "no active graph loaded".to_owned())?;
+            let node = graph
+                .nodes
+                .iter()
+                .find(|n| n.id.0 == node_name)
+                .ok_or_else(|| format!("node `{node_name}` not found in graph"))?;
+            let k = node.kernel.clone();
+            let sibs = graph
+                .nodes
+                .iter()
+                .filter(|n| n.kernel == k)
+                .map(|n| n.id.to_string())
+                .collect();
+            (k, sibs)
+        };
+        let (summary, badge) = self.proof_cache.optimize(session, &kernel_id)?;
+        for id in &siblings {
+            self.graph.set_proof_badge(id, badge);
+        }
+        self.kernel_view_cache = None;
+        self.bump();
+        Ok(format!("{node_name}: {summary}"))
+    }
+
     /// Clears transient drag/edit/scene-cache state after a scene or capsule switch
     /// while preserving the human's workspace layout (dock, splits, and collapsed panes).
     pub fn on_scene_switch(&mut self) {
         self.param_scroll = 0;
         self.kernel_scroll = 0;
         self.kernel_view_cache = None;
+        self.proof_cache.clear();
         self.scene_param_ui_cache = None;
         self.selected_capsule_item = None;
         self.capsule_universe = None;

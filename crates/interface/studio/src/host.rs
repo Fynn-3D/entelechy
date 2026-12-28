@@ -4180,4 +4180,75 @@ output result <- paint.result;
         assert!(matches!(esc, StudioKeyResult::Consumed { .. }));
         assert!(!host.compare.is_active());
     }
+
+    #[test]
+    fn graph_prove_egraph_opt_and_grad_badges_end_to_end() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let src = "\
+node safe_k: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute {
+        let x = 0.25 + 0.0;
+        let y = x * 1.0 + 0.5;
+        return vec4(clamp(y, 0.0, 1.0), 0.2, 0.4, 1.0);
+    }
+}
+output result <- safe_k.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        // `:prove` proves all compute nodes in the graph and lights up emerald proof badges.
+        let out = host.submit_console_command("prove", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(out, true, &mut session, &mut play, &proto);
+        assert_eq!(
+            host.inspector.proof_badge("safe_k"),
+            crate::graph_canvas::ProofBadge::Proved
+        );
+
+        // Render Flow mode + Kernel pane with Proof-Carrying Certificate card.
+        host.inspector.set_graph_mode(GraphLayoutMode::Flow);
+        host.inspector.select_graph_node(Some("safe_k"));
+        host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.2,
+        );
+        assert!(host.inspector_ref(false).is_some());
+
+        // `:opt safe_k` runs E-Graph equivalence optimization and preserves proof status.
+        let opt_out = host.submit_console_command("opt safe_k", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(opt_out, true, &mut session, &mut play, &proto);
+        assert_eq!(
+            host.inspector.proof_badge("safe_k"),
+            crate::graph_canvas::ProofBadge::Proved
+        );
+
+        // Scene switch clears proof cache and badges cleanly.
+        host.on_scene_switch();
+        assert_eq!(
+            host.inspector.proof_badge("safe_k"),
+            crate::graph_canvas::ProofBadge::Unchecked
+        );
+    }
 }

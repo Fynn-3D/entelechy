@@ -579,6 +579,20 @@ impl CommandPalette {
                 };
                 Ok(DispatchResult::Inspector(target))
             }
+            "prove" | "proof" => {
+                let target = match args.first() {
+                    None => Some("prove:*".to_owned()),
+                    Some(node) => Some(format!("prove:{node}")),
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
+            "opt" | "egraph" => {
+                let target = match args.first() {
+                    None => Some("opt:*".to_owned()),
+                    Some(node) => Some(format!("opt:{node}")),
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
             "compare" | "wipe" | "ab" => {
                 let target = match args {
                     [] => {

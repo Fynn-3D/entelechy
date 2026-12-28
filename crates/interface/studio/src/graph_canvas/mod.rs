@@ -103,6 +103,18 @@ impl GraphLayoutMode {
     }
 }
 
+/// Static proof-carrying safety badge cached for a graph node's Kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProofBadge {
+    /// Not yet proved in this session (or Kernel generation changed).
+    #[default]
+    Unchecked,
+    /// Statically proven strictly finite and division-by-zero-free.
+    Proved,
+    /// Interval prover reported a potential bound, NaN, or division-by-zero risk.
+    Caution,
+}
+
 /// Semantic category of a visible star/card in the Node Graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphNodeKind {
@@ -324,6 +336,10 @@ pub struct GraphItem {
     pub has_memory: bool,
     /// Whether the node produces a previewable `Image` output.
     pub is_image: bool,
+    /// Whether the node is an in-graph reverse-mode differentiation (`grad`) node.
+    pub is_grad: bool,
+    /// Whether the node's Kernel declares `stop_grad(...)` gradient barriers.
+    pub has_stop_grad: bool,
     /// World-space card width.
     pub w: f32,
     /// World-space card height.
@@ -419,6 +435,7 @@ pub(super) struct StaticLayerKey {
     pub(super) draft_rev: u64,
     pub(super) ai_active_sig: u64,
     pub(super) timings_sig: u64,
+    pub(super) proof_rev: u64,
     pub(super) search_sig: u64,
     pub(super) show_labels: bool,
 }
@@ -511,6 +528,8 @@ pub struct GraphCanvas {
     pub(super) auto_folded_sig: Option<u64>,
     pub(super) node_offsets: BTreeMap<(GraphLayoutMode, String), (f32, f32)>,
     pub(super) drag_rev: u64,
+    pub(super) proof_badges: BTreeMap<String, ProofBadge>,
+    pub(super) proof_rev: u64,
     pub(super) cam_x: f32,
     pub(super) cam_y: f32,
     pub(super) zoom: f32,
@@ -606,6 +625,8 @@ impl Default for GraphCanvas {
             auto_folded_sig: None,
             node_offsets: BTreeMap::new(),
             drag_rev: 0,
+            proof_badges: BTreeMap::new(),
+            proof_rev: 0,
             cam_x: 0.0,
             cam_y: 0.0,
             zoom: 1.0,
@@ -1242,6 +1263,35 @@ impl GraphCanvas {
         self.cam_glide = None;
     }
 
+    /// Records or updates the cached [`ProofBadge`] for visible node `node_id`
+    /// (zero layout rebuild; repaints only L1 static card/star badges).
+    pub fn set_proof_badge(&mut self, node_id: &str, badge: ProofBadge) {
+        let changed = match badge {
+            ProofBadge::Unchecked => self.proof_badges.remove(node_id).is_some(),
+            other => self.proof_badges.insert(node_id.to_owned(), other) != Some(other),
+        };
+        if changed {
+            self.proof_rev = self.proof_rev.wrapping_add(1);
+        }
+    }
+
+    /// Returns the cached [`ProofBadge`] for visible node `node_id`.
+    #[inline]
+    pub fn proof_badge(&self, node_id: &str) -> ProofBadge {
+        self.proof_badges
+            .get(node_id)
+            .copied()
+            .unwrap_or(ProofBadge::Unchecked)
+    }
+
+    /// Clears all cached proof badges on the canvas.
+    pub fn clear_proof_badges(&mut self) {
+        if !self.proof_badges.is_empty() {
+            self.proof_badges.clear();
+            self.proof_rev = self.proof_rev.wrapping_add(1);
+        }
+    }
+
     /// Resets transient selection and camera state after a scene switch.
     pub fn on_scene_switch(&mut self) {
         self.viewport = (0, 0, 0, 0);
@@ -1257,6 +1307,8 @@ impl GraphCanvas {
         self.cached_graph = None;
         self.needs_fit = true;
         self.ai_kernel_flash.clear();
+        self.proof_badges.clear();
+        self.proof_rev = self.proof_rev.wrapping_add(1);
         self.search_query.clear();
         self.last_click = None;
         self.draft_nodes.clear();

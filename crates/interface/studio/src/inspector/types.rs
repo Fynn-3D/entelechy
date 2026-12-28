@@ -552,6 +552,8 @@ pub(super) enum HitTarget {
     GraphDeleteSelected,
     GraphSelectNode(Option<String>),
     GraphExpandGroup(String),
+    ProveNode(String),
+    OptimizeNode(String),
     TogglePreviewFilter,
     SelectPreviewNode(Option<String>),
     ToggleProbe,

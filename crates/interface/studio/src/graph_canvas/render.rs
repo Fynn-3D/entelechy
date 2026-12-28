@@ -168,6 +168,7 @@ impl GraphCanvas {
             draft_rev: self.draft_rev,
             ai_active_sig,
             timings_sig,
+            proof_rev: self.proof_rev,
             search_sig,
             show_labels: self.show_labels,
         };
@@ -1171,6 +1172,11 @@ impl GraphCanvas {
                 && it.kind != GraphNodeKind::Draft;
             let dimmed = search_dimmed || lineage_dimmed;
 
+            let proof_badge = self
+                .proof_badges
+                .get(&it.id)
+                .copied()
+                .unwrap_or(super::ProofBadge::Unchecked);
             let accent = if is_sel || is_ai || is_search_hit {
                 pal.accent
             } else if is_pv {
@@ -1182,6 +1188,7 @@ impl GraphCanvas {
                     GraphNodeKind::Input => pal.node_input,
                     GraphNodeKind::Output => pal.node_output,
                     GraphNodeKind::Subgraph | GraphNodeKind::Draft => pal.accent,
+                    GraphNodeKind::Node if it.is_grad => 0xFFFF_5C9E,
                     GraphNodeKind::Node if it.is_image => pal.ok,
                     GraphNodeKind::Node => pal.node_normal,
                 }
@@ -1971,13 +1978,33 @@ impl GraphCanvas {
                 }
             }
 
-            // Luminous anti-aliased jewel status indicator dots on top-right corner
-            // (`pv` emerald, `<~` state accent, `img` soft green).
+            // Luminous anti-aliased jewel status indicator dots on top-right corner:
+            // (`pv` emerald, `proof` emerald/amber, `grad` rose-magenta, `stop_grad` gold,
+            // `<~` state accent, `img` soft green).
             let dot_r = (2.1 * sf).clamp(1.6, 4.2);
             let mut dot_x = rx1 as f32 - 5.5 * sf;
             let dot_y = ry0 as f32 + 5.5 * sf;
             if is_pv && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {
                 draw_glow_dot(panel, clip, dot_x, dot_y, dot_r, pal.ok);
+                dot_x -= 6.5 * sf;
+            }
+            if proof_badge != super::ProofBadge::Unchecked
+                && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf
+            {
+                let pcol = match proof_badge {
+                    super::ProofBadge::Proved => pal.ok,
+                    super::ProofBadge::Caution => pal.node_output,
+                    super::ProofBadge::Unchecked => pal.muted,
+                };
+                draw_glow_dot(panel, clip, dot_x, dot_y, dot_r * 1.05, pcol);
+                dot_x -= 6.5 * sf;
+            }
+            if it.is_grad && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {
+                draw_glow_dot(panel, clip, dot_x, dot_y, dot_r * 1.05, 0xFFFF_5C9E);
+                dot_x -= 6.5 * sf;
+            }
+            if it.has_stop_grad && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {
+                draw_glow_dot(panel, clip, dot_x, dot_y, dot_r * 0.9, pal.node_output);
                 dot_x -= 6.5 * sf;
             }
             if it.has_memory && dot_x > (rx0 + stripe_w) as f32 + 4.0 * sf {

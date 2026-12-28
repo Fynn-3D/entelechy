@@ -153,6 +153,16 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "live Multiverse A/B wipe curtain comparison over Player viewport",
     },
     CommandSpec {
+        name: "prove",
+        usage: "prove [node]",
+        summary: "prove static finiteness, div0-safety & output bounds on a node or whole graph",
+    },
+    CommandSpec {
+        name: "opt",
+        usage: "opt [node]",
+        summary: "E-Graph optimize a node's Kernel with formal equivalence proof & atomic hot-swap",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

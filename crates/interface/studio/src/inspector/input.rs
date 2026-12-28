@@ -1630,6 +1630,20 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::ProveNode(id) => match self.prove_nodes(session, Some(&id)) {
+                Ok(summary) => InspectorAction::GraphEdited {
+                    summary,
+                    committed: false,
+                },
+                Err(err) => InspectorAction::GraphEditRejected(err),
+            },
+            HitTarget::OptimizeNode(id) => match self.optimize_node_egraph(session, Some(&id)) {
+                Ok(summary) => InspectorAction::GraphEdited {
+                    summary,
+                    committed: true,
+                },
+                Err(err) => InspectorAction::GraphEditRejected(err),
+            },
             HitTarget::TogglePreviewFilter => {
                 self.debug_preview_images_only = !self.debug_preview_images_only;
                 self.debug_preview_scroll = 0;

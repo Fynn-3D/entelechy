@@ -225,6 +225,8 @@ impl GraphCanvas {
                     rank: 0,
                     has_memory: false,
                     is_image: norm_ty == "grid<vec4>",
+                    is_grad: false,
+                    has_stop_grad: false,
                     w: 112.0,
                     h: CARD_H,
                     base_x: 0.0,
@@ -435,6 +437,8 @@ impl GraphCanvas {
                         rank: 1,
                         has_memory: false,
                         is_image,
+                        is_grad: false,
+                        has_stop_grad: false,
                         w: 120.0,
                         h: CARD_H,
                         base_x: 0.0,
@@ -457,7 +461,17 @@ impl GraphCanvas {
             }
             let (_, pkind) = entelechy_stage::preview_port_and_kind(session, &n.id);
             let kernel_str = n.kernel.to_string();
-            let k_short = short_kernel_name(&kernel_str);
+            let is_grad =
+                graph.adjoint(&n.id).is_some() || kernel_str == entelechy_graph::GRAD_KERNEL;
+            let has_stop_grad = session
+                .runtime()
+                .kernel(&n.kernel)
+                .is_some_and(|kv| kv.source().contains("stop_grad("));
+            let k_short = if is_grad {
+                "grad · d/dx".to_owned()
+            } else {
+                short_kernel_name(&kernel_str)
+            };
             let phase = str_phase(&raw_id);
 
             let mut in_ports = Vec::new();
@@ -531,6 +545,8 @@ impl GraphCanvas {
                     rank: 1,
                     has_memory: false,
                     is_image: pkind == PreviewKind::Image,
+                    is_grad,
+                    has_stop_grad,
                     w: 120.0,
                     h: CARD_H,
                     base_x: 0.0,
@@ -570,6 +586,8 @@ impl GraphCanvas {
                     rank: 2,
                     has_memory: false,
                     is_image: true,
+                    is_grad: false,
+                    has_stop_grad: false,
                     w: 108.0,
                     h: CARD_H,
                     base_x: 0.0,
@@ -643,6 +661,8 @@ impl GraphCanvas {
                         .out_ports
                         .iter()
                         .any(|(_, t)| normalize_field_type(t) == "grid<vec4>"),
+                    is_grad: false,
+                    has_stop_grad: false,
                     w: 128.0,
                     h: CARD_H,
                     base_x: draft.world_x,

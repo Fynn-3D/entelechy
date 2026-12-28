@@ -625,6 +625,16 @@ impl Inspector {
                 "EXPAND",
                 format!("expand subgraph {pfx}.* into individual stars"),
             ),
+            HitTarget::ProveNode(id) => FooterHint::active(
+                "PROVE",
+                format!("run static interval proof on `{id}` (finite, div0, bounds) · :prove"),
+            ),
+            HitTarget::OptimizeNode(id) => FooterHint::active(
+                "E-GRAPH OPT",
+                format!(
+                    "E-Graph optimize `{id}` with formal equivalence proof & atomic hot-swap · :opt"
+                ),
+            ),
             HitTarget::TogglePreviewFilter => FooterHint::active(
                 if self.debug_preview_images_only {
                     "IMG ONLY"

@@ -401,6 +401,27 @@ impl StudioHost {
                 }
             }
             CommandOutcome::Inspector(arg) => {
+                if let Some(rest) = arg.as_deref().and_then(|s| s.strip_prefix("prove:")) {
+                    let target = (rest != "*").then_some(rest);
+                    let res = self.inspector.prove_nodes(session, target);
+                    self.inspector.open_tab(InspectorTab::Graph);
+                    self.report_effect_result(res, from_console, play);
+                    return StudioEffect::Redraw {
+                        stop_audio: false,
+                        refresh_stage: false,
+                    };
+                }
+                if let Some(rest) = arg.as_deref().and_then(|s| s.strip_prefix("opt:")) {
+                    let target = (rest != "*").then_some(rest);
+                    let res = self.inspector.optimize_node_egraph(session, target);
+                    let ok = res.is_ok();
+                    self.inspector.open_tab(InspectorTab::Graph);
+                    self.report_effect_result(res, from_console, play);
+                    return StudioEffect::Redraw {
+                        stop_audio: ok,
+                        refresh_stage: ok,
+                    };
+                }
                 self.apply_inspector_command(arg);
                 play.wake();
                 StudioEffect::Redraw {
