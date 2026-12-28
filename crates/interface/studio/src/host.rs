@@ -5188,4 +5188,320 @@ output result <- paint.out;
         );
         assert!(!host.inspector.wants_keyboard());
     }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn capsule_edits_csv_json_and_txt_data_inputs_with_live_hotreload_and_atomic_rollback() {
+        use entelechy_session::{Memory, Store};
+        let root = std::path::PathBuf::from("/virtual/data_edit_test/scene.esn");
+        let csv_path = std::path::PathBuf::from("/virtual/data_edit_test/data/palette.csv");
+        let json_path = std::path::PathBuf::from("/virtual/data_edit_test/data/config.json");
+        let txt_path = std::path::PathBuf::from("/virtual/data_edit_test/data/notes.txt");
+        let scene_src = "\
+struct Swatch { r: Float; g: Float; b: Float; }
+input palette: Rows<Swatch> = \"data/palette.csv\";
+input cfg: Rows<Swatch> = \"data/config.json\";
+input notes: Rows<Int> = bytes \"data/notes.txt\";
+node paint: kernel {
+    requires { field.read; field.write; }
+    input p: Rows<Swatch> <- palette;
+    input c: Rows<Swatch> <- cfg;
+    input n: Rows<Int> <- notes;
+    output out: Image;
+    domain = vec2(4, 4);
+    compute {
+        let pr = at(p, 0).r;
+        let cg = at(c, 0).g;
+        let nb = clamp(float(at(n, 0)) / 255.0, 0.0, 1.0);
+        return vec4(pr, cg, nb, 1.0);
+    }
+}
+output result <- paint.out;
+";
+        let store = std::sync::Arc::new(Memory::default());
+        store
+            .write(&csv_path, b"r,g,b\n0.2,0.4,0.8\n")
+            .expect("write csv");
+        store
+            .write(&json_path, b"[{\"r\": 0.1, \"g\": 0.3, \"b\": 0.5}]\n")
+            .expect("write json");
+        store.write(&txt_path, b"hello\n").expect("write txt");
+        store
+            .write(&root, scene_src.as_bytes())
+            .expect("write scene");
+
+        let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+        let mut session = Session::open_in(store.clone(), &root, None, runtime);
+        let _ = session.sync_settled();
+        let first = session.evaluate(&Default::default()).expect("initial eval");
+        let px0 = session.read_pixel(first.output, 1, 1).expect("read pixel");
+        assert!((px0[0] - 0.2).abs() < 0.01 && (px0[1] - 0.3).abs() < 0.01);
+
+        let mut play = Play::new(|| 0.0);
+        let mut host = StudioHost::new(true);
+        let proto = ProtocolStatus::default();
+
+        // 1. Live-edit `data/palette.csv`: valid edit hot-reloads pixel R channel immediately.
+        host.inspector.open_capsule_item("data/palette.csv");
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        host.inspector
+            .replace_capsule_editor_text("r,g,b\n0.85,0.4,0.8\n");
+        let csv_ok = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            csv_ok,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            })
+        ));
+        let after_csv = session.evaluate(&Default::default()).expect("eval csv");
+        let px1 = session
+            .read_pixel(after_csv.output, 1, 1)
+            .expect("read pixel after csv");
+        assert!((px1[0] - 0.85).abs() < 0.01);
+
+        // 2. Malformed CSV is refused and rolled back atomically so workspace & live scene stay intact.
+        host.inspector
+            .replace_capsule_editor_text("r,g,b\nnot_a_float,0.4,0.8\n");
+        let csv_bad = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            csv_bad,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEditRejected(_))
+        ));
+        let disk_csv = String::from_utf8(store.read(&csv_path).expect("rolled back csv")).unwrap();
+        assert!(disk_csv.contains("0.85"));
+
+        // 3. Live-edit `data/config.json`: valid JSON hot-reloads G channel, invalid JSON rolls back.
+        host.inspector.open_capsule_item("data/config.json");
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.1,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        // Discard stashed dirty csv draft before testing json cleanly.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        host.inspector.open_capsule_item("data/palette.csv");
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        host.inspector.open_capsule_item("data/config.json");
+        assert!(host.inspector.open_capsule_editor(&session));
+        host.inspector
+            .replace_capsule_editor_text("[{\"r\": 0.1, \"g\": 0.75, \"b\": 0.5}]\n");
+        let json_ok = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            json_ok,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            })
+        ));
+        let after_json = session.evaluate(&Default::default()).expect("eval json");
+        let px2 = session
+            .read_pixel(after_json.output, 1, 1)
+            .expect("read pixel after json");
+        assert!((px2[1] - 0.75).abs() < 0.01);
+
+        host.inspector
+            .replace_capsule_editor_text("[{\"r\": 0.1, BROKEN\n");
+        let json_bad = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            json_bad,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEditRejected(_))
+        ));
+        let disk_json = String::from_utf8(store.read(&json_path).unwrap()).unwrap();
+        assert!(disk_json.contains("0.75"));
+
+        // 4. Live-edit `data/notes.txt` with UTF-8/IME text and hot-reload cleanly.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        host.inspector.open_capsule_item("data/notes.txt");
+        assert!(host.inspector.open_capsule_editor(&session));
+        assert!(host.handle_typed_ime("灵魂数据\n", false, &mut play));
+        let txt_ok = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            txt_ok,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            })
+        ));
+        let disk_txt = String::from_utf8(store.read(&txt_path).unwrap()).unwrap();
+        assert!(disk_txt.contains("灵魂数据"));
+    }
 }

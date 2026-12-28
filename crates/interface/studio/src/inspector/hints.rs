@@ -337,7 +337,7 @@ impl Inspector {
             }
             HitTarget::CapsuleStartEdit => FooterHint::active(
                 "LIVE EDIT",
-                "edit .ent / .esn in place with live diff gutter and Ctrl+S atomic hot-swap",
+                "edit .ent / .esn / .csv / .json / .txt in place with live diff and Ctrl+S hot-swap",
             ),
             HitTarget::CapsuleApplyEdit => FooterHint::active(
                 "HOT-SWAP",

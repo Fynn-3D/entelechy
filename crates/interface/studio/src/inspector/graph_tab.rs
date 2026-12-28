@@ -1028,7 +1028,7 @@ impl Inspector {
                 kview.content_hash,
                 kview.raw_lines,
                 self.kernel_scroll,
-                true,
+                super::syntax::SyntaxMode::Code,
                 ScrollKind::GraphKernel,
                 HitTarget::GraphKernelArea,
                 s,
@@ -1100,7 +1100,12 @@ impl Inspector {
                 }
                 #[cfg(feature = "documents")]
                 if session.scene_is_writable()
-                    && (rel.ends_with(".ent") || rel.ends_with(".esn") || rel.ends_with(".replay"))
+                    && (rel.ends_with(".ent")
+                        || rel.ends_with(".esn")
+                        || rel.ends_with(".replay")
+                        || rel.ends_with(".csv")
+                        || rel.ends_with(".json")
+                        || rel.ends_with(".txt"))
                 {
                     let edit_x = k_right.saturating_sub(k_btn_w);
                     if edit_x > mode_strip_end + 3 * s {

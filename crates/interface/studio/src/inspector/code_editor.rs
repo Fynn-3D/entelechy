@@ -19,8 +19,8 @@ use super::Rect;
 use super::code_view::fnv_str;
 use super::render::{blend_rect_argb, draw_tapered_v};
 use super::syntax::{
-    char_display_cols, display_col_to_char_col, draw_highlighted_line, is_word_char,
-    prefix_display_cols,
+    SyntaxMode, char_display_cols, display_col_to_char_col, draw_highlighted_line_mode,
+    is_word_char, prefix_display_cols,
 };
 
 const MAX_UNDO_STEPS: usize = 128;
@@ -73,6 +73,8 @@ pub(super) struct CodeEditor {
     pub(super) relative: String,
     /// True when editing the active root scene `.esn` document.
     pub(super) is_root_scene: bool,
+    /// Document syntax & editing behavior mode (`Code`, `Json`, `Csv`, `Plain`).
+    pub(super) syntax_mode: SyntaxMode,
     /// Last saved/live baseline lines for O(N) live gutter diff markers.
     base_lines: Vec<String>,
     /// FNV hash of the live baseline content for O(1) zero-alloc `sync_external`.
@@ -132,9 +134,11 @@ impl CodeEditor {
     pub(super) fn open(relative: String, is_root_scene: bool, content: &str) -> Self {
         let lines = split_lines_owned(content);
         let base_content_hash = fnv_str(content);
+        let syntax_mode = SyntaxMode::for_path(&relative);
         Self {
             relative,
             is_root_scene,
+            syntax_mode,
             base_lines: lines.clone(),
             base_content_hash,
             diff_modified: vec![false; lines.len()],
@@ -666,7 +670,8 @@ impl CodeEditor {
         }
 
         // 1. Auto-wrap active selection when typing an opening bracket or quote.
-        if let Some(close) = opening_pair(ch)
+        if self.syntax_mode.supports_brackets()
+            && let Some(close) = opening_pair_for_mode(ch, self.syntax_mode)
             && let Some(((sl, sc), (el, ec))) = self.selection_range()
             && let Some(sel) = self.selected_text()
         {
@@ -690,7 +695,8 @@ impl CodeEditor {
         }
 
         // 2. Skip-over existing closing delimiter when no selection is active.
-        if self.selection_range().is_none()
+        if self.syntax_mode.supports_brackets()
+            && self.selection_range().is_none()
             && matches!(ch, ')' | ']' | '}' | '"')
             && self.char_at_cursor() == Some(ch)
         {
@@ -701,7 +707,7 @@ impl CodeEditor {
         }
 
         // 3. Smart closing-brace auto-dedent on whitespace-only indented lines.
-        if self.selection_range().is_none() && ch == '}' {
+        if self.syntax_mode.supports_brackets() && self.selection_range().is_none() && ch == '}' {
             let line = &self.lines[self.cursor_line];
             let byte_idx = char_to_byte(line, self.cursor_col);
             let head = &line[..byte_idx];
@@ -728,8 +734,9 @@ impl CodeEditor {
         }
 
         // 4. Auto-close pairs when followed by EOL or delimiter.
-        if self.selection_range().is_none()
-            && let Some(close) = opening_pair(ch)
+        if self.syntax_mode.supports_brackets()
+            && self.selection_range().is_none()
+            && let Some(close) = opening_pair_for_mode(ch, self.syntax_mode)
         {
             let next = self.char_at_cursor();
             let prev = self.char_before_cursor();
@@ -836,8 +843,11 @@ impl CodeEditor {
         let head_trim = head.trim_end();
         let tail_trim = tail.trim_start();
 
-        // Smart `{|}` expansion into a clean 3-line indented block.
-        if head_trim.ends_with('{') && tail_trim.starts_with('}') {
+        // Smart `{|}` / `[|]` expansion into a clean 3-line indented block (code & JSON).
+        if self.syntax_mode.supports_brackets()
+            && ((head_trim.ends_with('{') && tail_trim.starts_with('}'))
+                || (head_trim.ends_with('[') && tail_trim.starts_with(']')))
+        {
             let inner_indent = format!("{base_indent}    ");
             let inner_col = inner_indent.chars().count();
             let closing_line = format!("{base_indent}{tail_trim}");
@@ -850,12 +860,15 @@ impl CodeEditor {
             return;
         }
 
-        let extra =
-            if head_trim.ends_with('{') || head_trim.ends_with('(') || head_trim.ends_with('[') {
-                "    "
-            } else {
-                ""
-            };
+        let extra = if self.syntax_mode.supports_brackets()
+            && (head_trim.ends_with('{')
+                || head_trim.ends_with('[')
+                || (self.syntax_mode.is_code() && head_trim.ends_with('(')))
+        {
+            "    "
+        } else {
+            ""
+        };
         let mut next_line = format!("{base_indent}{extra}");
         let next_col = next_line.chars().count();
         next_line.push_str(&tail);
@@ -925,8 +938,12 @@ impl CodeEditor {
         self.indent_tab(false);
     }
 
-    /// Toggles `// ` comments across the current line or all selected lines.
+    /// Toggles `// ` comments across the current line or all selected lines
+    /// (code documents only; no-op for JSON/CSV/TXT so data syntax stays intact).
     pub(super) fn toggle_comment(&mut self) {
+        if !self.syntax_mode.supports_line_comment() {
+            return;
+        }
         self.clamp_cursor();
         self.break_undo_group();
         let (l0, l1) = self.selected_line_bounds();
@@ -1078,8 +1095,9 @@ impl CodeEditor {
             return;
         }
         // Delete matching empty pair together (`(|)`, `[|]`, `{|}`, `"|"`).
-        if let (Some(prev), Some(next)) = (self.char_before_cursor(), self.char_at_cursor())
-            && opening_pair(prev) == Some(next)
+        if self.syntax_mode.supports_brackets()
+            && let (Some(prev), Some(next)) = (self.char_before_cursor(), self.char_at_cursor())
+            && opening_pair_for_mode(prev, self.syntax_mode) == Some(next)
         {
             self.break_undo_group();
             self.push_undo_snapshot();
@@ -1654,6 +1672,9 @@ impl CodeEditor {
     /// Zero-allocation matching `()` / `{}` / `[]` scanner skipping strings and
     /// `//` line comments (and ignoring brackets that start inside strings or comments).
     pub(super) fn matching_bracket(&self) -> Option<BracketPair> {
+        if !self.syntax_mode.supports_brackets() {
+            return None;
+        }
         let probe = |line: usize, col: usize| -> Option<char> {
             let src = self.lines.get(line)?;
             let ch = src.chars().nth(col)?;
@@ -2047,28 +2068,30 @@ impl CodeEditor {
 
             let line = &self.lines[line_idx];
 
-            // Subtle 4-space vertical indentation hairlines.
-            let indent_cols: usize = line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .map(char_display_cols)
-                .sum();
-            let mut guide = 4usize;
-            while guide < indent_cols {
-                if guide >= self.scroll_x && guide < self.scroll_x + visible_cols {
-                    let gx = text_x + (guide - self.scroll_x) as u32 * char_w;
-                    if gx < text_right {
-                        blend_rect_argb(
-                            panel,
-                            gx,
-                            ry.saturating_sub(s),
-                            s.max(1),
-                            line_h,
-                            scale_alpha(pal.muted, 1, 6),
-                        );
+            // Subtle 4-space vertical indentation hairlines (code & JSON).
+            if self.syntax_mode.supports_indent_guides() {
+                let indent_cols: usize = line
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .map(char_display_cols)
+                    .sum();
+                let mut guide = 4usize;
+                while guide < indent_cols {
+                    if guide >= self.scroll_x && guide < self.scroll_x + visible_cols {
+                        let gx = text_x + (guide - self.scroll_x) as u32 * char_w;
+                        if gx < text_right {
+                            blend_rect_argb(
+                                panel,
+                                gx,
+                                ry.saturating_sub(s),
+                                s.max(1),
+                                line_h,
+                                scale_alpha(pal.muted, 1, 6),
+                            );
+                        }
                     }
+                    guide += 4;
                 }
-                guide += 4;
             }
 
             // Active selection highlight rectangle on this line.
@@ -2164,17 +2187,18 @@ impl CodeEditor {
                 }
             }
 
-            // Per-token syntax highlighting (clipped cleanly without `...` ellipsis).
-            draw_highlighted_line(
+            // Per-token syntax highlighting (`.ent`/`.esn`/`.replay`, `.json`, `.csv`, or plain `.txt`).
+            draw_highlighted_line_mode(
                 panel,
                 line,
+                line_idx,
                 text_x,
                 ry,
                 s,
                 self.scroll_x,
                 visible_cols,
                 pal,
-                true,
+                self.syntax_mode,
                 None,
             );
 
@@ -2348,12 +2372,12 @@ fn char_to_byte(s: &str, col: usize) -> usize {
         .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }
 
-const fn opening_pair(ch: char) -> Option<char> {
-    match ch {
-        '(' => Some(')'),
-        '[' => Some(']'),
-        '{' => Some('}'),
-        '"' => Some('"'),
+const fn opening_pair_for_mode(ch: char, mode: SyntaxMode) -> Option<char> {
+    match (mode, ch) {
+        (SyntaxMode::Code, '(') => Some(')'),
+        (SyntaxMode::Code | SyntaxMode::Json, '[') => Some(']'),
+        (SyntaxMode::Code | SyntaxMode::Json, '{') => Some('}'),
+        (SyntaxMode::Code | SyntaxMode::Json, '"') => Some('"'),
         _ => None,
     }
 }
@@ -2719,5 +2743,27 @@ let msg = \"hello (\";
             avg_ms < 25.0,
             "2000-line Retina editor steady frame too slow: {avg_ms:.2} ms"
         );
+
+        // 5. JSON mode auto-closes `{}`/`[]`/`""` and matches brackets while keeping
+        //    `Ctrl+/` a safe no-op; CSV and TXT modes never auto-insert stray brackets/quotes.
+        let mut jed = CodeEditor::open("data/cfg.json".into(), false, "");
+        jed.type_text("{");
+        assert_eq!(jed.lines[0], "{}");
+        jed.newline();
+        assert_eq!(jed.lines, vec!["{", "    ", "}"]);
+        jed.toggle_comment();
+        assert_eq!(jed.lines[1], "    ");
+
+        let mut ced = CodeEditor::open("data/table.csv".into(), false, "a,b");
+        ced.move_end(false);
+        ced.type_text("\"");
+        assert_eq!(ced.lines[0], "a,b\"");
+        ced.toggle_comment();
+        assert_eq!(ced.lines[0], "a,b\"");
+
+        let mut ted = CodeEditor::open("data/notes.txt".into(), false, "note (");
+        ted.move_end(false);
+        ted.newline();
+        assert_eq!(ted.lines, vec!["note (", ""]);
     }
 }

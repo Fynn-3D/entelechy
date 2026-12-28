@@ -581,11 +581,12 @@ pub(super) fn render_code_viewport(
     content_hash: u64,
     raw_lines: usize,
     scroll: usize,
-    is_code: bool,
+    syntax_mode: super::syntax::SyntaxMode,
     scroll_kind: ScrollKind,
     area_hit: HitTarget,
     s: u32,
 ) -> CodeViewportStats {
+    let is_code = syntax_mode.is_code();
     let pal = inspector.theme.palette();
     let (cell_w, _) = hud::glyph_cell();
     let char_w = cell_w * s;
@@ -761,21 +762,24 @@ pub(super) fn render_code_viewport(
         if !vline.text.is_empty() {
             let force_col = if is_active_match {
                 Some(pal.ivory)
-            } else if !is_code || vline.color == pal.muted {
+            } else if syntax_mode == super::syntax::SyntaxMode::Plain
+                || (is_code && vline.color == pal.muted)
+            {
                 Some(vline.color)
             } else {
                 None
             };
-            super::syntax::draw_highlighted_line(
+            super::syntax::draw_highlighted_line_mode(
                 panel,
                 &vline.text,
+                vline.src_line.saturating_sub(1),
                 text_x,
                 ry + s,
                 s,
                 0,
                 text_cols,
                 pal,
-                is_code,
+                syntax_mode,
                 force_col,
             );
         }

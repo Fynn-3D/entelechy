@@ -13,6 +13,7 @@ use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
 use super::helpers::fmt_bytes;
 use super::icons::{StudioIcon, draw_icon};
 use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
+use super::syntax::SyntaxMode;
 use super::{
     CollapsedEdgeSide, HitTarget, Inspector, InspectorFrameInfo, InspectorTab, PaneCollapse, Rect,
     ScrollKind, SplitterKind,
@@ -69,7 +70,8 @@ struct CapsuleEntry {
     content_hash: u64,
     raw_lines: usize,
     in_memory: bool,
-    syntax: bool,
+    syntax: SyntaxMode,
+    editable: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,21 +112,23 @@ pub(super) struct CapsuleTreeSearchCache {
     matches: Vec<(usize, usize)>,
 }
 
-fn classify_entry(relative: &str, root_relative: &str) -> (CapsuleGroup, bool) {
+fn classify_entry(relative: &str, root_relative: &str) -> (CapsuleGroup, SyntaxMode) {
     if relative == root_relative {
-        return (CapsuleGroup::Scene, true);
+        return (CapsuleGroup::Scene, SyntaxMode::Code);
     }
-    match Path::new(relative)
+    let mode = SyntaxMode::for_path(relative);
+    let group = match Path::new(relative)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("ent" | "esn") => (CapsuleGroup::Kernels, true),
-        Some("replay") => (CapsuleGroup::Replays, true),
-        Some("csv" | "json" | "txt" | "field") => (CapsuleGroup::Data, false),
-        _ => (CapsuleGroup::Assets, false),
-    }
+        Some("ent" | "esn") => CapsuleGroup::Kernels,
+        Some("replay") => CapsuleGroup::Replays,
+        Some("csv" | "json" | "txt" | "cad" | "field") => CapsuleGroup::Data,
+        _ => CapsuleGroup::Assets,
+    };
+    (group, mode)
 }
 
 #[cfg(feature = "documents")]
@@ -138,6 +142,7 @@ fn format_domain_short(domain: entelechy_kernel::Domain) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_entry(
     relative: String,
     group: CapsuleGroup,
@@ -145,7 +150,8 @@ fn make_entry(
     meta: String,
     content: String,
     in_memory: bool,
-    syntax: bool,
+    syntax: SyntaxMode,
+    editable: bool,
 ) -> CapsuleEntry {
     let content_hash = fnv_str(&content);
     let raw_lines = content.lines().count().max(1);
@@ -159,6 +165,7 @@ fn make_entry(
         raw_lines,
         in_memory,
         syntax,
+        editable,
     }
 }
 
@@ -343,6 +350,7 @@ fn collect_sealed_capsule_entries(
                 meta,
                 manifest,
                 false,
+                SyntaxMode::Plain,
                 false,
             ));
         }
@@ -368,6 +376,7 @@ fn collect_sealed_capsule_entries(
             text.clone(),
             false,
             syntax,
+            false,
         ));
     }
 
@@ -397,7 +406,8 @@ fn collect_sealed_capsule_entries(
                 format!("g{}{hash} · {lines} lines", version.generation().0),
                 src.to_owned(),
                 true,
-                true,
+                SyntaxMode::Code,
+                false,
             ));
         }
     }
@@ -428,6 +438,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                 doc.text.clone(),
                 mem_default || overlay_set.contains(doc.relative.as_str()),
                 syntax,
+                true,
             ));
         }
 
@@ -435,6 +446,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
             if !seen.insert(inp.relative.clone()) {
                 continue;
             }
+            let syntax = SyntaxMode::for_path(&inp.relative);
             let lines = inp.text.lines().count();
             let bytes = inp.text.len() as u64;
             entries.push(make_entry(
@@ -444,7 +456,8 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                 format!("data · {lines} lines · {}", fmt_bytes(bytes)),
                 inp.text.clone(),
                 mem_default || overlay_set.contains(inp.relative.as_str()),
-                false,
+                syntax,
+                true,
             ));
         }
 
@@ -460,6 +473,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                 meta,
                 body,
                 mem_default || overlay_set.contains(field.relative.as_str()),
+                SyntaxMode::Plain,
                 false,
             ));
         }
@@ -481,6 +495,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                         "# Typed Field Asset (.field)\npath: {rel}\nstatus: staged in active universe RAM overlay\n\nBind in scene.esn with:\n  input my_field: Grid<Vec4> = \"{rel}\";\n"
                     ),
                     true,
+                    SyntaxMode::Plain,
                     false,
                 ));
             } else if let Ok(text) = session.read_project_relative(rel) {
@@ -494,6 +509,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                     text,
                     true,
                     syntax,
+                    true,
                 ));
             }
         }
@@ -511,6 +527,7 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                     "# Capsule Asset\npath: {asset}\nmode: {mode}\n\nBinary / read-only asset referenced by the active world.\n"
                 ),
                 false,
+                SyntaxMode::Plain,
                 false,
             ));
         }
@@ -723,7 +740,7 @@ impl Inspector {
         self.reveal_code_line(
             active_entry.content_hash,
             &active_entry.content,
-            active_entry.syntax,
+            active_entry.syntax.is_code(),
             target_line,
             true,
         );
@@ -779,7 +796,7 @@ impl Inspector {
                 })
                 .unwrap_or(0);
             let entry = &cache.entries[idx];
-            if !entry.syntax {
+            if !entry.editable {
                 return false;
             }
             let is_root = entry.group == CapsuleGroup::Scene;
@@ -1760,7 +1777,7 @@ impl Inspector {
             }
         }
         #[cfg(feature = "documents")]
-        let can_edit = entry.syntax && session.scene_is_writable();
+        let can_edit = entry.editable && session.scene_is_writable();
         #[cfg(not(feature = "documents"))]
         let can_edit = false;
         if can_edit {

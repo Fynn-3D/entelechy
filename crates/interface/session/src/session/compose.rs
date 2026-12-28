@@ -650,6 +650,21 @@ impl Session {
                 .unwrap_or_else(|_| self.store().whole(p))
                 == root_canon
         });
+        // Snapshot prior bytes of any edited non-code text data inputs so that if
+        // `sync()` rejects malformed CSV/JSON data, we roll back atomically and
+        // leave the workspace and live world 100% untouched.
+        let data_backups: Vec<(PathBuf, Option<Vec<u8>>)> = changes
+            .iter()
+            .filter_map(|(p, _)| {
+                let landed = self.composable_in_batch(p, false).ok()?;
+                if !is_code_document(&landed) && self.is_declared_text_input(&landed) {
+                    let prev = self.store().read(&landed).ok();
+                    Some((landed, prev))
+                } else {
+                    None
+                }
+            })
+            .collect();
         match self
             .write_documents(changes)
             .map_err(|e| (None, e.to_string()))?
@@ -658,7 +673,30 @@ impl Session {
                 if touches_root {
                     self.claim_scene();
                 }
-                let _ = self.sync();
+                let events = self.sync();
+                if !data_backups.is_empty()
+                    && let Some((rej_path, diag)) = events.iter().find_map(|ev| match ev {
+                        Event::Rejected { path, error } => {
+                            let canon = self
+                                .store()
+                                .canonical(path)
+                                .unwrap_or_else(|_| self.store().whole(path));
+                            let matches_edited = data_backups
+                                .iter()
+                                .any(|(bp, _)| *bp == canon || *bp == *path || bp.ends_with(path));
+                            matches_edited.then(|| (path.clone(), error.to_string()))
+                        }
+                        _ => None,
+                    })
+                {
+                    for (bp, prev) in &data_backups {
+                        if let Some(bytes) = prev {
+                            let _ = self.store().write(bp, bytes);
+                        }
+                    }
+                    let _ = self.sync();
+                    return Err((Some(rej_path), diag));
+                }
                 if let Some(branch) = active_branch.as_deref()
                     && self.multiverse.is_active()
                 {

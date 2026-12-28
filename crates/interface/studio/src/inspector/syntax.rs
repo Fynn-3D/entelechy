@@ -5,9 +5,63 @@
 //! read-only X-Ray viewer ([`super::code_view`]) across all 4 Studio skins
 //! (`soul`, `dark`, `anime`, `blender`).
 
+use std::path::Path;
+
 use entelechy_stage::hud;
 
 use crate::theme::ThemePalette;
+
+/// Document syntax & editing behavior mode across `.ent`/`.esn`/`.replay`,
+/// structured `.json`/`.csv` data inputs, and plain `.txt` files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum SyntaxMode {
+    /// Entelechy `.ent` Kernel, `.esn` Scene Graph, or `.replay` script.
+    Code,
+    /// Structured `.json` data (property keys, strings, numbers, literals, brackets).
+    Json,
+    /// Tabular `.csv` data (header accent, commas, quoted strings, numbers).
+    Csv,
+    /// Plain text (`.txt`, `.cad`, manifests, logs).
+    #[default]
+    Plain,
+}
+
+impl SyntaxMode {
+    /// Classifies a relative document path into its matching [`SyntaxMode`].
+    pub(super) fn for_path(relative: &str) -> Self {
+        match Path::new(relative)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("ent" | "esn" | "replay") => Self::Code,
+            Some("json") => Self::Json,
+            Some("csv") => Self::Csv,
+            _ => Self::Plain,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_code(self) -> bool {
+        matches!(self, Self::Code)
+    }
+
+    #[inline]
+    pub(super) const fn supports_brackets(self) -> bool {
+        matches!(self, Self::Code | Self::Json)
+    }
+
+    #[inline]
+    pub(super) const fn supports_indent_guides(self) -> bool {
+        matches!(self, Self::Code | Self::Json)
+    }
+
+    #[inline]
+    pub(super) const fn supports_line_comment(self) -> bool {
+        matches!(self, Self::Code)
+    }
+}
 
 /// Token classification for lightweight `.ent` / `.esn` / `.replay` highlighting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,19 +398,175 @@ fn draw_clipped_span(
     }
 }
 
-/// Renders one source line with per-token Entelechy syntax highlighting,
+/// Scans one JSON line into `(slice, TokenKind)` spans without heap allocation.
+pub(super) fn tokenize_json_line<'a>(line: &'a str, mut f: impl FnMut(&'a str, TokenKind)) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' {
+            let start = i;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            f(&line[start..i], TokenKind::Plain);
+            continue;
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            // Peek past whitespace: `"key":` renders as property key (`Clause`), else string.
+            let mut look = i;
+            while look < len && (bytes[look] == b' ' || bytes[look] == b'\t') {
+                look += 1;
+            }
+            let kind = if look < len && bytes[look] == b':' {
+                TokenKind::Clause
+            } else {
+                TokenKind::StringLit
+            };
+            f(&line[start..i], kind);
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'.' {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < len && matches!(bytes[i], b'e' | b'E') {
+                i += 1;
+                if i < len && matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            f(&line[start..i], TokenKind::Number);
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let kind = if matches!(word, "true" | "false" | "null") {
+                TokenKind::Keyword
+            } else {
+                TokenKind::Plain
+            };
+            f(word, kind);
+            continue;
+        }
+        if b.is_ascii() {
+            f(&line[i..i + 1], TokenKind::Punct);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+        f(&line[start..i], TokenKind::Plain);
+    }
+}
+
+/// Scans one CSV line into `(slice, TokenKind)` spans without heap allocation.
+/// Row `0` (header) tints column names with `Clause`; data rows highlight quoted
+/// cells, numeric values, booleans, and subtle comma separators.
+pub(super) fn tokenize_csv_line<'a>(
+    line: &'a str,
+    is_header: bool,
+    mut f: impl FnMut(&'a str, TokenKind),
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b',' {
+            f(&line[i..i + 1], TokenKind::Comment);
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            f(
+                &line[start..i],
+                if is_header {
+                    TokenKind::Clause
+                } else {
+                    TokenKind::StringLit
+                },
+            );
+            continue;
+        }
+        let start = i;
+        while i < len && bytes[i] != b',' {
+            i += 1;
+        }
+        let cell = &line[start..i];
+        let trimmed = cell.trim();
+        let kind = if is_header {
+            TokenKind::Clause
+        } else if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+            TokenKind::Keyword
+        } else if !trimmed.is_empty() && trimmed.parse::<f64>().is_ok() {
+            TokenKind::Number
+        } else {
+            TokenKind::Plain
+        };
+        f(cell, kind);
+    }
+}
+
+/// Renders one source line with per-token syntax highlighting according to `mode`,
 /// clipped cleanly to `[scroll_x_cols, scroll_x_cols + visible_cols)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_highlighted_line(
+pub(super) fn draw_highlighted_line_mode(
     panel: &mut hud::Panel,
     line: &str,
+    line_idx: usize,
     x: u32,
     y: u32,
     s: u32,
     scroll_x_cols: usize,
     visible_cols: usize,
     pal: &ThemePalette,
-    is_code: bool,
+    mode: SyntaxMode,
     force_color: Option<u32>,
 ) {
     if line.is_empty() || visible_cols == 0 {
@@ -367,8 +577,8 @@ pub(super) fn draw_highlighted_line(
     let mut cur_col = 0usize;
     let view_end = scroll_x_cols.saturating_add(visible_cols);
 
-    if !is_code || force_color.is_some() {
-        let col = force_color.unwrap_or(pal.text);
+    if mode == SyntaxMode::Plain || force_color.is_some() {
+        let col = force_color.unwrap_or(pal.ivory);
         draw_clipped_span(
             panel,
             line,
@@ -384,7 +594,7 @@ pub(super) fn draw_highlighted_line(
         return;
     }
 
-    tokenize_line(line, |tok, kind| {
+    let emit = |tok: &str, kind: TokenKind| {
         if cur_col >= view_end {
             return;
         }
@@ -400,7 +610,13 @@ pub(super) fn draw_highlighted_line(
             &mut cur_col,
             kind.color(pal),
         );
-    });
+    };
+    match mode {
+        SyntaxMode::Code => tokenize_line(line, emit),
+        SyntaxMode::Json => tokenize_json_line(line, emit),
+        SyntaxMode::Csv => tokenize_csv_line(line, line_idx == 0, emit),
+        SyntaxMode::Plain => {}
+    }
 }
 
 #[cfg(test)]
@@ -446,5 +662,38 @@ mod tests {
         assert_eq!(display_col_to_char_col(line, 0), 0);
         assert_eq!(display_col_to_char_col(line, 1), 1);
         assert_eq!(display_col_to_char_col(line, 3), 2);
+    }
+
+    #[test]
+    fn tokenizes_json_and_csv_data_formats_cleanly() {
+        assert_eq!(SyntaxMode::for_path("data/cfg.json"), SyntaxMode::Json);
+        assert_eq!(SyntaxMode::for_path("data/mobs.csv"), SyntaxMode::Csv);
+        assert_eq!(SyntaxMode::for_path("data/notes.txt"), SyntaxMode::Plain);
+        assert_eq!(SyntaxMode::for_path("kernels/a.ent"), SyntaxMode::Code);
+
+        let mut jtoks = Vec::new();
+        tokenize_json_line(
+            "  \"gain\": 1.25, \"ok\": true, \"name\": \"sun\"",
+            |s, k| {
+                if !s.trim().is_empty() {
+                    jtoks.push((s, k));
+                }
+            },
+        );
+        assert!(jtoks.contains(&("\"gain\"", TokenKind::Clause)));
+        assert!(jtoks.contains(&("1.25", TokenKind::Number)));
+        assert!(jtoks.contains(&("true", TokenKind::Keyword)));
+        assert!(jtoks.contains(&("\"sun\"", TokenKind::StringLit)));
+
+        let mut hdr = Vec::new();
+        tokenize_csv_line("r,g,b", true, |s, k| hdr.push((s, k)));
+        assert_eq!(hdr[0], ("r", TokenKind::Clause));
+        assert_eq!(hdr[1], (",", TokenKind::Comment));
+
+        let mut row = Vec::new();
+        tokenize_csv_line("\"red\",0.9,true", false, |s, k| row.push((s, k)));
+        assert_eq!(row[0], ("\"red\"", TokenKind::StringLit));
+        assert_eq!(row[2], ("0.9", TokenKind::Number));
+        assert_eq!(row[4], ("true", TokenKind::Keyword));
     }
 }
