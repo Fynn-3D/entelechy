@@ -3080,4 +3080,120 @@ output result <- beta.out;
         !host.inspector.open_graph_kernel_editor(&session),
         "native.* node must stay strictly read-only"
     );
+
+    // 10. Boundary regressions:
+    //  a) Opening inline kernel editor right after `on_scene_switch()` (when `universe`
+    //     is `None`, before first render) must survive the first render frame.
+    host.on_scene_switch();
+    host.inspector.open_tab(InspectorTab::Graph);
+    host.inspector.select_graph_node(Some("beta"));
+    assert!(host.inspector.open_graph_kernel_editor(&session));
+    refresh(&mut host, &mut session, &mut play, 0.80);
+    assert!(
+        host.inspector.is_graph_kernel_editing(),
+        "inline editor opened before first render must not be cleared by universe init"
+    );
+
+    //  b) Real Multiverse branch switch cleanly clears previous branch's inline edit & drafts.
+    host.inspector
+        .replace_capsule_editor_text(&fixed.replace("0.75", "0.91"));
+    session
+        .universe_fork_ext("alt", None, None, None, false, false, true)
+        .expect("fork alt branch");
+    session
+        .universe_checkout("alt", false)
+        .expect("checkout alt branch");
+    refresh(&mut host, &mut session, &mut play, 0.85);
+    assert!(
+        !host.inspector.is_graph_kernel_editing(),
+        "switching Multiverse branch must exit previous branch's inline editor"
+    );
+    assert!(
+        !host.inspector.test_has_dirty_draft("kernels/fx.ent"),
+        "switching Multiverse branch must clear previous branch's unsaved drafts"
+    );
+
+    //  c) Folding right pane while in `Kernel` mode routes `Ctrl+F` to `GraphCanvas` nodes.
+    host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+    host.inspector.set_graph_params_collapsed(true);
+    host.inspector.select_graph_node(None);
+    refresh(&mut host, &mut session, &mut play, 0.90);
+    host.inspector.open_search();
+    for ch in "alpha".chars() {
+        let s = ch.to_string();
+        let _ = host.handle_key_ext(
+            &s,
+            Some(&s),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+    }
+    assert_eq!(
+        host.inspector.selected_graph_node(),
+        Some("alpha"),
+        "Ctrl+F with collapsed Kernel pane must search visible GraphCanvas nodes"
+    );
+    host.inspector.close_search();
+    host.inspector.set_graph_params_collapsed(false);
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn graph_kernel_inline_edit_2000_line_retina_perf() {
+    use entelechy_session::{Memory, Store};
+    use std::path::PathBuf;
+
+    let root = PathBuf::from("/virtual/graph_inline_perf/scene.esn");
+    let big_path = PathBuf::from("/virtual/graph_inline_perf/kernels/big.ent");
+    let mut big_src = String::with_capacity(96_000);
+    big_src.push_str("fn helper(x: Float) -> Float { return x * 0.5; }\n\nkernel perf.k@1 {\n    requires { field.write; }\n    output out: Image;\n    compute {\n");
+    for i in 0..1992 {
+        big_src.push_str(&format!(
+            "        // line {i:04}: steady-state Retina inline kernel edit benchmark\n"
+        ));
+    }
+    big_src.push_str("        return vec4(helper(0.8), 0.2, 0.4, 1.0);\n    }\n}\n");
+    let scene_src = "use \"kernels/big.ent\";\nnode hero: perf.k@1 { domain = vec2(4, 4); }\noutput result <- hero.out;\n";
+
+    let store = std::sync::Arc::new(Memory::default());
+    store.write(&big_path, big_src.as_bytes()).unwrap();
+    store.write(&root, scene_src.as_bytes()).unwrap();
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(store, &root, None, runtime);
+    let _ = session.sync_settled();
+    assert!(session.graph().is_some());
+
+    let info = InspectorFrameInfo {
+        title: "perf".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.select_graph_node(Some("hero"));
+    insp.set_graph_pane_mode(GraphPaneMode::Kernel);
+    assert!(insp.open_graph_kernel_editor(&session));
+
+    let mut panel = entelechy_stage::hud::Panel::default();
+    // Warm caches (capsule snapshot, focus range, diff, glyph atlas).
+    insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 2);
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..20 {
+        insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 2);
+    }
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    eprintln!("[perf] graph_kernel_inline_edit 2000-line Retina 2x avg={avg_ms:.2} ms/frame");
+    assert!(
+        avg_ms < 45.0,
+        "2000-line Retina GRAPH [kernel] inline edit frame too slow: {avg_ms:.2} ms"
+    );
 }

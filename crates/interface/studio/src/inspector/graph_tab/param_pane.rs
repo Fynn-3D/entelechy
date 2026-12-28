@@ -2131,13 +2131,8 @@ impl Inspector {
         let mut body_top = list_y + mode_h + 5 * s;
 
         // ---- Live Inline Shared CodeEditor Mode (Option C) ----
-        if self.graph_ui.kernel_editing
-            && let Some(ed_rel) = self.capsule_ui.editor.as_ref().map(|e| e.relative.clone())
-        {
-            let live_entry = self.lookup_capsule_entry_content(session, &ed_rel, &active_u);
-            if let Some((live_content, live_hash, _, editable)) = live_entry
-                && editable
-            {
+        if self.graph_ui.kernel_editing && self.capsule_ui.editor.is_some() {
+            if self.sync_active_editor_with_capsule(session, &active_u) {
                 let query_lower = if self.search.open && !self.search.query.trim().is_empty() {
                     self.search.query.trim().to_lowercase()
                 } else {
@@ -2189,6 +2184,7 @@ impl Inspector {
                 let editor_y = body_top + 11 * s;
                 let editor_h = pane_bottom.saturating_sub(editor_y);
                 let (
+                    ed_rel,
                     dirty,
                     changed_n,
                     removed_n,
@@ -2204,7 +2200,6 @@ impl Inspector {
                     search_cur,
                 ) = {
                     let ed = self.capsule_ui.editor.as_mut().expect("checked");
-                    let _ = ed.sync_external(&live_content, live_hash);
                     let (s_total, s_cur) = ed.render(
                         panel,
                         ox,
@@ -2225,6 +2220,7 @@ impl Inspector {
                         .map(|m| m.visible_rows)
                         .unwrap_or_else(|| (editor_h / (10 * s)).max(1) as usize);
                     (
+                        ed.relative.clone(),
                         ed.is_dirty(),
                         c,
                         r,
@@ -2269,15 +2265,17 @@ impl Inspector {
                             .push((rrect, HitTarget::CapsuleEditorDiagnostic));
                     }
                 }
-                self.layout.hits.push((
-                    Rect {
-                        x: ox + pane_x,
-                        y: oy + editor_y,
-                        w: pane_w,
-                        h: editor_h,
-                    },
-                    HitTarget::CapsuleEditorArea,
-                ));
+                if editor_h >= 20 * s && pane_w >= 32 * s {
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox + pane_x,
+                            y: oy + editor_y,
+                            w: pane_w,
+                            h: editor_h,
+                        },
+                        HitTarget::CapsuleEditorArea,
+                    ));
+                }
 
                 // Compact live status strip above the code buffer.
                 if status_y + 9 * s < pane_bottom {

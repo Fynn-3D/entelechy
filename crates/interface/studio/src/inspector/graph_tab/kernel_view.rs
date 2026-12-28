@@ -209,7 +209,7 @@ impl Inspector {
         if query.is_empty() {
             return;
         }
-        if self.graph_ui.pane_mode == GraphPaneMode::Kernel {
+        if self.graph_ui.pane_mode == GraphPaneMode::Kernel && !self.graph_ui.params_collapsed {
             let query_lower = query.to_lowercase();
             if self.is_code_editor_active()
                 && self.step_active_editor_search(&query_lower, forward, advance)
@@ -722,12 +722,49 @@ pub(in crate::inspector) fn find_scene_decl_line_range(
             || after_id.starts_with(char::is_whitespace)
     })?;
 
-    // Track single-line statement (`;`) or brace-delimited block (`{ ... }`).
+    // Track single-line statement (`;`) or brace-delimited block (`{ ... }`),
+    // skipping `//` comments, `/* */` block comments, and `"..."` strings.
     let mut depth = 0i32;
     let mut saw_brace = false;
+    let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate().skip(start) {
-        for b in line.bytes() {
-            match b {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            if in_block_comment {
+                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            match bytes[i] {
                 b'{' => {
                     depth += 1;
                     saw_brace = true;
@@ -743,6 +780,7 @@ pub(in crate::inspector) fn find_scene_decl_line_range(
                 }
                 _ => {}
             }
+            i += 1;
         }
     }
     Some((start, start))

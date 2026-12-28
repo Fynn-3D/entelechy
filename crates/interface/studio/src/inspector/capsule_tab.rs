@@ -599,7 +599,9 @@ fn describe_field_entry(session: &Session, name: &str, relative: &str) -> (Strin
 
 impl Inspector {
     /// Synchronizes the active Multiverse universe for shared `CAPSULE` /
-    /// `GRAPH [kernel]` code editing, clearing per-branch drafts on switch.
+    /// `GRAPH [kernel]` code editing, clearing per-branch drafts only on an
+    /// actual universe transition (never when initializing from `None`, so
+    /// editors opened before the first render frame are preserved).
     pub(super) fn sync_capsule_universe(
         &mut self,
         session: &Session,
@@ -615,8 +617,9 @@ impl Inspector {
                     info.stage_branch.clone()
                 }
             });
-        if self.capsule_ui.universe.as_deref() != Some(active_u.as_str()) {
-            self.capsule_ui.universe = Some(active_u.clone());
+        if let Some(prev_u) = self.capsule_ui.universe.as_deref()
+            && prev_u != active_u.as_str()
+        {
             self.capsule_ui.editor = None;
             self.capsule_ui.drafts.clear();
             self.capsule_ui.editor_selecting = false;
@@ -626,6 +629,7 @@ impl Inspector {
             self.graph_ui.kernel_edit_target = None;
             self.graph_ui.kernel_focus_cache = None;
         }
+        self.capsule_ui.universe = Some(active_u.clone());
         active_u
     }
 
@@ -643,31 +647,33 @@ impl Inspector {
                 .is_some_and(|ed| ed.is_dirty())
     }
 
-    /// Looks up `(content, content_hash, is_root_scene, editable)` for `relative`
-    /// from the O(1)-cached [`CapsuleSnapshotCache`].
-    pub(super) fn lookup_capsule_entry_content(
+    /// Zero-copy external sync of the active `CodeEditor` against the cached
+    /// [`CapsuleSnapshotCache`]. Returns `true` when the editor's backing file
+    /// still exists and remains editable; `false` if deleted or read-only.
+    pub(super) fn sync_active_editor_with_capsule(
         &mut self,
         session: &Session,
-        relative: &str,
         active_u: &str,
-    ) -> Option<(String, u64, bool, bool)> {
+    ) -> bool {
+        let Some(ed_rel) = self.capsule_ui.editor.as_ref().map(|e| e.relative.clone()) else {
+            return false;
+        };
         let cache = self.ensure_capsule_cache(session, active_u);
-        let entry = cache
+        let Some(entry) = cache
             .entries
             .iter()
-            .find(|e| e.relative == relative)
-            .or_else(|| {
-                cache
-                    .entries
-                    .iter()
-                    .find(|e| e.relative.ends_with(relative))
-            })?;
-        Some((
-            entry.content.clone(),
-            entry.content_hash,
-            entry.group == CapsuleGroup::Scene,
-            entry.editable,
-        ))
+            .find(|e| e.relative == ed_rel)
+            .or_else(|| cache.entries.iter().find(|e| e.relative.ends_with(&ed_rel)))
+        else {
+            return false;
+        };
+        if !entry.editable {
+            return false;
+        }
+        if let Some(ed) = &mut self.capsule_ui.editor {
+            let _ = ed.sync_external(&entry.content, entry.content_hash);
+        }
+        true
     }
 
     pub(super) fn ensure_capsule_cache(
@@ -859,11 +865,12 @@ impl Inspector {
         }
         #[cfg(feature = "documents")]
         {
-            let active_u = self
-                .capsule_ui
-                .universe
-                .clone()
+            let active_u = session
+                .multiverse_head()
+                .and_then(|(b, ..)| b.map(str::to_owned))
+                .or_else(|| self.capsule_ui.universe.clone())
                 .unwrap_or_else(|| "main".to_owned());
+            self.capsule_ui.universe = Some(active_u.clone());
             let cache = self.ensure_capsule_cache(session, &active_u);
             if cache.entries.is_empty() {
                 return false;
@@ -968,11 +975,13 @@ impl Inspector {
             let Some(rel) = kview.owner_item.clone() else {
                 return false;
             };
-            let active_u = self
-                .capsule_ui
-                .universe
-                .clone()
+            self.invalidate_disk_capsule_cache();
+            let active_u = session
+                .multiverse_head()
+                .and_then(|(b, ..)| b.map(str::to_owned))
+                .or_else(|| self.capsule_ui.universe.clone())
                 .unwrap_or_else(|| "main".to_owned());
+            self.capsule_ui.universe = Some(active_u.clone());
             let cache = self.ensure_capsule_cache(session, &active_u);
             let Some(entry) = cache
                 .entries

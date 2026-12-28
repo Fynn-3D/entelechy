@@ -425,6 +425,7 @@ impl Inspector {
         self.graph_ui.pane_mode = mode;
         self.graph_ui.params_collapsed = false;
         if mode == GraphPaneMode::Kernel {
+            self.invalidate_disk_capsule_cache();
             self.graph_ui.param_edit = None;
             self.graph_ui.param_popover = None;
             self.graph_ui.scrub = None;
@@ -1277,6 +1278,7 @@ impl Inspector {
                 self.graph_ui.kernel_editing = false;
                 self.graph_ui.kernel_edit_target = None;
                 self.graph_ui.kernel_focus_cache = None;
+                self.capsule_ui.editor_selecting = false;
                 if let Some(ed) = &self.capsule_ui.editor {
                     self.capsule_ui.selected_item = Some(ed.relative.clone());
                 }

@@ -1709,10 +1709,13 @@ kernel fx.beta {
         .collect();
     assert_eq!(find_kernel_line_range(&unclosed, "live.k@1"), Some((0, 2)));
 
-    // Scene declaration scanner locates `input`, multi-line `node`, and `output`.
+    // Scene declaration scanner locates `input`, multi-line `node` (ignoring comments/strings), and `output`.
     let esn: Vec<String> = "\
 input lut: Rows<Vec3> = \"data/lut.csv\";
 node beta: fx.beta@1 {
+    // fake } in line comment
+    /* fake } in block */
+    note = \"fake }; in string\";
     domain = vec2(8, 8);
 }
 output result <- beta.out;
@@ -1726,10 +1729,10 @@ output result <- beta.out;
     );
     assert_eq!(
         find_scene_decl_line_range(&esn, GraphNodeKind::Node, "beta"),
-        Some((1, 3))
+        Some((1, 6))
     );
     assert_eq!(
         find_scene_decl_line_range(&esn, GraphNodeKind::Output, "out:result"),
-        Some((4, 4))
+        Some((7, 7))
     );
 }
