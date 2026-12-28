@@ -180,7 +180,9 @@ impl Session {
         Ok(Ok(()))
     }
 
-    pub(super) fn check_documents(
+    /// Checks a batch of candidate document texts against the full scene and
+    /// all used Kernels without writing anything to the store.
+    pub fn check_documents(
         &self,
         changes: &[(PathBuf, String)],
     ) -> Result<Vec<(PathBuf, String)>, crate::Refusal> {

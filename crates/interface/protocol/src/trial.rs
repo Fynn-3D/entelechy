@@ -16,7 +16,7 @@ use serde_json::{Map as JsonMap, Value as Json, json};
 use entelechy_formats::base64::base64;
 use entelechy_graph::Source;
 use entelechy_rules::clock;
-use entelechy_session::{Session, Snapshot, ir_cache};
+use entelechy_session::{Session, Snapshot, StepError, ir_cache};
 
 use crate::create::{
     StagedChange, apply_param_map, document_version, resolve_changes, resolve_changes_from_value,
@@ -29,10 +29,27 @@ use crate::wire::{
 };
 
 /// Maximum frames a single `trial` branch evaluates.
-const MAX_TRIAL_STEPS: u64 = 60;
+const MAX_TRIAL_STEPS: u64 = 1000;
 
 /// Maximum parallel speculative branches in one `trial({ branches })` call.
 const MAX_TRIAL_BRANCHES: usize = 16;
+
+#[derive(Clone, Debug)]
+struct OutputObjective {
+    minimize: bool,
+    output: String,
+    channel: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum SelectPolicy {
+    Fastest,
+    FirstPassed,
+    MaxDiff,
+    MinDiff,
+    Output(OutputObjective),
+    Named(String),
+}
 
 struct TrialOptions {
     steps: u64,
@@ -51,6 +68,8 @@ struct CandidateOutcome {
     passed: bool,
     frame_ms: Option<f64>,
     aggregate_diff_mean_abs: Option<f64>,
+    objective_score: Option<f64>,
+    objective_error: Option<String>,
     report: Json,
 }
 
@@ -58,15 +77,55 @@ fn parse_steps(val: Option<&Json>, default_steps: u64) -> Result<u64, Json> {
     match val {
         None => Ok(default_steps),
         Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| failure("`steps` must be an integer between 1 and 60"))?;
+            let n = v.as_i64().ok_or_else(|| {
+                failure(format!(
+                    "`steps` must be an integer between 1 and {MAX_TRIAL_STEPS}"
+                ))
+            })?;
             if !(1..=MAX_TRIAL_STEPS as i64).contains(&n) {
                 return Err(failure(format!(
                     "`steps` must be between 1 and {MAX_TRIAL_STEPS}, got {n}"
                 )));
             }
             Ok(n as u64)
+        }
+    }
+}
+
+fn parse_select_policy(select: &str, seen_names: &BTreeSet<String>) -> Result<SelectPolicy, Json> {
+    match select {
+        "fastest" => Ok(SelectPolicy::Fastest),
+        "first_passed" => Ok(SelectPolicy::FirstPassed),
+        "max_diff" => Ok(SelectPolicy::MaxDiff),
+        "min_diff" => Ok(SelectPolicy::MinDiff),
+        _ => {
+            if let Some((minimize, rest)) = select
+                .strip_prefix("min_output:")
+                .map(|r| (true, r))
+                .or_else(|| select.strip_prefix("max_output:").map(|r| (false, r)))
+            {
+                let (output, channel) = match rest.find('.') {
+                    Some(dot) => (rest[..dot].trim(), Some(rest[dot + 1..].trim())),
+                    None => (rest.trim(), None),
+                };
+                if output.is_empty() || matches!(channel, Some("")) {
+                    return Err(failure(
+                        "`select` output objective must be `min_output:<output>[.<channel>]` or `max_output:<output>[.<channel>]`",
+                    ));
+                }
+                return Ok(SelectPolicy::Output(OutputObjective {
+                    minimize,
+                    output: output.to_owned(),
+                    channel: channel.map(str::to_owned),
+                }));
+            }
+            if seen_names.contains(select) {
+                return Ok(SelectPolicy::Named(select.to_owned()));
+            }
+            Err(failure(format!(
+                "`select` must be `fastest`, `first_passed`, `max_diff`, `min_diff`, `min_output:<output>[.<channel>]`, `max_output:<output>[.<channel>]`, or one of the branch names ({})",
+                seen_names.iter().cloned().collect::<Vec<_>>().join(", ")
+            )))
         }
     }
 }
@@ -207,6 +266,7 @@ pub(crate) fn trial(session: &mut Session, request: &Request) -> Result<Json, Js
         opts.steps,
         opts.dt,
         &opts,
+        None,
     )?;
 
     let mut answer = outcome.report;
@@ -303,13 +363,11 @@ fn trial_branches(
         });
     }
 
-    let builtin_policy = matches!(select, "fastest" | "first_passed" | "max_diff" | "min_diff");
-    if !builtin_policy && !seen_names.contains(select) {
-        return Err(failure(format!(
-            "`select` must be `fastest`, `first_passed`, `max_diff`, `min_diff`, or one of the branch names ({})",
-            seen_names.into_iter().collect::<Vec<_>>().join(", ")
-        )));
-    }
+    let policy = parse_select_policy(select, &seen_names)?;
+    let objective = match &policy {
+        SelectPolicy::Output(obj) => Some(obj),
+        _ => None,
+    };
 
     // Capture the live `<~` world state ONCE so every non-fresh branch forks
     // from the exact same committed universe.
@@ -346,12 +404,31 @@ fn trial_branches(
             branch.steps,
             branch.dt,
             opts,
+            objective,
         )?;
         outcomes.push(outcome);
     }
     let cache_after = ir_cache::stats();
 
-    let winner_idx = select_winner(select, &branches, &outcomes, |b| b.name.as_str());
+    if objective.is_some()
+        && outcomes.iter().any(|o| o.passed)
+        && outcomes
+            .iter()
+            .filter(|o| o.passed)
+            .all(|o| o.objective_score.is_none())
+    {
+        let reason = outcomes
+            .iter()
+            .filter(|o| o.passed)
+            .find_map(|o| o.objective_error.clone())
+            .unwrap_or_else(|| {
+                format!("no passing branch produced a finite scalar score for `{select}`")
+            });
+        return Err(failure(reason));
+    }
+
+    let winner_idx = select_winner(&policy, &branches, &outcomes, |b| b.name.as_str());
+    let winner_score = winner_idx.and_then(|i| outcomes[i].objective_score);
     let passed_count = outcomes.iter().filter(|o| o.passed).count();
     let failed_count = outcomes.len() - passed_count;
 
@@ -361,6 +438,9 @@ fn trial_branches(
         if let Some(map) = obj.as_object_mut() {
             map.insert("name".to_owned(), json!(branch.name));
             map.insert("selected".to_owned(), json!(winner_idx == Some(idx)));
+            if objective.is_some() {
+                map.insert("score".to_owned(), json!(outcome.objective_score));
+            }
         }
         branch_reports.push(obj);
     }
@@ -381,6 +461,9 @@ fn trial_branches(
         },
         "branches": branch_reports,
     });
+    if objective.is_some() {
+        answer["winner_score"] = json!(winner_score);
+    }
 
     if opts.commit
         && let Some(idx) = winner_idx
@@ -393,7 +476,7 @@ fn trial_branches(
 }
 
 fn select_winner<B>(
-    select: &str,
+    policy: &SelectPolicy,
     branches: &[B],
     outcomes: &[CandidateOutcome],
     name_of: impl Fn(&B) -> &str,
@@ -406,27 +489,111 @@ fn select_winner<B>(
     if passing.is_empty() {
         return None;
     }
-    match select {
-        "first_passed" => passing.first().copied(),
-        "fastest" => passing.into_iter().min_by(|&a, &b| {
+    match policy {
+        SelectPolicy::FirstPassed => passing.first().copied(),
+        SelectPolicy::Fastest => passing.into_iter().min_by(|&a, &b| {
             let fa = outcomes[a].frame_ms.unwrap_or(f64::INFINITY);
             let fb = outcomes[b].frame_ms.unwrap_or(f64::INFINITY);
             fa.total_cmp(&fb).then_with(|| a.cmp(&b))
         }),
-        "max_diff" => passing.into_iter().max_by(|&a, &b| {
+        SelectPolicy::MaxDiff => passing.into_iter().max_by(|&a, &b| {
             let da = outcomes[a].aggregate_diff_mean_abs.unwrap_or(-1.0);
             let db = outcomes[b].aggregate_diff_mean_abs.unwrap_or(-1.0);
             da.total_cmp(&db).then_with(|| b.cmp(&a))
         }),
-        "min_diff" => passing.into_iter().min_by(|&a, &b| {
+        SelectPolicy::MinDiff => passing.into_iter().min_by(|&a, &b| {
             let da = outcomes[a].aggregate_diff_mean_abs.unwrap_or(f64::INFINITY);
             let db = outcomes[b].aggregate_diff_mean_abs.unwrap_or(f64::INFINITY);
             da.total_cmp(&db).then_with(|| a.cmp(&b))
         }),
-        explicit => passing
+        SelectPolicy::Output(obj) => {
+            let scored: Vec<usize> = passing
+                .into_iter()
+                .filter(|&i| outcomes[i].objective_score.is_some())
+                .collect();
+            if obj.minimize {
+                scored.into_iter().min_by(|&a, &b| {
+                    let sa = outcomes[a].objective_score.unwrap_or(f64::INFINITY);
+                    let sb = outcomes[b].objective_score.unwrap_or(f64::INFINITY);
+                    sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+                })
+            } else {
+                scored.into_iter().max_by(|&a, &b| {
+                    let sa = outcomes[a].objective_score.unwrap_or(f64::NEG_INFINITY);
+                    let sb = outcomes[b].objective_score.unwrap_or(f64::NEG_INFINITY);
+                    sa.total_cmp(&sb).then_with(|| b.cmp(&a))
+                })
+            }
+        }
+        SelectPolicy::Named(explicit) => passing
             .into_iter()
-            .find(|&i| name_of(&branches[i]) == explicit),
+            .find(|&i| name_of(&branches[i]) == explicit.as_str()),
     }
+}
+
+fn resolve_objective_channel(
+    shadow: &Session,
+    source: &Source,
+    summary_len: usize,
+    channel: Option<&str>,
+) -> Result<usize, String> {
+    let Some(spec) = channel else {
+        return if summary_len > 0 {
+            Ok(0)
+        } else {
+            Err("output has no scalar channels".to_owned())
+        };
+    };
+    if let Ok(idx) = spec.parse::<usize>() {
+        return if idx < summary_len {
+            Ok(idx)
+        } else {
+            Err(format!(
+                "channel index `{idx}` is out of range (output has {summary_len} scalar channel(s))"
+            ))
+        };
+    }
+    let names = match source {
+        Source::Node { node, port } => shadow.element_names(node, port).ok(),
+        Source::External(input) => shadow.input_element_names(input).ok(),
+    };
+    if let Some(ref field_names) = names {
+        if let Some(idx) = field_names.iter().position(|n| n == spec) {
+            return Ok(idx);
+        }
+        if matches!(field_names.len(), 3 | 4)
+            && field_names
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .eq(["x", "y", "z"])
+        {
+            let rgba = match spec {
+                "r" => Some(0),
+                "g" => Some(1),
+                "b" => Some(2),
+                "a" if field_names.len() == 4 => Some(3),
+                _ => None,
+            };
+            if let Some(idx) = rgba {
+                return Ok(idx);
+            }
+        }
+        let available: Vec<&str> = field_names
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .collect();
+        if !available.is_empty() {
+            return Err(format!(
+                "unknown channel `{spec}` (available: {}, or index 0..{summary_len})",
+                available.join(", ")
+            ));
+        }
+    }
+    Err(format!(
+        "unknown channel `{spec}` (use channel index 0..{summary_len})"
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,6 +607,7 @@ fn evaluate_candidate(
     steps: u64,
     dt: f64,
     opts: &TrialOptions,
+    objective: Option<&OutputObjective>,
 ) -> Result<CandidateOutcome, Json> {
     let (texts, fields) = StagedChange::split_texts_and_fields(changes);
 
@@ -467,6 +635,8 @@ fn evaluate_candidate(
                 passed: false,
                 frame_ms: None,
                 aggregate_diff_mean_abs: None,
+                objective_score: None,
+                objective_error: None,
                 report: json!({
                     "passed": false,
                     "committed": false,
@@ -504,6 +674,8 @@ fn evaluate_candidate(
                     passed: false,
                     frame_ms: None,
                     aggregate_diff_mean_abs: None,
+                    objective_score: None,
+                    objective_error: None,
                     report: json!({
                         "passed": false,
                         "committed": false,
@@ -524,63 +696,122 @@ fn evaluate_candidate(
 
     let mut gates = vec![json!({ "name": "compile", "passed": true })];
 
-    // Gate 2: Evaluate `steps` frames in shadow.
-    let mut last_report = None;
-    let mut last_wall_ms = 0.0f64;
-    let mut last_ctx = base_ctx;
-    for step in 0..steps {
-        let mut ctx = base_ctx;
-        ctx.time = base_ctx.time + (step as f64) * dt;
-        last_ctx = ctx;
-        let measure_this = opts.measure && (step + 1 == steps);
-        shadow.set_measured(measure_this);
-        let started = clock::now();
-        let evaluated = shadow.evaluate(&ctx);
-        let took_ms = clock::since(started).as_secs_f64() * 1000.0;
-        if measure_this {
-            shadow.set_measured(false);
-        }
-        match evaluated {
-            Ok(report) => {
-                last_wall_ms = took_ms;
-                last_report = Some(report);
-            }
-            Err(error) => {
-                let mut fault = evaluation_error(&error, Some(step));
-                if let Some(place) = shadow.failure_place(&error, &ctx) {
-                    place_json(&mut fault, &place);
-                }
-                let traced = shadow.failure_trace(&error, &ctx).map(|(node, t)| {
-                    trace_json(&t.module, &node, &t.kernel, &t.trace, t.place.as_ref())
-                });
-                gates.push(json!({
-                    "name": "runtime",
-                    "passed": false,
-                    "step": step,
-                    "reason": shadow.told(&error),
-                }));
-                return Ok(CandidateOutcome {
-                    passed: false,
-                    frame_ms: None,
-                    aggregate_diff_mean_abs: None,
-                    report: json!({
+    // Gate 2: Advance intermediate causal ticks `0..steps-1` headlessly (skipping
+    // pure render/display outputs), then run the final tick `steps - 1` with full
+    // output evaluation and optional device measurement.
+    if steps > 1 {
+        shadow.set_measured(false);
+        if let Err(step_err) = shadow.step_state(&base_ctx, true, steps - 1, dt, &[], None) {
+            return match step_err {
+                StepError::Message(msg) => Err(failure(msg)),
+                StepError::Evaluate {
+                    step,
+                    context,
+                    error,
+                } => {
+                    let zero_step = step.saturating_sub(1);
+                    let mut fault = evaluation_error(&error, Some(zero_step));
+                    if let Some(place) = shadow.failure_place(&error, &context) {
+                        place_json(&mut fault, &place);
+                    }
+                    let traced = shadow.failure_trace(&error, &context).map(|(node, t)| {
+                        trace_json(&t.module, &node, &t.kernel, &t.trace, t.place.as_ref())
+                    });
+                    gates.push(json!({
+                        "name": "runtime",
                         "passed": false,
-                        "committed": false,
-                        "written": false,
-                        "steps": step,
-                        "gates": gates,
-                        "state_warning": state_warning,
-                        "fault": fault,
-                        "trace": traced,
-                        "outputs": [],
-                    }),
-                });
-            }
+                        "step": zero_step,
+                        "reason": shadow.told(&error),
+                    }));
+                    Ok(CandidateOutcome {
+                        passed: false,
+                        frame_ms: None,
+                        aggregate_diff_mean_abs: None,
+                        objective_score: None,
+                        objective_error: None,
+                        report: json!({
+                            "passed": false,
+                            "committed": false,
+                            "written": false,
+                            "steps": zero_step,
+                            "gates": gates,
+                            "state_warning": state_warning,
+                            "fault": fault,
+                            "trace": traced,
+                            "outputs": [],
+                        }),
+                    })
+                }
+            };
         }
     }
-    gates.push(json!({ "name": "runtime", "passed": true, "steps": steps }));
 
-    let report = last_report.expect("steps >= 1");
+    let final_step = steps - 1;
+    let mut last_ctx = base_ctx;
+    last_ctx.time = base_ctx.time + (final_step as f64) * dt;
+    if steps > 1 {
+        // Mirror `step_state`: transient one-shot events (wheel/typed) apply on tick 0 only.
+        let mut held = entelechy_kernel::InputState::default();
+        held.pointer = base_ctx.input.pointer;
+        held.pointer_down = base_ctx.input.pointer_down;
+        held.sticks = base_ctx.input.sticks;
+        held.pads = base_ctx.input.pads;
+        for button in 0..32 {
+            if base_ctx.input.button(button) {
+                held.set_button(button, true);
+            }
+        }
+        for code in 0..256 {
+            if base_ctx.input.key(code) {
+                held.set_key(code, true);
+            }
+        }
+        last_ctx.input = held;
+    }
+    shadow.set_measured(opts.measure);
+    let started = clock::now();
+    let evaluated = shadow.evaluate(&last_ctx);
+    let last_wall_ms = clock::since(started).as_secs_f64() * 1000.0;
+    if opts.measure {
+        shadow.set_measured(false);
+    }
+    let report = match evaluated {
+        Ok(report) => report,
+        Err(error) => {
+            let mut fault = evaluation_error(&error, Some(final_step));
+            if let Some(place) = shadow.failure_place(&error, &last_ctx) {
+                place_json(&mut fault, &place);
+            }
+            let traced = shadow.failure_trace(&error, &last_ctx).map(|(node, t)| {
+                trace_json(&t.module, &node, &t.kernel, &t.trace, t.place.as_ref())
+            });
+            gates.push(json!({
+                "name": "runtime",
+                "passed": false,
+                "step": final_step,
+                "reason": shadow.told(&error),
+            }));
+            return Ok(CandidateOutcome {
+                passed: false,
+                frame_ms: None,
+                aggregate_diff_mean_abs: None,
+                objective_score: None,
+                objective_error: None,
+                report: json!({
+                    "passed": false,
+                    "committed": false,
+                    "written": false,
+                    "steps": final_step,
+                    "gates": gates,
+                    "state_warning": state_warning,
+                    "fault": fault,
+                    "trace": traced,
+                    "outputs": [],
+                }),
+            });
+        }
+    };
+    gates.push(json!({ "name": "runtime", "passed": true, "steps": steps }));
     let device_ms = shadow.device_times().map(|d| d.busy.as_secs_f64() * 1000.0);
     let timings_sum_ms: f64 = report
         .timings
@@ -607,12 +838,45 @@ fn evaluate_candidate(
     let mut output_reports = Vec::new();
     let mut diff_sum = 0.0f64;
     let mut diff_count = 0usize;
+    let mut objective_score: Option<f64> = None;
+    let mut objective_error: Option<String> = None;
+    let mut objective_matched_output = false;
 
     for (name, source) in &output_names {
         let Ok(handle) = shadow.output(Some(name)) else {
             continue;
         };
         let stats = field_stats(&mut shadow, handle)?;
+        if let Some(obj) = objective
+            && name == &obj.output
+        {
+            objective_matched_output = true;
+            match resolve_objective_channel(
+                &shadow,
+                source,
+                stats.summary.len(),
+                obj.channel.as_deref(),
+            ) {
+                Ok(ch_idx) => {
+                    if let Some(mean) = stats.summary[ch_idx]
+                        .get("mean")
+                        .and_then(Json::as_f64)
+                        .filter(|v| v.is_finite())
+                    {
+                        objective_score = Some(mean);
+                    } else {
+                        objective_error = Some(format!(
+                            "output `{}` channel `{}` has no finite mean",
+                            obj.output,
+                            obj.channel.as_deref().unwrap_or("0")
+                        ));
+                    }
+                }
+                Err(why) => {
+                    objective_error = Some(format!("output `{}`: {why}", obj.output));
+                }
+            }
+        }
         if stats.nonfinite > 0 {
             total_nonfinite += stats.nonfinite;
             bad_outputs.push(json!({
@@ -679,6 +943,17 @@ fn evaluate_candidate(
             }
             output_reports.push(entry);
         }
+    }
+
+    if let Some(obj) = objective
+        && !objective_matched_output
+    {
+        let available: Vec<&str> = output_names.iter().map(|(n, _)| n.as_str()).collect();
+        objective_error = Some(format!(
+            "`select` names output `{}`, which is not an output of this scene (available: {})",
+            obj.output,
+            available.join(", ")
+        ));
     }
 
     if opts.forbid_nonfinite {
@@ -772,6 +1047,8 @@ fn evaluate_candidate(
         passed,
         frame_ms: Some(frame_ms),
         aggregate_diff_mean_abs: (diff_count > 0).then_some(diff_sum / diff_count as f64),
+        objective_score,
+        objective_error,
         report: out,
     })
 }

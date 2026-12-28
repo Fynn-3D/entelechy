@@ -60,7 +60,7 @@ fn a_request_is_held_to_its_operations_fields() {
     let error = handle(&mut session, &json!({ "op": "publish", "sorce": "x" })).unwrap_err();
     assert_eq!(
         error["fields"],
-        json!(["source", "sources", "expect"]),
+        json!(["source", "sources", "kernel", "expect", "persist"]),
         "{error}"
     );
     assert_eq!(error["similar"], json!(["source"]), "{error}");

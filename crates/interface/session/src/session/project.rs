@@ -167,6 +167,17 @@ impl Session {
         hash
     }
 
+    /// Returns the store path of the document that owns published Kernel `id`,
+    /// if the session is document-backed and a document defines it.
+    pub fn kernel_owner(&self, id: &KernelId) -> Option<PathBuf> {
+        self.world
+            .backing
+            .try_docs()?
+            .kernels
+            .owner(id)
+            .map(Path::to_path_buf)
+    }
+
     /// Returns the scene-relative document path (e.g. `"kernels/fx.ent"` or
     /// `"scene.esn"`) that owns published Kernel `id`, when the session is
     /// document-backed and the owner sits inside the project directory.

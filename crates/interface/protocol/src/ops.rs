@@ -321,7 +321,7 @@ fn trial_branch() -> Ty {
         may(
             "steps",
             Ty::Int,
-            "frames to evaluate for this branch (1 to 60)",
+            "frames to evaluate for this branch (1 to 1000; intermediate ticks step causal state headlessly)",
         ),
         may("dt", Ty::Num, "seconds per step when `steps` > 1"),
         may(
@@ -746,12 +746,12 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "select",
                     Ty::Str,
-                    "winner selection policy when `branches` is set: `\"fastest\"` (default), `\"first_passed\"`, `\"max_diff\"`, `\"min_diff\"`, or a specific branch name",
+                    "winner selection policy when `branches` is set: `\"fastest\"` (default), `\"first_passed\"`, `\"max_diff\"`, `\"min_diff\"`, `\"min_output:<output>[.<channel>]\"`, `\"max_output:<output>[.<channel>]\"`, or a specific branch name",
                 ),
                 may(
                     "steps",
                     Ty::Int,
-                    "frames to evaluate in shadow (1 by default, 1 to 60)",
+                    "frames to evaluate in shadow (1 by default, 1 to 1000; intermediate ticks step causal state headlessly)",
                 ),
                 may(
                     "dt",
@@ -799,7 +799,7 @@ pub fn operations() -> Vec<Operation> {
                     "atomically write and sync the changes into the live session only when every gate passes (false by default)",
                 ),
             ]),
-            "passed, committed, written, steps, gates, frame_ms, wall_ms, device_ms, uploaded_bytes, downloaded_bytes, timings, placements, outputs (summary, baseline diff, optional png), state_warning, fault (on compile/runtime failure), trace (auto-captured on fault or first nonfinite element); with `branches`, select, winner, passed_count, failed_count, ir_cache, and per-branch reports; when committed, version, events, documents, params",
+            "passed, committed, written, steps, gates, frame_ms, wall_ms, device_ms, uploaded_bytes, downloaded_bytes, timings, placements, outputs (summary, baseline diff, optional png), state_warning, fault (on compile/runtime failure), trace (auto-captured on fault or first nonfinite element); with `branches`, select, winner, optional `winner_score` (for `min_output:`/`max_output:`), passed_count, failed_count, ir_cache, and per-branch reports (with `score` for output objectives); when committed, version, events, documents, params",
         ),
         op(
             "sync",
@@ -819,7 +819,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "publish",
-            "Compiles, validates and prepares one Kernel (`source`) or several Kernels atomically (`sources`), then swaps them in whole; answered once they stand. With `sources`, every Kernel compiles, prepares, and passes `expect` before any swaps (all land in one revision or none do, avoiding transient interface mismatches). The running world changes, not a file: use `compose({ documents: [...] })` or `save` to persist to disk.",
+            "Compiles, validates and prepares one Kernel (`source`) or several Kernels atomically (`sources`), then swaps them in whole; answered once they stand. With `sources`, every Kernel compiles, prepares, and passes `expect` before any swaps (all land in one revision or none do, avoiding transient interface mismatches). By default the running world changes in memory without touching files; set `persist: true` to atomically splice the published Kernel(s) back into their owning project `.ent`/`.esn` document(s) (preserving sibling Kernels, helpers, and comments), or pass `kernel` with `persist: true` to write back an already-live hot-published Kernel.",
             vec![
                 may(
                     "source",
@@ -842,12 +842,22 @@ pub fn operations() -> Vec<Operation> {
                     "non-empty list of Kernel source strings or `{source, expect?}` entries swapped atomically as one revision",
                 ),
                 may(
+                    "kernel",
+                    Ty::Str,
+                    "already-published live Kernel id (`name@version`) to persist back into its owning project document (requires `persist: true`; mutually exclusive with `source`/`sources`)",
+                ),
+                may(
                     "expect",
                     Ty::Either(vec![Ty::Words(&["absent", "any"]), Ty::Int]),
                     "`absent` for a new Kernel, a generation `kernels` answered, or `any`; `any` when not given (also serves as default for `sources` entries without `expect`)",
                 ),
+                may(
+                    "persist",
+                    Ty::Bool,
+                    "atomically splice the published Kernel(s) back into their owning project `.ent`/`.esn` document(s) and sync (false by default; refuses read-only `.entpkg` packages, unowned Kernels, native ops, and inline `node` Kernels)",
+                ),
             ],
-            "id, generation (or `atomic`, `count`, `published: [{ id, generation, keeps?, reset? }]` for `sources`); and when any Kernel computes a `<~` port's initial source, `keeps` and `reset`",
+            "id, generation (or `atomic`, `count`, `published: [{ id, generation, keeps?, reset? }]` for `sources`); when `persist: true`, `written`, `events`, and `path`/`version` (single) or `documents: [{ path, version }]` (batch); and when any Kernel computes a `<~` port's initial source, `keeps` and `reset`",
         ),
         op(
             "retire",

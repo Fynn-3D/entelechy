@@ -82,7 +82,7 @@ pub(super) fn prove_invariant(
                     eclasses: rep.eclasses,
                 }
             } else if let Some(reason) =
-                probe_disagreement(&eg, &module.structs, &module.structs, lhs, rhs)
+                probe_disagreement(&eg, &module.structs, &module.structs, lhs, rhs, &[])
             {
                 ProofVerdict::Disproved { reason }
             } else {

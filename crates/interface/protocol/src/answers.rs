@@ -178,13 +178,35 @@ impl Answers {
                     }
                 }
             }
-            Ok(request) => match create::publish_begin(session, &request) {
-                Err(error) => Begun::Answered(Err(error)),
-                Ok(mut publishing) => match create::publish_poll(session, &mut publishing) {
-                    Some(answer) => Begun::Answered(answer),
-                    None => Begun::Waits(On::Kernel(publishing)),
-                },
-            },
+            Ok(request) => {
+                let isolates = request.get("persist").and_then(Json::as_bool) == Some(true);
+                let head_to_isolate = isolates
+                    .then(|| {
+                        session.multiverse_head().and_then(|(b, _, _, _, _)| {
+                            b.filter(|name| *name != "main").map(str::to_owned)
+                        })
+                    })
+                    .flatten();
+                let isolate_err = head_to_isolate.and_then(|head_branch| {
+                    session
+                        .ensure_branch_isolated(&head_branch)
+                        .err()
+                        .map(crate::wire::failure)
+                });
+                if let Some(err) = isolate_err {
+                    Begun::Answered(Err(err))
+                } else {
+                    match create::publish_begin(session, &request) {
+                        Err(error) => Begun::Answered(Err(error)),
+                        Ok(mut publishing) => {
+                            match create::publish_poll(session, &mut publishing) {
+                                Some(answer) => Begun::Answered(answer),
+                                None => Begun::Waits(On::Kernel(publishing)),
+                            }
+                        }
+                    }
+                }
+            }
         };
         session.act_for(before);
         match begun {

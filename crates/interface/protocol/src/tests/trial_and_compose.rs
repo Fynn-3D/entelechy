@@ -914,3 +914,499 @@ fn read_png_alpha_false_produces_opaque_rgb() {
     assert_eq!(dec_o.samples[3], 1.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trial_branches_selects_min_and_max_output_objectives_and_fast_multi_step_stepping() {
+    let (dir, mut session) = session("trial_output_objectives");
+    let valid_scene = r#"
+struct Metric {
+    loss: Float;
+    score: Float;
+}
+
+kernel demo.init_w@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 10.0; }
+}
+
+kernel demo.step_w@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    param lr: Float = 0.05;
+    output result: Rows<Float>;
+    compute {
+        let w = at(prev, 0);
+        let grad = w - 2.0;
+        return w - lr * grad;
+    }
+}
+
+kernel demo.metrics@1 {
+    requires { field.read; field.write; }
+    input w_in: Rows<Float>;
+    output result: Rows<Metric>;
+    compute {
+        let err = at(w_in, 0) - 2.0;
+        let loss = err * err;
+        return Metric { loss: loss, score: 1.0 / (1.0 + loss) };
+    }
+}
+
+kernel demo.pic@1 {
+    requires { field.read; field.write; }
+    input w_in: Rows<Float>;
+    output result: Image;
+    compute {
+        let err = abs(at(w_in, 0) - 2.0);
+        return vec4(clamp(1.0 / (1.0 + err), 0.0, 1.0), 0.25, 0.5, 1.0);
+    }
+}
+
+param lr: Float = 0.05;
+node init_w: demo.init_w@1 { domain = 1; }
+node sim: demo.step_w@1 { prev <~ sim.result from init_w.result; lr = lr; domain = 1; }
+node eval_m: demo.metrics@1 { w_in <- sim.result; domain = 1; }
+node view: demo.pic@1 { w_in <- sim.result; domain = vec2(8, 8); }
+
+output metrics <- eval_m.result;
+output pic <- view.result;
+"#;
+    std::fs::write(dir.join("scene.esn"), valid_scene).unwrap();
+    session.sync();
+    handle(&mut session, &json!({ "op": "evaluate", "time": 0.0 })).unwrap();
+
+    // 1) Multi-step (`steps: 80` > old 60 cap) param-only sweep selecting lowest `metrics.loss`,
+    //    committing the winner param without touching disk!
+    let min_res = handle(
+        &mut session,
+        &json!({
+            "op": "trial",
+            "steps": 80,
+            "fresh_state": true,
+            "select": "min_output:metrics.loss",
+            "commit": true,
+            "branches": [
+                { "name": "slow", "params": { "lr": 0.005 } },
+                { "name": "optimal", "params": { "lr": 0.25 } },
+                { "name": "oscillating", "params": { "lr": 1.99 } }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(min_res["passed"], true);
+    assert_eq!(min_res["winner"], "optimal");
+    assert_eq!(min_res["committed"], true);
+    assert_eq!(min_res["written"], false);
+    assert_eq!(min_res["params"]["lr"], json!(0.25));
+    let win_score = min_res["winner_score"].as_f64().unwrap();
+    assert!(
+        win_score < 1e-6,
+        "80 steps at lr=0.25 must converge near zero loss, got {win_score}"
+    );
+    let branches = min_res["branches"].as_array().unwrap();
+    assert!(branches[0]["score"].as_f64().unwrap() > 1.0);
+    assert!(branches[1]["score"].as_f64().unwrap() < 1e-6);
+    assert!(branches[2]["score"].as_f64().unwrap() > 1.0);
+
+    // 2) `max_output:metrics.score` and RGBA alias `max_output:pic.r` both pick `optimal`.
+    let max_res = handle(
+        &mut session,
+        &json!({
+            "op": "trial",
+            "steps": 80,
+            "fresh_state": true,
+            "select": "max_output:metrics.score",
+            "branches": [
+                { "name": "slow", "params": { "lr": 0.005 } },
+                { "name": "optimal", "params": { "lr": 0.25 } }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(max_res["winner"], "optimal");
+    assert!(max_res["winner_score"].as_f64().unwrap() > 0.999);
+
+    let rgba_res = handle(
+        &mut session,
+        &json!({
+            "op": "trial",
+            "steps": 40,
+            "fresh_state": true,
+            "select": "max_output:pic.r",
+            "branches": [
+                { "name": "slow", "params": { "lr": 0.005 } },
+                { "name": "optimal", "params": { "lr": 0.25 } }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(rgba_res["winner"], "optimal");
+
+    // 3) Default channel 0 (`min_output:metrics`) resolves to `loss`.
+    let ch0 = handle(
+        &mut session,
+        &json!({
+            "op": "trial",
+            "steps": 40,
+            "fresh_state": true,
+            "select": "min_output:metrics",
+            "branches": [
+                { "name": "slow", "params": { "lr": 0.005 } },
+                { "name": "optimal", "params": { "lr": 0.25 } }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(ch0["winner"], "optimal");
+
+    // 4) Invalid output objective selectors fail cleanly.
+    for bad in [
+        "min_output:",
+        "min_output:metrics.",
+        "min_output:nope",
+        "min_output:metrics.bad_field",
+        "min_output:metrics.99",
+    ] {
+        let err = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "select": bad,
+                "branches": [{ "name": "a", "params": { "lr": 0.1 } }]
+            }),
+        );
+        assert!(err.is_err(), "expected error for `{bad}`");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn publish_persist_writes_back_single_live_kernel_and_multi_kernel_batch_atomically() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-publish-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg_ent = dir.join("ro_pkg.entpkg");
+    let proj_dir = dir.join("proj");
+    std::fs::create_dir_all(proj_dir.join("kernels")).unwrap();
+    std::fs::create_dir_all(&pkg_ent).unwrap();
+
+    std::fs::write(
+        pkg_ent.join("package.esn"),
+        "package ro_pkg@1 { language = 3; ir = 1; }\nuse \"lib.ent\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_ent.join("lib.ent"),
+        "kernel ro_pkg.const@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return 7.0; }\n}\n",
+    )
+    .unwrap();
+
+    let shared_ent = r#"// Shared multi-kernel file header comment.
+fn scale_val(x: Float) -> Float {
+    return x * 2.0;
+}
+
+kernel demo.a@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        return scale_val(1.0);
+    }
+}
+
+kernel demo.b@1 {
+    requires { field.read; field.write; }
+    input src: Rows<Float>;
+    output result: Rows<Float>;
+    compute {
+        return at(src, 0) + 10.0;
+    }
+}
+"#;
+    std::fs::write(proj_dir.join("kernels/shared.ent"), shared_ent).unwrap();
+    let scene_text = r#"use "kernels/shared.ent";
+use "../ro_pkg.entpkg";
+
+node a: demo.a@1 { domain = 1; }
+node b: demo.b@1 { src <- a.result; domain = 1; }
+node pkg: ro_pkg.const@1 { domain = 1; }
+node inline_k: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 1;
+    compute { return 3.0; }
+}
+output result <- b.result;
+output pkg_out <- pkg.result;
+output inline_out <- inline_k.result;
+"#;
+    std::fs::write(proj_dir.join("scene.esn"), scene_text).unwrap();
+
+    let mut s = Session::open(
+        &proj_dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    s.sync();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let v0 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(v0["values"][0], json!(12.0));
+
+    // A) Bare single-kernel `publish({ source, persist: true })` preserves comments,
+    //    `scale_val`, and sibling `demo.b@1`, and leaves zero in-memory drift!
+    let a_v2 = "kernel demo.a@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute {\n        return scale_val(3.0);\n    }\n}";
+    let res_a = handle(
+        &mut s,
+        &json!({ "op": "publish", "source": a_v2, "persist": true }),
+    )
+    .unwrap();
+    assert_eq!(res_a["id"], "demo.a@1");
+    assert_eq!(res_a["written"], true);
+    assert!(
+        res_a["path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with("kernels/shared.ent"),
+        "{res_a}"
+    );
+    assert!(res_a["version"].as_str().is_some());
+    let disk_after_a = std::fs::read_to_string(proj_dir.join("kernels/shared.ent")).unwrap();
+    assert!(disk_after_a.contains("// Shared multi-kernel file header comment."));
+    assert!(disk_after_a.contains("fn scale_val("));
+    assert!(disk_after_a.contains("scale_val(3.0)"));
+    assert!(disk_after_a.contains("kernel demo.b@1"));
+    assert!(
+        s.in_memory_kernels().is_empty(),
+        "persisted kernel must have zero in-memory drift: {:?}",
+        s.in_memory_kernels()
+    );
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let v1 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(v1["values"][0], json!(16.0));
+
+    // B) `publish({ source: <new helper + kernel>, persist: true })` upserts both!
+    let a_with_helper = "fn boost(x: Float) -> Float {\n    return x + 1.0;\n}\n\nkernel demo.a@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute {\n        return boost(scale_val(3.0));\n    }\n}";
+    let res_a_helper = handle(
+        &mut s,
+        &json!({ "op": "publish", "source": a_with_helper, "persist": true }),
+    )
+    .unwrap();
+    assert_eq!(res_a_helper["written"], true);
+    let disk_after_helper = std::fs::read_to_string(proj_dir.join("kernels/shared.ent")).unwrap();
+    assert!(disk_after_helper.contains("fn boost("));
+    assert!(disk_after_helper.contains("fn scale_val("));
+    assert!(disk_after_helper.contains("kernel demo.b@1"));
+
+    // C) Live in-memory `publish` followed by `publish({ kernel, persist: true })`!
+    let b_v2 = "kernel demo.b@1 {\n    requires { field.read; field.write; }\n    input src: Rows<Float>;\n    output result: Rows<Float>;\n    compute {\n        return at(src, 0) + 20.0;\n    }\n}";
+    let hot_b = handle(&mut s, &json!({ "op": "publish", "source": b_v2 })).unwrap();
+    assert!(hot_b.get("written").is_none());
+    let b_gen = hot_b["generation"].as_u64().unwrap();
+    assert_eq!(s.in_memory_kernels().len(), 1);
+    assert!(
+        !std::fs::read_to_string(proj_dir.join("kernels/shared.ent"))
+            .unwrap()
+            .contains("+ 20.0")
+    );
+
+    // Refused without `persist: true` or with stale `expect`.
+    assert!(handle(&mut s, &json!({ "op": "publish", "kernel": "demo.b@1" })).is_err());
+    assert!(
+        handle(
+            &mut s,
+            &json!({ "op": "publish", "kernel": "demo.b@1", "persist": true, "expect": 999 })
+        )
+        .is_err()
+    );
+
+    let persisted_b = handle(
+        &mut s,
+        &json!({ "op": "publish", "kernel": "demo.b@1", "persist": true, "expect": b_gen }),
+    )
+    .unwrap();
+    assert_eq!(persisted_b["written"], true);
+    assert!(
+        std::fs::read_to_string(proj_dir.join("kernels/shared.ent"))
+            .unwrap()
+            .contains("+ 20.0")
+    );
+    assert!(s.in_memory_kernels().is_empty());
+
+    // D) Atomic multi-kernel batch `publish({ sources: [a, b], persist: true })`
+    //    where BOTH Kernels live in the SAME `kernels/shared.ent` file!
+    let a_v3 = "kernel demo.a@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute {\n        return 100.0;\n    }\n}";
+    let b_v3 = "kernel demo.b@1 {\n    requires { field.read; field.write; }\n    input src: Rows<Float>;\n    output result: Rows<Float>;\n    compute {\n        return at(src, 0) + 5.0;\n    }\n}";
+    let batch_res = handle(
+        &mut s,
+        &json!({ "op": "publish", "sources": [a_v3, b_v3], "persist": true }),
+    )
+    .unwrap();
+    assert_eq!(batch_res["atomic"], true);
+    assert_eq!(batch_res["written"], true);
+    assert_eq!(batch_res["documents"].as_array().unwrap().len(), 1);
+    let disk_after_batch = std::fs::read_to_string(proj_dir.join("kernels/shared.ent")).unwrap();
+    assert!(disk_after_batch.contains("return 100.0;"));
+    assert!(disk_after_batch.contains("+ 5.0;"));
+    assert!(s.in_memory_kernels().is_empty());
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let v2 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(v2["values"][0], json!(105.0));
+
+    // E) Refusal atomicity: package Kernel, inline node Kernel, unowned Kernel,
+    //    and scene-breaking output type change all fail BEFORE mutating memory or disk!
+    let pkg_before = std::fs::read_to_string(pkg_ent.join("lib.ent")).unwrap();
+    let pkg_mod = "kernel ro_pkg.const@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return 99.0; }\n}";
+    assert!(
+        handle(
+            &mut s,
+            &json!({ "op": "publish", "source": pkg_mod, "persist": true })
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(pkg_ent.join("lib.ent")).unwrap(),
+        pkg_before
+    );
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let pkg_live = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "pkg_out", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(pkg_live["values"][0], json!(7.0));
+
+    let inline_err = handle(
+        &mut s,
+        &json!({ "op": "publish", "kernel": "scene.inline_k@1", "persist": true }),
+    )
+    .unwrap_err();
+    assert!(
+        inline_err["message"].as_str().unwrap().contains("compose"),
+        "inline node kernel refusal should guide to compose: {inline_err}"
+    );
+
+    let unowned = "kernel demo.brand_new@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return 1.0; }\n}";
+    assert!(
+        handle(
+            &mut s,
+            &json!({ "op": "publish", "source": unowned, "persist": true })
+        )
+        .is_err()
+    );
+    assert!(
+        s.runtime()
+            .kernel(&"demo.brand_new@1".parse().unwrap())
+            .is_none()
+    );
+
+    // Changing demo.a@1's output type breaks `node b` (`src: Rows<Float>`) in `scene.esn`;
+    // pre-flight check refuses BEFORE swapping live memory or writing disk!
+    let broken_iface = "kernel demo.a@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute { return 42; }\n}";
+    let iface_err = handle(
+        &mut s,
+        &json!({ "op": "publish", "source": broken_iface, "persist": true }),
+    )
+    .unwrap_err();
+    assert_eq!(iface_err["written"], false);
+    assert_eq!(
+        std::fs::read_to_string(proj_dir.join("kernels/shared.ent")).unwrap(),
+        disk_after_batch
+    );
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let v_still = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(v_still["values"][0], json!(105.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prove_equivalent_protocol_unifies_shared_control_flow_and_reports_unknown_for_unshared() {
+    let (dir, mut session) = session("prove_equivalent_opaques");
+    let scene = r#"
+kernel demo.vol@1 {
+    requires { field.write; }
+    param a: Float = 1.0;
+    param b: Float = 2.0;
+    param flag: Bool = true;
+    output result: Rows<Float>;
+    compute {
+        let marched = loop 4 with acc = a { acc + 0.5 };
+        let branch = if flag { b * 2.0 } else { b };
+        return marched + branch;
+    }
+}
+node n: demo.vol@1 { domain = 1; }
+output result <- n.result;
+"#;
+    std::fs::write(dir.join("scene.esn"), scene).unwrap();
+    session.sync();
+
+    let commuted = r#"
+kernel demo.vol@1 {
+    requires { field.write; }
+    param a: Float = 1.0;
+    param b: Float = 2.0;
+    param flag: Bool = true;
+    output result: Rows<Float>;
+    compute {
+        let marched = loop 4 with acc = a { acc + 0.5 };
+        let branch = if flag { b * 2.0 } else { b };
+        return branch + marched;
+    }
+}
+"#;
+    let proved = handle(
+        &mut session,
+        &json!({ "op": "prove", "action": "equivalent", "kernel": "demo.vol@1", "source": commuted }),
+    )
+    .unwrap();
+    assert_eq!(
+        proved["equivalence"]["verdict"]["status"], "proved",
+        "{proved}"
+    );
+
+    let subtracted = commuted.replace("return branch + marched;", "return marched - branch;");
+    let disproved = handle(
+        &mut session,
+        &json!({ "op": "prove", "action": "equivalent", "kernel": "demo.vol@1", "source": subtracted }),
+    )
+    .unwrap();
+    assert_eq!(
+        disproved["equivalence"]["verdict"]["status"], "disproved",
+        "{disproved}"
+    );
+
+    let changed_loop = commuted.replace("acc + 0.5", "acc + 1.0");
+    let unknown = handle(
+        &mut session,
+        &json!({ "op": "prove", "action": "equivalent", "kernel": "demo.vol@1", "source": changed_loop }),
+    )
+    .unwrap();
+    assert_eq!(
+        unknown["equivalence"]["verdict"]["status"], "unknown",
+        "{unknown}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

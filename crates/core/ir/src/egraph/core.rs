@@ -150,6 +150,9 @@ pub enum ENode {
     Construct(Vec<Id>),
     /// Field or lane extraction at a constant index.
     Extract(Id, u32),
+    /// Pure structured conditional `if cond { then } else { otherwise }` (used
+    /// during symbolic equivalence proofs; never lowered back to codegen IR).
+    If(Id, Id, Id),
 }
 
 impl ENode {
@@ -163,6 +166,7 @@ impl ENode {
             }
             Self::Construct(parts) => Self::Construct(parts.iter().map(|&id| find(id)).collect()),
             Self::Extract(src, idx) => Self::Extract(find(*src), *idx),
+            Self::If(c, t, e) => Self::If(find(*c), find(*t), find(*e)),
             other => other.clone(),
         }
     }
@@ -174,6 +178,11 @@ impl ENode {
             Self::Binary(_, a, b) => {
                 f(*a);
                 f(*b);
+            }
+            Self::If(c, t, e) => {
+                f(*c);
+                f(*t);
+                f(*e);
             }
             Self::Intrinsic(_, args) | Self::Construct(args) => {
                 for &id in args {
@@ -202,6 +211,7 @@ impl ENode {
             | Self::Lane
             | Self::Opaque(_) => 1,
             Self::Extract(_, _) | Self::Construct(_) | Self::Unary(_, _) => 2,
+            Self::If(_, _, _) => 4,
             Self::Binary(op, _, _) => match op {
                 BinaryOp::Add
                 | BinaryOp::Sub
@@ -767,6 +777,12 @@ impl EGraph {
                 ENode::Extract(src, idx) => {
                     let nsrc = build(egraph, *src, best, nodes, memo, visiting);
                     ENode::Extract(nsrc, *idx)
+                }
+                ENode::If(c, t, e) => {
+                    let nc = build(egraph, *c, best, nodes, memo, visiting);
+                    let nt = build(egraph, *t, best, nodes, memo, visiting);
+                    let ne = build(egraph, *e, best, nodes, memo, visiting);
+                    ENode::If(nc, nt, ne)
                 }
                 other => other.clone(),
             };

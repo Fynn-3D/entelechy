@@ -868,10 +868,20 @@ pub(crate) fn prepare(session: &mut Session, request: &Request) -> Result<Json, 
     Ok(json)
 }
 
-/// One in-flight `publish`: either a single Kernel or an atomic batch.
+/// One in-flight `publish`: a single Kernel, an atomic batch, or an immediate
+/// persistence of an already-published live Kernel (`kernel` + `persist: true`).
 pub(crate) enum PublishInFlight {
-    Single(entelechy_session::Publishing),
-    Batch(entelechy_session::PublishingBatch),
+    Single {
+        publishing: entelechy_session::Publishing,
+        source: String,
+        persist: bool,
+    },
+    Batch {
+        batch: entelechy_session::PublishingBatch,
+        sources: Vec<String>,
+        persist: bool,
+    },
+    Persisted(Option<Result<Json, Json>>),
 }
 
 fn parse_expect_value(raw: Option<&Json>) -> Result<Expect, Json> {
@@ -889,7 +899,164 @@ fn parse_expect_value(raw: Option<&Json>) -> Result<Expect, Json> {
     }
 }
 
-/// Publishes one Kernel (`source`) or several atomically (`sources`).
+/// Extracts the single top-level `kernel` id from `source`, if it parses and
+/// declares exactly one Kernel. Returns `None` when parsing fails so the full
+/// Kernel compiler produces line/column diagnostics.
+fn extract_single_kernel_id(source: &str) -> Option<entelechy_kernel::KernelId> {
+    let outline = entelechy_language::outline(source).ok()?;
+    let mut kernels = outline
+        .statements
+        .iter()
+        .filter(|s| s.kind == entelechy_language::StatementKind::Kernel);
+    let first = kernels.next()?;
+    if kernels.next().is_some() {
+        return None;
+    }
+    first.name.parse().ok()
+}
+
+/// Plans AST-preserving write-back of one or more `(KernelId, source)` entries
+/// into their owning project `.ent`/`.esn` documents without touching disk.
+/// Multiple Kernels owned by the same file are spliced sequentially in order so
+/// they never clobber one another.
+fn stage_persist_documents(
+    session: &Session,
+    items: &[(entelechy_kernel::KernelId, String)],
+) -> Result<Vec<(PathBuf, String)>, Json> {
+    use entelechy_scene::edit::{Edit, StatementKind, Target};
+
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut staged: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    for (id, source) in items {
+        if session
+            .runtime()
+            .kernel(id)
+            .is_some_and(|version| version.native().is_some())
+        {
+            return Err(failure(format!(
+                "`{id}` is a native operation of the Host and cannot be persisted to a document"
+            )));
+        }
+        let Some(owner) = session.kernel_owner(id) else {
+            return Err(failure(format!(
+                "`{id}` has no owning project document; use `compose` to add it to a `.ent` or `.esn` file"
+            )));
+        };
+        if owner
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with(".entpkg"))
+        {
+            return Err(failure(format!(
+                "`{id}` belongs to a read-only `.entpkg` package and cannot be persisted"
+            )));
+        }
+        let (landed, existing) = session.composed_document(&owner).map_err(|why| {
+            let mut refused = failure(format!("cannot persist `{id}`: {why}"));
+            refused["written"] = json!(false);
+            refused
+        })?;
+        let current = if let Some(prev) = staged.get(&landed) {
+            prev.clone()
+        } else {
+            existing.ok_or_else(|| {
+                failure(format!(
+                    "owning document `{}` for `{id}` does not exist in the store",
+                    session.display_path(&landed)
+                ))
+            })?
+        };
+        let doc_outline = entelechy_language::outline(&current).map_err(|e| {
+            failure(format!(
+                "owning document `{}` does not parse: {e}",
+                session.display_path(&landed)
+            ))
+        })?;
+        let id_str = id.to_string();
+        let has_top_level_kernel = doc_outline
+            .statements
+            .iter()
+            .any(|s| s.kind == StatementKind::Kernel && s.name == id_str);
+        if !has_top_level_kernel {
+            return Err(failure(format!(
+                "`{id}` is not a top-level `kernel` declaration in `{}` (inline `node` Kernels are edited with `compose`)",
+                session.display_path(&landed)
+            )));
+        }
+        let updated = entelechy_scene::edit::edit(
+            &current,
+            &[Edit {
+                target: Target::Declarations,
+                text: Some(source.clone()),
+            }],
+        )
+        .map_err(|e| {
+            failure(format!(
+                "cannot splice `{id}` into `{}`: {e}",
+                session.display_path(&landed)
+            ))
+        })?;
+        if !staged.contains_key(&landed) {
+            order.push(landed.clone());
+        }
+        staged.insert(landed, updated);
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|path| {
+            let text = staged.remove(&path).expect("staged path present");
+            (path, text)
+        })
+        .collect())
+}
+
+fn check_persist_documents(session: &Session, planned: &[(PathBuf, String)]) -> Result<(), Json> {
+    if let Err(refusal) = session.check_documents(planned) {
+        let mut refused = diagnostic_json(&refusal.diagnostic);
+        refused["path"] = json!(session.display_path(&refusal.path));
+        refused["written"] = json!(false);
+        return Err(refused);
+    }
+    Ok(())
+}
+
+fn write_and_sync_persisted(
+    session: &mut Session,
+    planned: &[(PathBuf, String)],
+) -> Result<Vec<entelechy_session::Event>, Json> {
+    match session
+        .write_documents(planned)
+        .map_err(|e| failure(e.to_string()))?
+    {
+        Ok(()) => {
+            session.claim_scene();
+            Ok(session.sync_settled())
+        }
+        Err(refusal) => {
+            let mut refused = diagnostic_json(&refusal.diagnostic);
+            refused["path"] = json!(session.display_path(&refusal.path));
+            refused["written"] = json!(false);
+            Err(refused)
+        }
+    }
+}
+
+fn attach_kept_resets(session: &Session, id: &entelechy_kernel::KernelId, target: &mut Json) {
+    let kept = session.started_by(id);
+    if !kept.is_empty() {
+        let resets: Vec<Json> = kept
+            .iter()
+            .filter_map(|at| entelechy_graph::split_port(at))
+            .map(|(node, port)| json!({ "op": "reset", "node": *node.0, "port": port }))
+            .collect();
+        target["keeps"] = json!(kept);
+        target["reset"] = Json::Array(resets);
+    }
+}
+
+/// Publishes one Kernel (`source`), several atomically (`sources`), or persists
+/// an already-live published Kernel (`kernel` with `persist: true`).
 pub(crate) fn publish(session: &mut Session, request: &Request) -> Result<Json, Json> {
     let mut in_flight = publish_begin(session, request)?;
     loop {
@@ -900,20 +1067,85 @@ pub(crate) fn publish(session: &mut Session, request: &Request) -> Result<Json, 
     }
 }
 
-/// A begun `publish`: every source compiled, and prepared off the frame
-/// where the session does so.
+/// A begun `publish`: every source compiled, pre-flight persist checks run when
+/// `persist: true`, and prepared off the frame where the session does so.
 pub(crate) fn publish_begin(
     session: &mut Session,
     request: &Request,
 ) -> Result<PublishInFlight, Json> {
     let has_single = request.get("source").is_some();
     let has_batch = request.get("sources").is_some();
+    let has_kernel = request.get("kernel").is_some();
+    let persist = request
+        .get("persist")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+
+    if has_kernel && (has_single || has_batch) {
+        return Err(failure(
+            "`publish` takes one of `source`, `sources`, or `kernel` (with `persist: true`)",
+        ));
+    }
     if has_single && has_batch {
         return Err(failure(
             "`publish` takes either `source` or `sources`, not both",
         ));
     }
     let default_expect = parse_expect_value(request.get("expect"))?;
+
+    if has_kernel {
+        if !persist {
+            return Err(failure(
+                "`kernel` persists an already-published live Kernel to its owning document and requires `persist: true`",
+            ));
+        }
+        let id = request.kernel()?;
+        let version = session
+            .runtime()
+            .kernel(&id)
+            .ok_or_else(|| failure(format!("no Kernel `{id}` is published")))?;
+        if version.native().is_some() {
+            return Err(failure(format!(
+                "`{id}` is a native operation of the Host and cannot be persisted to a document"
+            )));
+        }
+        match default_expect {
+            Expect::Any => {}
+            Expect::Generation(want) if version.generation() == want => {}
+            Expect::Generation(want) => {
+                return Err(failure(format!(
+                    "`{id}` is at generation {}, not {}",
+                    version.generation().0,
+                    want.0
+                )));
+            }
+            Expect::Absent => {
+                return Err(failure(format!(
+                    "`expect: \"absent\"` cannot be used with `kernel` (`{id}` is already published)"
+                )));
+            }
+        }
+        let source = version.source().to_owned();
+        let prev_gen = version.generation().0;
+        let planned = stage_persist_documents(session, &[(id.clone(), source)])?;
+        let events = write_and_sync_persisted(session, &planned)?;
+        let generation = session
+            .runtime()
+            .kernel(&id)
+            .map_or(prev_gen, |v| v.generation().0);
+        let (path, text) = &planned[0];
+        let mut answer = json!({
+            "id": id.to_string(),
+            "generation": generation,
+            "written": true,
+            "path": session.display_path(path),
+            "version": document_version(text),
+            "events": events_json(&events),
+        });
+        attach_kept_resets(session, &id, &mut answer);
+        return Ok(PublishInFlight::Persisted(Some(Ok(answer))));
+    }
+
     if has_batch {
         let list = request
             .get("sources")
@@ -925,9 +1157,13 @@ pub(crate) fn publish_begin(
             return Err(failure("`sources` must contain at least one Kernel"));
         }
         let mut items = Vec::with_capacity(list.len());
+        let mut sources = Vec::with_capacity(list.len());
         for (idx, entry) in list.iter().enumerate() {
             match entry {
-                Json::String(src) => items.push((src.clone(), default_expect)),
+                Json::String(src) => {
+                    items.push((src.clone(), default_expect));
+                    sources.push(src.clone());
+                }
                 Json::Object(obj) => {
                     let src = obj.get("source").and_then(Json::as_str).ok_or_else(|| {
                         failure(format!("`sources[{idx}]` object requires string `source`"))
@@ -937,6 +1173,7 @@ pub(crate) fn publish_begin(
                         None => default_expect,
                     };
                     items.push((src.to_owned(), item_expect));
+                    sources.push(src.to_owned());
                 }
                 _ => {
                     return Err(failure(format!(
@@ -945,31 +1182,131 @@ pub(crate) fn publish_begin(
                 }
             }
         }
+        let preflight_planned = if persist {
+            let parsed_ids: Option<Vec<(entelechy_kernel::KernelId, String)>> = sources
+                .iter()
+                .map(|src| extract_single_kernel_id(src).map(|id| (id, src.clone())))
+                .collect();
+            match parsed_ids {
+                Some(pairs) => Some(stage_persist_documents(session, &pairs)?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let batch = session
             .publish_batch_later(&items)
             .map_err(|e| diagnostic_json(&e))?;
-        return Ok(PublishInFlight::Batch(batch));
+        if let Some(planned) = &preflight_planned {
+            check_persist_documents(session, planned)?;
+        }
+        return Ok(PublishInFlight::Batch {
+            batch,
+            sources,
+            persist,
+        });
     }
+
     let source = request.text("source")?;
-    let single = session
+    let preflight_planned = if persist {
+        match extract_single_kernel_id(&source) {
+            Some(id) => Some(stage_persist_documents(session, &[(id, source.clone())])?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let publishing = session
         .publish_later(&source, default_expect)
         .map_err(|e| diagnostic_json(&e))?;
-    Ok(PublishInFlight::Single(single))
+    if let Some(planned) = &preflight_planned {
+        check_persist_documents(session, planned)?;
+    }
+    Ok(PublishInFlight::Single {
+        publishing,
+        source,
+        persist,
+    })
 }
 
 /// Polls an in-flight single or batch `publish`, returning `Some(answer)` once
-/// all candidates have settled and swapped atomically (or refused).
+/// all candidates have settled and swapped atomically (and optionally persisted
+/// to their owning documents), or refused.
 pub(crate) fn publish_poll(
     session: &mut Session,
     in_flight: &mut PublishInFlight,
 ) -> Option<Result<Json, Json>> {
     match in_flight {
-        PublishInFlight::Single(publishing) => session
-            .publishing(publishing)
-            .map(|published| published_json(session, published)),
-        PublishInFlight::Batch(batch) => session
-            .publishing_batch(batch)
-            .map(|published| published_batch_json(session, published)),
+        PublishInFlight::Persisted(slot) => slot.take(),
+        PublishInFlight::Single {
+            publishing,
+            source,
+            persist,
+        } => session.publishing(publishing).map(|published| {
+            let mut answer = published_json(session, published)?;
+            if *persist {
+                let id: entelechy_kernel::KernelId = answer["id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| failure("published Kernel id missing"))?;
+                let planned = stage_persist_documents(session, &[(id.clone(), source.clone())])?;
+                let events = write_and_sync_persisted(session, &planned)?;
+                if let Some(live) = session.runtime().kernel(&id) {
+                    answer["generation"] = json!(live.generation().0);
+                }
+                let (path, text) = &planned[0];
+                answer["written"] = json!(true);
+                answer["path"] = json!(session.display_path(path));
+                answer["version"] = json!(document_version(text));
+                answer["events"] = json!(events_json(&events));
+            }
+            Ok(answer)
+        }),
+        PublishInFlight::Batch {
+            batch,
+            sources,
+            persist,
+        } => session.publishing_batch(batch).map(|published| {
+            let mut answer = published_batch_json(session, published)?;
+            if *persist {
+                let pairs: Vec<(entelechy_kernel::KernelId, String)> = answer["published"]
+                    .as_array()
+                    .ok_or_else(|| failure("published batch entries missing"))?
+                    .iter()
+                    .zip(sources.iter())
+                    .map(|(entry, src)| {
+                        let id: entelechy_kernel::KernelId = entry["id"]
+                            .as_str()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| failure("published Kernel id missing"))?;
+                        Ok((id, src.clone()))
+                    })
+                    .collect::<Result<_, Json>>()?;
+                let planned = stage_persist_documents(session, &pairs)?;
+                let events = write_and_sync_persisted(session, &planned)?;
+                if let Some(entries) = answer["published"].as_array_mut() {
+                    for (entry, (id, _)) in entries.iter_mut().zip(&pairs) {
+                        if let Some(live) = session.runtime().kernel(id) {
+                            entry["generation"] = json!(live.generation().0);
+                        }
+                    }
+                }
+                answer["written"] = json!(true);
+                answer["documents"] = json!(
+                    planned
+                        .iter()
+                        .map(|(path, text)| {
+                            json!({
+                                "path": session.display_path(path),
+                                "version": document_version(text),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                );
+                answer["events"] = json!(events_json(&events));
+            }
+            Ok(answer)
+        }),
     }
 }
 

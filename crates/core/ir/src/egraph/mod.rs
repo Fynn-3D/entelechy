@@ -13,9 +13,10 @@
 //!   `merge(a, b)` function is commutative and associative.
 
 pub mod core;
+mod opaque;
 pub mod rules;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op, StructDef, Type, UnaryOp,
@@ -283,6 +284,58 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
             };
         }
     }
+    if a.manifest.inputs.len() != b.manifest.inputs.len() {
+        let v = ProofVerdict::Disproved {
+            reason: format!(
+                "input counts differ: {} vs {}",
+                a.manifest.inputs.len(),
+                b.manifest.inputs.len()
+            ),
+        };
+        return EquivalenceResult {
+            verdict: v,
+            alpha_identical: false,
+            per_output: Vec::new(),
+        };
+    }
+    for (idx, (ia, ib)) in a.manifest.inputs.iter().zip(&b.manifest.inputs).enumerate() {
+        if ia.ty.shape != ib.ty.shape || ia.ty.schema != ib.ty.schema {
+            let v = ProofVerdict::Disproved {
+                reason: format!("input {idx} layout differs"),
+            };
+            return EquivalenceResult {
+                verdict: v,
+                alpha_identical: false,
+                per_output: Vec::new(),
+            };
+        }
+    }
+    if a.manifest.params.len() != b.manifest.params.len() {
+        let v = ProofVerdict::Disproved {
+            reason: format!(
+                "param counts differ: {} vs {}",
+                a.manifest.params.len(),
+                b.manifest.params.len()
+            ),
+        };
+        return EquivalenceResult {
+            verdict: v,
+            alpha_identical: false,
+            per_output: Vec::new(),
+        };
+    }
+    for (idx, (pa, pb)) in a.manifest.params.iter().zip(&b.manifest.params).enumerate() {
+        if crate::schema_of(pa.ty, &a.structs) != crate::schema_of(pb.ty, &b.structs) {
+            let v = ProofVerdict::Disproved {
+                reason: format!("param {idx} layout differs"),
+            };
+            return EquivalenceResult {
+                verdict: v,
+                alpha_identical: false,
+                per_output: Vec::new(),
+            };
+        }
+    }
 
     // Optimize (inline short helpers + fold constants) before lifting both into
     // one shared E-Graph so helper-factored vs inlined expressions match cleanly.
@@ -290,21 +343,26 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
     let mb = crate::optimize((**b).clone());
 
     let mut eg = EGraph::new();
-    let lifted_a = lift_function(
+    let mut shared_opaques = opaque::OpaqueTable::default();
+    let lifted_a = lift_function_with_opaques(
         &mut eg,
         &ma.entry,
         &ma.structs,
+        &ma.functions,
         &ma.manifest.inputs,
         None,
         0,
+        Some(&mut shared_opaques),
     );
-    let lifted_b = lift_function(
+    let lifted_b = lift_function_with_opaques(
         &mut eg,
         &mb.entry,
         &mb.structs,
+        &mb.functions,
         &mb.manifest.inputs,
         None,
         lifted_a.next_opaque,
+        Some(&mut shared_opaques),
     );
 
     let report = saturate_until(&mut eg, RewriteMode::Algebraic, limits, |g| {
@@ -328,8 +386,10 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
             });
         } else {
             all_proved = false;
-            // Probe concrete sample values to detect a true counterexample.
-            let verdict = match probe_disagreement(&eg, &ma.structs, &mb.structs, ra, rb) {
+            // Probe concrete sample values only when every opaque leaf is shared
+            // between both outputs so ununified control-flow blocks never produce
+            // fraudulent `Disproved` verdicts.
+            let verdict = match probe_disagreement(&eg, &ma.structs, &mb.structs, ra, rb, &[]) {
                 Some(reason) => ProofVerdict::Disproved {
                     reason: format!("output {idx}: {reason}"),
                 },
@@ -383,23 +443,28 @@ pub fn prove_reduce_laws(module: &Validated, limits: SaturateLimits) -> Option<R
     // 1. Commutativity: merge(X, Y) == merge(Y, X)
     let commutative = {
         let mut eg = EGraph::new();
+        let mut shared_opaques = opaque::OpaqueTable::default();
         let x = eg.add(elem_ty, ENode::Opaque(100_000));
         let y = eg.add(elem_ty, ENode::Opaque(100_001));
-        let xy = lift_function(
+        let xy = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[x, y]),
             0,
+            Some(&mut shared_opaques),
         );
-        let yx = lift_function(
+        let yx = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[y, x]),
             xy.next_opaque,
+            Some(&mut shared_opaques),
         );
         let lhs = xy.results[0];
         let rhs = yx.results[0];
@@ -412,7 +477,14 @@ pub fn prove_reduce_laws(module: &Validated, limits: SaturateLimits) -> Option<R
                 iterations: rep.iterations,
                 eclasses: rep.eclasses,
             }
-        } else if let Some(reason) = probe_disagreement(&eg, &opt.structs, &opt.structs, lhs, rhs) {
+        } else if let Some(reason) = probe_disagreement(
+            &eg,
+            &opt.structs,
+            &opt.structs,
+            lhs,
+            rhs,
+            &[100_000, 100_001],
+        ) {
             ProofVerdict::Disproved {
                 reason: format!("merge(a, b) != merge(b, a): {reason}"),
             }
@@ -426,40 +498,49 @@ pub fn prove_reduce_laws(module: &Validated, limits: SaturateLimits) -> Option<R
     // 2. Associativity: merge(merge(X, Y), Z) == merge(X, merge(Y, Z))
     let associative = {
         let mut eg = EGraph::new();
+        let mut shared_opaques = opaque::OpaqueTable::default();
         let x = eg.add(elem_ty, ENode::Opaque(200_000));
         let y = eg.add(elem_ty, ENode::Opaque(200_001));
         let z = eg.add(elem_ty, ENode::Opaque(200_002));
-        let xy = lift_function(
+        let xy = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[x, y]),
             0,
+            Some(&mut shared_opaques),
         );
-        let xy_z = lift_function(
+        let xy_z = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[xy.results[0], z]),
             xy.next_opaque,
+            Some(&mut shared_opaques),
         );
-        let yz = lift_function(
+        let yz = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[y, z]),
             xy_z.next_opaque,
+            Some(&mut shared_opaques),
         );
-        let x_yz = lift_function(
+        let x_yz = lift_function_with_opaques(
             &mut eg,
             merge,
             &opt.structs,
+            &opt.functions,
             &opt.manifest.inputs,
             Some(&[x, yz.results[0]]),
             yz.next_opaque,
+            Some(&mut shared_opaques),
         );
         let lhs = xy_z.results[0];
         let rhs = x_yz.results[0];
@@ -472,7 +553,14 @@ pub fn prove_reduce_laws(module: &Validated, limits: SaturateLimits) -> Option<R
                 iterations: rep.iterations,
                 eclasses: rep.eclasses,
             }
-        } else if let Some(reason) = probe_disagreement(&eg, &opt.structs, &opt.structs, lhs, rhs) {
+        } else if let Some(reason) = probe_disagreement(
+            &eg,
+            &opt.structs,
+            &opt.structs,
+            lhs,
+            rhs,
+            &[200_000, 200_001, 200_002],
+        ) {
             ProofVerdict::Disproved {
                 reason: format!("merge(merge(a, b), c) != merge(a, merge(b, c)): {reason}"),
             }
@@ -499,6 +587,29 @@ pub(crate) fn lift_function(
     args_override: Option<&[Id]>,
     start_opaque: u32,
 ) -> LiftedFunction {
+    lift_function_with_opaques(
+        eg,
+        function,
+        structs,
+        &[],
+        inputs,
+        args_override,
+        start_opaque,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_function_with_opaques(
+    eg: &mut EGraph,
+    function: &Function,
+    structs: &[StructDef],
+    functions: &[Function],
+    inputs: &[crate::Port],
+    args_override: Option<&[Id]>,
+    start_opaque: u32,
+    mut opaque_table: Option<&mut opaque::OpaqueTable>,
+) -> LiftedFunction {
     let mut value_ids: HashMap<ValueId, Id> = HashMap::new();
     let mut opaques = Vec::new();
     let mut next_opaque = start_opaque;
@@ -508,11 +619,13 @@ pub(crate) fn lift_function(
             eg,
             inst,
             structs,
+            functions,
             inputs,
             args_override,
             &value_ids,
             &mut opaques,
             &mut next_opaque,
+            opaque_table.as_deref_mut(),
         );
         value_ids.insert(inst.id, id);
     }
@@ -532,11 +645,13 @@ fn lift_instruction(
     eg: &mut EGraph,
     inst: &Instruction,
     structs: &[StructDef],
+    functions: &[Function],
     inputs: &[crate::Port],
     args_override: Option<&[Id]>,
     value_ids: &HashMap<ValueId, Id>,
     opaques: &mut Vec<OpaqueAnchor>,
     next_opaque: &mut u32,
+    mut opaque_table: Option<&mut opaque::OpaqueTable>,
 ) -> Id {
     let ty = inst.ty;
     match &inst.op {
@@ -619,14 +734,58 @@ fn lift_instruction(
                 }
             }
         }
+        Op::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            if let Some(table) = opaque_table.as_deref_mut()
+                && let Some(&cond_id) = value_ids.get(condition)
+                && opaque::is_block_pure(then, functions)
+                && opaque::is_block_pure(otherwise, functions)
+            {
+                let then_id = lift_block_for_proof(
+                    eg,
+                    then,
+                    structs,
+                    functions,
+                    inputs,
+                    args_override,
+                    value_ids,
+                    opaques,
+                    next_opaque,
+                    table,
+                );
+                let else_id = lift_block_for_proof(
+                    eg,
+                    otherwise,
+                    structs,
+                    functions,
+                    inputs,
+                    args_override,
+                    value_ids,
+                    opaques,
+                    next_opaque,
+                    table,
+                );
+                return eg.add(ty, ENode::If(cond_id, then_id, else_id));
+            }
+        }
         _ => {}
     }
 
     // Anything side-effecting, control-flow (`If`/`Match`/`Loop`/`Each`),
     // `Call`, `At`, `Part`, `Put`, `Emit`, or matrix const stays anchored as an
-    // opaque leaf preserving exact execution order!
-    let oid = *next_opaque;
-    *next_opaque += 1;
+    // opaque leaf preserving exact execution order! When lifting two modules
+    // into a shared E-Graph for equivalence proofs, identical pure opaque
+    // computations reuse the same opaque id.
+    let oid = opaque_table
+        .and_then(|table| table.intern(eg, inst, structs, functions, value_ids, next_opaque))
+        .unwrap_or_else(|| {
+            let fresh = *next_opaque;
+            *next_opaque += 1;
+            fresh
+        });
     let mut operand_classes = HashMap::new();
     inst.op.for_each_operand(|v| {
         if let Some(&cid) = value_ids.get(&v) {
@@ -641,6 +800,38 @@ fn lift_instruction(
         operand_classes,
     });
     eg.add(ty, ENode::Opaque(oid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_block_for_proof(
+    eg: &mut EGraph,
+    block: &crate::Block,
+    structs: &[StructDef],
+    functions: &[Function],
+    inputs: &[crate::Port],
+    args_override: Option<&[Id]>,
+    outer_values: &HashMap<ValueId, Id>,
+    opaques: &mut Vec<OpaqueAnchor>,
+    next_opaque: &mut u32,
+    table: &mut opaque::OpaqueTable,
+) -> Id {
+    let mut scope = outer_values.clone();
+    for inst in &block.body {
+        let id = lift_instruction(
+            eg,
+            inst,
+            structs,
+            functions,
+            inputs,
+            args_override,
+            &scope,
+            opaques,
+            next_opaque,
+            Some(table),
+        );
+        scope.insert(inst.id, id);
+    }
+    scope[&block.result]
 }
 
 fn lift_const_value(eg: &mut EGraph, ty: Type, val: &Value, structs: &[StructDef]) -> Option<Id> {
@@ -915,6 +1106,7 @@ fn lower_eclass_with_best(
             let vs = lower_eclass_with_best(eg, best, *src, opaque_vids, lowered, out, next_vid);
             emit_inst(out, next_vid, *ty, Op::Extract(vs, *idx))
         }
+        ENode::If(..) => unreachable!("ENode::If is only created during proof lifting"),
     };
     lowered.insert(root, vid);
     vid
@@ -990,15 +1182,43 @@ fn count_module_instructions(module: &Module) -> usize {
 /// Evaluates extracted expressions of `lhs` and `rhs` on several deterministic
 /// concrete test points to produce a fast concrete counterexample when two
 /// expressions are genuinely unequal.
+///
+/// Soundness invariant: if either side references an `ENode::Opaque(id)` that
+/// is neither shared by both sides nor listed in `known_independent` (such as
+/// distinct symbolic `merge` arguments), returns `None` so callers report
+/// [`ProofVerdict::Unknown`] instead of a spurious counterexample.
 pub(crate) fn probe_disagreement(
     eg: &EGraph,
     structs_a: &[StructDef],
     structs_b: &[StructDef],
     lhs: Id,
     rhs: Id,
+    known_independent: &[u32],
 ) -> Option<String> {
     let ea = eg.extract(lhs);
     let eb = eg.extract(rhs);
+    let opaques_a: BTreeSet<u32> = ea
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            ENode::Opaque(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let opaques_b: BTreeSet<u32> = eb
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            ENode::Opaque(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let all_sound = opaques_a
+        .symmetric_difference(&opaques_b)
+        .all(|id| known_independent.contains(id));
+    if !all_sound {
+        return None;
+    }
     for seed in [1u64, 7, 23, 97, 311] {
         let va = eval_extracted(&ea, structs_a, seed)?;
         let vb = eval_extracted(&eb, structs_b, seed)?;
@@ -1106,8 +1326,17 @@ fn probe_leaf(ty: Type, structs: &[StructDef], key: u64, seed: u64) -> Option<Pr
 }
 
 fn eval_extracted(expr: &ExtractedExpr, structs: &[StructDef], seed: u64) -> Option<ProbeVal> {
-    let mut vals: Vec<ProbeVal> = Vec::with_capacity(expr.nodes.len());
-    for node in &expr.nodes {
+    fn eval_node(
+        expr: &ExtractedExpr,
+        structs: &[StructDef],
+        seed: u64,
+        idx: usize,
+        memo: &mut [Option<ProbeVal>],
+    ) -> Option<ProbeVal> {
+        if let Some(cached) = &memo[idx] {
+            return Some(cached.clone());
+        }
+        let node = expr.nodes.get(idx)?;
         let v = match &node.op {
             ENode::Const(ConstVal::Float(b)) => ProbeVal::Float(f64::from(f32::from_bits(*b))),
             ENode::Const(ConstVal::Double(b)) => ProbeVal::Float(f64::from_bits(*b)),
@@ -1126,25 +1355,48 @@ fn eval_extracted(expr: &ExtractedExpr, structs: &[StructDef], seed: u64) -> Opt
             ENode::Clock => probe_leaf(node.ty, structs, 6005, seed)?,
             ENode::Lane => probe_leaf(node.ty, structs, 6006, seed)?,
             ENode::Opaque(i) => probe_leaf(node.ty, structs, 10_000 + u64::from(*i), seed)?,
-            ENode::Unary(op, a) => eval_probe_unary(*op, &vals[a.0 as usize])?,
+            ENode::Unary(op, a) => {
+                let va = eval_node(expr, structs, seed, a.0 as usize, memo)?;
+                eval_probe_unary(*op, &va)?
+            }
             ENode::Binary(op, a, b) => {
-                eval_probe_binary(*op, &vals[a.0 as usize], &vals[b.0 as usize])?
+                let va = eval_node(expr, structs, seed, a.0 as usize, memo)?;
+                let vb = eval_node(expr, structs, seed, b.0 as usize, memo)?;
+                eval_probe_binary(*op, &va, &vb)?
             }
             ENode::Intrinsic(intr, args) => {
-                let av: Vec<&ProbeVal> = args.iter().map(|a| &vals[a.0 as usize]).collect();
-                eval_probe_intrinsic(*intr, &av)?
+                let mut av = Vec::with_capacity(args.len());
+                for a in args {
+                    av.push(eval_node(expr, structs, seed, a.0 as usize, memo)?);
+                }
+                let refs: Vec<&ProbeVal> = av.iter().collect();
+                eval_probe_intrinsic(*intr, &refs)?
             }
             ENode::Construct(parts) => {
-                ProbeVal::Tuple(parts.iter().map(|p| vals[p.0 as usize].clone()).collect())
+                let mut out = Vec::with_capacity(parts.len());
+                for p in parts {
+                    out.push(eval_node(expr, structs, seed, p.0 as usize, memo)?);
+                }
+                ProbeVal::Tuple(out)
             }
-            ENode::Extract(src, idx) => match &vals[src.0 as usize] {
-                ProbeVal::Tuple(parts) => parts.get(*idx as usize)?.clone(),
+            ENode::Extract(src, idx) => {
+                match eval_node(expr, structs, seed, src.0 as usize, memo)? {
+                    ProbeVal::Tuple(parts) => parts.get(*idx as usize)?.clone(),
+                    _ => return None,
+                }
+            }
+            ENode::If(c, t, e) => match eval_node(expr, structs, seed, c.0 as usize, memo)? {
+                ProbeVal::Bool(true) => eval_node(expr, structs, seed, t.0 as usize, memo)?,
+                ProbeVal::Bool(false) => eval_node(expr, structs, seed, e.0 as usize, memo)?,
                 _ => return None,
             },
         };
-        vals.push(v);
+        memo[idx] = Some(v.clone());
+        Some(v)
     }
-    vals.get(expr.root.0 as usize).cloned()
+
+    let mut memo = vec![None; expr.nodes.len()];
+    eval_node(expr, structs, seed, expr.root.0 as usize, &mut memo)
 }
 
 fn eval_probe_unary(op: UnaryOp, a: &ProbeVal) -> Option<ProbeVal> {
@@ -1230,6 +1482,36 @@ fn eval_probe_binary(op: BinaryOp, a: &ProbeVal, b: &ProbeVal) -> Option<ProbeVa
 
 fn eval_probe_intrinsic(intr: Intrinsic, args: &[&ProbeVal]) -> Option<ProbeVal> {
     match (intr, args) {
+        (Intrinsic::StopGrad, [a]) => Some((*a).clone()),
+        (Intrinsic::ToFloat, [ProbeVal::Int(x)]) => Some(ProbeVal::Float(*x as f64)),
+        (Intrinsic::ToFloat, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(*x)),
+        (Intrinsic::ToInt, [ProbeVal::Float(x)]) => Some(ProbeVal::Int(*x as i64)),
+        (Intrinsic::ToInt, [ProbeVal::Int(x)]) => Some(ProbeVal::Int(*x)),
+        (Intrinsic::ToDouble, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(*x)),
+        (Intrinsic::ToDouble, [ProbeVal::Int(x)]) => Some(ProbeVal::Float(*x as f64)),
+        (Intrinsic::ToLong, [ProbeVal::Int(x)]) => Some(ProbeVal::Int(*x)),
+        (Intrinsic::ToLong, [ProbeVal::Float(x)]) => Some(ProbeVal::Int(*x as i64)),
+        // Componentwise vector evaluation for elementwise intrinsics (with scalar broadcast).
+        (_, args) if args.iter().any(|a| matches!(a, ProbeVal::Tuple(_))) => {
+            let len = args.iter().find_map(|a| match a {
+                ProbeVal::Tuple(xs) => Some(xs.len()),
+                _ => None,
+            })?;
+            let mut out = Vec::with_capacity(len);
+            let mut lane_args: Vec<&ProbeVal> = Vec::with_capacity(args.len());
+            for i in 0..len {
+                lane_args.clear();
+                for a in args {
+                    match a {
+                        ProbeVal::Tuple(xs) if xs.len() == len => lane_args.push(&xs[i]),
+                        ProbeVal::Tuple(_) => return None,
+                        scalar => lane_args.push(scalar),
+                    }
+                }
+                out.push(eval_probe_intrinsic(intr, &lane_args)?);
+            }
+            Some(ProbeVal::Tuple(out))
+        }
         (Intrinsic::Sin, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.sin())),
         (Intrinsic::Cos, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.cos())),
         (Intrinsic::Exp, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.exp())),
@@ -1259,7 +1541,12 @@ fn eval_probe_intrinsic(intr: Intrinsic, args: &[&ProbeVal]) -> Option<ProbeVal>
         }
         (Intrinsic::Floor, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.floor())),
         (Intrinsic::Ceil, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.ceil())),
+        (Intrinsic::Round, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.round())),
+        (Intrinsic::Trunc, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x.trunc())),
         (Intrinsic::Fract, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(x - x.floor())),
+        (Intrinsic::Step, [ProbeVal::Float(edge), ProbeVal::Float(x)]) => {
+            Some(ProbeVal::Float(if *x < *edge { 0.0 } else { 1.0 }))
+        }
         (Intrinsic::Sign, [ProbeVal::Float(x)]) => Some(ProbeVal::Float(if *x > 0.0 {
             1.0
         } else if *x < 0.0 {
@@ -1533,6 +1820,186 @@ mod tests {
         assert!(
             eq.verdict.is_proved(),
             "expected proved equivalence: {eq:?}"
+        );
+    }
+
+    #[test]
+    fn prove_equivalent_unifies_shared_opaques_and_returns_unknown_for_unshared_opaques() {
+        let mut requires = Capabilities::default();
+        requires.insert(Capability::FieldWrite);
+        let mk = |body: Vec<Instruction>, result: ValueId| -> Validated {
+            validate(Module {
+                manifest: Manifest {
+                    id: "test.opaque@1".parse::<KernelId>().unwrap(),
+                    mode: Mode::Map,
+                    requires,
+                    inputs: vec![],
+                    params: vec![
+                        Param {
+                            name: "x".into(),
+                            ty: Type::Float,
+                            default: Value::Float(1.0),
+                        },
+                        Param {
+                            name: "y".into(),
+                            ty: Type::Float,
+                            default: Value::Float(2.0),
+                        },
+                        Param {
+                            name: "flag".into(),
+                            ty: Type::Bool,
+                            default: Value::Bool(true),
+                        },
+                    ],
+                    outputs: vec![Port {
+                        name: "out".into(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    }],
+                    memories: vec![],
+                    budget: DEFAULT_BUDGET,
+                },
+                structs: vec![],
+                functions: vec![],
+                entry: Function {
+                    name: "entry".into(),
+                    args: vec![],
+                    body,
+                    results: vec![result],
+                    bindings: vec![],
+                },
+                merge: None,
+                init: None,
+            })
+            .unwrap()
+        };
+
+        // Shared opaque: `let a = loop 4 init x { carried + 1.0 }; let b = if flag { y * 2.0 } else { y };`
+        let make_with_combine = |loop_step: f32, combine: BinaryOp, swap: bool| -> Validated {
+            let body = vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Param(0),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Param(1),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Bool,
+                    op: Op::Param(2),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: Type::Float,
+                    op: Op::Loop {
+                        count: 4,
+                        bound: None,
+                        init: ValueId(0),
+                        until: None,
+                        body: crate::Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(4),
+                                    ty: Type::Float,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(5),
+                                    ty: Type::Float,
+                                    op: Op::Const(Value::Float(loop_step)),
+                                },
+                                Instruction {
+                                    id: ValueId(6),
+                                    ty: Type::Float,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(4), ValueId(5)),
+                                },
+                            ],
+                            result: ValueId(6),
+                        },
+                    },
+                },
+                Instruction {
+                    id: ValueId(7),
+                    ty: Type::Float,
+                    op: Op::If {
+                        condition: ValueId(2),
+                        then: crate::Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(8),
+                                    ty: Type::Float,
+                                    op: Op::Const(Value::Float(2.0)),
+                                },
+                                Instruction {
+                                    id: ValueId(9),
+                                    ty: Type::Float,
+                                    op: Op::Binary(BinaryOp::Mul, ValueId(1), ValueId(8)),
+                                },
+                            ],
+                            result: ValueId(9),
+                        },
+                        otherwise: crate::Block {
+                            body: vec![],
+                            result: ValueId(1),
+                        },
+                    },
+                },
+                Instruction {
+                    id: ValueId(10),
+                    ty: Type::Float,
+                    op: Op::Binary(
+                        combine,
+                        if swap { ValueId(7) } else { ValueId(3) },
+                        if swap { ValueId(3) } else { ValueId(7) },
+                    ),
+                },
+            ];
+            mk(body, ValueId(10))
+        };
+
+        // 1. Identical opaque loop + if with commuted final addition -> Proved!
+        let m_ab = make_with_combine(1.0, BinaryOp::Add, false);
+        let m_ba = make_with_combine(1.0, BinaryOp::Add, true);
+        let eq_proved = prove_equivalent(&m_ab, &m_ba, SaturateLimits::default());
+        assert!(
+            eq_proved.verdict.is_proved(),
+            "commuted addition over shared opaque loop/if must be Proved: {eq_proved:?}"
+        );
+
+        // 2. Same shared opaques with genuinely different algebra (+ vs -) -> Disproved!
+        let m_sub = make_with_combine(1.0, BinaryOp::Sub, false);
+        let eq_disproved = prove_equivalent(&m_ab, &m_sub, SaturateLimits::default());
+        assert!(
+            eq_disproved.verdict.is_disproved(),
+            "a + b vs a - b over shared opaques must be Disproved: {eq_disproved:?}"
+        );
+
+        // 3. Differing unlifted loop bodies (unshared opaque) -> Unknown (NEVER spurious Disproved!).
+        let m_other_loop = make_with_combine(2.0, BinaryOp::Add, false);
+        let eq_unknown = prove_equivalent(&m_ab, &m_other_loop, SaturateLimits::default());
+        assert!(
+            matches!(eq_unknown.verdict, ProofVerdict::Unknown { .. }),
+            "unshared opaque loop blocks must report Unknown, not spurious Disproved: {eq_unknown:?}"
+        );
+
+        // 4. Symbolic equality invariant comparing an unlifted `if` output to a pure expression -> Unknown!
+        let cert = crate::proof::prove_module(
+            &m_ab,
+            &crate::proof::ProofAssumptions::default(),
+            &["out == x + y".to_owned()],
+            SaturateLimits::default(),
+        );
+        assert!(
+            matches!(cert.invariants[0].verdict, ProofVerdict::Unknown { .. }),
+            "equality invariant involving unshared opaque must be Unknown, not Disproved: {:?}",
+            cert.invariants[0]
         );
     }
 }
