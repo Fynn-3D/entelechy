@@ -1781,6 +1781,59 @@ fn help_prints_the_reference_and_shows_one() {
         .unwrap();
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(answer["found"][0]["fields"][0]["name"], "source");
+
+    // `entelechy help quickstart` prints the starter guide cleanly without panicking,
+    // and `--json` returns the exact protocol guide envelope.
+    let output = Command::new(entelechy)
+        .args(["help", "quickstart"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "help quickstart failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("# Entelechy MCP Quickstart"), "{stdout}");
+    assert!(stdout.contains("Three-Step Live Creation Loop"), "{stdout}");
+
+    let output = Command::new(entelechy)
+        .args(["help", "quickstart", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let qs_json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(qs_json["name"], "quickstart");
+    assert!(
+        qs_json["guide"]
+            .as_str()
+            .unwrap_or("")
+            .contains("# Entelechy MCP Quickstart")
+    );
+
+    let output = Command::new(entelechy)
+        .args(["help", "quikstart"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("did you mean") && stderr.contains("quickstart"),
+        "{stderr}"
+    );
+
+    let output = Command::new(entelechy)
+        .args(["help", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let full_json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        full_json["reference"]
+            .as_str()
+            .unwrap_or("")
+            .contains("# Entelechy")
+    );
 }
 
 /// `pack` makes one file, `unpack` restores the directory, `package` lists

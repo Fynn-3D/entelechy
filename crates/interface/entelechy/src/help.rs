@@ -27,14 +27,21 @@ fn command_json(command: &commands::Command) -> Json {
 /// Every item named `name`, the protocol's and the commands'.
 pub fn answer(name: &str) -> Result<Json, Json> {
     let all = commands::commands();
-    let mut found: Vec<Json> = match entelechy_protocol::help::named(name) {
-        Ok(named) => named["found"].as_array().cloned().unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let (mut found, refusal) = match entelechy_protocol::help::named(name) {
+        Ok(named) => match named.get("found").and_then(Json::as_array) {
+            Some(items) => (items.clone(), None),
+            None => return Ok(named),
+        },
+        Err(refusal) => (Vec::new(), Some(refusal)),
     };
     found.extend(all.iter().filter(|c| c.name == name).map(command_json));
     if found.is_empty() {
-        // The protocol's refusal names the near miss among its own.
-        let mut refusal = entelechy_protocol::help::named(name).unwrap_err();
+        let mut refusal = refusal.unwrap_or_else(|| {
+            json!({
+                "message": format!("nothing named `{name}`"),
+                "similar": [],
+            })
+        });
         if refusal["similar"].as_array().is_none_or(Vec::is_empty) {
             let near = entelechy_language::nearest(name, all.iter().map(|c| c.name));
             refusal["similar"] = json!(near.into_iter().collect::<Vec<_>>());
@@ -64,6 +71,20 @@ pub fn full() -> String {
 
 /// The items found, as a person reads them.
 pub fn text(answer: &Json) -> String {
+    if let Some(guide) = answer.get("guide").and_then(Json::as_str) {
+        return if guide.ends_with('\n') {
+            guide.to_owned()
+        } else {
+            format!("{guide}\n")
+        };
+    }
+    if let Some(reference) = answer.get("reference").and_then(Json::as_str) {
+        return if reference.ends_with('\n') {
+            reference.to_owned()
+        } else {
+            format!("{reference}\n")
+        };
+    }
     let mut out = String::new();
     for (index, item) in answer["found"].as_array().into_iter().flatten().enumerate() {
         if index > 0 {

@@ -385,6 +385,7 @@ pub fn named(name: &str) -> Result<Json, Json> {
             .iter()
             .filter_map(|item| item["name"].as_str())
             .collect();
+        names.push("quickstart");
         names.sort_unstable();
         names.dedup();
         let near = entelechy_language::nearest(name, names.iter().copied());

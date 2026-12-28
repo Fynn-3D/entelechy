@@ -1493,7 +1493,17 @@ fn watch_replays(
 fn help(args: &[String]) -> Result<(), String> {
     let json = args.iter().any(|arg| arg == "--json");
     let Some(name) = args.iter().find(|arg| *arg != "--json") else {
-        print!("{}", entelechy::help::full());
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "reference": entelechy::help::full(),
+                    "versions": entelechy_protocol::versions(),
+                })
+            );
+        } else {
+            print!("{}", entelechy::help::full());
+        }
         return Ok(());
     };
     match entelechy::help::answer(name) {
