@@ -179,6 +179,14 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
+        if shortcut
+            && key_name.eq_ignore_ascii_case("s")
+            && self.tab == super::InspectorTab::Capsule
+            && self.capsule_editor.is_some()
+        {
+            return self.apply_capsule_edits(session);
+        }
+
         if self.search_focused {
             return self.handle_search_key(
                 key_name,
@@ -1041,6 +1049,10 @@ impl Inspector {
                     ed.error_col = None;
                     ed.warn_discard = false;
                     self.capsule_editor = Some(ed);
+                } else if self.search_open {
+                    self.capsule_editor = Some(ed);
+                    self.close_search();
+                    return InspectorAction::Consumed;
                 } else if ed.selection_range().is_some() {
                     ed.anchor = None;
                     ed.warn_discard = false;

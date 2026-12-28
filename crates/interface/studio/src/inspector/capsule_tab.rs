@@ -637,24 +637,23 @@ impl Inspector {
             return;
         }
         if let Some(ed) = &mut self.capsule_editor {
-            let matches = ed.find_all_matches(&query_lower);
-            self.layout.search_total = matches.len();
-            if matches.is_empty() {
+            let matches_len = ed.cached_matches(&query_lower).len();
+            self.layout.search_total = matches_len;
+            if matches_len == 0 {
                 self.layout.search_current = 0;
                 self.bump();
                 return;
             }
-            let len = matches.len();
             if advance {
                 self.search_match_idx = if forward {
-                    (self.search_match_idx + 1) % len
+                    (self.search_match_idx + 1) % matches_len
                 } else {
-                    (self.search_match_idx + len - 1) % len
+                    (self.search_match_idx + matches_len - 1) % matches_len
                 };
             } else {
-                self.search_match_idx %= len;
+                self.search_match_idx %= matches_len;
             }
-            let (ml, mc, mlen) = matches[self.search_match_idx];
+            let (ml, mc, mlen) = ed.cached_matches(&query_lower)[self.search_match_idx];
             self.layout.search_current = self.search_match_idx + 1;
             ed.jump_to_match(ml, mc, mlen);
             self.bump();
@@ -785,7 +784,7 @@ impl Inspector {
             }
             let is_root = entry.group == CapsuleGroup::Scene;
             let mut ed = if let Some(mut draft) = self.capsule_drafts.remove(&entry.relative) {
-                let _ = draft.sync_external(&entry.content);
+                let _ = draft.sync_external(&entry.content, entry.content_hash);
                 draft
             } else {
                 super::code_editor::CodeEditor::open(
@@ -1507,26 +1506,26 @@ impl Inspector {
                 scroll_y,
                 cursor_l,
                 cursor_c,
+                sel_tag,
                 has_err,
                 metrics,
                 search_total,
                 search_cur,
             ) = {
                 let ed = self.capsule_editor.as_mut().expect("checked");
-                let _ = ed.sync_external(&entry.content);
-                let matches = if !query_lower.is_empty() {
-                    ed.find_all_matches(&query_lower)
-                } else {
-                    Vec::new()
-                };
-                let (s_total, s_cur, active_m) = if !matches.is_empty() {
-                    let idx = self.search_match_idx % matches.len();
-                    (matches.len(), idx + 1, Some(matches[idx]))
-                } else {
-                    (0, 0, None)
-                };
-                ed.render(
-                    panel, ox, oy, view_x, code_y, view_w, code_h, s, pal, &matches, active_m,
+                let _ = ed.sync_external(&entry.content, entry.content_hash);
+                let (s_total, s_cur) = ed.render(
+                    panel,
+                    ox,
+                    oy,
+                    view_x,
+                    code_y,
+                    view_w,
+                    code_h,
+                    s,
+                    pal,
+                    &query_lower,
+                    self.search_match_idx,
                 );
                 let (c, r) = ed.diff_counts();
                 let vis = ed
@@ -1542,6 +1541,7 @@ impl Inspector {
                     ed.scroll_y,
                     ed.cursor_line + 1,
                     ed.cursor_col + 1,
+                    ed.selection_summary(),
                     ed.error_line.is_some(),
                     ed.view_metrics,
                     s_total,
@@ -1672,8 +1672,12 @@ impl Inspector {
             } else {
                 String::new()
             };
+            let sel_str = sel_tag
+                .as_deref()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
             let title = format!(
-                "edit {} · L{cursor_l}:C{cursor_c}{diff_tag}",
+                "edit {} · L{cursor_l}:C{cursor_c}{sel_str}{diff_tag}",
                 entry.relative
             );
             let title_x = view_x + 10 * s;

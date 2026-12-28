@@ -16,6 +16,7 @@ use entelechy_stage::hud;
 use crate::theme::{ThemePalette, scale_alpha};
 
 use super::Rect;
+use super::code_view::fnv_str;
 use super::render::{blend_rect_argb, draw_tapered_v};
 use super::syntax::{
     char_display_cols, display_col_to_char_col, draw_highlighted_line, is_word_char,
@@ -23,11 +24,18 @@ use super::syntax::{
 };
 
 const MAX_UNDO_STEPS: usize = 128;
+const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
+const MIN_UNDO_STEPS: usize = 8;
 const BRACKET_SCAN_MAX_LINES: usize = 500;
+
+type BracketPair = ((usize, usize), (usize, usize));
+type SearchMatch = (usize, usize, usize);
+type SearchCache = (u64, u64, Vec<SearchMatch>);
 
 #[derive(Clone, Debug)]
 struct UndoSnapshot {
     lines: Vec<String>,
+    bytes: usize,
     cursor_line: usize,
     cursor_col: usize,
     anchor: Option<(usize, usize)>,
@@ -67,15 +75,26 @@ pub(super) struct CodeEditor {
     pub(super) is_root_scene: bool,
     /// Last saved/live baseline lines for O(N) live gutter diff markers.
     base_lines: Vec<String>,
+    /// FNV hash of the live baseline content for O(1) zero-alloc `sync_external`.
+    base_content_hash: u64,
     /// Current editable line buffer (always non-empty).
     pub(super) lines: Vec<String>,
+    /// Monotonic edit revision bumped on every buffer change for O(1) caches.
+    edit_rev: u64,
     /// Cached per-line modified flags vs `base_lines` (prefix/suffix + LCS diff).
     diff_modified: Vec<bool>,
+    /// Cached count of modified/added lines relative to `base_lines`.
+    diff_changed: usize,
     /// Cached count of deleted lines relative to `base_lines`.
     diff_removed: usize,
-    /// Monotonic counter bumped whenever `lines` or `base_lines` changes so diff
-    /// is recomputed lazily at most once per edit, never per idle frame.
+    /// Set whenever `lines` or `base_lines` changes so diff recomputes lazily once.
     diff_stale: bool,
+    /// Cached in-buffer `Ctrl+F` matches `(edit_rev, query_hash, matches)`.
+    search_cache: Option<SearchCache>,
+    /// Cached matching bracket `(edit_rev, cursor_line, cursor_col, pair)`.
+    bracket_cache: Option<(u64, usize, usize, Option<BracketPair>)>,
+    /// Tracked byte size of snapshots stored in `undo` for bounded RAM on huge files.
+    undo_bytes: usize,
     /// 0-based cursor line index.
     pub(super) cursor_line: usize,
     /// 0-based cursor scalar column index.
@@ -112,13 +131,20 @@ impl CodeEditor {
     /// Opens an editable buffer initialized from `content`.
     pub(super) fn open(relative: String, is_root_scene: bool, content: &str) -> Self {
         let lines = split_lines_owned(content);
+        let base_content_hash = fnv_str(content);
         Self {
             relative,
             is_root_scene,
             base_lines: lines.clone(),
+            base_content_hash,
             diff_modified: vec![false; lines.len()],
+            diff_changed: 0,
             diff_removed: 0,
             diff_stale: false,
+            edit_rev: 1,
+            search_cache: None,
+            bracket_cache: None,
+            undo_bytes: 0,
             lines,
             cursor_line: 0,
             cursor_col: 0,
@@ -140,8 +166,12 @@ impl CodeEditor {
     }
 
     /// Returns `true` when the buffer differs from the last committed live document.
+    /// O(1) when the diff cache is fresh; exact comparison when stale.
     #[inline]
     pub(super) fn is_dirty(&self) -> bool {
+        if !self.diff_stale && self.diff_modified.len() == self.lines.len() {
+            return self.diff_changed > 0 || self.diff_removed > 0;
+        }
         self.lines != self.base_lines
     }
 
@@ -150,8 +180,7 @@ impl CodeEditor {
     /// line never shifts false diff markers onto unchanged lines below.
     pub(super) fn diff_counts(&mut self) -> (usize, usize) {
         self.ensure_diff_fresh();
-        let changed = self.diff_modified.iter().filter(|&&m| m).count();
-        (changed, self.diff_removed)
+        (self.diff_changed, self.diff_removed)
     }
 
     /// Returns `true` when line `idx` was added or modified relative to `base_lines`.
@@ -165,6 +194,7 @@ impl CodeEditor {
     #[inline]
     pub(super) fn mark_diff_stale(&mut self) {
         self.diff_stale = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
     }
 
     fn ensure_diff_fresh(&mut self) {
@@ -173,8 +203,29 @@ impl CodeEditor {
         }
         self.diff_stale = false;
         let (flags, removed) = compute_line_diff(&self.base_lines, &self.lines);
+        self.diff_changed = flags.iter().filter(|&&m| m).count();
         self.diff_modified = flags;
         self.diff_removed = removed;
+    }
+
+    /// Concise header selection telemetry (`"4ch"` or `"3L · 42ch"`), if selected.
+    pub(super) fn selection_summary(&self) -> Option<String> {
+        let ((sl, sc), (el, ec)) = self.selection_range()?;
+        if sl == el {
+            let chars = ec.saturating_sub(sc);
+            Some(format!("{chars}ch"))
+        } else {
+            let line_span = el - sl + 1;
+            let mut chars = self
+                .lines
+                .get(sl)
+                .map_or(0, |l| l.chars().count().saturating_sub(sc));
+            for l in (sl + 1)..el {
+                chars += 1 + self.lines.get(l).map_or(0, |s| s.chars().count());
+            }
+            chars += 1 + ec;
+            Some(format!("{line_span}L · {chars}ch"))
+        }
     }
 
     /// Serializes the full editable buffer back to LF-delimited text.
@@ -272,7 +323,9 @@ impl CodeEditor {
     /// atomic batch commit succeeds.
     pub(super) fn mark_committed(&mut self, status: String) {
         self.base_lines = self.lines.clone();
+        self.base_content_hash = fnv_str(&self.text());
         self.diff_modified = vec![false; self.lines.len()];
+        self.diff_changed = 0;
         self.diff_removed = 0;
         self.diff_stale = false;
         self.error_line = None;
@@ -302,7 +355,12 @@ impl CodeEditor {
 
     /// Synchronizes an external update (e.g. from an AI Agent via Creation
     /// Protocol or `:opt`) without clobbering unsaved human edits.
-    pub(super) fn sync_external(&mut self, live_content: &str) -> bool {
+    /// Strictly O(1) and zero-allocation on steady frames via `content_hash`.
+    pub(super) fn sync_external(&mut self, live_content: &str, content_hash: u64) -> bool {
+        if content_hash == self.base_content_hash {
+            return false;
+        }
+        self.base_content_hash = content_hash;
         let next_base = split_lines_owned(live_content);
         if next_base == self.base_lines {
             return false;
@@ -311,10 +369,13 @@ impl CodeEditor {
             self.lines = next_base.clone();
             self.base_lines = next_base;
             self.diff_modified = vec![false; self.lines.len()];
+            self.diff_changed = 0;
             self.diff_removed = 0;
             self.diff_stale = false;
+            self.edit_rev = self.edit_rev.wrapping_add(1);
             self.anchor = None;
             self.undo.clear();
+            self.undo_bytes = 0;
             self.redo.clear();
             self.undo_group = UndoGroup::None;
             self.clamp_cursor();
@@ -350,14 +411,24 @@ impl CodeEditor {
         self.follow_cursor = true;
     }
 
-    /// Jumps to a node definition (`node <id>`) inside a `.esn` document if found.
+    /// Jumps to a node definition (`node <id>`) inside a `.esn` document if found,
+    /// tolerating arbitrary spacing between `node`, `<id>`, and `:` / `{`.
     pub(super) fn jump_to_node_decl(&mut self, node_id: &str) {
-        let needle_a = format!("node {node_id}:");
-        let needle_b = format!("node {node_id} ");
-        let needle_c = format!("node {node_id}{{");
         if let Some((idx, _)) = self.lines.iter().enumerate().find(|(_, l)| {
-            let t = l.trim_start();
-            t.starts_with(&needle_a) || t.starts_with(&needle_b) || t.starts_with(&needle_c)
+            let Some(rest) = l.trim_start().strip_prefix("node") else {
+                return false;
+            };
+            if !rest.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let after_ws = rest.trim_start();
+            let Some(after_id) = after_ws.strip_prefix(node_id) else {
+                return false;
+            };
+            after_id.is_empty()
+                || after_id.starts_with(':')
+                || after_id.starts_with('{')
+                || after_id.starts_with(char::is_whitespace)
         }) {
             self.jump_to_line_col(idx + 1, Some(1));
         }
@@ -384,6 +455,26 @@ impl CodeEditor {
             self.scroll_y = line_idx.saturating_sub(4);
         }
         self.follow_cursor = true;
+    }
+
+    /// Returns cached case-insensitive matches `(line_idx, start_char_col, char_len)`
+    /// for `query_lower`, recomputing only when `edit_rev` or query text changes.
+    pub(super) fn cached_matches(&mut self, query_lower: &str) -> &[(usize, usize, usize)] {
+        if query_lower.is_empty() {
+            return &[];
+        }
+        let qh = fnv_str(query_lower);
+        let hit = self
+            .search_cache
+            .as_ref()
+            .is_some_and(|(rev, h, _)| *rev == self.edit_rev && *h == qh);
+        if !hit {
+            let computed = self.find_all_matches(query_lower);
+            self.search_cache = Some((self.edit_rev, qh, computed));
+        }
+        self.search_cache
+            .as_ref()
+            .map_or(&[], |(_, _, v)| v.as_slice())
     }
 
     /// Finds every case-insensitive match `(line_idx, start_char_col, char_len)`
@@ -447,20 +538,27 @@ impl CodeEditor {
     }
 
     fn push_undo_snapshot(&mut self) {
+        let bytes = lines_heap_bytes(&self.lines);
         self.undo.push(UndoSnapshot {
             lines: self.lines.clone(),
+            bytes,
             cursor_line: self.cursor_line,
             cursor_col: self.cursor_col,
             anchor: self.anchor,
         });
-        if self.undo.len() > MAX_UNDO_STEPS {
-            self.undo.remove(0);
+        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
+        while self.undo.len() > MAX_UNDO_STEPS
+            || (self.undo.len() > MIN_UNDO_STEPS && self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let evicted = self.undo.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(evicted.bytes);
         }
         self.redo.clear();
         self.status_ok = None;
         self.status_warn = false;
         self.warn_discard = false;
         self.diff_stale = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
     }
 
     fn normalize_anchor(&mut self) {
@@ -637,9 +735,14 @@ impl CodeEditor {
             let prev = self.char_before_cursor();
             let allow = match ch {
                 '"' => {
-                    next.is_none_or(|c| {
-                        c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';')
-                    }) && !prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\\')
+                    let quote_parity_even =
+                        unescaped_quotes_before(&self.lines[self.cursor_line], self.cursor_col)
+                            .is_multiple_of(2);
+                    quote_parity_even
+                        && next.is_none_or(|c| {
+                            c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';')
+                        })
+                        && !prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\\')
                 }
                 _ => next
                     .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';')),
@@ -677,6 +780,7 @@ impl CodeEditor {
         let mut buf = [0u8; 4];
         self.insert_text_inner(ch.encode_utf8(&mut buf));
         self.diff_stale = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         self.follow_cursor = true;
     }
 
@@ -1003,6 +1107,7 @@ impl CodeEditor {
             line.replace_range(b_start..b_end, "");
             self.cursor_col -= 1;
             self.diff_stale = true;
+            self.edit_rev = self.edit_rev.wrapping_add(1);
         } else {
             self.break_undo_group();
             self.push_undo_snapshot();
@@ -1237,8 +1342,11 @@ impl CodeEditor {
         let Some(snap) = self.undo.pop() else {
             return false;
         };
+        self.undo_bytes = self.undo_bytes.saturating_sub(snap.bytes);
+        let cur_bytes = lines_heap_bytes(&self.lines);
         self.redo.push(UndoSnapshot {
             lines: self.lines.clone(),
+            bytes: cur_bytes,
             cursor_line: self.cursor_line,
             cursor_col: self.cursor_col,
             anchor: self.anchor,
@@ -1249,6 +1357,7 @@ impl CodeEditor {
         self.anchor = snap.anchor;
         self.undo_group = UndoGroup::None;
         self.diff_stale = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         self.status_ok = None;
         self.status_warn = false;
         self.warn_discard = false;
@@ -1261,18 +1370,22 @@ impl CodeEditor {
         let Some(snap) = self.redo.pop() else {
             return false;
         };
+        let cur_bytes = lines_heap_bytes(&self.lines);
         self.undo.push(UndoSnapshot {
             lines: self.lines.clone(),
+            bytes: cur_bytes,
             cursor_line: self.cursor_line,
             cursor_col: self.cursor_col,
             anchor: self.anchor,
         });
+        self.undo_bytes = self.undo_bytes.saturating_add(cur_bytes);
         self.lines = snap.lines;
         self.cursor_line = snap.cursor_line;
         self.cursor_col = snap.cursor_col;
         self.anchor = snap.anchor;
         self.undo_group = UndoGroup::None;
         self.diff_stale = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         self.status_ok = None;
         self.status_warn = false;
         self.warn_discard = false;
@@ -1523,12 +1636,31 @@ impl CodeEditor {
             .nth(self.cursor_col - 1)
     }
 
-    /// Finds the matching `()` / `{}` / `[]` partner for a bracket at or
-    /// immediately before the caret (skipping strings and `//` line comments).
-    pub(super) fn matching_bracket(&self) -> Option<((usize, usize), (usize, usize))> {
+    /// Returns the cached matching `()` / `{}` / `[]` partner for a bracket at
+    /// or immediately before the caret (O(1) steady-frame hit; zero allocations).
+    pub(super) fn matching_bracket_cached(&mut self) -> Option<BracketPair> {
+        if let Some((rev, cl, cc, res)) = self.bracket_cache
+            && rev == self.edit_rev
+            && cl == self.cursor_line
+            && cc == self.cursor_col
+        {
+            return res;
+        }
+        let res = self.matching_bracket();
+        self.bracket_cache = Some((self.edit_rev, self.cursor_line, self.cursor_col, res));
+        res
+    }
+
+    /// Zero-allocation matching `()` / `{}` / `[]` scanner skipping strings and
+    /// `//` line comments (and ignoring brackets that start inside strings or comments).
+    pub(super) fn matching_bracket(&self) -> Option<BracketPair> {
         let probe = |line: usize, col: usize| -> Option<char> {
-            let ch = self.lines.get(line)?.chars().nth(col)?;
-            matches!(ch, '(' | ')' | '{' | '}' | '[' | ']').then_some(ch)
+            let src = self.lines.get(line)?;
+            let ch = src.chars().nth(col)?;
+            if !matches!(ch, '(' | ')' | '{' | '}' | '[' | ']') {
+                return None;
+            }
+            (!pos_in_string_or_comment(src, col)).then_some(ch)
         };
         let (start_pos, ch) = if let Some(c) = probe(self.cursor_line, self.cursor_col) {
             ((self.cursor_line, self.cursor_col), c)
@@ -1554,11 +1686,12 @@ impl CodeEditor {
             let mut depth = 0i32;
             let end_line = (start_pos.0 + BRACKET_SCAN_MAX_LINES).min(self.lines.len());
             for l in start_pos.0..end_line {
-                let code_chars = non_comment_chars(&self.lines[l]);
+                let src = &self.lines[l];
                 let c_start = if l == start_pos.0 { start_pos.1 } else { 0 };
                 let mut in_str = false;
                 let mut esc = false;
-                for (c_idx, &c) in code_chars.iter().enumerate() {
+                let mut prev_slash = false;
+                for (c_idx, c) in src.chars().enumerate() {
                     if in_str {
                         if esc {
                             esc = false;
@@ -1567,8 +1700,13 @@ impl CodeEditor {
                         } else if c == '"' {
                             in_str = false;
                         }
+                        prev_slash = false;
                         continue;
                     }
+                    if c == '/' && prev_slash {
+                        break;
+                    }
+                    prev_slash = c == '/';
                     if c == '"' {
                         in_str = true;
                         continue;
@@ -1590,13 +1728,24 @@ impl CodeEditor {
             let mut depth = 0i32;
             let min_line = start_pos.0.saturating_sub(BRACKET_SCAN_MAX_LINES);
             for l in (min_line..=start_pos.0).rev() {
-                let code_chars = non_comment_chars(&self.lines[l]);
-                let mut in_str_flags = vec![false; code_chars.len()];
+                let src = &self.lines[l];
+                let limit_col = if l == start_pos.0 {
+                    Some(start_pos.1)
+                } else {
+                    None
+                };
+                // Single zero-alloc left-to-right pass finds code prefix end,
+                // then counts only unquoted brackets up to `limit_col`.
+                let mut line_delta = 0i32;
                 let mut in_str = false;
                 let mut esc = false;
-                for (i, &c) in code_chars.iter().enumerate() {
+                let mut prev_slash = false;
+                let mut code_end_col = 0usize;
+                for (c_idx, c) in src.chars().enumerate() {
+                    if limit_col.is_some_and(|lim| c_idx > lim) {
+                        break;
+                    }
                     if in_str {
-                        in_str_flags[i] = true;
                         if esc {
                             esc = false;
                         } else if c == '\\' {
@@ -1604,33 +1753,64 @@ impl CodeEditor {
                         } else if c == '"' {
                             in_str = false;
                         }
-                    } else if c == '"' {
-                        in_str = true;
-                        in_str_flags[i] = true;
-                    }
-                }
-                let c_max = if l == start_pos.0 {
-                    start_pos.1.min(code_chars.len().saturating_sub(1))
-                } else {
-                    code_chars.len().saturating_sub(1)
-                };
-                if code_chars.is_empty() {
-                    continue;
-                }
-                for c_idx in (0..=c_max).rev() {
-                    if in_str_flags[c_idx] {
+                        prev_slash = false;
+                        code_end_col = c_idx + 1;
                         continue;
                     }
-                    let c = code_chars[c_idx];
+                    if c == '/' && prev_slash {
+                        code_end_col = c_idx.saturating_sub(1);
+                        break;
+                    }
+                    prev_slash = c == '/';
+                    code_end_col = c_idx + 1;
+                    if c == '"' {
+                        in_str = true;
+                        continue;
+                    }
                     if c == close_ch {
-                        depth += 1;
+                        line_delta += 1;
                     } else if c == open_ch {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(((l, c_idx), start_pos));
-                        }
+                        line_delta -= 1;
                     }
                 }
+                // Exact zero-allocation right-to-left match via prefix sums:
+                // Let `prefix_delta` be net (+close, -open) strictly before `c_idx`.
+                // After consuming `open_ch` at `c_idx` while scanning right-to-left,
+                // remaining depth is `depth + line_delta - prefix_delta`. Since depth
+                // changes by +-1 per bracket, the rightmost column where this equals 0
+                // is mathematically guaranteed to be the first right-to-left match.
+                let mut prefix_delta = 0i32;
+                let mut match_col: Option<usize> = None;
+                let mut in_s = false;
+                let mut es = false;
+                for (c_idx, c) in src.chars().enumerate().take(code_end_col) {
+                    if in_s {
+                        if es {
+                            es = false;
+                        } else if c == '\\' {
+                            es = true;
+                        } else if c == '"' {
+                            in_s = false;
+                        }
+                        continue;
+                    }
+                    if c == '"' {
+                        in_s = true;
+                        continue;
+                    }
+                    if c == close_ch {
+                        prefix_delta += 1;
+                    } else if c == open_ch {
+                        if depth + line_delta - prefix_delta == 0 {
+                            match_col = Some(c_idx);
+                        }
+                        prefix_delta -= 1;
+                    }
+                }
+                if let Some(mc) = match_col {
+                    return Some(((l, mc), start_pos));
+                }
+                depth += line_delta;
             }
         }
         None
@@ -1704,8 +1884,9 @@ impl CodeEditor {
     }
 
     /// Renders the frosted multiline live code editor viewport with per-token
-    /// syntax highlighting, selection, search highlights, matching brackets,
-    /// indent guides, diff gutter, error column underline, and diagnostic ribbon.
+    /// syntax highlighting, selection, zero-alloc cached search highlights,
+    /// matching brackets, indent guides, diff gutter, error column underline,
+    /// and diagnostic ribbon. Returns `(search_total, search_current)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render(
         &mut self,
@@ -1718,12 +1899,12 @@ impl CodeEditor {
         h: u32,
         s: u32,
         pal: &ThemePalette,
-        search_matches: &[(usize, usize, usize)],
-        active_match: Option<(usize, usize, usize)>,
-    ) {
+        search_query_lower: &str,
+        search_match_idx: usize,
+    ) -> (usize, usize) {
         if w < 32 * s || h < 20 * s {
             self.view_metrics = None;
-            return;
+            return (0, 0);
         }
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
@@ -1746,7 +1927,8 @@ impl CodeEditor {
         let text_x = x + gutter_w + 4 * s;
         let text_y = y + 3 * s;
         let text_w = w.saturating_sub(gutter_w + 6 * s + sb_reserve);
-        let visible_cols = (text_w / char_w).max(8) as usize;
+        let text_right = text_x.saturating_add(text_w);
+        let visible_cols = (text_w / char_w).max(1) as usize;
         let visible_rows = (code_h.saturating_sub(6 * s) / line_h).max(1) as usize;
 
         if self.follow_cursor {
@@ -1793,10 +1975,27 @@ impl CodeEditor {
         );
 
         let sel = self.selection_range();
-        let bracket_pair = self.matching_bracket();
+        let bracket_pair = self.matching_bracket_cached();
         self.ensure_diff_fresh();
+        if !search_query_lower.is_empty() {
+            let _ = self.cached_matches(search_query_lower);
+        }
+        let search_matches: &[(usize, usize, usize)] = if !search_query_lower.is_empty() {
+            self.search_cache
+                .as_ref()
+                .map_or(&[], |(_, _, v)| v.as_slice())
+        } else {
+            &[]
+        };
+        let (search_total, search_cur, active_match) = if !search_matches.is_empty() {
+            let idx = search_match_idx % search_matches.len();
+            (search_matches.len(), idx + 1, Some(search_matches[idx]))
+        } else {
+            (0, 0, None)
+        };
         let row_fill_w = w.saturating_sub(2 * s + sb_reserve);
         let end = (self.scroll_y + visible_rows).min(self.lines.len());
+        let mut match_cursor = search_matches.partition_point(|&(ml, _, _)| ml < self.scroll_y);
 
         for (vi, line_idx) in (self.scroll_y..end).enumerate() {
             let ry = text_y + vi as u32 * line_h;
@@ -1858,14 +2057,16 @@ impl CodeEditor {
             while guide < indent_cols {
                 if guide >= self.scroll_x && guide < self.scroll_x + visible_cols {
                     let gx = text_x + (guide - self.scroll_x) as u32 * char_w;
-                    blend_rect_argb(
-                        panel,
-                        gx,
-                        ry.saturating_sub(s),
-                        s.max(1),
-                        line_h,
-                        scale_alpha(pal.muted, 1, 6),
-                    );
+                    if gx < text_right {
+                        blend_rect_argb(
+                            panel,
+                            gx,
+                            ry.saturating_sub(s),
+                            s.max(1),
+                            line_h,
+                            scale_alpha(pal.muted, 1, 6),
+                        );
+                    }
                 }
                 guide += 4;
             }
@@ -1891,23 +2092,28 @@ impl CodeEditor {
                 let vis1 = d1.min(self.scroll_x + visible_cols);
                 if vis1 > vis0 {
                     let sx = text_x + (vis0 - self.scroll_x) as u32 * char_w;
-                    let sw = (vis1 - vis0) as u32 * char_w;
-                    blend_rect_argb(
-                        panel,
-                        sx,
-                        ry.saturating_sub(s),
-                        sw,
-                        line_h,
-                        scale_alpha(pal.accent, 2, 5),
-                    );
+                    let sw = ((vis1 - vis0) as u32 * char_w).min(text_right.saturating_sub(sx));
+                    if sw > 0 {
+                        blend_rect_argb(
+                            panel,
+                            sx,
+                            ry.saturating_sub(s),
+                            sw,
+                            line_h,
+                            scale_alpha(pal.accent, 2, 5),
+                        );
+                    }
                 }
             }
 
-            // In-editor `Ctrl+F` search match pills on this line.
-            for &(ml, mc, mlen) in search_matches {
-                if ml != line_idx {
-                    continue;
-                }
+            // In-editor `Ctrl+F` search match pills on this line (O(log M + visible)).
+            while match_cursor < search_matches.len() && search_matches[match_cursor].0 < line_idx {
+                match_cursor += 1;
+            }
+            while match_cursor < search_matches.len() && search_matches[match_cursor].0 == line_idx
+            {
+                let (ml, mc, mlen) = search_matches[match_cursor];
+                match_cursor += 1;
                 let d0 = prefix_display_cols(line, mc);
                 let d1 = prefix_display_cols(line, mc + mlen);
                 let vis0 = d0.max(self.scroll_x);
@@ -1915,13 +2121,15 @@ impl CodeEditor {
                 if vis1 > vis0 {
                     let is_act = active_match == Some((ml, mc, mlen));
                     let sx = text_x + (vis0 - self.scroll_x) as u32 * char_w;
-                    let sw = (vis1 - vis0) as u32 * char_w;
-                    let bg = if is_act {
-                        scale_alpha(pal.node_output, 1, 2)
-                    } else {
-                        scale_alpha(pal.node_output, 1, 4)
-                    };
-                    blend_rect_argb(panel, sx, ry.saturating_sub(s), sw, line_h, bg);
+                    let sw = ((vis1 - vis0) as u32 * char_w).min(text_right.saturating_sub(sx));
+                    if sw > 0 {
+                        let bg = if is_act {
+                            scale_alpha(pal.node_output, 1, 2)
+                        } else {
+                            scale_alpha(pal.node_output, 1, 4)
+                        };
+                        blend_rect_argb(panel, sx, ry.saturating_sub(s), sw, line_h, bg);
+                    }
                 }
             }
 
@@ -1932,22 +2140,25 @@ impl CodeEditor {
                         let d = prefix_display_cols(line, bc);
                         if d >= self.scroll_x && d < self.scroll_x + visible_cols {
                             let bx = text_x + (d - self.scroll_x) as u32 * char_w;
-                            blend_rect_argb(
-                                panel,
-                                bx,
-                                ry.saturating_sub(s),
-                                char_w,
-                                line_h,
-                                scale_alpha(pal.secondary, 1, 3),
-                            );
-                            hud::fill_rect_argb(
-                                panel,
-                                bx,
-                                ry + line_h.saturating_sub(2 * s),
-                                char_w,
-                                s.max(1),
-                                pal.secondary,
-                            );
+                            let bw = char_w.min(text_right.saturating_sub(bx));
+                            if bw > 0 {
+                                blend_rect_argb(
+                                    panel,
+                                    bx,
+                                    ry.saturating_sub(s),
+                                    bw,
+                                    line_h,
+                                    scale_alpha(pal.secondary, 1, 3),
+                                );
+                                hud::fill_rect_argb(
+                                    panel,
+                                    bx,
+                                    ry + line_h.saturating_sub(2 * s),
+                                    bw,
+                                    s.max(1),
+                                    pal.secondary,
+                                );
+                            }
                         }
                     }
                 }
@@ -1975,15 +2186,18 @@ impl CodeEditor {
                 let d = prefix_display_cols(line, ec1 - 1);
                 if d >= self.scroll_x && d < self.scroll_x + visible_cols {
                     let ex = text_x + (d - self.scroll_x) as u32 * char_w;
-                    let ew = (char_w * 3).min(text_x + text_w - ex);
-                    hud::fill_rect_argb(
-                        panel,
-                        ex,
-                        ry + line_h.saturating_sub(2 * s),
-                        ew.max(char_w),
-                        s.max(1),
-                        pal.err,
-                    );
+                    let avail = text_right.saturating_sub(ex);
+                    if avail > 0 {
+                        let ew = (char_w * 3).min(avail).max(char_w.min(avail));
+                        hud::fill_rect_argb(
+                            panel,
+                            ex,
+                            ry + line_h.saturating_sub(2 * s),
+                            ew,
+                            s.max(1),
+                            pal.err,
+                        );
+                    }
                 }
             }
 
@@ -1991,8 +2205,8 @@ impl CodeEditor {
             if is_cur {
                 let caret_disp = prefix_display_cols(line, self.cursor_col);
                 if caret_disp >= self.scroll_x && caret_disp <= self.scroll_x + visible_cols {
-                    let cx = (text_x + (caret_disp - self.scroll_x) as u32 * char_w)
-                        .min(text_x + text_w);
+                    let cx =
+                        (text_x + (caret_disp - self.scroll_x) as u32 * char_w).min(text_right);
                     hud::fill_rect_argb(
                         panel,
                         cx,
@@ -2035,6 +2249,7 @@ impl CodeEditor {
             let cols = (w.saturating_sub(10 * s) / char_w).max(6) as usize;
             hud::draw_text_argb(panel, &one_line, x + 6 * s, ry + 3 * s, s, cols, col);
         }
+        (search_total, search_cur)
     }
 }
 
@@ -2155,14 +2370,53 @@ fn strip_one_indent(line: &mut String) -> usize {
     spaces
 }
 
-/// Returns characters of `line` before any unquoted `//` line comment.
-fn non_comment_chars(line: &str) -> Vec<char> {
-    let chars: Vec<char> = line.chars().collect();
+fn lines_heap_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|s| s.len() + 24).sum()
+}
+
+/// Counts unescaped `"` quotes strictly before `char_col` on `line` (ignoring `//` comments).
+fn unescaped_quotes_before(line: &str, char_col: usize) -> usize {
+    let mut count = 0usize;
     let mut in_str = false;
     let mut esc = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut prev_slash = false;
+    for (idx, c) in line.chars().enumerate() {
+        if idx >= char_col {
+            break;
+        }
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+                count += 1;
+            }
+            prev_slash = false;
+        } else {
+            if c == '/' && prev_slash {
+                break;
+            }
+            prev_slash = c == '/';
+            if c == '"' {
+                in_str = true;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Returns `true` when `char_col` on `line` lies inside a string literal or `//` comment.
+fn pos_in_string_or_comment(line: &str, char_col: usize) -> bool {
+    let mut in_str = false;
+    let mut esc = false;
+    let mut prev_slash = false;
+    for (idx, c) in line.chars().enumerate() {
+        if idx == char_col {
+            return in_str;
+        }
         if in_str {
             if esc {
                 esc = false;
@@ -2171,14 +2425,18 @@ fn non_comment_chars(line: &str) -> Vec<char> {
             } else if c == '"' {
                 in_str = false;
             }
-        } else if c == '"' {
-            in_str = true;
-        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            return chars[..i].to_vec();
+            prev_slash = false;
+        } else {
+            if c == '/' && prev_slash {
+                return true;
+            }
+            prev_slash = c == '/';
+            if c == '"' {
+                in_str = true;
+            }
         }
-        i += 1;
     }
-    chars
+    in_str
 }
 
 /// Extracts a 1-based `(line, Option<col>)` source location from typical
@@ -2382,5 +2640,84 @@ mod tests {
         ed.jump_to_match(matches[3].0, matches[3].1, matches[3].2);
         assert_eq!(ed.cursor_line, 3);
         assert_eq!(ed.selected_text().as_deref(), Some("line"));
+    }
+
+    #[test]
+    fn code_editor_boundary_hardening_brackets_quotes_narrow_retina_and_2000_line_perf() {
+        // 1. Brackets inside strings and comments never trigger phantom matches;
+        //    nested/sibling backward bracket matching finds exact partner with zero allocs.
+        let src = "\
+fn f() { let a = (1 + (2)); } // open (
+let msg = \"hello (\";
+";
+        let mut ed = CodeEditor::open("k.ent".into(), false, src);
+        // Caret on outer `)` at col 25 matches `(` at col 17 (NOT `(` at col 4 or col 22).
+        ed.cursor_line = 0;
+        ed.cursor_col = 25;
+        assert_eq!(ed.matching_bracket(), Some(((0, 17), (0, 25))));
+        // Caret on inner `)` at col 24 matches `(` at col 22.
+        ed.cursor_col = 24;
+        assert_eq!(ed.matching_bracket(), Some(((0, 22), (0, 24))));
+        // Caret on `(` inside `// open (` comment produces None.
+        ed.cursor_col = 38;
+        assert_eq!(ed.matching_bracket(), None);
+        // Caret on `(` inside `"hello ("` string literal produces None.
+        ed.cursor_line = 1;
+        ed.cursor_col = 17;
+        assert_eq!(ed.matching_bracket(), None);
+
+        // 2. Odd quote parity inside an open string inserts single `"` instead of `""`.
+        let mut qed = CodeEditor::open("s.ent".into(), false, "let s = \"hello ");
+        qed.move_end(false);
+        qed.type_text("\"");
+        assert_eq!(qed.lines[0], "let s = \"hello \"");
+
+        // 3. Narrow viewport (1x & 2x Retina) with error col underline + selection + search
+        //    + wide CJK never panics or underflows.
+        let mut ned = CodeEditor::open("n.ent".into(), false, "let 光 = vec3(1.0, 2.0, 3.0);");
+        ned.set_error("1:24: bad expr".into());
+        ned.select_all();
+        let pal = crate::theme::InspectorTheme::Soul.palette();
+        for s in [1u32, 2u32] {
+            let mut panel = hud::Panel::default();
+            hud::reset_panel(&mut panel, 80 * s, 60 * s, 0, false, Some((0, 0)));
+            let (st, sc) = ned.render(&mut panel, 0, 0, 0, 0, 36 * s, 28 * s, s, pal, "vec3", 0);
+            assert_eq!((st, sc), (1, 1));
+        }
+
+        // 4. 2,000-line kernel render at 2x Retina with active `Ctrl+F` search + matching
+        //    bracket + LCS diff stays well within steady-frame budget (O(1) cached hits).
+        let mut big = String::with_capacity(96_000);
+        big.push_str("kernel huge.k@1 {\n");
+        for i in 0..1998 {
+            big.push_str(&format!(
+                "    let v{i} = vec3({i}.0, 0.5, 1.0) * sin(t); // comment {i}\n"
+            ));
+        }
+        big.push_str("}\n");
+        let big_hash = fnv_str(&big);
+        let mut bed = CodeEditor::open("kernels/huge.ent".into(), false, &big);
+        bed.cursor_line = 1;
+        bed.cursor_col = 4;
+        bed.type_text(" ");
+        assert!(!bed.sync_external(&big, big_hash)); // O(1) hash hit!
+
+        let mut panel = hud::Panel::default();
+        hud::reset_panel(&mut panel, 1000, 900, 0, false, Some((0, 0)));
+        // Warm caches once.
+        let (tot, _) = bed.render(&mut panel, 0, 0, 0, 0, 1000, 900, 2, pal, "vec3", 0);
+        assert_eq!(tot, 1998);
+
+        let t0 = std::time::Instant::now();
+        for frame in 0..20 {
+            let _ = bed.sync_external(&big, big_hash);
+            let _ = bed.render(&mut panel, 0, 0, 0, 0, 1000, 900, 2, pal, "vec3", frame);
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        // Generous debug-mode ceiling (release runs ~0.15ms/frame).
+        assert!(
+            avg_ms < 25.0,
+            "2000-line Retina editor steady frame too slow: {avg_ms:.2} ms"
+        );
     }
 }

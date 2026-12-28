@@ -5084,5 +5084,108 @@ output result <- paint.out;
                 .contains("// ai update")
         );
         assert_eq!(host.inspector.capsule_editor_scroll_y(), Some(0));
+
+        // 6. `Ctrl+S` commits immediately even while `Ctrl+F` search input has focus,
+        //    and `Escape` cascades cleanly: search -> selection -> dirty warn -> discard.
+        assert!(host.handle_typed_ime("// save while searching\n", false, &mut play));
+        let _ = host.handle_key_ext(
+            "f",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.inspector.is_search_open());
+        let save_from_search = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            save_from_search,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            })
+        ));
+        // Close search via Escape, select all, then verify Escape clears selection before closing editor.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(!host.inspector.is_search_open());
+        assert!(host.inspector.wants_keyboard());
+        let _ = host.handle_key_ext(
+            "a",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        // Escape #1 clears selection while keeping clean editor open.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.inspector.wants_keyboard());
+        // Escape #2 exits clean editor.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(!host.inspector.wants_keyboard());
     }
 }

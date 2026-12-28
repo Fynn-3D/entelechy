@@ -1610,12 +1610,24 @@ impl Inspector {
                 }
             }
             let count = batch.len();
+            if count == 0 {
+                let msg = format!("{} already up to date", active.relative);
+                active.status_ok = Some(msg.clone());
+                active.status_warn = false;
+                self.capsule_editor = Some(active);
+                self.bump();
+                return InspectorAction::GraphEdited {
+                    summary: msg,
+                    committed: false,
+                };
+            }
             match session.apply_documents_batch(&batch) {
                 Ok(()) => {
                     let ms_tag = started
                         .map(|t| format!(" · {:.1} ms", t.elapsed().as_secs_f32() * 1000.0))
                         .unwrap_or_default();
-                    let summary = format!("hot-swapped {count} files{ms_tag}");
+                    let noun = if count == 1 { "file" } else { "files" };
+                    let summary = format!("hot-swapped {count} {noun}{ms_tag}");
                     active.mark_committed(summary.clone());
                     self.capsule_drafts.clear();
                     self.capsule_editor = Some(active);
