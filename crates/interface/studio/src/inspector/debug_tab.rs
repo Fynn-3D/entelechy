@@ -809,7 +809,7 @@ impl Inspector {
         let mut py = if wide { body_y + 5 * s } else { y + 6 * s };
 
         // 2b. Live Non-Image Typed Field Scope Card (only when previewing a non-pixel Field).
-        if let Some(scope) = info.field_scope.as_ref() {
+        if let Some(scope) = info.field_scope.as_deref() {
             let scope_h = match &scope.kind {
                 crate::field_scope::FieldScopeKind::Heatmap2D { .. } => 104 * s,
                 crate::field_scope::FieldScopeKind::TableRows { rows, .. } => {

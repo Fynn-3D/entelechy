@@ -8,6 +8,7 @@ mod editing;
 mod render;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "documents")]
 use std::path::PathBuf;
 
 use entelechy_kernel::clock::now as clock_now;
@@ -73,6 +74,7 @@ pub(in crate::inspector) struct CodeEditor {
     /// Relative capsule document path (`scene.esn`, `kernels/paint.ent`, ...).
     pub(in crate::inspector) relative: String,
     /// True when editing the active root scene `.esn` document.
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))]
     pub(in crate::inspector) is_root_scene: bool,
     /// Document syntax & editing behavior mode (`Code`, `Json`, `Csv`, `Plain`).
     pub(in crate::inspector) syntax_mode: SyntaxMode,
@@ -132,6 +134,7 @@ pub(in crate::inspector) struct CodeEditor {
 
 impl CodeEditor {
     /// Opens an editable buffer initialized from `content`.
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))]
     pub(in crate::inspector) fn open(relative: String, is_root_scene: bool, content: &str) -> Self {
         let lines = split_lines_owned(content);
         let base_content_hash = fnv_str(content);
@@ -426,6 +429,7 @@ impl CodeEditor {
 
     /// Jumps to a node definition (`node <id>`) inside a `.esn` document if found,
     /// tolerating arbitrary spacing between `node`, `<id>`, and `:` / `{`.
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))]
     pub(in crate::inspector) fn jump_to_node_decl(&mut self, node_id: &str) {
         if let Some((idx, _)) = self.lines.iter().enumerate().find(|(_, l)| {
             let Some(rest) = l.trim_start().strip_prefix("node") else {

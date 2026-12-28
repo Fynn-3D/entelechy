@@ -1,5 +1,6 @@
 //! Public and internal data types for the collapsible Studio Inspector.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use entelechy_kernel::Value;
@@ -304,7 +305,7 @@ pub struct InspectorFrameInfo {
     /// Active Multiverse A/B Wipe Curtain branch pair `(left_a, right_b)`, if any.
     pub compare_branches: Option<(String, String)>,
     /// Live non-image Typed Field Scope snapshot when previewing a non-pixel node.
-    pub field_scope: Option<crate::field_scope::FieldScopeSnapshot>,
+    pub field_scope: Option<Arc<crate::field_scope::FieldScopeSnapshot>>,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -554,6 +555,7 @@ pub(super) enum HitTarget {
     SetGraphPane(GraphPaneMode),
     CopySelectedKernel,
     OpenCapsuleItem(String),
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))]
     EditKernelInCapsule {
         relative: String,
         node_id: Option<String>,

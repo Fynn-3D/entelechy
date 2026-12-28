@@ -1315,19 +1315,20 @@ impl Inspector {
             self.bump();
         }
 
-        let target = match self.try_handle_chrome_or_capsule_hit(target, px, py, session) {
-            Ok(action) => return action,
-            Err(remaining) => remaining,
-        };
-        let target = match self.try_handle_graph_hit(target, px, py, session) {
-            Ok(action) => return action,
-            Err(remaining) => remaining,
-        };
-        let target = match self.try_handle_param_hit(target, px, session) {
-            Ok(action) => return action,
-            Err(remaining) => remaining,
-        };
-        self.handle_debug_or_session_hit(target, session, protocol)
+        match hit_target_bucket(&target) {
+            HitBucket::ChromeOrCapsule => self
+                .try_handle_chrome_or_capsule_hit(target, px, py, session)
+                .unwrap_or(InspectorAction::Consumed),
+            HitBucket::Graph => self
+                .try_handle_graph_hit(target, px, py, session)
+                .unwrap_or(InspectorAction::Consumed),
+            HitBucket::Params => self
+                .try_handle_param_hit(target, px, session)
+                .unwrap_or(InspectorAction::Consumed),
+            HitBucket::DebugOrSession => {
+                self.handle_debug_or_session_hit(target, session, protocol)
+            }
+        }
     }
 
     fn apply_scrollbar_drag(&mut self, drag: ScrollbarDrag, py: f64) {
@@ -1849,5 +1850,135 @@ impl Inspector {
                 InspectorAction::Consumed
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitBucket {
+    ChromeOrCapsule,
+    Graph,
+    Params,
+    DebugOrSession,
+}
+
+/// Compile-time exhaustive O(1) router partitioning every [`HitTarget`] variant
+/// into its owning click handler module. Adding any new `HitTarget` variant
+/// fails to compile here until explicitly routed.
+const fn hit_target_bucket(target: &HitTarget) -> HitBucket {
+    match target {
+        HitTarget::ActionFork
+        | HitTarget::CapsuleApplyEdit
+        | HitTarget::CapsuleCloseEdit
+        | HitTarget::CapsuleContentArea
+        | HitTarget::CapsuleEditorArea
+        | HitTarget::CapsuleEditorDiagnostic
+        | HitTarget::CapsuleRevertEdit
+        | HitTarget::CapsuleStartEdit
+        | HitTarget::CapsuleTreeArea
+        | HitTarget::CloseSearch
+        | HitTarget::CopyCapsuleItem
+        | HitTarget::CycleTheme
+        | HitTarget::DrawerBody
+        | HitTarget::GlassOpacity
+        | HitTarget::GraphKernelArea
+        | HitTarget::HeaderDrag
+        | HitTarget::PaneSplitter { .. }
+        | HitTarget::ResizeEdge(_)
+        | HitTarget::Scrollbar(_)
+        | HitTarget::SearchInputBox
+        | HitTarget::SearchNext
+        | HitTarget::SearchPrev
+        | HitTarget::SelectCapsuleItem(_)
+        | HitTarget::SetDock(_)
+        | HitTarget::SplitterFold { .. }
+        | HitTarget::Tab(_)
+        | HitTarget::ToggleCapsuleGroup(_)
+        | HitTarget::ToggleCapsuleTree
+        | HitTarget::ToggleCodeFold { .. }
+        | HitTarget::ToggleCodeFoldAll(_)
+        | HitTarget::ToggleCollapsed
+        | HitTarget::ToggleDockBlend
+        | HitTarget::ToggleMaximize
+        | HitTarget::ToggleSearch => HitBucket::ChromeOrCapsule,
+
+        HitTarget::BackdropReset
+        | HitTarget::CopySelectedKernel
+        | HitTarget::EditKernelInCapsule { .. }
+        | HitTarget::GraphAddNode
+        | HitTarget::GraphCanvas
+        | HitTarget::GraphDeleteSelected
+        | HitTarget::GraphExpandGroup(_)
+        | HitTarget::GraphFit
+        | HitTarget::GraphLayout(_)
+        | HitTarget::GraphRedo
+        | HitTarget::GraphSelectNode(_)
+        | HitTarget::GraphToggleGroups
+        | HitTarget::GraphToggleLabels
+        | HitTarget::GraphUndo
+        | HitTarget::OpenCapsuleItem(_)
+        | HitTarget::OptimizeNode(_)
+        | HitTarget::ProveNode(_)
+        | HitTarget::SetGraphPane(_)
+        | HitTarget::ToggleGraphCanvasSolo
+        | HitTarget::ToggleGraphParams => HitBucket::Graph,
+
+        HitTarget::NodeEnableStateLoop { .. }
+        | HitTarget::NodeParamPromote { .. }
+        | HitTarget::NodeParamReset { .. }
+        | HitTarget::NodeParamScrub { .. }
+        | HitTarget::NodeParamSetColor { .. }
+        | HitTarget::NodeParamSetInt { .. }
+        | HitTarget::NodeParamStepInt { .. }
+        | HitTarget::NodeParamToggleBool { .. }
+        | HitTarget::NodeResetState { .. }
+        | HitTarget::ParamEditBox
+        | HitTarget::ParamOpenColor { .. }
+        | HitTarget::ParamOpenDirSphere { .. }
+        | HitTarget::ParamOpenDropdown { .. }
+        | HitTarget::ParamOpenMatrix { .. }
+        | HitTarget::ParamOpenXyPad { .. }
+        | HitTarget::ParamReset(_)
+        | HitTarget::ParamResetAll
+        | HitTarget::ParamScrub { .. }
+        | HitTarget::ParamSetColor { .. }
+        | HitTarget::ParamSetInt { .. }
+        | HitTarget::ParamStepInt { .. }
+        | HitTarget::ParamToggleBool(_)
+        | HitTarget::ParamToggleFlag { .. }
+        | HitTarget::RecordFieldScrub { .. }
+        | HitTarget::RecordFieldStepInt { .. }
+        | HitTarget::RecordFieldToggleBool { .. }
+        | HitTarget::ToggleParamGroup(_)
+        | HitTarget::ToggleRecordParam(_) => HitBucket::Params,
+
+        HitTarget::CmdClear
+        | HitTarget::CmdHelp
+        | HitTarget::CmdInputBox
+        | HitTarget::CmdLogArea
+        | HitTarget::CmdSuggestionRow(_)
+        | HitTarget::CopyMcp
+        | HitTarget::CopyMention(_)
+        | HitTarget::CopyProbeHex(_)
+        | HitTarget::CopyProbeVec4(_)
+        | HitTarget::CopyProtocolEvent(_)
+        | HitTarget::DetailCardArea
+        | HitTarget::FieldScopeSlice(_)
+        | HitTarget::SelectLiveAgent(_)
+        | HitTarget::SelectMention(_)
+        | HitTarget::SelectPreviewNode(_)
+        | HitTarget::SelectProtocolEvent(_)
+        | HitTarget::SessionFocusBranch(_)
+        | HitTarget::SessionSwapCompare
+        | HitTarget::SessionToggleCompare(_)
+        | HitTarget::SolveApplyCandidate(_)
+        | HitTarget::SolveCompareBranch(_)
+        | HitTarget::SolveDismiss
+        | HitTarget::SolveToggleCollapse
+        | HitTarget::StartServe
+        | HitTarget::StopAgent
+        | HitTarget::TogglePreviewFilter
+        | HitTarget::ToggleProbe
+        | HitTarget::ToggleSessionScope
+        | HitTarget::UnlockProbe => HitBucket::DebugOrSession,
     }
 }

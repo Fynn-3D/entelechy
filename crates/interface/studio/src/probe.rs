@@ -377,8 +377,38 @@ impl PixelProbe {
             return false;
         }
 
-        match session.read_pixel(handle, px, py) {
-            Ok(rgba) => {
+        #[cfg(feature = "documents")]
+        let pixel_res = session.read_pixel(handle, px, py).ok();
+        #[cfg(not(feature = "documents"))]
+        let pixel_res = if session.field(handle).is_ok() {
+            let host = session.runtime().host();
+            host.domain(handle)
+                .ok()
+                .zip(host.schema(handle).ok())
+                .and_then(|(dom, schema)| {
+                    if !schema.is_pixel() {
+                        return None;
+                    }
+                    let w = dom.width();
+                    let h = dom.height().saturating_mul(dom.depth());
+                    if px >= w || py >= h {
+                        return None;
+                    }
+                    let words = host
+                        .element(handle, py.saturating_mul(w).saturating_add(px))
+                        .ok()?;
+                    Some([
+                        f32::from_bits(words[0]),
+                        f32::from_bits(words[1]),
+                        f32::from_bits(words[2]),
+                        f32::from_bits(words[3]),
+                    ])
+                })
+        } else {
+            None
+        };
+        match pixel_res {
+            Some(rgba) => {
                 self.last_handle = Some(handle);
                 self.last_sample_s = Some(now_s);
                 let next = ProbeSample {
@@ -396,7 +426,7 @@ impl PixelProbe {
                 }
                 false
             }
-            Err(_) => {
+            None => {
                 self.last_handle = Some(handle);
                 self.last_sample_s = Some(now_s);
                 if self.sample.take().is_some() {

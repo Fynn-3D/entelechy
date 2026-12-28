@@ -2,6 +2,8 @@
 //! slice stepping, protocol/mention feeds, Multiverse ribbon, Solve Basin Card,
 //! and console suggestions).
 
+use std::sync::Arc;
+
 use entelechy_session::Session;
 
 use super::super::{ConsoleLineKind, HitTarget, Inspector, InspectorAction, ProtocolStatus};
@@ -170,7 +172,7 @@ impl Inspector {
                         Ok(applied) => {
                             let label = applied.join(", ");
                             if let Some(live) = self.solve_ui.snapshot.as_mut() {
-                                live.applied_params = applied;
+                                Arc::make_mut(live).applied_params = applied;
                             }
                             self.push_console_line(
                                 ConsoleLineKind::Ok,

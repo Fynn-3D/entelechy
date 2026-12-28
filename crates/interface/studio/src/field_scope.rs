@@ -12,6 +12,8 @@
 //! previewed, and deduplicated by `Handle` so paused/static scenes never
 //! repeat GPU downloads.
 
+use std::sync::Arc;
+
 use entelechy_kernel::{Domain, FieldData, Handle, Scalar, Shape};
 use entelechy_session::Session;
 use entelechy_stage::{Placement, Play, hud, preview_port_and_kind};
@@ -198,7 +200,7 @@ impl FieldScopeSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct FieldScope {
     /// Latest decoded snapshot for the active non-image preview node, if any.
-    pub snapshot: Option<FieldScopeSnapshot>,
+    pub snapshot: Option<Arc<FieldScopeSnapshot>>,
     /// Explicit Z slice index when inspecting a 3D `Volume<T>` (`None` = middle).
     volume_z: Option<u32>,
     last_node: Option<String>,
@@ -374,8 +376,8 @@ impl FieldScope {
                 schema_label,
                 kind: FieldScopeKind::TooLarge { bytes: est_bytes },
             };
-            if self.snapshot.as_ref() != Some(&next) {
-                self.snapshot = Some(next);
+            if self.snapshot.as_deref() != Some(&next) {
+                self.snapshot = Some(Arc::new(next));
                 self.rev = self.rev.wrapping_add(1);
                 return true;
             }
@@ -411,8 +413,8 @@ impl FieldScope {
             schema_label,
             kind,
         };
-        if self.snapshot.as_ref() != Some(&next) {
-            self.snapshot = Some(next);
+        if self.snapshot.as_deref() != Some(&next) {
+            self.snapshot = Some(Arc::new(next));
             self.rev = self.rev.wrapping_add(1);
             return true;
         }
@@ -428,7 +430,7 @@ impl FieldScope {
         scale: u32,
         theme: InspectorTheme,
     ) {
-        let Some(snap) = self.snapshot.clone() else {
+        let Some(snap) = self.snapshot.as_ref().map(Arc::clone) else {
             self.clear_canvas_hits();
             return;
         };

@@ -315,7 +315,7 @@ impl Inspector {
     /// Stores the latest `:solve` or MCP `op: "solve"` telemetry snapshot and
     /// expands the frosted Solve Basin Card in `SESSION`.
     pub fn set_solve_snapshot(&mut self, snap: crate::solve_ui::SolveSnapshot) {
-        self.solve_ui.snapshot = Some(snap);
+        self.solve_ui.snapshot = Some(Arc::new(snap));
         self.solve_ui.collapsed = false;
         self.bump();
     }
@@ -333,7 +333,7 @@ impl Inspector {
 
     /// Latest live `:solve` or MCP `op: "solve"` snapshot, if any.
     pub fn solve_snapshot(&self) -> Option<&crate::solve_ui::SolveSnapshot> {
-        self.solve_ui.snapshot.as_ref()
+        self.solve_ui.snapshot.as_deref()
     }
 
     /// Clears transient drag/edit/scene-cache state after a scene or capsule switch
@@ -344,10 +344,12 @@ impl Inspector {
         self.graph_ui.kernel_view_cache = None;
         self.graph_ui.proof_cache.clear();
         self.graph_ui.scene_param_ui_cache = None;
+        self.graph_ui.last_preview_node = None;
         self.capsule_ui.selected_item = None;
         self.capsule_ui.universe = None;
         self.capsule_ui.tree_scroll = 0;
         self.capsule_ui.view_scroll = 0;
+        self.capsule_ui.folded_groups.clear();
         self.capsule_ui.cache = None;
         self.capsule_ui.editor = None;
         self.capsule_ui.drafts.clear();
@@ -375,6 +377,9 @@ impl Inspector {
         self.panel_resize = None;
         self.splitter_drag = None;
         self.opacity_drag = None;
+        self.last_splitter_click = None;
+        self.last_header_click = None;
+        self.motion.scroll_active_at = None;
         self.graph_ui.drag = None;
         self.graph_ui.last_wheel = None;
         self.graph.on_scene_switch();
@@ -383,6 +388,10 @@ impl Inspector {
         self.graph_ui.folded_param_groups.clear();
         self.graph_ui.expanded_records.clear();
         self.graph_ui.param_ai_touch.clear();
+        self.session_ui.selected_event = None;
+        self.session_ui.selected_mention = None;
+        self.session_ui.detail_scroll = 0;
+        self.session_ui.universe = None;
         self.session_ui.cmd_selected = 0;
         self.session_ui.cmd_suggest_scroll = 0;
         self.session_ui.cmd_navigated = false;

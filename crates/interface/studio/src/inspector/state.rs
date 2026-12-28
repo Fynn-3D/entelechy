@@ -128,7 +128,7 @@ pub(super) struct DebugUiState {
 #[derive(Debug, Default)]
 pub(super) struct SolveUiState {
     /// Latest live `:solve` or MCP `op: "solve"` Multiverse x Adjoint snapshot.
-    pub(super) snapshot: Option<crate::solve_ui::SolveSnapshot>,
+    pub(super) snapshot: Option<Arc<crate::solve_ui::SolveSnapshot>>,
     /// Whether the frosted Solve Basin Card is folded to a single header strip.
     pub(super) collapsed: bool,
 }

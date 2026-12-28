@@ -123,7 +123,7 @@ impl Inspector {
                     )
                 }
             } else {
-                unreachable!()
+                return;
             };
 
             blend_rect_argb(

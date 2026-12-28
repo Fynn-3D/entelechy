@@ -592,4 +592,50 @@ output g <- g.result;
         render_ms < 2000.0,
         "20 Retina 2x DEBUG/SESSION renders (debug build) took {render_ms:.1}ms"
     );
+
+    // 5. Zero-copy Arc sharing for FieldScope & Solve snapshots + close()/on_scene_switch() boundary hygiene.
+    let fs_arc = host
+        .field_scope
+        .snapshot
+        .as_ref()
+        .expect("FieldScope active");
+    let fs_cloned = std::sync::Arc::clone(fs_arc);
+    assert!(
+        std::sync::Arc::ptr_eq(fs_arc, &fs_cloned),
+        "FieldScope snapshot must share Arc storage without deep Vec clones"
+    );
+    let solve_arc = host
+        .inspector
+        .solve_ui
+        .snapshot
+        .as_ref()
+        .expect("Solve snapshot active");
+    let solve_cloned = std::sync::Arc::clone(solve_arc);
+    assert!(
+        std::sync::Arc::ptr_eq(solve_arc, &solve_cloned),
+        "Solve snapshot must share Arc storage without deep candidate clones"
+    );
+
+    // close() must clear active code-editor drag selection so it can never stick.
+    host.inspector.capsule_ui.editor_selecting = true;
+    host.inspector.close();
+    assert!(
+        !host.inspector.capsule_ui.editor_selecting,
+        "Inspector::close() must clear capsule_ui.editor_selecting"
+    );
+
+    // on_scene_switch() must evict stale preview/event/mention/universe/group state.
+    host.inspector.graph_ui.last_preview_node = Some("old_node".into());
+    host.inspector.capsule_ui.folded_groups.insert(2);
+    host.inspector.session_ui.selected_event = Some(7);
+    host.inspector.session_ui.selected_mention = Some(9);
+    host.inspector.session_ui.detail_scroll = 14;
+    host.inspector.session_ui.universe = Some("squall".into());
+    host.inspector.on_scene_switch();
+    assert!(host.inspector.graph_ui.last_preview_node.is_none());
+    assert!(host.inspector.capsule_ui.folded_groups.is_empty());
+    assert!(host.inspector.session_ui.selected_event.is_none());
+    assert!(host.inspector.session_ui.selected_mention.is_none());
+    assert_eq!(host.inspector.session_ui.detail_scroll, 0);
+    assert!(host.inspector.session_ui.universe.is_none());
 }

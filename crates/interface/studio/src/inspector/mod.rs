@@ -1292,6 +1292,7 @@ impl Inspector {
             self.graph_ui.scrub = None;
             self.scroll_drag = None;
             self.opacity_drag = None;
+            self.capsule_ui.editor_selecting = false;
             self.motion.scroll_active_at = None;
             self.panel_drag = None;
             self.panel_resize = None;

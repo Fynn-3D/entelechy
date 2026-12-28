@@ -71,6 +71,7 @@ struct CapsuleEntry {
     raw_lines: usize,
     in_memory: bool,
     syntax: SyntaxMode,
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))]
     editable: bool,
 }
 
@@ -151,7 +152,7 @@ fn make_entry(
     content: String,
     in_memory: bool,
     syntax: SyntaxMode,
-    editable: bool,
+    #[cfg_attr(not(feature = "documents"), allow(dead_code))] editable: bool,
 ) -> CapsuleEntry {
     let content_hash = fnv_str(&content);
     let raw_lines = content.lines().count().max(1);
@@ -768,7 +769,7 @@ impl Inspector {
         #[cfg(not(feature = "documents"))]
         {
             let _ = (session, line_1based, node_id);
-            return false;
+            false
         }
         #[cfg(feature = "documents")]
         {

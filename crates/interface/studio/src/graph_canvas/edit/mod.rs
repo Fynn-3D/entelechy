@@ -29,12 +29,16 @@ const MAX_UNDO_STEPS: usize = 64;
 mod batch;
 mod source;
 
+#[cfg(feature = "documents")]
+pub use source::format_source_expr;
+#[cfg(feature = "documents")]
 use source::*;
 pub(super) use source::{
-    describe_domain_schema, format_manifest_port_type, format_output_stmt,
-    is_conventional_feedback_input, structural_domain_schema_key,
+    describe_domain_schema, format_manifest_port_type, structural_domain_schema_key,
 };
-pub use source::{field_types_compatible, format_source_expr, normalize_field_type};
+pub use source::{field_types_compatible, normalize_field_type};
+#[cfg(feature = "documents")]
+pub(super) use source::{format_output_stmt, is_conventional_feedback_input};
 pub(crate) use source::{port_type_color, spawn_subtitle};
 
 /// Compact specification for spawning a new node from the Node Picker / Catalog.
