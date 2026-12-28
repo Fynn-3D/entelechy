@@ -217,6 +217,7 @@ struct InspectorStaticKey {
     capsule_sig: u64,
     backdrop_zoom_pct: Option<u32>,
     probe_rev: u64,
+    compare_rev: u64,
     wave_rev: u64,
 }
 
@@ -1357,6 +1358,7 @@ impl StudioHost {
                 capsule_sig,
                 backdrop_zoom_pct,
                 probe_rev: self.probe.rev(),
+                compare_rev: self.compare.rev(),
                 wave_rev: if self.inspector.is_open()
                     && self.inspector.active_tab() == InspectorTab::Debug
                 {
@@ -1470,6 +1472,10 @@ impl StudioHost {
             probe_active: self.probe.active,
             probe_locked: self.probe.locked.is_some(),
             probe_sample: self.probe.sample.clone(),
+            compare_branches: self
+                .compare
+                .branches()
+                .map(|(a, b)| (a.to_owned(), b.to_owned())),
         };
         let mut panel = self
             .inspector_overlay
@@ -4424,5 +4430,72 @@ output result <- paint.result;
             &mut play,
         );
         assert!(!host.inspector.wants_keyboard());
+    }
+
+    #[test]
+    fn session_multiverse_director_ribbon_renders_and_toggles_ab_compare() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let src = "\
+param gain: Float = 0.25;
+node paint: kernel {
+    requires { field.write; }
+    param gain: Float = gain;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(gain, 0.3, 0.7, 1.0); }
+}
+output result <- paint.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        let fork_out = host.submit_console_command("fork cool gain=0.8", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(fork_out, true, &mut session, &mut play, &proto);
+        let _ = session.universe_stage(entelechy_session::StageConfig {
+            enabled: Some(false),
+            ..Default::default()
+        });
+
+        host.inspector.open_tab(InspectorTab::Session);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.1,
+        );
+        assert!(host.inspector_ref(false).is_some());
+
+        // Trigger A/B compare and re-render SESSION ribbon with `[A|B on]` + `[swap]`.
+        let cmp = host.submit_console_command("compare cool", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(cmp, true, &mut session, &mut play, &proto);
+        assert_eq!(host.compare.branches(), Some(("main", "cool")));
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto,
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.2,
+        );
+        assert!(host.inspector_ref(false).is_some());
     }
 }

@@ -302,7 +302,146 @@ impl Inspector {
             0
         };
         let working_y = input_y.saturating_sub(working_h + if working_h > 0 { 4 * s } else { 0 });
-        let stream_y = bar_y + bar_h + 4 * s;
+
+        // ---- Optional Live Multiverse Branch Director Ribbon (when >= 2 branches) ----
+        let all_branches = session.multiverse_branches();
+        let ribbon_h = if all_branches.len() >= 2 { 15 * s } else { 0 };
+        if ribbon_h > 0 {
+            let rib_y = bar_y + bar_h + 3 * s;
+            let rib_h = 12 * s;
+            blend_rect_argb(
+                panel,
+                pad_x,
+                rib_y,
+                inner_w,
+                rib_h,
+                crate::theme::scale_alpha(pal.card_bg, 2, 5),
+            );
+            let mut right_edge = pad_x + inner_w.saturating_sub(2 * s);
+            let comparing = info.compare_branches.is_some();
+            if comparing {
+                let swap_w = (4 * cell_w + 10) * s;
+                right_edge = right_edge.saturating_sub(swap_w);
+                self.draw_icon_label_button(
+                    panel,
+                    ox,
+                    oy,
+                    right_edge,
+                    rib_y,
+                    swap_w,
+                    rib_h,
+                    StudioIcon::Reset,
+                    Some("swap"),
+                    s,
+                    false,
+                    HitTarget::SessionSwapCompare,
+                );
+                right_edge = right_edge.saturating_sub(3 * s);
+            }
+            let sibling = all_branches
+                .iter()
+                .find(|b| b.as_str() != focused_u)
+                .cloned();
+            let cmp_lbl = if comparing { "A|B on" } else { "A|B" };
+            let cmp_w = (cmp_lbl.len() as u32 * cell_w + 17) * s;
+            right_edge = right_edge.saturating_sub(cmp_w);
+            let cmp_target = if comparing {
+                None
+            } else {
+                sibling.map(|b| (focused_u.to_owned(), b))
+            };
+            self.draw_icon_label_button(
+                panel,
+                ox,
+                oy,
+                right_edge,
+                rib_y,
+                cmp_w,
+                rib_h,
+                StudioIcon::Universe,
+                Some(cmp_lbl),
+                s,
+                comparing,
+                HitTarget::SessionToggleCompare(cmp_target),
+            );
+
+            // Clickable branch pills left-to-right up to `right_edge`.
+            let mut bx = pad_x + 3 * s;
+            let limit_x = right_edge.saturating_sub(4 * s);
+            for br in &all_branches {
+                let is_head = br.as_str() == focused_u;
+                let in_cmp = info
+                    .compare_branches
+                    .as_ref()
+                    .is_some_and(|(a, b)| a == br || b == br);
+                let mut short = String::new();
+                for ch in br.chars().take(12) {
+                    short.push(ch);
+                }
+                let pw = (hud::str_display_cols(&short).max(2) as u32 * cell_w + 10 * s)
+                    .min(limit_x.saturating_sub(bx));
+                if bx + pw > limit_x || pw < 16 * s {
+                    break;
+                }
+                let brect = Rect {
+                    x: ox + bx,
+                    y: oy + rib_y,
+                    w: pw,
+                    h: rib_h,
+                };
+                let hov = self
+                    .hover_pos
+                    .is_some_and(|(hx, hy)| brect.contains(hx, hy));
+                let bg = if is_head {
+                    crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+                } else if hov {
+                    crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
+                } else {
+                    crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+                };
+                blend_rect_argb(panel, bx, rib_y, pw, rib_h, bg);
+                if is_head || in_cmp {
+                    draw_tapered_h(
+                        panel,
+                        bx + s,
+                        rib_y + rib_h.saturating_sub(s),
+                        pw.saturating_sub(2 * s),
+                        s,
+                        if is_head { pal.accent } else { pal.secondary },
+                    );
+                }
+                let cols = (pw.saturating_sub(8 * s) / char_w).max(2) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    &short,
+                    bx + 4 * s,
+                    rib_y + 2 * s,
+                    s,
+                    cols,
+                    if is_head {
+                        pal.accent
+                    } else if in_cmp || hov {
+                        pal.ivory
+                    } else {
+                        pal.text
+                    },
+                );
+                self.layout
+                    .hits
+                    .push((brect, HitTarget::SessionFocusBranch(br.clone())));
+                bx += pw + 3 * s;
+            }
+        }
+
+        let stream_y = bar_y + bar_h + ribbon_h + 4 * s;
+        draw_tapered_h(
+            panel,
+            pad_x,
+            stream_y.saturating_sub(2 * s),
+            inner_w,
+            s,
+            crate::theme::scale_alpha(pal.muted, 1, 8),
+        );
         let avail_h = working_y.saturating_sub(stream_y + 4 * s);
         let tray_hdr_h = 10 * s;
         let sug_row_h = 11 * s;

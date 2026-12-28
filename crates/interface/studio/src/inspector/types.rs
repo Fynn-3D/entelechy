@@ -299,6 +299,8 @@ pub struct InspectorFrameInfo {
     pub probe_locked: bool,
     /// Most recent Pixel / Field Probe sample, when active.
     pub probe_sample: Option<crate::probe::ProbeSample>,
+    /// Active Multiverse A/B Wipe Curtain branch pair `(left_a, right_b)`, if any.
+    pub compare_branches: Option<(String, String)>,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -695,6 +697,9 @@ pub(super) enum HitTarget {
     CmdHelp,
     CmdClear,
     ToggleSessionScope,
+    SessionFocusBranch(String),
+    SessionToggleCompare(Option<(String, String)>),
+    SessionSwapCompare,
     StopAgent,
     SelectLiveAgent(u64),
     CmdLogArea,

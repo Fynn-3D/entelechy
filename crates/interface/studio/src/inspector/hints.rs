@@ -891,6 +891,21 @@ impl Inspector {
                 },
                 "switch timeline between current universe and all parallel universes",
             ),
+            HitTarget::SessionFocusBranch(branch) => FooterHint::active(
+                "UNIVERSE",
+                format!("switch live HEAD focus to Multiverse branch `{branch}`"),
+            ),
+            HitTarget::SessionToggleCompare(Some((a, b))) => FooterHint::active(
+                "A|B WIPE",
+                format!("launch live Multiverse A/B wipe curtain comparing `{a}` vs `{b}`"),
+            ),
+            HitTarget::SessionToggleCompare(None) => {
+                FooterHint::active("CLOSE WIPE", "close active Multiverse A/B wipe curtain")
+            }
+            HitTarget::SessionSwapCompare => FooterHint::active(
+                "SWAP A|B",
+                "swap left (A) and right (B) comparison universes",
+            ),
             HitTarget::StopAgent => {
                 FooterHint::active("STOP", "interrupt active @agent turn cleanly · :stop")
             }

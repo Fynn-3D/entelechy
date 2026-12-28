@@ -2226,6 +2226,16 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::SessionFocusBranch(branch) => {
+                InspectorAction::SubmitCommand(format!("focus {branch}"))
+            }
+            HitTarget::SessionToggleCompare(pair) => match pair {
+                Some((a, b)) => InspectorAction::SubmitCommand(format!("compare {a} {b}")),
+                None => InspectorAction::SubmitCommand("compare off".to_owned()),
+            },
+            HitTarget::SessionSwapCompare => {
+                InspectorAction::SubmitCommand("compare swap".to_owned())
+            }
             HitTarget::StopAgent => {
                 self.cmd_focused = true;
                 self.bump();
