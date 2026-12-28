@@ -609,6 +609,57 @@ impl StudioHost {
         }
     }
 
+    /// Samples either Universe A (`left`) or Universe B (`right`) under the
+    /// live Pixel / Field Probe according to which side of the A/B Wipe Curtain
+    /// the probed pixel sits on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_probe_compare_if_due(
+        &mut self,
+        suppressed: bool,
+        session: &mut Session,
+        play: &Play,
+        vp: Placement,
+        left: (Option<entelechy_kernel::Handle>, &str),
+        right: (Option<entelechy_kernel::Handle>, &str),
+        now_s: f64,
+    ) -> bool {
+        if !self.is_active(suppressed) || !self.probe.active {
+            return false;
+        }
+        let place = play.placed_rect();
+        let out_sz = play.output_size();
+        let probe_wx = if let Some((lx, _)) = self.probe.locked
+            && out_sz.0 > 0
+            && place.width > 0.0
+        {
+            f64::from(place.x + (lx as f32 + 0.5) / out_sz.0 as f32 * place.width)
+        } else {
+            self.cursor_pos.0
+        };
+        let on_right = self.compare.is_right_side(probe_wx, vp);
+        let (handle_opt, label) = if on_right {
+            (right.0.or(left.0), format!("B:{}", right.1))
+        } else {
+            (left.0.or(right.0), format!("A:{}", left.1))
+        };
+        let Some(handle) = handle_opt else {
+            return false;
+        };
+        let over_insp = self
+            .inspector
+            .contains_point(self.cursor_pos.0, self.cursor_pos.1);
+        self.probe.sample_if_due(
+            session,
+            handle,
+            out_sz,
+            place,
+            self.cursor_pos,
+            over_insp,
+            &label,
+            now_s,
+        )
+    }
+
     /// Samples the live scene output pixel when the Pixel / Field Probe is armed.
     /// Strictly zero GPU readbacks and zero allocations when `probe.active` is `false`.
     #[inline]
@@ -1576,7 +1627,10 @@ impl StudioHost {
         });
         let need_probe =
             self.is_active(suppressed) && self.probe.active && self.probe.sample.is_some();
-        let need_compare = self.is_active(suppressed) && self.compare.is_active();
+        let need_compare = self.is_active(suppressed)
+            && self.compare.is_active()
+            && !session.stage_is_active()
+            && !self.inspector.is_maximized();
         let need_pen = play.pen_active()
             || play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
@@ -1837,7 +1891,8 @@ impl StudioHost {
             play.wake();
             return Some(InspectorAction::BackdropChanged);
         }
-        if self.is_active(suppressed) && self.compare.is_active() {
+        if self.is_active(suppressed) && self.compare.is_active() && !self.inspector.is_maximized()
+        {
             let vp = if self.last_backdrop_vp.width > 0 && self.last_backdrop_vp.height > 0 {
                 self.last_backdrop_vp
             } else {
@@ -1849,18 +1904,19 @@ impl StudioHost {
                     height: w[1].round().max(1.0) as u32,
                 }
             };
+            let cmp_scale = self.compare.last_scale();
             let over_insp = self.inspector.contains_point(f64::from(x), f64::from(y));
             if self.compare.dragging {
                 let _ = self
                     .compare
-                    .on_pointer_move(f64::from(x), f64::from(y), vp, 1);
+                    .on_pointer_move(f64::from(x), f64::from(y), vp, cmp_scale);
                 self.sync_cursor_hint();
                 play.wake();
                 return Some(InspectorAction::BackdropChanged);
             } else if !over_insp
                 && self
                     .compare
-                    .on_pointer_move(f64::from(x), f64::from(y), vp, 1)
+                    .on_pointer_move(f64::from(x), f64::from(y), vp, cmp_scale)
             {
                 self.sync_cursor_hint();
                 play.wake();
@@ -2117,6 +2173,7 @@ impl StudioHost {
             res
         } else if active
             && self.compare.is_active()
+            && !self.inspector.is_maximized()
             && down
             && which == 0
             && !session.stage_is_active()

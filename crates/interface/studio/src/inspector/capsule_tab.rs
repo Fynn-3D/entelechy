@@ -854,6 +854,7 @@ impl Inspector {
             });
         if self.capsule_universe.as_deref() != Some(active_u.as_str()) {
             self.capsule_universe = Some(active_u.clone());
+            self.capsule_editor = None;
             self.capsule_tree_scroll = 0;
             self.capsule_view_scroll = 0;
         }

@@ -175,6 +175,18 @@ impl CompareCurtain {
         self.last_divider_click_s = None;
     }
 
+    /// Returns the most recent physical UI scale factor rendered on this curtain.
+    #[inline]
+    pub fn last_scale(&self) -> u32 {
+        self.last_scale.max(1)
+    }
+
+    /// Returns `true` when window X `wx` falls on the right (`B`) half of `vp`.
+    #[inline]
+    pub fn is_right_side(&self, wx: f64, vp: Placement) -> bool {
+        wx >= f64::from(self.split_x(vp))
+    }
+
     /// Computes the exact pixel X column of the wipe divider inside `vp`.
     #[inline]
     pub fn split_x(&self, vp: Placement) -> u32 {

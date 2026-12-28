@@ -595,20 +595,18 @@ impl Display {
                 overlay,
             ),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => {
-                let _ = (viewport, transform);
-                d.present(
-                    p,
-                    device,
-                    width,
-                    height,
-                    encoding,
-                    window_width,
-                    window_height,
-                    overlay,
-                )
-                .map(|opt| opt.map(PlacedRect::from))
-            }
+            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => d.present_in_view(
+                p,
+                device,
+                width,
+                height,
+                encoding,
+                viewport,
+                transform,
+                window_width,
+                window_height,
+                overlay,
+            ),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             _ => Err("presenter belongs to a different GPU driver".to_string()),
         }

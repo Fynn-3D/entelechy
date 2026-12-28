@@ -374,6 +374,22 @@ impl StudioSlot {
     }
 
     #[cfg(feature = "studio")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn sample_probe_compare_if_due(
+        &mut self,
+        standalone: bool,
+        session: &mut entelechy_session::Session,
+        play: &Play,
+        vp: Placement,
+        left: (Option<entelechy_kernel::Handle>, &str),
+        right: (Option<entelechy_kernel::Handle>, &str),
+    ) -> bool {
+        self.host
+            .sample_probe_compare_if_due(standalone, session, play, vp, left, right, clock())
+    }
+
+    #[cfg(feature = "studio")]
     #[inline]
     pub(super) fn compare_split_clips(
         &self,

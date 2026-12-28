@@ -414,14 +414,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let place_a = place_in_viewport(wa, ha, vp, backdrop);
                 let place_b = place_in_viewport(wb, hb, vp, backdrop);
                 presented_size = (wa, ha);
-                if let Some(h) = pair.left.picture {
-                    let _ = self.studio.sample_probe_if_due(
-                        standalone,
-                        &mut self.session,
-                        &self.play,
-                        h,
-                    );
-                }
+                let _ = self.studio.sample_probe_compare_if_due(
+                    standalone,
+                    &mut self.session,
+                    &self.play,
+                    vp,
+                    (pair.left.picture, &pair.left.branch),
+                    (pair.right.picture, &pair.right.branch),
+                );
                 let _ = self.refresh_cmd_overlay(view);
                 self.refresh_inspector_overlay(view);
                 self.refresh_pen_overlay(win_w, win_h, scale_px, place_a);
@@ -485,11 +485,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                 PlacedRect::default()
             };
             presented_size = (wa, ha);
-            if let Some(h) = pair.left.picture {
-                let _ =
-                    self.studio
-                        .sample_probe_if_due(standalone, &mut self.session, &self.play, h);
-            }
+            let _ = self.studio.sample_probe_compare_if_due(
+                standalone,
+                &mut self.session,
+                &self.play,
+                vp,
+                (pair.left.picture, &pair.left.branch),
+                (pair.right.picture, &pair.right.branch),
+            );
             let _ = self.refresh_cmd_overlay(view);
             self.refresh_inspector_overlay(view);
             self.refresh_pen_overlay(size.width, size.height, scale_px, place_a);
