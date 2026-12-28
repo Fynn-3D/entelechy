@@ -629,11 +629,35 @@ impl Inspector {
     }
 
     /// Jumps to the next/previous in-document search match inside the active
-    /// `CAPSULE` item (auto-unfolding enclosing folded code blocks, or switching
-    /// to the first matching file if the current file has zero hits).
+    /// `CAPSULE` item (supporting both the live `CodeEditor` buffer and the
+    /// read-only X-Ray viewer with auto-unfolding and cross-file fallback).
     pub(super) fn step_capsule_search(&mut self, forward: bool, advance: bool) {
         let query_lower = self.search_query.trim().to_lowercase();
         if query_lower.is_empty() {
+            return;
+        }
+        if let Some(ed) = &mut self.capsule_editor {
+            let matches = ed.find_all_matches(&query_lower);
+            self.layout.search_total = matches.len();
+            if matches.is_empty() {
+                self.layout.search_current = 0;
+                self.bump();
+                return;
+            }
+            let len = matches.len();
+            if advance {
+                self.search_match_idx = if forward {
+                    (self.search_match_idx + 1) % len
+                } else {
+                    (self.search_match_idx + len - 1) % len
+                };
+            } else {
+                self.search_match_idx %= len;
+            }
+            let (ml, mc, mlen) = matches[self.search_match_idx];
+            self.layout.search_current = self.search_match_idx + 1;
+            ed.jump_to_match(ml, mc, mlen);
+            self.bump();
             return;
         }
         let Some(cache) = self.capsule_cache.clone() else {
@@ -707,22 +731,35 @@ impl Inspector {
     }
 
     /// Opens the live in-place code editor for the currently selected `CAPSULE`
-    /// `.ent` / `.esn` document (no-op if read-only or binary).
+    /// `.ent` / `.esn` / `.replay` document (no-op if read-only or binary).
     pub(super) fn start_capsule_edit(&mut self, session: &Session) -> bool {
+        self.start_capsule_edit_at(session, None, None)
+    }
+
+    /// Opens the live in-place code editor, restoring any stashed dirty draft
+    /// for the file, and optionally jumping to a 1-based line or `node <id>`.
+    pub(super) fn start_capsule_edit_at(
+        &mut self,
+        session: &Session,
+        line_1based: Option<usize>,
+        node_id: Option<&str>,
+    ) -> bool {
         #[cfg(feature = "documents")]
         if !session.scene_is_writable() {
             return false;
         }
         #[cfg(not(feature = "documents"))]
         {
-            let _ = session;
+            let _ = (session, line_1based, node_id);
             return false;
         }
         #[cfg(feature = "documents")]
         {
-            let Some(cache) = self.capsule_cache.as_ref() else {
-                return false;
-            };
+            let active_u = self
+                .capsule_universe
+                .clone()
+                .unwrap_or_else(|| "main".to_owned());
+            let cache = self.ensure_capsule_cache(session, &active_u);
             if cache.entries.is_empty() {
                 return false;
             }
@@ -747,17 +784,47 @@ impl Inspector {
                 return false;
             }
             let is_root = entry.group == CapsuleGroup::Scene;
-            self.capsule_editor = Some(super::code_editor::CodeEditor::open(
-                entry.relative.clone(),
-                is_root,
-                &entry.content,
-            ));
+            let mut ed = if let Some(mut draft) = self.capsule_drafts.remove(&entry.relative) {
+                let _ = draft.sync_external(&entry.content);
+                draft
+            } else {
+                super::code_editor::CodeEditor::open(
+                    entry.relative.clone(),
+                    is_root,
+                    &entry.content,
+                )
+            };
+            if let Some(l) = line_1based {
+                ed.jump_to_line_col(l, Some(1));
+            } else if let Some(nid) = node_id {
+                ed.jump_to_node_decl(nid);
+            }
+            self.selected_capsule_item = Some(entry.relative.clone());
+            self.capsule_editor = Some(ed);
+            self.capsule_editor_selecting = false;
             self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
             self.bump();
             true
         }
+    }
+
+    /// Jumps from another tab (e.g. `GRAPH [kernel]`) directly into `CAPSULE`
+    /// Live Edit Mode on `relative`, preserving any current dirty draft.
+    pub(super) fn edit_capsule_item(
+        &mut self,
+        session: &Session,
+        relative: &str,
+        node_id: Option<&str>,
+    ) {
+        if let Some(prev) = self.capsule_editor.take()
+            && prev.is_dirty()
+        {
+            self.capsule_drafts.insert(prev.relative.clone(), prev);
+        }
+        self.open_capsule_item(relative);
+        let _ = self.start_capsule_edit_at(session, None, node_id);
     }
 
     /// Returns the currently selected `CAPSULE` document text directly from the
@@ -802,6 +869,19 @@ impl Inspector {
 
     /// Opens the `CAPSULE` tab and focuses the specified relative capsule path.
     pub fn open_capsule_item(&mut self, relative: &str) {
+        let clean = relative.trim().replace('\\', "/");
+        if !clean.is_empty()
+            && self
+                .capsule_editor
+                .as_ref()
+                .is_some_and(|ed| ed.relative != clean)
+            && let Some(prev) = self.capsule_editor.take()
+        {
+            if prev.is_dirty() {
+                self.capsule_drafts.insert(prev.relative.clone(), prev);
+            }
+            self.capsule_editor_selecting = false;
+        }
         self.open = true;
         self.tab = InspectorTab::Capsule;
         self.param_edit = None;
@@ -809,9 +889,13 @@ impl Inspector {
         self.cmd_focused = false;
         self.search_focused = false;
         self.invalidate_disk_capsule_cache();
-        let clean = relative.trim().replace('\\', "/");
         if !clean.is_empty() {
-            self.selected_capsule_item = Some(clean);
+            self.selected_capsule_item = Some(clean.clone());
+            if self.capsule_editor.is_none()
+                && let Some(draft) = self.capsule_drafts.remove(&clean)
+            {
+                self.capsule_editor = Some(draft);
+            }
         }
         self.capsule_view_scroll = 0;
         self.bump();
@@ -855,6 +939,8 @@ impl Inspector {
         if self.capsule_universe.as_deref() != Some(active_u.as_str()) {
             self.capsule_universe = Some(active_u.clone());
             self.capsule_editor = None;
+            self.capsule_drafts.clear();
+            self.capsule_editor_selecting = false;
             self.capsule_tree_scroll = 0;
             self.capsule_view_scroll = 0;
         }
@@ -1281,7 +1367,24 @@ impl Inspector {
                             let icon_x = tree_x + 5 * s;
                             let icon_y = ry + row_h.saturating_sub(8 * s) / 2;
                             draw_icon(panel, icon_x, icon_y, s, icon_ink, file_icon);
-                            if entry.in_memory && mode == "disk" {
+                            let has_dirty_draft =
+                                self.capsule_editor.as_ref().is_some_and(|ed| {
+                                    ed.relative == entry.relative && ed.is_dirty()
+                                }) || self
+                                    .capsule_drafts
+                                    .get(&entry.relative)
+                                    .is_some_and(|ed| ed.is_dirty());
+                            if has_dirty_draft {
+                                // Crisp amber dot signaling unsaved live edits in this file.
+                                hud::fill_rect_argb(
+                                    panel,
+                                    icon_x + 6 * s,
+                                    icon_y,
+                                    2 * s,
+                                    2 * s,
+                                    pal.node_output,
+                                );
+                            } else if entry.in_memory && mode == "disk" {
                                 // Subtle RAM overlay indicator dot on disk-backed projects.
                                 hud::fill_rect_argb(
                                     panel,
@@ -1294,6 +1397,8 @@ impl Inspector {
                             }
                             let hit_badge = if content_hits > 0 {
                                 format!("{content_hits}m")
+                            } else if has_dirty_draft {
+                                format!("~{}", entry.hint)
                             } else {
                                 entry.hint.clone()
                             };
@@ -1388,21 +1493,90 @@ impl Inspector {
             .as_ref()
             .is_some_and(|ed| ed.relative == entry.relative);
         if editing_this {
-            let (dirty, changed_n, removed_n, total_lines, cursor_l, cursor_c) = {
+            let query_lower = if self.search_open && !self.search_query.trim().is_empty() {
+                self.search_query.trim().to_lowercase()
+            } else {
+                String::new()
+            };
+            let (
+                dirty,
+                changed_n,
+                removed_n,
+                total_lines,
+                visible_rows,
+                scroll_y,
+                cursor_l,
+                cursor_c,
+                has_err,
+                metrics,
+                search_total,
+                search_cur,
+            ) = {
                 let ed = self.capsule_editor.as_mut().expect("checked");
-                ed.render(panel, ox, oy, view_x, code_y, view_w, code_h, s, pal);
+                let _ = ed.sync_external(&entry.content);
+                let matches = if !query_lower.is_empty() {
+                    ed.find_all_matches(&query_lower)
+                } else {
+                    Vec::new()
+                };
+                let (s_total, s_cur, active_m) = if !matches.is_empty() {
+                    let idx = self.search_match_idx % matches.len();
+                    (matches.len(), idx + 1, Some(matches[idx]))
+                } else {
+                    (0, 0, None)
+                };
+                ed.render(
+                    panel, ox, oy, view_x, code_y, view_w, code_h, s, pal, &matches, active_m,
+                );
                 let (c, r) = ed.diff_counts();
+                let vis = ed
+                    .view_metrics
+                    .map(|m| m.visible_rows)
+                    .unwrap_or_else(|| (code_h / (10 * s)).max(1) as usize);
                 (
                     ed.is_dirty(),
                     c,
                     r,
                     ed.lines.len(),
+                    vis,
+                    ed.scroll_y,
                     ed.cursor_line + 1,
                     ed.cursor_col + 1,
+                    ed.error_line.is_some(),
+                    ed.view_metrics,
+                    s_total,
+                    s_cur,
                 )
             };
+            if !query_lower.is_empty() {
+                self.layout.search_total = search_total;
+                self.layout.search_current = search_cur;
+            }
             self.layout.capsule_content_total = total_lines;
-            self.layout.capsule_content_visible = (code_h / (10 * s)).max(1) as usize;
+            self.layout.capsule_content_visible = visible_rows;
+            if let Some(vm) = metrics {
+                if total_lines > visible_rows {
+                    self.draw_scrollbar(
+                        panel,
+                        ox,
+                        oy,
+                        vm.scrollbar_x,
+                        vm.scrollbar_y,
+                        vm.scrollbar_h,
+                        total_lines,
+                        visible_rows,
+                        scroll_y,
+                        false,
+                        ScrollKind::CapsuleContent,
+                        s,
+                    );
+                }
+                if has_err && let Some(rrect) = vm.ribbon_rect {
+                    self.layout
+                        .hits
+                        .push((rrect, HitTarget::CapsuleEditorDiagnostic));
+                }
+            }
             self.layout.hits.push((
                 Rect {
                     x: ox + view_x,
@@ -1414,6 +1588,12 @@ impl Inspector {
             ));
 
             // Editor header toolbar: `[apply]` (`Ctrl+S`), `[revert]`, `[close]`.
+            let extra_dirty_files = self
+                .capsule_drafts
+                .iter()
+                .filter(|(k, d)| *k != &entry.relative && d.is_dirty())
+                .count();
+            let total_dirty_files = usize::from(dirty) + extra_dirty_files;
             let icon_w = 14 * s;
             let close_x = view_x + view_w.saturating_sub(icon_w);
             self.draw_icon_button(
@@ -1449,7 +1629,13 @@ impl Inspector {
                     hdr_right = rev_x.saturating_sub(3 * s);
                 }
             }
-            let apply_lbl = if dirty { "apply" } else { "saved" };
+            let apply_lbl = if total_dirty_files > 1 {
+                format!("apply ({total_dirty_files})")
+            } else if total_dirty_files == 1 {
+                "apply".to_owned()
+            } else {
+                "saved".to_owned()
+            };
             let apply_w = (apply_lbl.len() as u32 * cell_w + 17) * s;
             let apply_x = hdr_right.saturating_sub(apply_w);
             if apply_x > view_x + 44 * s {
@@ -1462,9 +1648,9 @@ impl Inspector {
                     apply_w,
                     hdr_h,
                     StudioIcon::Bolt,
-                    Some(apply_lbl),
+                    Some(&apply_lbl),
                     s,
-                    dirty,
+                    total_dirty_files > 0,
                     HitTarget::CapsuleApplyEdit,
                 );
                 hdr_right = apply_x.saturating_sub(4 * s);

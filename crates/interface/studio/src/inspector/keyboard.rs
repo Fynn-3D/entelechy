@@ -508,6 +508,14 @@ impl Inspector {
             self.bump();
             return true;
         }
+        if self.open
+            && self.tab == super::InspectorTab::Capsule
+            && let Some(ed) = &mut self.capsule_editor
+        {
+            ed.insert_text(text);
+            self.bump();
+            return true;
+        }
         if self.open && self.cmd_focused {
             insert_at(&mut self.cmd_input, &mut self.cmd_cursor, text);
             self.cmd_history_pos = None;
@@ -1018,38 +1026,37 @@ impl Inspector {
         session: &mut Session,
         clipboard_text: Option<String>,
     ) -> InspectorAction {
+        if shortcut && key_name.eq_ignore_ascii_case("s") {
+            return self.apply_capsule_edits(session);
+        }
         let Some(mut ed) = self.capsule_editor.take() else {
             return InspectorAction::Consumed;
         };
+        let alt = self.alt_held;
         let action = match key_name {
             "Escape" => {
                 if ed.error_msg.is_some() {
                     ed.error_msg = None;
                     ed.error_line = None;
+                    ed.error_col = None;
+                    ed.warn_discard = false;
+                    self.capsule_editor = Some(ed);
+                } else if ed.selection_range().is_some() {
+                    ed.anchor = None;
                     ed.warn_discard = false;
                     self.capsule_editor = Some(ed);
                 } else if ed.is_dirty() && !ed.warn_discard {
                     ed.warn_discard = true;
+                    ed.status_warn = true;
                     ed.status_ok =
                         Some("unsaved changes · Ctrl+S apply · Esc again to discard".to_owned());
                     self.capsule_editor = Some(ed);
+                } else {
+                    self.capsule_drafts.remove(&ed.relative);
+                    self.capsule_editor_selecting = false;
                 }
                 self.bump();
                 return InspectorAction::Consumed;
-            }
-            _ if shortcut && key_name.eq_ignore_ascii_case("s") => {
-                let res = ed.apply_to_session(session);
-                self.capsule_editor = Some(ed);
-                self.capsule_cache = None;
-                self.kernel_view_cache = None;
-                self.bump();
-                return match res {
-                    Ok(summary) => InspectorAction::GraphEdited {
-                        summary,
-                        committed: true,
-                    },
-                    Err(err) => InspectorAction::GraphEditRejected(err),
-                };
             }
             _ if shortcut && shift && key_name.eq_ignore_ascii_case("z") => {
                 let _ = ed.redo();
@@ -1063,9 +1070,19 @@ impl Inspector {
                 let _ = ed.redo();
                 InspectorAction::Consumed
             }
+            _ if shortcut && key_name.eq_ignore_ascii_case("a") => {
+                ed.select_all();
+                InspectorAction::Consumed
+            }
             _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
-                let txt = ed.text();
+                let txt = ed.copy_selection_or_line();
                 self.capsule_editor = Some(ed);
+                return InspectorAction::CopyText(txt);
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("x") => {
+                let txt = ed.cut_selection_or_line();
+                self.capsule_editor = Some(ed);
+                self.bump();
                 return InspectorAction::CopyText(txt);
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
@@ -1074,59 +1091,95 @@ impl Inspector {
                 }
                 InspectorAction::Consumed
             }
+            _ if shortcut && key_name.eq_ignore_ascii_case("d") => {
+                ed.duplicate_selection_or_line();
+                InspectorAction::Consumed
+            }
+            _ if shortcut && (key_name == "/" || key_name == "Slash") => {
+                ed.toggle_comment();
+                InspectorAction::Consumed
+            }
             "Enter" => {
                 ed.newline();
                 InspectorAction::Consumed
             }
             "Tab" => {
-                ed.insert_tab();
+                ed.indent_tab(shift);
+                InspectorAction::Consumed
+            }
+            "Space" if !shortcut && !alt => {
+                ed.type_text(text.unwrap_or(" "));
                 InspectorAction::Consumed
             }
             "Backspace" => {
-                ed.backspace();
+                ed.backspace(shortcut);
                 InspectorAction::Consumed
             }
             "Delete" => {
-                ed.delete();
+                ed.delete(shortcut);
                 InspectorAction::Consumed
             }
             "ArrowLeft" => {
-                ed.move_left();
+                if shortcut {
+                    ed.move_word_left(shift);
+                } else {
+                    ed.move_left(shift);
+                }
                 InspectorAction::Consumed
             }
             "ArrowRight" => {
-                ed.move_right();
+                if shortcut {
+                    ed.move_word_right(shift);
+                } else {
+                    ed.move_right(shift);
+                }
                 InspectorAction::Consumed
             }
             "ArrowUp" => {
-                ed.move_up(1);
+                if alt && !shortcut {
+                    ed.move_lines(true);
+                } else {
+                    ed.move_up(1, shift);
+                }
                 InspectorAction::Consumed
             }
             "ArrowDown" => {
-                ed.move_down(1);
+                if alt && !shortcut {
+                    ed.move_lines(false);
+                } else {
+                    ed.move_down(1, shift);
+                }
                 InspectorAction::Consumed
             }
             "PageUp" => {
                 let step = self.layout.capsule_content_visible.max(4);
-                ed.move_up(step);
+                ed.move_up(step, shift);
                 InspectorAction::Consumed
             }
             "PageDown" => {
                 let step = self.layout.capsule_content_visible.max(4);
-                ed.move_down(step);
+                ed.move_down(step, shift);
                 InspectorAction::Consumed
             }
             "Home" => {
-                ed.move_home();
+                if shortcut {
+                    ed.move_doc_start(shift);
+                } else {
+                    ed.move_home(shift);
+                }
                 InspectorAction::Consumed
             }
             "End" => {
-                ed.move_end();
+                if shortcut {
+                    ed.move_doc_end(shift);
+                } else {
+                    ed.move_end(shift);
+                }
                 InspectorAction::Consumed
             }
-            _ if !shortcut => {
+            _ if !shortcut && !alt => {
                 if let Some(typed) = text {
-                    ed.insert_text(typed);
+                    ed.type_text(typed);
                 }
                 InspectorAction::Consumed
             }

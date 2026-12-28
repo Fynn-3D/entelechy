@@ -114,6 +114,8 @@ pub enum InspectorCursor {
     ResizeNWSE,
     /// Hovering a node port socket or actively dragging a connection wire.
     Crosshair,
+    /// Hovering or drag-selecting inside an editable code or text field.
+    Text,
 }
 
 /// Active tab inside the unified 4-tab Studio Inspector drawer.
@@ -525,6 +527,7 @@ pub(super) enum HitTarget {
     CapsuleApplyEdit,
     CapsuleRevertEdit,
     CapsuleCloseEdit,
+    CapsuleEditorDiagnostic,
     CapsuleEditorArea,
     ToggleCodeFold {
         doc_hash: u64,
@@ -547,6 +550,10 @@ pub(super) enum HitTarget {
     SetGraphPane(GraphPaneMode),
     CopySelectedKernel,
     OpenCapsuleItem(String),
+    EditKernelInCapsule {
+        relative: String,
+        node_id: Option<String>,
+    },
     GraphKernelArea,
     GraphLayout(GraphLayoutMode),
     GraphFit,

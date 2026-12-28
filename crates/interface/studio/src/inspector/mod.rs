@@ -24,6 +24,7 @@ mod param_popovers;
 mod proof_cache;
 pub(crate) mod render;
 mod session_tab;
+mod syntax;
 #[cfg(test)]
 mod tests;
 mod tool_tab;
@@ -137,6 +138,16 @@ pub struct Inspector {
     capsule_folded_groups: BTreeSet<u8>,
     capsule_cache: Option<Arc<CapsuleSnapshotCache>>,
     capsule_editor: Option<code_editor::CodeEditor>,
+    /// Per-file unsaved editor drafts preserved while peeking at other capsule files.
+    capsule_drafts: BTreeMap<String, code_editor::CodeEditor>,
+    /// True while dragging with left mouse button inside `CodeEditor` to select text.
+    capsule_editor_selecting: bool,
+    /// Click streak tracker `(moment, x, y, count)` for double/triple-click selection.
+    last_editor_click: Option<(Moment, u32, u32, u8)>,
+    /// Double-click tracker on read-only `CAPSULE` source pane to enter live edit at that line.
+    last_code_view_click: Option<(Moment, u32, u32)>,
+    /// Double-click tracker on writable `CAPSULE` file-tree rows.
+    last_tree_click: Option<(Moment, String)>,
     capsule_tree_search_cache: Option<Arc<CapsuleTreeSearchCache>>,
     code_layout_cache: Option<Arc<CodeLayoutCache>>,
     code_search_cache: Option<Arc<CodeSearchCache>>,
@@ -270,6 +281,11 @@ impl Default for Inspector {
             capsule_folded_groups: BTreeSet::new(),
             capsule_cache: None,
             capsule_editor: None,
+            capsule_drafts: BTreeMap::new(),
+            capsule_editor_selecting: false,
+            last_editor_click: None,
+            last_code_view_click: None,
+            last_tree_click: None,
             capsule_tree_search_cache: None,
             code_layout_cache: None,
             code_search_cache: None,
@@ -713,6 +729,7 @@ impl Inspector {
             || self.splitter_drag.is_some()
             || self.scroll_drag.is_some()
             || self.opacity_drag.is_some()
+            || self.capsule_editor_selecting
             || self
                 .last_graph_wheel
                 .is_some_and(|at| at.elapsed() < GRAPH_WHEEL_COOLDOWN)
@@ -999,6 +1016,9 @@ impl Inspector {
         if self.panel_drag.is_some() || self.graph_drag.is_some() {
             return InspectorCursor::Grabbing;
         }
+        if self.capsule_editor_selecting {
+            return InspectorCursor::Text;
+        }
         if self.graph.box_select().is_some() {
             return InspectorCursor::Default;
         }
@@ -1030,6 +1050,7 @@ impl Inspector {
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
             Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
+            Some(HitTarget::CapsuleEditorArea) => InspectorCursor::Text,
             Some(HitTarget::GraphCanvas) => {
                 if self.space_held || self.graph.hovered().is_some() {
                     InspectorCursor::Grab
@@ -1118,7 +1139,8 @@ impl Inspector {
     }
 
     /// Opens the Inspector (if collapsed) and focuses the unified Studio Search
-    /// bar (`Ctrl/Cmd+F`).
+    /// bar (`Ctrl/Cmd+F`). When editing code with a single-line selection,
+    /// seeds the search query from that selection automatically.
     pub fn open_search(&mut self) {
         self.open = true;
         self.search_open = true;
@@ -1126,6 +1148,16 @@ impl Inspector {
         self.cmd_focused = false;
         self.param_edit = None;
         self.scrub = None;
+        if self.tab == InspectorTab::Capsule
+            && let Some(ed) = &self.capsule_editor
+            && let Some(sel) = ed.selected_text()
+            && !sel.contains('\n')
+            && !sel.trim().is_empty()
+            && sel.chars().count() <= 64
+        {
+            self.search_query = sel;
+            self.search_match_idx = 0;
+        }
         self.search_cursor = self.search_query.chars().count();
         self.bump();
     }
@@ -1372,6 +1404,7 @@ impl Inspector {
             || self.scrub.is_some()
             || self.scroll_drag.is_some()
             || self.opacity_drag.is_some()
+            || self.capsule_editor_selecting
             || self.panel_drag.is_some()
             || self.panel_resize.is_some()
             || self.splitter_drag.is_some()
@@ -1437,6 +1470,10 @@ impl Inspector {
         }
         changed |= self.opacity_drag.take().is_some();
         changed |= self.scroll_drag.take().is_some();
+        if self.capsule_editor_selecting {
+            self.capsule_editor_selecting = false;
+            changed = true;
+        }
         changed |= self.panel_drag.take().is_some();
         changed |= self.panel_resize.take().is_some();
         changed |= self.splitter_drag.take().is_some();
@@ -1486,7 +1523,146 @@ impl Inspector {
             }
             ed.cursor_line = 0;
             ed.cursor_col = 0;
+            ed.anchor = None;
+            ed.follow_cursor = true;
+            ed.break_undo_group();
+            ed.mark_diff_stale();
             self.bump();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capsule_editor_text(&self) -> Option<String> {
+        self.capsule_editor.as_ref().map(|ed| ed.text())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capsule_editor_relative(&self) -> Option<&str> {
+        self.capsule_editor.as_ref().map(|ed| ed.relative.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capsule_editor_scroll_y(&self) -> Option<usize> {
+        self.capsule_editor.as_ref().map(|ed| ed.scroll_y)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_scene_capsule(&self, rel: &str) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| match t {
+            HitTarget::SelectCapsuleItem(path) if path == rel => {
+                Some((r.x + r.w / 2, r.y + r.h / 2))
+            }
+            _ => None,
+        })
+    }
+
+    /// Commits the open `CAPSULE` editor together with any other dirty stashed
+    /// file drafts in one atomic all-or-nothing Session transaction (`Ctrl+S` / `[apply]`).
+    pub(super) fn apply_capsule_edits(
+        &mut self,
+        session: &mut entelechy_session::Session,
+    ) -> InspectorAction {
+        let Some(mut active) = self.capsule_editor.take() else {
+            return InspectorAction::Consumed;
+        };
+        let extra_dirty: Vec<String> = self
+            .capsule_drafts
+            .iter()
+            .filter(|(k, ed)| *k != &active.relative && ed.is_dirty())
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        if extra_dirty.is_empty() {
+            let res = active.apply_to_session(session);
+            let rel = active.relative.clone();
+            if res.is_ok() {
+                self.capsule_drafts.remove(&rel);
+            }
+            self.capsule_editor = Some(active);
+            self.capsule_cache = None;
+            self.kernel_view_cache = None;
+            self.bump();
+            return match res {
+                Ok(summary) => InspectorAction::GraphEdited {
+                    summary,
+                    committed: true,
+                },
+                Err(err) => InspectorAction::GraphEditRejected(err),
+            };
+        }
+
+        // Atomic multi-file batch commit across all dirty drafts + active buffer.
+        #[cfg(feature = "documents")]
+        {
+            let started = clock_now();
+            let mut batch: Vec<(std::path::PathBuf, String)> = Vec::new();
+            let mut batch_rels: Vec<(std::path::PathBuf, String)> = Vec::new();
+            if active.is_dirty() {
+                let p = active.target_path(session);
+                batch.push((p.clone(), active.text()));
+                batch_rels.push((p, active.relative.clone()));
+            }
+            for key in &extra_dirty {
+                if let Some(draft) = self.capsule_drafts.get(key) {
+                    let p = draft.target_path(session);
+                    batch.push((p.clone(), draft.text()));
+                    batch_rels.push((p, draft.relative.clone()));
+                }
+            }
+            let count = batch.len();
+            match session.apply_documents_batch(&batch) {
+                Ok(()) => {
+                    let ms_tag = started
+                        .map(|t| format!(" · {:.1} ms", t.elapsed().as_secs_f32() * 1000.0))
+                        .unwrap_or_default();
+                    let summary = format!("hot-swapped {count} files{ms_tag}");
+                    active.mark_committed(summary.clone());
+                    self.capsule_drafts.clear();
+                    self.capsule_editor = Some(active);
+                    self.capsule_cache = None;
+                    self.kernel_view_cache = None;
+                    self.bump();
+                    InspectorAction::GraphEdited {
+                        summary,
+                        committed: true,
+                    }
+                }
+                Err((offending_path, diag)) => {
+                    // If a stashed draft caused the compiler refusal, switch straight to it.
+                    let offending_rel = offending_path.as_deref().and_then(|op| {
+                        let op_norm = op.to_string_lossy().replace('\\', "/");
+                        batch_rels.iter().find_map(|(bp, rel)| {
+                            let bp_norm = bp.to_string_lossy().replace('\\', "/");
+                            (bp == op || op_norm.ends_with(rel) || bp_norm == op_norm)
+                                .then(|| rel.clone())
+                        })
+                    });
+                    if let Some(bad_rel) = offending_rel
+                        && bad_rel != active.relative
+                        && let Some(mut bad_ed) = self.capsule_drafts.remove(&bad_rel)
+                    {
+                        if active.is_dirty() {
+                            self.capsule_drafts.insert(active.relative.clone(), active);
+                        }
+                        bad_ed.set_error(diag.clone());
+                        self.selected_capsule_item = Some(bad_rel);
+                        self.capsule_editor = Some(bad_ed);
+                    } else {
+                        active.set_error(diag.clone());
+                        self.capsule_editor = Some(active);
+                    }
+                    self.bump();
+                    InspectorAction::GraphEditRejected(diag)
+                }
+            }
+        }
+        #[cfg(not(feature = "documents"))]
+        {
+            let msg = "live document editing is unavailable in bundle-only builds".to_owned();
+            active.set_error(msg.clone());
+            self.capsule_editor = Some(active);
+            self.bump();
+            InspectorAction::GraphEditRejected(msg)
         }
     }
 
@@ -1619,6 +1795,11 @@ impl Inspector {
         self.capsule_view_scroll = 0;
         self.capsule_cache = None;
         self.capsule_editor = None;
+        self.capsule_drafts.clear();
+        self.capsule_editor_selecting = false;
+        self.last_editor_click = None;
+        self.last_code_view_click = None;
+        self.last_tree_click = None;
         self.capsule_tree_search_cache = None;
         self.code_layout_cache = None;
         self.code_search_cache = None;

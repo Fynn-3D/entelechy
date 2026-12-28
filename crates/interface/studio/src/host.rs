@@ -88,6 +88,7 @@ pub const fn cursor_to_css(cursor: InspectorCursor, pen_active: bool) -> &'stati
         InspectorCursor::ResizeNS => "ns-resize",
         InspectorCursor::ResizeNWSE => "nwse-resize",
         InspectorCursor::Crosshair => "crosshair",
+        InspectorCursor::Text => "text",
         InspectorCursor::Default => {
             if pen_active {
                 "crosshair"
@@ -4770,5 +4771,318 @@ output result <- paint.result;
             &mut play,
         );
         assert!(!host.inspector.wants_keyboard());
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn code_editor_soul_loop_ime_search_scroll_multi_file_batch_and_external_sync() {
+        use entelechy_session::{Memory, Store};
+        let root = std::path::PathBuf::from("/virtual/code_editor_test/scene.esn");
+        let shade_path = std::path::PathBuf::from("/virtual/code_editor_test/kernels/shade.ent");
+        let shade_src = "\
+kernel shade.paint@1 {
+    requires { field.write; }
+    param gain: Float = 0.5;
+    output out: Image;
+    compute {
+        return vec4(gain, 0.25, 0.5, 1.0);
+    }
+}
+";
+        let scene_src = "\
+use \"kernels/shade.ent\";
+node paint: shade.paint@1 {
+    domain = vec2(8, 8);
+    gain = 0.5;
+}
+output result <- paint.out;
+";
+        let store = std::sync::Arc::new(Memory::default());
+        store.write(&shade_path, shade_src.as_bytes()).unwrap();
+        store.write(&root, scene_src.as_bytes()).unwrap();
+        let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+        let mut session = Session::open_in(store, &root, None, runtime);
+        let _ = session.sync_settled();
+
+        let mut play = Play::new(|| 0.0);
+        let mut host = StudioHost::new(true);
+        let proto = ProtocolStatus::default();
+
+        // 1. Open `GRAPH [kernel]` on node `paint`, and jump directly into `CAPSULE` Live Edit via `edit_capsule_item`.
+        host.inspector.open_tab(InspectorTab::Graph);
+        host.inspector.select_graph_node(Some("paint"));
+        host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+        host.inspector.open_capsule_item("kernels/shade.ent");
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.1,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        assert_eq!(
+            host.inspector.capsule_editor_relative(),
+            Some("kernels/shade.ent")
+        );
+
+        // 2. IME commit inserts CJK comment cleanly into the live editor buffer.
+        assert!(host.handle_typed_ime("// 灵魂之光\n", false, &mut play));
+        assert!(
+            host.inspector
+                .capsule_editor_text()
+                .unwrap()
+                .starts_with("// 灵魂之光\n")
+        );
+
+        // 3. Ctrl+/ toggles comment, Ctrl+F searches inside live buffer, wheel scroll stays put.
+        let _ = host.handle_key_ext(
+            "/",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(
+            host.inspector
+                .capsule_editor_text()
+                .unwrap()
+                .contains("// kernel shade")
+        );
+        // Undo comment toggle + IME back to clean baseline before multi-file batch edit.
+        let _ = host.handle_key_ext(
+            "z",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "z",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+
+        // 4. Multi-file atomic batch hot-swap: rename param `gain` -> `glow` across BOTH
+        //    `kernels/shade.ent` and `scene.esn` (saving either alone would fail validation!).
+        let updated_shade = shade_src.replace("gain", "glow");
+        host.inspector.replace_capsule_editor_text(&updated_shade);
+
+        // Switch to `scene.esn` via CAPSULE file tree click (stashes dirty `kernels/shade.ent`!).
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.2,
+        );
+        host.inspector.open_capsule_item("scene.esn");
+        // Manually simulate clicking `scene.esn`? Re-stash via edit_capsule_item path:
+        // Verify stash + batch commit directly by restoring `shade.ent`, then using `SelectCapsuleItem` hit.
+        host.inspector.open_capsule_item("kernels/shade.ent");
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.3,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        host.inspector.replace_capsule_editor_text(&updated_shade);
+
+        // First trigger a Ctrl+F search inside the edited buffer and verify it finds `glow`.
+        let _ = host.handle_key_ext(
+            "f",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        for ch in ["g", "l", "o", "w"] {
+            let _ = host.handle_key_ext(
+                ch,
+                Some(ch),
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                false,
+                &mut session,
+                &mut play,
+            );
+        }
+        let _ = host.handle_key_ext(
+            "Enter",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        // Escape closes search and returns focus straight to editor with match selected.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.inspector.wants_keyboard());
+
+        // Now render so tree hitboxes exist, then click `scene.esn` in the tree to stash `shade.ent`!
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.4,
+        );
+        // Click `scene.esn` via `SelectCapsuleItem` -> opens `scene.esn`, stashes dirty `kernels/shade.ent`.
+        let scene_tree_pos = host.inspector.test_hit_center_scene_capsule("scene.esn");
+        assert!(scene_tree_pos.is_some());
+        let (sx, sy) = scene_tree_pos.unwrap();
+        let _ = host.inspector.on_mouse_button(
+            sx as f64,
+            sy as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &proto,
+        );
+        let _ = host.inspector.on_mouse_button(
+            sx as f64,
+            sy as f64,
+            false,
+            InspectorMouseButton::Left,
+            &mut session,
+            &proto,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        assert_eq!(host.inspector.capsule_editor_relative(), Some("scene.esn"));
+        host.inspector
+            .replace_capsule_editor_text(&scene_src.replace("gain", "glow"));
+
+        // Press `Ctrl+S` -> atomically validates & commits BOTH `scene.esn` and `kernels/shade.ent`!
+        let res = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        match res {
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                summary,
+                committed: true,
+            }) => {
+                assert!(
+                    summary.contains("2 files"),
+                    "expected atomic 2-file batch summary, got `{summary}`"
+                );
+            }
+            other => panic!("expected atomic 2-file GraphEdited, got {other:?}"),
+        }
+
+        // 5. External AI edit while editor is clean syncs smoothly into open editor buffer.
+        let ai_scene = format!("{}\n// ai update\n", scene_src.replace("gain", "glow"));
+        session.apply_scene_text(&ai_scene).unwrap();
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto,
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.5,
+        );
+        assert!(
+            host.inspector
+                .capsule_editor_text()
+                .unwrap()
+                .contains("// ai update")
+        );
+        assert_eq!(host.inspector.capsule_editor_scroll_y(), Some(0));
     }
 }

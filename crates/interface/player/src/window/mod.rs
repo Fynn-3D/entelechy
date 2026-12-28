@@ -541,6 +541,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             crate::inspector::InspectorCursor::ResizeNS => CursorIcon::NsResize,
             crate::inspector::InspectorCursor::ResizeNWSE => CursorIcon::NwseResize,
             crate::inspector::InspectorCursor::Crosshair => CursorIcon::Crosshair,
+            crate::inspector::InspectorCursor::Text => CursorIcon::Text,
         };
         window.set_cursor(icon);
     }

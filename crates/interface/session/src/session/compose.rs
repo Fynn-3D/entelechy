@@ -608,24 +608,56 @@ impl Session {
     /// Multiverse branch first when branching is active so edits never leak
     /// into sibling universes.
     pub fn apply_document_text(&mut self, path: &Path, next_text: &str) -> Result<(), String> {
+        self.apply_documents_batch(&[(path.to_path_buf(), next_text.to_owned())])
+            .map_err(|(_, msg)| msg)
+    }
+
+    /// Atomically validates, writes, and hot-syncs one or more workspace
+    /// documents (root `.esn`, sibling `.ent`, `.replay`, or declared text data)
+    /// in a single all-or-nothing transaction. Isolates the active Multiverse
+    /// branch before writing so sibling universes stay untouched.
+    ///
+    /// On compiler refusal, returns `Err((Some(offending_path), diagnostic))`
+    /// while leaving every live document and running Kernel intact.
+    pub fn apply_documents_batch(
+        &mut self,
+        changes: &[(PathBuf, String)],
+    ) -> Result<(), (Option<PathBuf>, String)> {
         if !self.scene_is_writable() {
-            return Err(if self.capsule_trust().is_some() {
-                "read-only capsule: click [fork] or run :fork to edit".to_owned()
-            } else {
-                "session has no editable workspace".to_owned()
-            });
+            return Err((
+                None,
+                if self.capsule_trust().is_some() {
+                    "read-only capsule: click [fork] or run :fork to edit".to_owned()
+                } else {
+                    "session has no editable workspace".to_owned()
+                },
+            ));
         }
         let active_branch = self.multiverse.head_branch.clone();
         if let Some(branch) = active_branch.as_deref()
             && self.multiverse.is_active()
         {
-            self.ensure_branch_isolated(branch)?;
+            self.ensure_branch_isolated(branch)
+                .map_err(|msg| (None, msg))?;
         }
+        let root_canon = self
+            .store()
+            .canonical(self.world.backing.docs().scene.root())
+            .unwrap_or_else(|_| self.world.backing.docs().scene.root().to_path_buf());
+        let touches_root = changes.iter().any(|(p, _)| {
+            self.store()
+                .canonical(p)
+                .unwrap_or_else(|_| self.store().whole(p))
+                == root_canon
+        });
         match self
-            .write_documents(&[(path.to_path_buf(), next_text.to_owned())])
-            .map_err(|e| e.to_string())?
+            .write_documents(changes)
+            .map_err(|e| (None, e.to_string()))?
         {
             Ok(()) => {
+                if touches_root {
+                    self.claim_scene();
+                }
                 let _ = self.sync();
                 if let Some(branch) = active_branch.as_deref()
                     && self.multiverse.is_active()
@@ -635,7 +667,7 @@ impl Session {
                 }
                 Ok(())
             }
-            Err(refusal) => Err(refusal.diagnostic.to_string()),
+            Err(refusal) => Err((Some(refusal.path), refusal.diagnostic.to_string())),
         }
     }
 

@@ -1098,6 +1098,31 @@ impl Inspector {
                     );
                     k_right = open_x.saturating_sub(3 * s);
                 }
+                #[cfg(feature = "documents")]
+                if session.scene_is_writable()
+                    && (rel.ends_with(".ent") || rel.ends_with(".esn") || rel.ends_with(".replay"))
+                {
+                    let edit_x = k_right.saturating_sub(k_btn_w);
+                    if edit_x > mode_strip_end + 3 * s {
+                        self.draw_icon_button(
+                            panel,
+                            ox,
+                            oy,
+                            edit_x,
+                            btn_y,
+                            k_btn_w,
+                            mode_h,
+                            StudioIcon::ToolBrush,
+                            s,
+                            false,
+                            HitTarget::EditKernelInCapsule {
+                                relative: rel.clone(),
+                                node_id: selected_detail.as_ref().map(|d| d.id.clone()),
+                            },
+                        );
+                        k_right = edit_x.saturating_sub(3 * s);
+                    }
+                }
             }
             if let Some(ref detail) = selected_detail
                 && detail.kind == GraphNodeKind::Node

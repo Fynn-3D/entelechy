@@ -349,9 +349,13 @@ impl Inspector {
             HitTarget::CapsuleCloseEdit => {
                 FooterHint::active("EXIT EDIT", "return to read-only X-Ray code viewer (Esc)")
             }
+            HitTarget::CapsuleEditorDiagnostic => FooterHint::active(
+                "JUMP ERROR",
+                "click diagnostic ribbon to center caret on compiler error location",
+            ),
             HitTarget::CapsuleEditorArea => FooterHint::active(
                 "LIVE EDITOR",
-                "click to place caret · Ctrl+S hot-swap · Ctrl+Z undo · Esc exit",
+                "drag select · 2x/3x click · Ctrl+S apply · Ctrl+F find · Ctrl+/ comment · Alt+↑/↓ move",
             ),
             HitTarget::ToggleCodeFold { .. } => {
                 FooterHint::active("FOLD", "click gutter arrow to fold or expand this block")
@@ -369,7 +373,7 @@ impl Inspector {
             ),
             HitTarget::CapsuleContentArea => FooterHint::active(
                 "SOURCE",
-                "wheel scroll · click v/> gutter to fold · ctrl+f find",
+                "wheel scroll · click v/> fold · double-click line to live edit · ctrl+f find",
             ),
             HitTarget::GraphLayout(mode) => match mode {
                 GraphLayoutMode::Nebula => FooterHint::active(
@@ -628,6 +632,10 @@ impl Inspector {
             HitTarget::OpenCapsuleItem(rel) => {
                 FooterHint::active("OPEN", format!("jump to {rel} inside CAPSULE tab"))
             }
+            HitTarget::EditKernelInCapsule { relative, .. } => FooterHint::active(
+                "LIVE EDIT",
+                format!("edit {relative} directly in CAPSULE with Ctrl+S atomic hot-swap"),
+            ),
             HitTarget::GraphKernelArea => FooterHint::active(
                 "KERNEL",
                 "wheel scroll · click v/> gutter to fold · ctrl+f find",

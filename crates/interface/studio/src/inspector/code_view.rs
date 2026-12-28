@@ -759,12 +759,25 @@ pub(super) fn render_code_viewport(
         }
 
         if !vline.text.is_empty() {
-            let ink = if is_active_match {
-                pal.ivory
+            let force_col = if is_active_match {
+                Some(pal.ivory)
+            } else if !is_code || vline.color == pal.muted {
+                Some(vline.color)
             } else {
-                vline.color
+                None
             };
-            hud::draw_text_argb(panel, &vline.text, text_x, ry + s, s, text_cols, ink);
+            super::syntax::draw_highlighted_line(
+                panel,
+                &vline.text,
+                text_x,
+                ry + s,
+                s,
+                0,
+                text_cols,
+                pal,
+                is_code,
+                force_col,
+            );
         }
     }
 

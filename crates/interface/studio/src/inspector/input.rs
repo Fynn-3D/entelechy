@@ -277,6 +277,16 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
+        if self.capsule_editor_selecting {
+            self.hover_pos = live_hover;
+            if let Some(ed) = &mut self.capsule_editor
+                && ed.drag_select_to(ux, uy)
+            {
+                self.bump();
+            }
+            return InspectorAction::Consumed;
+        }
+
         if let Some(mut drag) = self.scrub.take() {
             self.hover_pos = live_hover;
             let scale = self.layout.scale.max(1) as f64;
@@ -418,6 +428,11 @@ impl Inspector {
             self.hover_pos = self
                 .contains_point(px, py)
                 .then_some((px.max(0.0) as u32, py.max(0.0) as u32));
+            if is_left && self.capsule_editor_selecting {
+                self.capsule_editor_selecting = false;
+                self.bump();
+                return InspectorAction::Consumed;
+            }
             if is_left && let Some(drag) = self.graph.take_wire_drag() {
                 if let Some(target) = drag.snap_target {
                     let outcome = match drag.anchor_dir {
@@ -1417,22 +1432,42 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::SelectCapsuleItem(rel) => {
+                let now = clock_now();
+                let is_double = now.is_some_and(|t| {
+                    self.last_tree_click.as_ref().is_some_and(|(at, prev)| {
+                        prev == &rel && t.since(*at) <= Duration::from_millis(360)
+                    })
+                });
                 if self.selected_capsule_item.as_deref() != Some(rel.as_str()) {
                     if self
                         .capsule_editor
                         .as_ref()
                         .is_some_and(|ed| ed.relative != rel)
+                        && let Some(ed) = self.capsule_editor.take()
                     {
-                        self.capsule_editor = None;
+                        if ed.is_dirty() {
+                            self.capsule_drafts.insert(ed.relative.clone(), ed);
+                        }
+                        self.capsule_editor_selecting = false;
                     }
-                    self.selected_capsule_item = Some(rel);
+                    self.selected_capsule_item = Some(rel.clone());
                     self.capsule_view_scroll = 0;
                     self.search_match_idx = 0;
+                    if self.capsule_editor.is_none()
+                        && let Some(draft) = self.capsule_drafts.remove(&rel)
+                    {
+                        self.capsule_editor = Some(draft);
+                    }
                     if self.search_open && !self.search_query.trim().is_empty() {
                         self.step_capsule_search(true, false);
                     }
                     self.bump();
+                } else if is_double && self.capsule_editor.is_none() {
+                    self.last_tree_click = None;
+                    let _ = self.start_capsule_edit(session);
+                    return InspectorAction::Consumed;
                 }
+                self.last_tree_click = now.map(|t| (t, rel));
                 InspectorAction::Consumed
             }
             HitTarget::CopyCapsuleItem => match self.selected_capsule_text() {
@@ -1443,41 +1478,80 @@ impl Inspector {
                 let _ = self.start_capsule_edit(session);
                 InspectorAction::Consumed
             }
-            HitTarget::CapsuleApplyEdit => {
-                if let Some(mut ed) = self.capsule_editor.take() {
-                    let res = ed.apply_to_session(session);
-                    self.capsule_editor = Some(ed);
-                    self.capsule_cache = None;
-                    self.kernel_view_cache = None;
-                    self.bump();
-                    match res {
-                        Ok(summary) => InspectorAction::GraphEdited {
-                            summary,
-                            committed: true,
-                        },
-                        Err(err) => InspectorAction::GraphEditRejected(err),
-                    }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
+            HitTarget::CapsuleApplyEdit => self.apply_capsule_edits(session),
             HitTarget::CapsuleRevertEdit => {
                 if let Some(ed) = &mut self.capsule_editor {
+                    let rel = ed.relative.clone();
                     ed.revert();
+                    self.capsule_drafts.remove(&rel);
                     self.bump();
                 }
                 InspectorAction::Consumed
             }
             HitTarget::CapsuleCloseEdit => {
-                self.capsule_editor = None;
-                self.bump();
+                if let Some(mut ed) = self.capsule_editor.take() {
+                    if ed.is_dirty() && !ed.warn_discard {
+                        ed.warn_discard = true;
+                        ed.status_warn = true;
+                        ed.status_ok = Some(
+                            "unsaved changes · Ctrl+S apply · click × or Esc again to discard"
+                                .to_owned(),
+                        );
+                        self.capsule_editor = Some(ed);
+                    } else {
+                        self.capsule_drafts.remove(&ed.relative);
+                        self.capsule_editor_selecting = false;
+                    }
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::CapsuleEditorDiagnostic => {
+                self.search_focused = false;
+                self.cmd_focused = false;
+                if let Some(ed) = &mut self.capsule_editor
+                    && let Some(line) = ed.error_line
+                {
+                    let col = ed.error_col;
+                    ed.jump_to_line_col(line, col);
+                    self.bump();
+                }
                 InspectorAction::Consumed
             }
             HitTarget::CapsuleEditorArea => {
-                if let Some(ed) = &mut self.capsule_editor
-                    && ed.click_at(ux, uy)
-                {
-                    self.bump();
+                self.search_focused = false;
+                self.cmd_focused = false;
+                let now = clock_now();
+                let streak = match (now, self.last_editor_click) {
+                    (Some(t), Some((at, lx, ly, prev_count)))
+                        if t.since(at) <= Duration::from_millis(360)
+                            && ux.abs_diff(lx) <= 6
+                            && uy.abs_diff(ly) <= 6 =>
+                    {
+                        (prev_count % 3) + 1
+                    }
+                    _ => 1,
+                };
+                self.last_editor_click = now.map(|t| (t, ux, uy, streak));
+                if let Some(ed) = &mut self.capsule_editor {
+                    let handled = match streak {
+                        2 => {
+                            self.capsule_editor_selecting = false;
+                            ed.select_word_at(ux, uy)
+                        }
+                        3 => {
+                            self.capsule_editor_selecting = false;
+                            ed.select_line_at(ux, uy)
+                        }
+                        _ => {
+                            let ok = ed.click_at(ux, uy, self.shift_held);
+                            self.capsule_editor_selecting = ok;
+                            ok
+                        }
+                    };
+                    if handled {
+                        self.bump();
+                    }
                 }
                 InspectorAction::Consumed
             }
@@ -1492,9 +1566,40 @@ impl Inspector {
                 self.toggle_code_fold_all(doc_hash);
                 InspectorAction::Consumed
             }
-            HitTarget::CapsuleTreeArea
-            | HitTarget::CapsuleContentArea
-            | HitTarget::GraphKernelArea => InspectorAction::Consumed,
+            HitTarget::CapsuleTreeArea | HitTarget::GraphKernelArea => InspectorAction::Consumed,
+            HitTarget::CapsuleContentArea => {
+                let now = clock_now();
+                let is_double = now.is_some_and(|t| {
+                    self.last_code_view_click.is_some_and(|(at, lx, ly)| {
+                        t.since(at) <= Duration::from_millis(360)
+                            && ux.abs_diff(lx) <= 6
+                            && uy.abs_diff(ly) <= 6
+                    })
+                });
+                if is_double {
+                    self.last_code_view_click = None;
+                    let clicked_line = self
+                        .layout
+                        .hits
+                        .iter()
+                        .find_map(|(r, t)| matches!(t, HitTarget::CapsuleContentArea).then_some(*r))
+                        .and_then(|area| {
+                            let s = self.layout.scale.max(1);
+                            let inner_y = area.y + 5 * s;
+                            let line_h = 10 * s;
+                            let rel = (uy.saturating_sub(inner_y) / line_h) as usize;
+                            let v_idx = self.capsule_view_scroll + rel;
+                            self.code_layout_cache
+                                .as_ref()
+                                .and_then(|c| c.visual_lines.get(v_idx))
+                                .map(|vl| vl.src_line)
+                        });
+                    let _ = self.start_capsule_edit_at(session, clicked_line, None);
+                } else {
+                    self.last_code_view_click = now.map(|t| (t, ux, uy));
+                }
+                InspectorAction::Consumed
+            }
             HitTarget::SetGraphPane(mode) => {
                 self.set_graph_pane_mode(mode);
                 InspectorAction::Consumed
@@ -1505,6 +1610,10 @@ impl Inspector {
             },
             HitTarget::OpenCapsuleItem(rel) => {
                 self.open_capsule_item(&rel);
+                InspectorAction::Consumed
+            }
+            HitTarget::EditKernelInCapsule { relative, node_id } => {
+                self.edit_capsule_item(session, &relative, node_id.as_deref());
                 InspectorAction::Consumed
             }
             HitTarget::GraphCanvas => {
@@ -2313,6 +2422,14 @@ impl Inspector {
         } else {
             raw_pos.min(drag.max_scroll)
         };
+        if drag.kind == ScrollKind::CapsuleContent
+            && let Some(ed) = &mut self.capsule_editor
+        {
+            if ed.set_scroll_y(next, self.layout.capsule_content_visible.max(1)) {
+                self.bump();
+            }
+            return;
+        }
         let slot = match drag.kind {
             ScrollKind::CapsuleTree => &mut self.capsule_tree_scroll,
             ScrollKind::CapsuleContent => &mut self.capsule_view_scroll,
@@ -2555,18 +2672,12 @@ impl Inspector {
                     self.capsule_tree_scroll = next;
                     next != prev
                 } else if let Some(ed) = &mut self.capsule_editor {
-                    let prev = ed.scroll_y;
-                    let max_scroll = ed
-                        .lines
-                        .len()
-                        .saturating_sub(self.layout.capsule_content_visible.max(1));
-                    let next = if steps > 0 {
-                        prev.saturating_sub(3)
+                    if shift {
+                        ed.scroll_cols(if steps > 0 { -4 } else { 4 })
                     } else {
-                        (prev + 3).min(max_scroll)
-                    };
-                    ed.scroll_y = next;
-                    next != prev
+                        let vis = self.layout.capsule_content_visible.max(1);
+                        ed.scroll_lines(if steps > 0 { -3 } else { 3 }, vis)
+                    }
                 } else {
                     let prev = self.capsule_view_scroll;
                     let max_scroll = self
