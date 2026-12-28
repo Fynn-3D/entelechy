@@ -874,8 +874,12 @@ impl Inspector {
         let mode_strip_end = tab_x + kernel_w;
 
         // Compact Tool-Solo toggle ([solo] hides Graph Canvas for an unobstructed
-        // right-edge tool dock; [graph] restores the full node graph).
-        if is_tool_node || self.graph_canvas_collapsed {
+        // right-edge tool dock; [graph] restores the full node graph). Skip `[solo]`
+        // on `Kernel` mode so the kernel toolbar icons never collide with it, and
+        // reserve `mode_strip_right` whenever `[graph]` is shown.
+        let mut mode_strip_right = pane_x + pane_w;
+        if (is_tool_node && effective_mode != GraphPaneMode::Kernel) || self.graph_canvas_collapsed
+        {
             let (s_icon, s_lbl, s_accent) = if self.graph_canvas_collapsed {
                 (StudioIcon::TabGraph, "graph", true)
             } else {
@@ -898,6 +902,7 @@ impl Inspector {
                     s_accent,
                     HitTarget::ToggleGraphCanvasSolo,
                 );
+                mode_strip_right = sx.saturating_sub(4 * s);
             }
         }
         draw_tapered_h(
@@ -1035,7 +1040,7 @@ impl Inspector {
                 self.kernel_scroll = max_k_scroll;
             }
 
-            let mut k_right = pane_x + pane_w;
+            let mut k_right = mode_strip_right;
             let k_btn_w = 14 * s;
             let copy_x = k_right.saturating_sub(k_btn_w);
             self.draw_icon_button(

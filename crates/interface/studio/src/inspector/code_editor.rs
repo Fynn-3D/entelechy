@@ -593,8 +593,26 @@ fn syntax_tint(line: &str, pal: &ThemePalette) -> u32 {
 }
 
 /// Extracts a 1-based source line number from typical Entelechy compiler diagnostics
-/// (e.g., `scene.esn:12:5: ...` or `line 12`).
+/// (e.g., `1:1: ...`, `scene.esn:12:5: ...`, or `line 12`).
 pub(super) fn parse_diagnostic_line(diag: &str) -> Option<usize> {
+    let trimmed = diag.trim_start();
+    // Pattern 0: leading `<line>:<col>:` with no filename prefix.
+    let lead_digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !lead_digits.is_empty()
+        && let Some(after_line) = trimmed[lead_digits.len()..].strip_prefix(':')
+    {
+        let col_digits: String = after_line
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !col_digits.is_empty()
+            && after_line[col_digits.len()..].starts_with(':')
+            && let Ok(n) = lead_digits.parse::<usize>()
+            && n >= 1
+        {
+            return Some(n);
+        }
+    }
     // Pattern 1: `<file>:<line>:<col>` or `:<line>:`
     let bytes = diag.as_bytes();
     for i in 0..bytes.len() {
