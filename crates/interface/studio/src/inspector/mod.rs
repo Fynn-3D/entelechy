@@ -9,6 +9,7 @@
 //! `entelechy-runner`).
 
 mod capsule_tab;
+mod code_editor;
 mod code_view;
 mod debug_tab;
 mod graph_tab;
@@ -135,6 +136,7 @@ pub struct Inspector {
     session_collapse: PaneCollapse,
     capsule_folded_groups: BTreeSet<u8>,
     capsule_cache: Option<Arc<CapsuleSnapshotCache>>,
+    capsule_editor: Option<code_editor::CodeEditor>,
     capsule_tree_search_cache: Option<Arc<CapsuleTreeSearchCache>>,
     code_layout_cache: Option<Arc<CodeLayoutCache>>,
     code_search_cache: Option<Arc<CodeSearchCache>>,
@@ -267,6 +269,7 @@ impl Default for Inspector {
             session_collapse: PaneCollapse::None,
             capsule_folded_groups: BTreeSet::new(),
             capsule_cache: None,
+            capsule_editor: None,
             capsule_tree_search_cache: None,
             code_layout_cache: None,
             code_search_cache: None,
@@ -1098,6 +1101,7 @@ impl Inspector {
                 || self.cmd_focused
                 || self.param_edit.is_some()
                 || self.popover_wants_keyboard()
+                || (self.tab == InspectorTab::Capsule && self.capsule_editor.is_some())
                 || (self.tab == InspectorTab::Graph
                     && !self.graph_canvas_collapsed
                     && self.graph.picker().is_some()))
@@ -1464,6 +1468,28 @@ impl Inspector {
         self.frame_wave.rev()
     }
 
+    /// Opens the live in-place `.ent` / `.esn` code editor on the active
+    /// `CAPSULE` document when writable.
+    pub fn open_capsule_editor(&mut self, session: &entelechy_session::Session) -> bool {
+        self.start_capsule_edit(session)
+    }
+
+    /// Replaces the open `CAPSULE` live editor buffer text (used by tests & tools).
+    pub fn replace_capsule_editor_text(&mut self, text: &str) {
+        if let Some(ed) = &mut self.capsule_editor {
+            ed.lines = text
+                .split('\n')
+                .map(|l| l.trim_end_matches('\r').to_owned())
+                .collect();
+            if ed.lines.is_empty() {
+                ed.lines.push(String::new());
+            }
+            ed.cursor_line = 0;
+            ed.cursor_col = 0;
+            self.bump();
+        }
+    }
+
     /// Returns the cached [`crate::graph_canvas::ProofBadge`] for `node_id`.
     #[inline]
     pub fn proof_badge(&self, node_id: &str) -> crate::graph_canvas::ProofBadge {
@@ -1585,6 +1611,7 @@ impl Inspector {
         self.capsule_tree_scroll = 0;
         self.capsule_view_scroll = 0;
         self.capsule_cache = None;
+        self.capsule_editor = None;
         self.capsule_tree_search_cache = None;
         self.code_layout_cache = None;
         self.code_search_cache = None;

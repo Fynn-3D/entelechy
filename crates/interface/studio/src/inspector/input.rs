@@ -1418,6 +1418,13 @@ impl Inspector {
             }
             HitTarget::SelectCapsuleItem(rel) => {
                 if self.selected_capsule_item.as_deref() != Some(rel.as_str()) {
+                    if self
+                        .capsule_editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.relative != rel)
+                    {
+                        self.capsule_editor = None;
+                    }
                     self.selected_capsule_item = Some(rel);
                     self.capsule_view_scroll = 0;
                     self.search_match_idx = 0;
@@ -1432,6 +1439,48 @@ impl Inspector {
                 Some(text) => InspectorAction::CopyText(text),
                 None => InspectorAction::Consumed,
             },
+            HitTarget::CapsuleStartEdit => {
+                let _ = self.start_capsule_edit(session);
+                InspectorAction::Consumed
+            }
+            HitTarget::CapsuleApplyEdit => {
+                if let Some(mut ed) = self.capsule_editor.take() {
+                    let res = ed.apply_to_session(session);
+                    self.capsule_editor = Some(ed);
+                    self.capsule_cache = None;
+                    self.kernel_view_cache = None;
+                    self.bump();
+                    match res {
+                        Ok(summary) => InspectorAction::GraphEdited {
+                            summary,
+                            committed: true,
+                        },
+                        Err(err) => InspectorAction::GraphEditRejected(err),
+                    }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::CapsuleRevertEdit => {
+                if let Some(ed) = &mut self.capsule_editor {
+                    ed.revert();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::CapsuleCloseEdit => {
+                self.capsule_editor = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::CapsuleEditorArea => {
+                if let Some(ed) = &mut self.capsule_editor
+                    && ed.click_at(ux, uy)
+                {
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
             HitTarget::ToggleCodeFold {
                 doc_hash,
                 start_line,
@@ -2494,6 +2543,19 @@ impl Inspector {
                         (prev + 1).min(max_scroll)
                     };
                     self.capsule_tree_scroll = next;
+                    next != prev
+                } else if let Some(ed) = &mut self.capsule_editor {
+                    let prev = ed.scroll_y;
+                    let max_scroll = ed
+                        .lines
+                        .len()
+                        .saturating_sub(self.layout.capsule_content_visible.max(1));
+                    let next = if steps > 0 {
+                        prev.saturating_sub(3)
+                    } else {
+                        (prev + 3).min(max_scroll)
+                    };
+                    ed.scroll_y = next;
                     next != prev
                 } else {
                     let prev = self.capsule_view_scroll;

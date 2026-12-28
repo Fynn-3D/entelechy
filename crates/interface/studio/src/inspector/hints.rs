@@ -335,6 +335,24 @@ impl Inspector {
             HitTarget::CopyCapsuleItem => {
                 FooterHint::active("COPY", "copy entire document source to clipboard")
             }
+            HitTarget::CapsuleStartEdit => FooterHint::active(
+                "LIVE EDIT",
+                "edit .ent / .esn in place with live diff gutter and Ctrl+S atomic hot-swap",
+            ),
+            HitTarget::CapsuleApplyEdit => FooterHint::active(
+                "HOT-SWAP",
+                "compile, validate, and atomically swap into live world (Ctrl+S)",
+            ),
+            HitTarget::CapsuleRevertEdit => {
+                FooterHint::active("REVERT", "discard unsaved edits and restore live document")
+            }
+            HitTarget::CapsuleCloseEdit => {
+                FooterHint::active("EXIT EDIT", "return to read-only X-Ray code viewer (Esc)")
+            }
+            HitTarget::CapsuleEditorArea => FooterHint::active(
+                "LIVE EDITOR",
+                "click to place caret · Ctrl+S hot-swap · Ctrl+Z undo · Esc exit",
+            ),
             HitTarget::ToggleCodeFold { .. } => {
                 FooterHint::active("FOLD", "click gutter arrow to fold or expand this block")
             }

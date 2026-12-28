@@ -519,6 +519,11 @@ pub(super) enum HitTarget {
     ToggleCapsuleGroup(u8),
     SelectCapsuleItem(String),
     CopyCapsuleItem,
+    CapsuleStartEdit,
+    CapsuleApplyEdit,
+    CapsuleRevertEdit,
+    CapsuleCloseEdit,
+    CapsuleEditorArea,
     ToggleCodeFold {
         doc_hash: u64,
         start_line: usize,

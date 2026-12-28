@@ -706,6 +706,60 @@ impl Inspector {
         );
     }
 
+    /// Opens the live in-place code editor for the currently selected `CAPSULE`
+    /// `.ent` / `.esn` document (no-op if read-only or binary).
+    pub(super) fn start_capsule_edit(&mut self, session: &Session) -> bool {
+        #[cfg(feature = "documents")]
+        if !session.scene_is_writable() {
+            return false;
+        }
+        #[cfg(not(feature = "documents"))]
+        {
+            let _ = session;
+            return false;
+        }
+        #[cfg(feature = "documents")]
+        {
+            let Some(cache) = self.capsule_cache.as_ref() else {
+                return false;
+            };
+            if cache.entries.is_empty() {
+                return false;
+            }
+            let idx = self
+                .selected_capsule_item
+                .as_deref()
+                .and_then(|wanted| {
+                    cache
+                        .entries
+                        .iter()
+                        .position(|e| e.relative == wanted)
+                        .or_else(|| {
+                            cache
+                                .entries
+                                .iter()
+                                .position(|e| e.relative.ends_with(wanted))
+                        })
+                })
+                .unwrap_or(0);
+            let entry = &cache.entries[idx];
+            if !entry.syntax {
+                return false;
+            }
+            let is_root = entry.group == CapsuleGroup::Scene;
+            self.capsule_editor = Some(super::code_editor::CodeEditor::open(
+                entry.relative.clone(),
+                is_root,
+                &entry.content,
+            ));
+            self.search_focused = false;
+            self.cmd_focused = false;
+            self.param_edit = None;
+            self.bump();
+            true
+        }
+    }
+
     /// Returns the currently selected `CAPSULE` document text directly from the
     /// snapshot cache for one-click clipboard copy without per-frame cloning.
     pub(super) fn selected_capsule_text(&self) -> Option<String> {
@@ -1318,7 +1372,7 @@ impl Inspector {
             self.layout.capsule_tree_visible = 0;
         }
 
-        // ---- 2. Right Read-Only X-Ray Viewer (when unfolded) ----
+        // ---- 2. Right Read-Only X-Ray Viewer OR Live Code Editor (when unfolded) ----
         let Some((view_x, view_y, view_w, view_h)) = view_pane else {
             self.layout.capsule_content_visible = 0;
             self.layout.capsule_content_total = 0;
@@ -1327,6 +1381,128 @@ impl Inspector {
         let entry = &entries[sel_idx];
         let code_y = view_y + hdr_h + 4 * s;
         let code_h = view_h.saturating_sub(hdr_h + 4 * s);
+
+        let editing_this = self
+            .capsule_editor
+            .as_ref()
+            .is_some_and(|ed| ed.relative == entry.relative);
+        if editing_this {
+            let (dirty, changed_n, removed_n, total_lines, cursor_l, cursor_c) = {
+                let ed = self.capsule_editor.as_mut().expect("checked");
+                ed.render(panel, ox, oy, view_x, code_y, view_w, code_h, s, pal);
+                let (c, r) = ed.diff_counts();
+                (
+                    ed.is_dirty(),
+                    c,
+                    r,
+                    ed.lines.len(),
+                    ed.cursor_line + 1,
+                    ed.cursor_col + 1,
+                )
+            };
+            self.layout.capsule_content_total = total_lines;
+            self.layout.capsule_content_visible = (code_h / (10 * s)).max(1) as usize;
+            self.layout.hits.push((
+                Rect {
+                    x: ox + view_x,
+                    y: oy + code_y,
+                    w: view_w,
+                    h: code_h,
+                },
+                HitTarget::CapsuleEditorArea,
+            ));
+
+            // Editor header toolbar: `[apply]` (`Ctrl+S`), `[revert]`, `[close]`.
+            let icon_w = 14 * s;
+            let close_x = view_x + view_w.saturating_sub(icon_w);
+            self.draw_icon_button(
+                panel,
+                ox,
+                oy,
+                close_x,
+                view_y,
+                icon_w,
+                hdr_h,
+                StudioIcon::Close,
+                s,
+                false,
+                HitTarget::CapsuleCloseEdit,
+            );
+            let mut hdr_right = close_x.saturating_sub(3 * s);
+            if dirty {
+                let rev_x = hdr_right.saturating_sub(icon_w);
+                if rev_x > view_x + 48 * s {
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        rev_x,
+                        view_y,
+                        icon_w,
+                        hdr_h,
+                        StudioIcon::Undo,
+                        s,
+                        false,
+                        HitTarget::CapsuleRevertEdit,
+                    );
+                    hdr_right = rev_x.saturating_sub(3 * s);
+                }
+            }
+            let apply_lbl = if dirty { "apply" } else { "saved" };
+            let apply_w = (apply_lbl.len() as u32 * cell_w + 17) * s;
+            let apply_x = hdr_right.saturating_sub(apply_w);
+            if apply_x > view_x + 44 * s {
+                self.draw_icon_label_button(
+                    panel,
+                    ox,
+                    oy,
+                    apply_x,
+                    view_y,
+                    apply_w,
+                    hdr_h,
+                    StudioIcon::Bolt,
+                    Some(apply_lbl),
+                    s,
+                    dirty,
+                    HitTarget::CapsuleApplyEdit,
+                );
+                hdr_right = apply_x.saturating_sub(4 * s);
+            }
+            draw_icon(
+                panel,
+                view_x,
+                view_y + hdr_h.saturating_sub(7 * s) / 2,
+                s,
+                pal.accent,
+                StudioIcon::ToolBrush,
+            );
+            let diff_tag = if dirty {
+                if removed_n > 0 {
+                    format!(" · ~{changed_n} -{removed_n}")
+                } else {
+                    format!(" · ~{changed_n}")
+                }
+            } else {
+                String::new()
+            };
+            let title = format!(
+                "edit {} · L{cursor_l}:C{cursor_c}{diff_tag}",
+                entry.relative
+            );
+            let title_x = view_x + 10 * s;
+            let title_cols = (hdr_right.saturating_sub(title_x + 2 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(
+                panel,
+                &title,
+                title_x,
+                view_y + 3 * s,
+                s,
+                title_cols,
+                if dirty { pal.accent } else { pal.ivory },
+            );
+            return;
+        }
+
         let stats = render_code_viewport(
             self,
             panel,
@@ -1390,6 +1566,31 @@ impl Inspector {
                     HitTarget::ToggleCodeFoldAll(entry.content_hash),
                 );
                 hdr_right = fold_x.saturating_sub(4 * s);
+            }
+        }
+        #[cfg(feature = "documents")]
+        let can_edit = entry.syntax && session.scene_is_writable();
+        #[cfg(not(feature = "documents"))]
+        let can_edit = false;
+        if can_edit {
+            let edit_w = (4 * cell_w + 17) * s;
+            let edit_x = hdr_right.saturating_sub(edit_w);
+            if edit_x > view_x + 48 * s {
+                self.draw_icon_label_button(
+                    panel,
+                    ox,
+                    oy,
+                    edit_x,
+                    view_y,
+                    edit_w,
+                    hdr_h,
+                    StudioIcon::ToolBrush,
+                    Some("edit"),
+                    s,
+                    false,
+                    HitTarget::CapsuleStartEdit,
+                );
+                hdr_right = edit_x.saturating_sub(4 * s);
             }
         }
 

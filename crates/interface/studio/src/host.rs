@@ -4251,4 +4251,178 @@ output result <- safe_k.result;
             crate::graph_canvas::ProofBadge::Unchecked
         );
     }
+
+    #[test]
+    fn capsule_live_code_editor_diff_diagnostic_and_atomic_hotswap() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let initial_src = "\
+node paint: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.2, 0.4, 0.6, 1.0); }
+}
+output result <- paint.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), initial_src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        host.inspector.open_tab(InspectorTab::Capsule);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        assert!(host.inspector.wants_keyboard());
+
+        // 1. Insert broken syntax -> `Ctrl+S` refuses safely while keeping live world intact.
+        let _ = host.handle_key_ext(
+            "a",
+            Some("BROKEN_SYNTAX "),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let bad_save = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            bad_save,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEditRejected(_))
+        ));
+        // Live world must still evaluate cleanly!
+        let rep1 = session
+            .evaluate(&play.context(View {
+                window: [64.0, 64.0],
+                scale: 1.0,
+                rate: 0.0,
+                queued: 0,
+            }))
+            .expect("live world stays alive after refused edit");
+        let px1 = session.read_pixel(rep1.output, 2, 2).expect("px1");
+        assert!((px1[0] - 0.2).abs() < 1e-3);
+
+        // 2. Undo broken edit, replace scene text cleanly with 0.85 red, and `Ctrl+S` hot-swaps!
+        let _ = host.handle_key_ext(
+            "z",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        host.inspector.replace_capsule_editor_text(
+            "\
+node paint: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.85, 0.4, 0.6, 1.0); }
+}
+output result <- paint.result;
+",
+        );
+        let ok_save = host.handle_key_ext(
+            "s",
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            ok_save,
+            StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            })
+        ));
+        let rep2 = session
+            .evaluate(&play.context(View {
+                window: [64.0, 64.0],
+                scale: 1.0,
+                rate: 0.0,
+                queued: 0,
+            }))
+            .expect("evaluate hot-swapped scene");
+        let px2 = session.read_pixel(rep2.output, 2, 2).expect("px2");
+        assert!((px2[0] - 0.85).abs() < 1e-3);
+
+        // Render editor panel cleanly and exit via Escape.
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto,
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.2,
+        );
+        assert!(host.inspector_ref(false).is_some());
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(!host.inspector.wants_keyboard());
+    }
 }
