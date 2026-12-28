@@ -8029,3 +8029,181 @@ output main <- main_node.result;
     host.record_protocol_exchange(req_json, resp_json, "mcp", 4.2, false, &session, &mut play);
     assert_eq!(host.inspector.solve_snapshot().unwrap().origin, "@gemini");
 }
+
+#[test]
+fn field_scope_and_solve_boundary_hardening_and_retina_perf() {
+    use crate::field_scope::{FieldScopeHit, FieldScopeKind};
+    use crate::host::StudioHost;
+    use crate::solve_ui::{SolveSnapshot, parse_solve_command};
+    use entelechy_graph::NodeId;
+    use entelechy_session::{Memory, SolveStatus, Store};
+    use entelechy_stage::{Placement, Play, View};
+
+    fn zero_clock() -> f64 {
+        0.0
+    }
+
+    // 1. Parser boundary hardening: out-of-range `u`/`refine`, dangling `pin`/`bound`, unclosed quote.
+    assert!(parse_solve_command("x == 1 u=0").is_err());
+    assert!(parse_solve_command("x == 1 u=65").is_err());
+    assert!(parse_solve_command("x == 1 refine=0").is_err());
+    assert!(parse_solve_command("x == 1 refine=99").is_err());
+    assert!(parse_solve_command("x == 1 pin").is_err());
+    assert!(parse_solve_command("x == 1 bound").is_err());
+    assert!(parse_solve_command("x == 1 min=\"x + y").is_err());
+    assert!(parse_solve_command("x == 1 bound x=5..1").is_err());
+
+    // 2. Protocol JSON mirror handles CJK UTF-8 branches + `null` non-finite numbers without panicking.
+    let cjk_req =
+        r#"{"id":9,"op":"solve","agent":"@灵境","constraints":["x + y == 10"],"steps":4}"#;
+    let cjk_resp = r#"{"id":9,"ok":{"status":"solved","values":{"x":null,"y":4.0},"used_adjoint":true,"oracle_evals":5,"max_violation":1e-6,"iterations":2,"causal_plan":[],"multiverse":{"screened":4,"refined":2,"distinct_solutions":1,"winning_branch":"星云/1","candidates":[{"rank":0,"status":"solved","max_violation":1e-6,"objective":null,"distinct_basin":true,"branch":"星云/1","values":{"x":null,"y":4.0}}]}}}"#;
+    let snap = SolveSnapshot::from_protocol_json(cjk_req, cjk_resp, 2.5, "@灵境")
+        .expect("CJK + null JSON must parse cleanly");
+    assert_eq!(snap.status, SolveStatus::Solved);
+    assert_eq!(snap.bptt_steps, 4);
+    assert_eq!(snap.winning_branch.as_deref(), Some("星云/1"));
+    assert_eq!(snap.values, vec![("y".to_owned(), 4.0)]);
+    // Dropped branch pruning: `comparable_branch` returns None once `"星云/1"` is no longer live.
+    assert_eq!(
+        snap.comparable_branch("main", &["main".to_owned(), "星云/1".to_owned()])
+            .as_deref(),
+        Some("星云/1")
+    );
+    assert!(
+        snap.comparable_branch("main", &["main".to_owned()])
+            .is_none()
+    );
+
+    // 3. FieldScope boundary hardening: NaN/Inf cells, narrow viewport hitbox clearing, uncached node reset.
+    let mem = Arc::new(Memory::default());
+    let root = std::path::PathBuf::from("/virtual/scope_hardening/scene.esn");
+    mem.write(
+        &root,
+        br#"kernel make_nan_grid@1 {
+    requires { field.write; }
+    output result: Grid<Float>;
+    compute {
+        let p = coord();
+        if p.x == 0.0 && p.y == 0.0 {
+            return 0.0 / 0.0;
+        }
+        return (p.x - p.y) * 0.1;
+    }
+}
+kernel paint@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+node g: make_nan_grid@1 { domain = vec2(64, 48); }
+node pic: paint@1 { domain = vec2(16, 16); }
+output main <- pic.result;
+output g <- g.result;
+"#,
+    )
+    .unwrap();
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let _ = session.sync();
+    let mut play = Play::new(zero_clock);
+    let view = View {
+        window: [640.0, 360.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let _ = play.frame(&mut session, view);
+    let mut host = StudioHost::new(true);
+
+    // Inactive idle overhead check (200 calls with no preview -> near-zero cost & zero active state).
+    let t_idle = std::time::Instant::now();
+    for i in 0..200 {
+        assert!(!host.sample_field_scope_if_due(false, &mut session, &play, i as f64 * 0.016));
+    }
+    let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        idle_ms < 25.0,
+        "200 inactive FieldScope checks must be ultra-cheap, took {idle_ms:.2}ms"
+    );
+
+    // Preview NaN-containing 64x48 Grid<Float>: detects non_finite >= 1 and renders canvas card.
+    play.set_preview_node(&mut session, Some(NodeId("g".into())));
+    let _ = play.frame(&mut session, view);
+    assert!(host.sample_field_scope_if_due(false, &mut session, &play, 1.0));
+    match &host.field_scope.snapshot.as_ref().unwrap().kind {
+        FieldScopeKind::Heatmap2D { non_finite, .. } => {
+            assert!(*non_finite >= 1, "NaN cell must be detected");
+        }
+        other => panic!("expected Heatmap2D, got {other:?}"),
+    }
+
+    // Floating canvas card exposes clickable Body / Close hitboxes on normal viewport...
+    let mut canvas = entelechy_stage::hud::Panel::default();
+    entelechy_stage::hud::reset_panel(&mut canvas, 960, 540, 0, false, Some((0, 0)));
+    host.field_scope.draw_canvas_overlay(
+        &mut canvas,
+        Placement {
+            x: 0,
+            y: 0,
+            width: 960,
+            height: 540,
+        },
+        2,
+        InspectorTheme::Soul,
+    );
+    assert!(matches!(
+        host.field_scope.hit_test(900.0, 80.0),
+        Some(FieldScopeHit::Body | FieldScopeHit::Close)
+    ));
+    // ...and MUST clear all phantom hitboxes when viewport shrinks too small!
+    host.field_scope.draw_canvas_overlay(
+        &mut canvas,
+        Placement {
+            x: 0,
+            y: 0,
+            width: 140,
+            height: 90,
+        },
+        2,
+        InspectorTheme::Soul,
+    );
+    assert!(
+        host.field_scope.hit_test(900.0, 80.0).is_none(),
+        "narrow viewport early return must clear stale floating FieldScope hitboxes"
+    );
+
+    // Switching preview to an uncached/missing node must clear stale snapshot (zero ghosting).
+    play.set_preview_node(&mut session, Some(NodeId("nonexistent".into())));
+    assert!(host.sample_field_scope_if_due(false, &mut session, &play, 2.0));
+    assert!(
+        !host.field_scope.is_active(),
+        "uncached/deleted preview node must clear stale FieldScope snapshot"
+    );
+
+    // 4. Retina 2x rendering perf check (20 frames of DEBUG FieldScope + SESSION Basin Card).
+    play.set_preview_node(&mut session, Some(NodeId("g".into())));
+    let _ = play.frame(&mut session, view);
+    let _ = host.sample_field_scope_if_due(false, &mut session, &play, 3.0);
+    host.inspector.set_solve_snapshot(snap);
+    let info = InspectorFrameInfo {
+        title: "perf".into(),
+        backend: "cpu".into(),
+        field_scope: host.field_scope.snapshot.clone(),
+        ..Default::default()
+    };
+    let t_render = std::time::Instant::now();
+    for i in 0..20 {
+        if i % 2 == 0 {
+            host.inspector.open_tab(InspectorTab::Debug);
+        } else {
+            host.inspector.open_tab(InspectorTab::Session);
+        }
+        let panel = host.inspector.render_panel(&session, &info, 1280, 720, 2);
+        assert!(panel.width > 0 && panel.height > 0);
+    }
+    let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        render_ms < 2000.0,
+        "20 Retina 2x DEBUG/SESSION renders (debug build) took {render_ms:.1}ms"
+    );
+}

@@ -385,19 +385,22 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     let elapsed_ms = ((now - eval_started) * 1000.0) as f32;
                     s.studio.record_frame_ms(elapsed_ms);
                     let suppressed = s.play.replaying();
-                    let _ = s.studio.host.sample_probe_if_due(
+                    let probe_changed = s.studio.host.sample_probe_if_due(
                         suppressed,
                         &mut s.session,
                         &s.play,
                         display_handle,
                         now,
                     );
-                    let _ = s.studio.host.sample_field_scope_if_due(
+                    let scope_changed = s.studio.host.sample_field_scope_if_due(
                         suppressed,
                         &mut s.session,
                         &s.play,
                         now,
                     );
+                    if probe_changed || scope_changed {
+                        s.studio_refresh_overlays_post_eval(view, now);
+                    }
                     *s.report.borrow_mut() = CString::default();
                     s.last_report = Some(shown.report.clone());
                 }

@@ -606,6 +606,10 @@ impl StudioHost {
                 && !self
                     .inspector
                     .contains_point(self.cursor_pos.0, self.cursor_pos.1)
+                && self
+                    .field_scope
+                    .hit_test(self.cursor_pos.0, self.cursor_pos.1)
+                    .is_none()
             {
                 InspectorCursor::Crosshair
             } else {
@@ -683,7 +687,11 @@ impl StudioHost {
         };
         let over_insp = self
             .inspector
-            .contains_point(self.cursor_pos.0, self.cursor_pos.1);
+            .contains_point(self.cursor_pos.0, self.cursor_pos.1)
+            || self
+                .field_scope
+                .hit_test(self.cursor_pos.0, self.cursor_pos.1)
+                .is_some();
         self.probe.sample_if_due(
             session,
             handle,
@@ -718,7 +726,11 @@ impl StudioHost {
         let out_sz = play.output_size();
         let over_insp = self
             .inspector
-            .contains_point(self.cursor_pos.0, self.cursor_pos.1);
+            .contains_point(self.cursor_pos.0, self.cursor_pos.1)
+            || self
+                .field_scope
+                .hit_test(self.cursor_pos.0, self.cursor_pos.1)
+                .is_some();
         let source_label = play
             .preview_node()
             .map(|n| format!("preview:{n}"))
@@ -1717,6 +1729,9 @@ impl StudioHost {
             || need_compare
             || need_field_scope
             || (has_insp && (has_hud || has_cmd));
+        if !need_field_scope {
+            self.field_scope.clear_canvas_hits();
+        }
         if !need_composite {
             self.pen_overlay = None;
             return;

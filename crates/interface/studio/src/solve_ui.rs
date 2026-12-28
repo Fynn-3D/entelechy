@@ -297,18 +297,24 @@ impl SolveSnapshot {
         parts.join(" · ")
     }
 
-    /// Returns the best materialized candidate branch that differs from `focused_branch`
-    /// for one-click `[A|B]` Wipe Curtain comparison.
-    pub fn comparable_branch(&self, focused_branch: &str) -> Option<String> {
+    /// Returns the best materialized candidate branch that still exists in
+    /// `live_branches` and differs from `focused_branch` for one-click `[A|B]`
+    /// Wipe Curtain comparison.
+    pub fn comparable_branch(
+        &self,
+        focused_branch: &str,
+        live_branches: &[String],
+    ) -> Option<String> {
+        let alive = |b: &str| b != focused_branch && live_branches.iter().any(|x| x == b);
         if let Some(wb) = &self.winning_branch
-            && wb != focused_branch
+            && alive(wb)
         {
             return Some(wb.clone());
         }
         self.candidates
             .iter()
             .filter_map(|c| c.branch.as_ref())
-            .find(|b| b.as_str() != focused_branch)
+            .find(|b| alive(b))
             .cloned()
     }
 
@@ -418,13 +424,21 @@ pub fn parse_solve_command(raw_args: &str) -> Result<SolveCommand, String> {
                 i += 1;
                 continue;
             }
-            if lower == "pin" && i + 1 < tokens.len() {
-                parse_pin_spec(&tokens[i + 1], &mut req.pins)?;
+            if lower == "pin" {
+                let Some(spec) = tokens.get(i + 1) else {
+                    return Err("`pin` requires `<var>=<val>` (e.g. `pin x=3`)".to_owned());
+                };
+                parse_pin_spec(spec, &mut req.pins)?;
                 i += 2;
                 continue;
             }
-            if lower == "bound" && i + 1 < tokens.len() {
-                parse_bound_spec(&tokens[i + 1], &mut req.bounds)?;
+            if lower == "bound" {
+                let Some(spec) = tokens.get(i + 1) else {
+                    return Err(
+                        "`bound` requires `<var>=<lo>..<hi>` (e.g. `bound x=-5..5`)".to_owned()
+                    );
+                };
+                parse_bound_spec(spec, &mut req.bounds)?;
                 i += 2;
                 continue;
             }
@@ -447,6 +461,9 @@ pub fn parse_solve_command(raw_args: &str) -> Result<SolveCommand, String> {
                         let n: usize = val
                             .parse()
                             .map_err(|_| format!("invalid `u={val}` (expected 1..=64)"))?;
+                        if !(1..=64).contains(&n) {
+                            return Err(format!("`u` must be between 1 and 64, got {n}"));
+                        }
                         req.universes = n;
                         true
                     }
@@ -454,6 +471,9 @@ pub fn parse_solve_command(raw_args: &str) -> Result<SolveCommand, String> {
                         let n: usize = val
                             .parse()
                             .map_err(|_| format!("invalid `refine={val}` (expected 1..=64)"))?;
+                        if !(1..=64).contains(&n) {
+                            return Err(format!("`refine` must be between 1 and 64, got {n}"));
+                        }
                         req.refine = Some(n);
                         true
                     }

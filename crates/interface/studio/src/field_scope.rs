@@ -264,6 +264,15 @@ impl FieldScope {
         true
     }
 
+    /// Clears floating canvas hitboxes whenever the canvas card is hidden
+    /// (e.g. while `DEBUG` shows the inline card or Studio is maximized).
+    pub fn clear_canvas_hits(&mut self) {
+        self.card_box = HitBox::default();
+        self.close_box = HitBox::default();
+        self.z_prev_box = HitBox::default();
+        self.z_next_box = HitBox::default();
+    }
+
     /// Hit-tests `(wx, wy)` against the floating canvas Field Scope controls.
     pub fn hit_test(&self, wx: f64, wy: f64) -> Option<FieldScopeHit> {
         self.snapshot.as_ref()?;
@@ -296,6 +305,10 @@ impl FieldScope {
         };
         let (port, _) = preview_port_and_kind(session, &node_id);
         let Some(handle) = session.cached(&node_id, &port) else {
+            if self.snapshot.is_some() || self.last_node.is_some() {
+                self.reset();
+                return true;
+            }
             return false;
         };
         // Normal 2D RGBA `Image` outputs are already presented on the viewport;
@@ -416,17 +429,11 @@ impl FieldScope {
         theme: InspectorTheme,
     ) {
         let Some(snap) = self.snapshot.clone() else {
-            self.card_box = HitBox::default();
-            self.close_box = HitBox::default();
-            self.z_prev_box = HitBox::default();
-            self.z_next_box = HitBox::default();
+            self.clear_canvas_hits();
             return;
         };
         if vp.width < 120 || vp.height < 80 {
-            self.card_box = HitBox::default();
-            self.close_box = HitBox::default();
-            self.z_prev_box = HitBox::default();
-            self.z_next_box = HitBox::default();
+            self.clear_canvas_hits();
             return;
         }
         let s = scale.max(1);
@@ -443,6 +450,7 @@ impl FieldScope {
         }
         .min(vp.height.saturating_sub(margin * 2));
         if card_w < 100 * s || card_h < 36 * s {
+            self.clear_canvas_hits();
             return;
         }
 
@@ -729,18 +737,22 @@ pub fn draw_scope_body(
                 return;
             }
             blend_rect_argb(panel, x, plot_y, w, plot_h, scale_alpha(pal.card_bg, 2, 5));
-            let slices: Vec<&[f32]> = series.iter().map(Vec::as_slice).collect();
+            let mut slices: [&[f32]; 4] = [&[]; 4];
+            let slice_n = series.len().min(4);
+            for (dst, src) in slices.iter_mut().zip(series.iter()).take(slice_n) {
+                *dst = src.as_slice();
+            }
             draw_1d_series(
                 panel,
                 x + 2 * s,
                 plot_y + 2 * s,
                 w.saturating_sub(4 * s),
                 plot_h.saturating_sub(4 * s),
-                &slices,
+                &slices[..slice_n],
                 *min,
                 *max,
                 *bipolar,
-                series.len() == 1 && *total_count > 32,
+                slice_n == 1 && *total_count > 32,
                 s,
                 &lane_cols,
                 pal.muted,
@@ -878,11 +890,14 @@ pub fn draw_scope_body(
             }
             let row_h = 10 * s;
             let mut ry = y + 11 * s;
-            let bottom = y + h.saturating_sub(10 * s);
+            let foot_reserve = if h >= 32 * s { 10 * s } else { 0 };
+            let bottom = y + h.saturating_sub(foot_reserve);
+            let mut shown_rows = 0usize;
             for (ri, row) in rows.iter().enumerate() {
-                if ry + row_h > bottom + 10 * s {
+                if ry + row_h > bottom {
                     break;
                 }
+                shown_rows += 1;
                 if ri % 2 == 1 {
                     blend_rect_argb(panel, x, ry, w, row_h, scale_alpha(pal.card_bg, 1, 4));
                 }
@@ -906,7 +921,7 @@ pub fn draw_scope_body(
                 }
                 ry += row_h;
             }
-            if ry <= y + h.saturating_sub(8 * s) {
+            if foot_reserve > 0 {
                 let extra_cols = if *total_cols > headers.len() {
                     format!(" · +{}f", total_cols - headers.len())
                 } else {
@@ -917,7 +932,7 @@ pub fn draw_scope_body(
                 } else {
                     String::new()
                 };
-                let foot = format!("showing {}/{total_rows} rows{extra_cols}{warn}", rows.len());
+                let foot = format!("showing {shown_rows}/{total_rows} rows{extra_cols}{warn}");
                 hud::draw_text_argb(
                     panel,
                     &foot,
@@ -964,9 +979,18 @@ fn draw_1d_series(
     } else {
         (min, max)
     };
-    let inv = 1.0 / (hi - lo);
+    let span = hi - lo;
+    let inv = if span.is_finite() && span.abs() > 1e-18 {
+        1.0 / span
+    } else {
+        0.0
+    };
     let val_to_y = |v: f64| -> u32 {
-        let t = ((v - lo) * inv).clamp(0.0, 1.0);
+        let t = if inv > 0.0 {
+            ((v - lo) * inv).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         y + h.saturating_sub(1) - ((t * (h.saturating_sub(1)) as f64).round() as u32)
     };
 

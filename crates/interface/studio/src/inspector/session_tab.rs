@@ -526,7 +526,7 @@ impl Inspector {
                 false,
                 HitTarget::SolveToggleCollapse,
             );
-            if let Some(cmp_br) = snap.comparable_branch(focused_u) {
+            if let Some(cmp_br) = snap.comparable_branch(focused_u, &all_branches) {
                 let ab_w = (3 * cell_w + 17) * s;
                 if r_edge > pad_x + ab_w + 64 * s {
                     r_edge = r_edge.saturating_sub(ab_w + 3 * s);
@@ -674,7 +674,11 @@ impl Inspector {
                         },
                     );
                     let mut right_lim = hdr_x + row_w.saturating_sub(2 * s);
-                    if let Some(br) = &cand.branch {
+                    if let Some(br) = cand
+                        .branch
+                        .as_ref()
+                        .filter(|b| all_branches.iter().any(|live| live == *b))
+                    {
                         let short: String = br.chars().take(12).collect();
                         let bw = (short.len() as u32 * char_w + 6 * s).min(row_w / 3);
                         right_lim = right_lim.saturating_sub(bw);

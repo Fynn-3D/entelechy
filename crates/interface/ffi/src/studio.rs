@@ -340,6 +340,50 @@ impl Held {
         (ui_changed, ui_only)
     }
 
+    /// Refreshes Studio Inspector and floating canvas overlays immediately after
+    /// a freshly evaluated frame updates Probe or Field Scope data so browser
+    /// hosts never exhibit 1-frame lag even on 0 Hz resting scenes.
+    pub(crate) fn studio_refresh_overlays_post_eval(&mut self, raw_view: View, now: f64) {
+        let suppressed = self.play.replaying();
+        if !self.studio.host.is_active(suppressed) {
+            return;
+        }
+        let win_w = raw_view.window[0].round().max(1.0) as u32;
+        let win_h = raw_view.window[1].round().max(1.0) as u32;
+        let scale_px = raw_view.scale.round().max(1.0) as u32;
+        let backend_label = self.studio_backend_label();
+        let protocol_status = self.studio_protocol_status();
+        self.studio.host.refresh_inspector_overlay(
+            &mut self.session,
+            &mut self.play,
+            protocol_status,
+            backend_label,
+            suppressed,
+            win_w,
+            win_h,
+            scale_px,
+            now,
+        );
+        let vp = self.studio_scene_viewport(win_w, win_h, scale_px);
+        let place = self.play.placed_rect();
+        let pen_place = if place.width > 0.0 && place.height > 0.0 {
+            place
+        } else {
+            entelechy_stage::PlacedRect::from(vp)
+        };
+        let out_sz = self.play.output_size();
+        self.studio.host.refresh_pen_overlay(
+            &self.session,
+            &self.play,
+            suppressed,
+            win_w,
+            win_h,
+            scale_px,
+            pen_place,
+            out_sz,
+        );
+    }
+
     /// Evaluates two parallel Multiverse branches for the live A/B Wipe Curtain
     /// and refreshes all Studio overlays (parity with native `WindowRunner::frame_compare`).
     pub(crate) fn studio_evaluate_compare_frame(

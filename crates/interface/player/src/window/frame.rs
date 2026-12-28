@@ -453,6 +453,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                         (pair.left.picture, &pair.left.branch),
                         (pair.right.picture, &pair.right.branch),
                     );
+                    let _ = self.studio.sample_field_scope_if_due(
+                        standalone,
+                        &mut self.session,
+                        &self.play,
+                    );
                     let _ = self.refresh_cmd_overlay(view);
                     self.refresh_inspector_overlay(view);
                     self.refresh_pen_overlay(win_w, win_h, scale_px, place_a);
@@ -544,6 +549,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                 (pair.left.picture, &pair.left.branch),
                 (pair.right.picture, &pair.right.branch),
             );
+            let _ =
+                self.studio
+                    .sample_field_scope_if_due(standalone, &mut self.session, &self.play);
             let _ = self.refresh_cmd_overlay(view);
             self.refresh_inspector_overlay(view);
             self.refresh_pen_overlay(size.width, size.height, scale_px, place_a);
