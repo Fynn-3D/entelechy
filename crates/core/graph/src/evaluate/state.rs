@@ -445,6 +445,7 @@ impl Evaluator {
         }
 
         self.pruned = false;
+        self.deferred_after_state = false;
         self.recover(runtime);
         self.confirm(runtime)?;
         self.forget_runs(runtime);

@@ -13,8 +13,8 @@ use entelechy_kernel::{Runtime, Value};
 
 use crate::kernels::{Batch, Change, Defined, Kernels};
 use crate::sources::{
-    Expanded, Named, Naming, declarations_for, functions_checked, is_library, locate_document,
-    named_id,
+    Expanded, Named, Naming, declarations_with_fallback, functions_checked, is_library,
+    locate_document, named_id,
 };
 use crate::store::{Stamp, Store};
 use crate::{Diagnostic, Event};
@@ -1376,12 +1376,12 @@ impl Scene {
         source: &str,
         kernels: &Kernels,
     ) -> Result<entelechy_kernel::Validated, Diagnostic> {
-        let kernel = self.resolve_source(source)?;
+        let (kernel, owner) = self.resolve_source_inner(source, None, Some(kernels))?;
         entelechy_compiler::compile_kernel(&kernel, None).map_err(|e| {
             kernels.located(
                 self.store.as_ref(),
                 Diagnostic::from(&e),
-                &self.root,
+                owner.as_deref().unwrap_or(&self.root),
                 &self.root,
             )
         })
@@ -1390,6 +1390,29 @@ impl Scene {
     /// `source`, one Kernel, as [`Scene::compile_source`] reads it: its own
     /// and `use`d declarations, then the scene's shared ones.
     pub fn resolve_source(&self, source: &str) -> Result<entelechy_language::Kernel, Diagnostic> {
+        self.resolve_source_inner(source, None, None)
+            .map(|(kernel, _)| kernel)
+    }
+
+    /// Like [`Scene::resolve_source`], resolving relative `use` items from
+    /// `owner`'s directory first (with cycle checks rooted at `owner`) and
+    /// falling back to the scene root's directory when `owner` is `None` or a
+    /// target lies relative to the scene root.
+    pub fn resolve_source_with_owner(
+        &self,
+        source: &str,
+        owner: Option<&Path>,
+    ) -> Result<entelechy_language::Kernel, Diagnostic> {
+        self.resolve_source_inner(source, owner, None)
+            .map(|(kernel, _)| kernel)
+    }
+
+    fn resolve_source_inner(
+        &self,
+        source: &str,
+        owner: Option<&Path>,
+        kernels: Option<&Kernels>,
+    ) -> Result<(entelechy_language::Kernel, Option<PathBuf>), Diagnostic> {
         let mut document =
             entelechy_language::parse_document(source).map_err(|e| Diagnostic::from(&e))?;
         if document.kernels.len() != 1 {
@@ -1398,7 +1421,18 @@ impl Scene {
                 document.kernels.len()
             )));
         }
-        let base = self.root.parent().unwrap_or_else(|| Path::new("."));
+        let resolved_owner = owner.or_else(|| {
+            kernels.and_then(|k| {
+                named_id(&document.kernels[0])
+                    .ok()
+                    .and_then(|id| k.owner(&id))
+            })
+        });
+        let scene_base = self.root.parent().unwrap_or_else(|| Path::new("."));
+        let (base, fallback) = match resolved_owner.and_then(Path::parent) {
+            Some(dir) if dir != scene_base => (dir, Some(scene_base)),
+            _ => (scene_base, None),
+        };
         let entelechy_language::Declarations {
             mut structs,
             mut types,
@@ -1407,9 +1441,11 @@ impl Scene {
         } = if document.uses.is_empty() {
             entelechy_language::Declarations::default()
         } else {
-            declarations_for(
+            declarations_with_fallback(
                 self.store.as_ref(),
+                resolved_owner,
                 base,
+                fallback,
                 &document.uses,
                 entelechy_language::Own::of(&document),
             )
@@ -1447,7 +1483,10 @@ impl Scene {
             }
         }
         document.resolve((&structs, &types, &functions));
-        Ok(document.kernels.swap_remove(0))
+        Ok((
+            document.kernels.swap_remove(0),
+            resolved_owner.map(Path::to_path_buf),
+        ))
     }
 }
 

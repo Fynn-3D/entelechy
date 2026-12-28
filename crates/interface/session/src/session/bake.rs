@@ -147,6 +147,8 @@ impl Session {
             if !self.has_evaluated {
                 let ctx = self.last_context();
                 self.evaluate(&ctx).map_err(|e| self.told(&e))?;
+            } else if let Some((out_node, out_port)) = self.output_source(Some(name)) {
+                self.warm(&out_node, &out_port).map_err(|e| self.told(&e))?;
             }
             self.output(Some(name)).map_err(|e| e.to_string())?
         } else if let Some(node_name) = node {
@@ -156,6 +158,9 @@ impl Session {
                 .unwrap_or_else(|| self.primary_output_port(&id));
             let port_name = resolved_port.as_str();
             let mut temp_pinned = false;
+            if self.has_evaluated && self.world.evaluator.outputs_deferred() {
+                self.warm(&id, port_name).map_err(|e| self.told(&e))?;
+            }
             if self.cached(&id, port_name).is_none() {
                 if !self.has_evaluated {
                     let ctx = self.last_context();
@@ -247,6 +252,9 @@ impl Session {
         node: &entelechy_graph::NodeId,
         port: &str,
     ) -> Result<bool, String> {
+        if self.has_evaluated && self.world.evaluator.outputs_deferred() {
+            self.warm(node, port).map_err(|e| self.told(&e))?;
+        }
         if self.cached(node, port).is_some() {
             return Ok(false);
         }

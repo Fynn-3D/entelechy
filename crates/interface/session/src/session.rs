@@ -1196,10 +1196,10 @@ impl Session {
             .unwrap_or_else(|| (node.clone(), port.to_owned()))
     }
 
-    /// Makes `node.port` readable when it was let go cold, or when it sits in
-    /// an offloaded audio cone skipped by main frames: runs a pure
-    /// non-committing trial under the last frame's context without disturbing
-    /// committed state or the real-time sound worker.
+    /// Makes `node.port` readable when it was let go cold, skipped by an
+    /// offloaded audio cone, or deferred by a headless [`Session::step_state`]:
+    /// runs a pure non-committing trial under the last frame's context without
+    /// disturbing committed state or the real-time sound worker.
     pub fn warm(
         &mut self,
         node: &entelechy_graph::NodeId,
@@ -1212,6 +1212,35 @@ impl Session {
             .resolve_port_alias(&producer, &port_name)
             .map(|(n, _)| n)
             .unwrap_or(producer);
+        if self.has_evaluated && self.world.evaluator.outputs_deferred() {
+            self.repin();
+            let graph = self
+                .world
+                .backing
+                .shared_graph()
+                .cloned()
+                .ok_or_else(no_scene)?;
+            let mut context = self.last_context;
+            let is_sound_target = self.is_offloaded_node(&producer)
+                || self
+                    .sound_output_name()
+                    .and_then(|name| self.output_source(Some(name)))
+                    .is_some_and(|(sound_node, sound_port)| {
+                        let (sound_prod, _) = self.producer(&sound_node, &sound_port);
+                        sound_prod == producer
+                    });
+            if context.rate <= 0.0 && is_sound_target {
+                context.rate = 48_000.0;
+            }
+            return self.world.evaluator.materialize_deferred_for_reading(
+                &graph,
+                &mut self.runtime,
+                self.world.backing.handles(),
+                &context,
+                self.world.backing.params(),
+                &producer,
+            );
+        }
         if self.world.evaluator.is_cold(&producer) {
             let graph = self.world.backing.graph().ok_or_else(no_scene)?;
             let context = self.last_context;

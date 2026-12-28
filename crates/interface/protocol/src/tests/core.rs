@@ -1050,3 +1050,450 @@ output sound <- apu.result to sound;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_after_step_state_materializes_deferred_outputs_without_advancing_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-step-read-materialize-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"kernel sr.seed@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+kernel sr.inc@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return at(prev, 0) + 1; }
+}
+kernel sr.mid@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    param scale: Float = 1.0;
+    output result: Rows<Float>;
+    compute { return float(at(count, 0)) * scale; }
+}
+kernel sr.view@1 {
+    requires { field.read; field.write; time.read; }
+    input mid: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(mid) + time() * 10.0; }
+}
+kernel sr.tone@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    output result: Rows<Float>;
+    compute {
+        let amp = min(float(at(count, 0)) * 0.05, 0.9);
+        return sin(float(element()) * 0.25) * amp;
+    }
+}
+kernel sr.lonely@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 42.0; }
+}
+param scale: Float = 1.0;
+node seed: sr.seed@1 { domain = 1; }
+node counter: sr.inc@1 { prev <~ counter.result from seed.result; domain = 1; }
+node mid: sr.mid@1 { count <- counter.result; scale = scale; domain = 1; }
+node view: sr.view@1 { mid <- mid.result; domain = 1; }
+node tone: sr.tone@1 { count <- counter.result; domain = 64; }
+node lonely: sr.lonely@1 { domain = 1; }
+output result <- view.result;
+output sound <- tone.result to sound;
+"#,
+    )
+    .unwrap();
+    let mut s = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    s.sync();
+
+    // 1. Before any evaluate or step, reading an output still requires evaluating first.
+    let err = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("evaluate before reading an output"),
+        "{err}"
+    );
+
+    // 2. Fresh multi-step warp skips stateless outputs during stepping, then `read`
+    //    materializes `result` and `sound` on demand at exact tick 5 (time = 0.4)
+    //    without advancing committed `<~` state.
+    let w1 = handle(&mut s, &json!({ "op": "evaluate", "steps": 5, "dt": 0.1 })).unwrap();
+    assert_eq!(w1["steps"], 5);
+    assert!(!w1["executed"].as_array().unwrap().contains(&json!("view")));
+    assert!(!w1["executed"].as_array().unwrap().contains(&json!("tone")));
+
+    let r1 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // counter == 5, scale == 1.0, time == 0.4 -> 5.0 + 4.0 = 9.0.
+    assert!(
+        (r1["values"][0].as_f64().unwrap() - 9.0).abs() < 1e-4,
+        "expected 9.0, got {r1}"
+    );
+
+    let wav = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "sound", "format": "wav" }),
+    )
+    .unwrap();
+    assert_eq!(wav["format"], "wav");
+    assert_eq!(wav["frames"], 64);
+    assert_eq!(wav["rate"], 48_000);
+    assert!(
+        (wav["peak"].as_f64().unwrap() - 0.25).abs() < 0.02,
+        "expected peak ~0.25 at counter=5, got {wav}"
+    );
+
+    let c1 = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "counter", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(
+        c1["values"][0], 5,
+        "reads must not advance committed `<~` state"
+    );
+
+    // 3. Unread node and fused unpinned node contracts stay intact.
+    let lonely_err = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "lonely", "from": 0, "count": 1 }),
+    )
+    .unwrap_err();
+    assert!(
+        lonely_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nothing reads node `lonely`"),
+        "{lonely_err}"
+    );
+    let mid_err = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "mid", "from": 0, "count": 1 }),
+    )
+    .unwrap_err();
+    assert!(
+        mid_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fused into `view`"),
+        "{mid_err}"
+    );
+    handle(&mut s, &json!({ "op": "pin", "node": "mid" })).unwrap();
+    let mid_pinned = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "mid", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!((mid_pinned["values"][0].as_f64().unwrap() - 5.0).abs() < 1e-4);
+    handle(&mut s, &json!({ "op": "unpin", "node": "mid" })).unwrap();
+
+    // 4. Full evaluate caches `view` at counter=6 (time=1.0 -> 16.0), then a
+    //    subsequent warp advances counter to 10 (time=1.4 -> 24.0): reading
+    //    `output: "result"` must refresh the stale cache rather than returning 16.0.
+    let _ = handle(&mut s, &json!({ "op": "evaluate", "time": 1.0 })).unwrap();
+    let r_full = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!((r_full["values"][0].as_f64().unwrap() - 16.0).abs() < 1e-4);
+
+    let _ = handle(&mut s, &json!({ "op": "evaluate", "steps": 4, "dt": 0.1 })).unwrap();
+    let r_stepped = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!(
+        (r_stepped["values"][0].as_f64().unwrap() - 24.0).abs() < 1e-4,
+        "expected refreshed 24.0 after warp, got {r_stepped}"
+    );
+
+    // 5. Updating a stateless param or publishing a stateless kernel after
+    //    stepping refreshes `read` immediately without ticking `counter`.
+    handle(
+        &mut s,
+        &json!({ "op": "param", "name": "scale", "value": 3.0 }),
+    )
+    .unwrap();
+    let r_param = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // counter == 10, scale == 3.0, time == 1.4 -> 30.0 + 14.0 = 44.0.
+    assert!(
+        (r_param["values"][0].as_f64().unwrap() - 44.0).abs() < 1e-4,
+        "expected 44.0 after param change, got {r_param}"
+    );
+
+    handle(
+        &mut s,
+        &json!({
+            "op": "publish",
+            "source": r#"kernel sr.view@1 {
+    requires { field.read; field.write; time.read; }
+    input mid: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(mid) + time() * 10.0 + 100.0; }
+}"#
+        }),
+    )
+    .unwrap();
+    let r_pub = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!(
+        (r_pub["values"][0].as_f64().unwrap() - 144.0).abs() < 1e-4,
+        "expected 144.0 after live publish, got {r_pub}"
+    );
+    let c_final = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "counter", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(
+        c_final["values"][0], 10,
+        "state counter must stay at 10 across deferred reads"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn publish_and_prepare_resolve_relative_uses_from_kernel_owner_directory() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-publish-owner-use-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("kernels/helpers")).unwrap();
+    std::fs::create_dir_all(dir.join("kernels/sub")).unwrap();
+
+    std::fs::write(
+        dir.join("shared_root.ent"),
+        "fn root_bias() -> Float { return 10.0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("kernels/helpers/palette.ent"),
+        "fn pal_base() -> Float { return 3.0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("kernels/materials.ent"),
+        "use \"helpers/palette.ent\";\nfn mat_gain() -> Float { return pal_base() * 2.0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("kernels/cycle_peer.ent"),
+        "use \"world.ent\";\nfn peer_val() -> Float { return 1.0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("kernels/world.ent"),
+        r#"use "materials.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    @range(0.0, 10.0)
+    param boost: Float = 1.0;
+    output result: Rows<Float>;
+    compute { return mat_gain() * boost; }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("kernels/sub/post.ent"),
+        r#"use "../materials.ent";
+kernel test.post@1 {
+    requires { field.read; field.write; }
+    input src: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(src) + mat_gain(); }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"use "kernels/world.ent";
+use "kernels/sub/post.ent";
+node world: test.world@1 { domain = 1; }
+node post: test.post@1 { src <- world.result; domain = 1; }
+output result <- post.result;
+"#,
+    )
+    .unwrap();
+
+    let mut s = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    s.sync();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r0 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!((r0["values"][0].as_f64().unwrap() - 12.0).abs() < 1e-4);
+
+    // 1. `prepare` and `publish` accept verbatim subdirectory source with sibling `use "materials.ent";`.
+    let edited_world = r#"use "materials.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    @range(0.0, 10.0)
+    param boost: Float = 1.0;
+    output result: Rows<Float>;
+    compute { return mat_gain() * boost * 5.0; }
+}
+"#;
+    let prep = handle(&mut s, &json!({ "op": "prepare", "source": edited_world })).unwrap();
+    assert_eq!(prep["id"], "test.world@1");
+    let pub1 = handle(&mut s, &json!({ "op": "publish", "source": edited_world })).unwrap();
+    assert_eq!(pub1["id"], "test.world@1");
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r1 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // 6.0 * 5.0 + 6.0 = 36.0.
+    assert!((r1["values"][0].as_f64().unwrap() - 36.0).abs() < 1e-4);
+
+    // 2. `kernel_ui_meta` and `trace` still resolve sibling `use` after hot-publish.
+    let world_id: entelechy_kernel::KernelId = "test.world@1".parse().unwrap();
+    let meta = s.kernel_ui_meta(&world_id);
+    let boost_meta = meta
+        .params
+        .get("boost")
+        .expect("kernel_ui_meta should preserve @range after hot-publishing a subdirectory kernel");
+    assert_eq!((boost_meta.min, boost_meta.max), (Some(0.0), Some(10.0)));
+    let traced = handle(
+        &mut s,
+        &json!({ "op": "trace", "node": "world", "at": [0] }),
+    )
+    .unwrap();
+    assert_eq!(traced["node"], "world");
+
+    // 3. Mixed `use` resolution: sibling relative (`materials.ent`), scene-root relative
+    //    (`shared_root.ent`), and legacy scene-relative (`kernels/helpers/palette.ent`) work together.
+    let mixed_world = r#"use "materials.ent";
+use "shared_root.ent";
+use "kernels/helpers/palette.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    @range(0.0, 10.0)
+    param boost: Float = 1.0;
+    output result: Rows<Float>;
+    compute { return (mat_gain() + root_bias() + pal_base()) * boost; }
+}
+"#;
+    handle(&mut s, &json!({ "op": "publish", "source": mixed_world })).unwrap();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r2 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // (6.0 + 10.0 + 3.0) + 6.0 = 25.0.
+    assert!((r2["values"][0].as_f64().unwrap() - 25.0).abs() < 1e-4);
+
+    // 4. Atomic multi-kernel batch `publish({ sources })` resolves each Kernel against its own owner dir.
+    let batch_world = r#"use "materials.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return mat_gain() + 2.0; }
+}
+"#;
+    let batch_post = r#"use "../materials.ent";
+kernel test.post@1 {
+    requires { field.read; field.write; }
+    input src: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(src) + mat_gain() * 3.0; }
+}
+"#;
+    let batch = handle(
+        &mut s,
+        &json!({
+            "op": "publish",
+            "sources": [
+                { "source": batch_world },
+                { "source": batch_post }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(batch["published"].as_array().unwrap().len(), 2);
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r3 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // (6.0 + 2.0) + 18.0 = 26.0.
+    assert!((r3["values"][0].as_f64().unwrap() - 26.0).abs() < 1e-4);
+
+    // 5. Cycle detection rooted at owner file rejects circular `use` without breaking live kernel.
+    let cyclic = r#"use "cycle_peer.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return peer_val(); }
+}
+"#;
+    let cyc_err = handle(&mut s, &json!({ "op": "publish", "source": cyclic })).unwrap_err();
+    assert!(
+        cyc_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("use each other"),
+        "expected cycle refusal, got {cyc_err}"
+    );
+
+    // 6. Missing `use` fails cleanly and preserves the running Kernel.
+    let missing = r#"use "no_such_sibling.ent";
+kernel test.world@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 0.0; }
+}
+"#;
+    assert!(handle(&mut s, &json!({ "op": "publish", "source": missing })).is_err());
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r_still = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!((r_still["values"][0].as_f64().unwrap() - 26.0).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

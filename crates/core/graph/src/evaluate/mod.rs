@@ -424,6 +424,11 @@ pub struct Evaluator {
     /// invalidated automatically when the graph identity or any watched
     /// upstream Kernel generation changes.
     expanded_adjoint: Option<ExpandedAdjointCache>,
+    /// Whether the most recent committed evaluation was a headless state step
+    /// ([`Evaluator::evaluate_state`]) that skipped stateless outputs and
+    /// non-state nodes. Cleared by any full frame evaluation, reset, or
+    /// state replacement.
+    deferred_after_state: bool,
 }
 
 struct ExpandedAdjointCache {
@@ -540,6 +545,7 @@ impl Evaluator {
     /// Releases every cached image and all committed state.
     pub fn clear(&mut self, runtime: &mut Runtime) {
         self.pruned = false;
+        self.deferred_after_state = false;
         // What only remembered runs hold goes first; the rest below.
         self.forget_runs(runtime);
         let mut released = BTreeSet::new();
@@ -610,6 +616,7 @@ impl Evaluator {
     /// dropped, since they began from the forgotten state.
     pub fn reset_state(&mut self, runtime: &mut Runtime) {
         self.pruned = false;
+        self.deferred_after_state = false;
         self.alike.clear();
         self.alike_state.clear();
         self.recover(runtime);
@@ -1049,6 +1056,77 @@ impl Evaluator {
         }
         let refresh = BTreeSet::new();
         self.materialize_for_reading(graph, runtime, externals, context, params, node, &refresh)
+    }
+
+    /// Whether the most recent committed evaluation was a headless state step
+    /// ([`Evaluator::evaluate_state`]) that deferred stateless outputs and
+    /// non-state nodes.
+    pub fn outputs_deferred(&self) -> bool {
+        self.deferred_after_state
+    }
+
+    /// Materializes `node`'s outputs on demand after a headless state step
+    /// ([`Evaluator::evaluate_state`]) without advancing committed `<~` state:
+    /// runs `node` and any uncached, cold, or non-state upstream nodes when
+    /// `node` is reachable on a normal frame (an output, pinned, or read by
+    /// one). Returns `Ok(())` without running anything if `node` is unread or
+    /// already fresh inside the committed state cone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_deferred_for_reading(
+        &mut self,
+        graph: &impl AsGraph,
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+        context: &Context,
+        params: &BTreeMap<String, Value>,
+        node: &NodeId,
+    ) -> Result<(), EvaluateError> {
+        self.recover(runtime);
+        self.confirm(runtime)?;
+        let substituted = self.with_fallbacks(graph, externals);
+        let base_shared = match &substituted {
+            Some(substituted) => Some(substituted),
+            None => graph.shared(),
+        };
+        let base_graph = substituted.as_deref().unwrap_or(graph.graph());
+        let expanded_adjoints = self.with_adjoints(base_graph, base_shared, runtime, externals)?;
+        let effective = expanded_adjoints.as_deref().unwrap_or(base_graph);
+
+        let targets = self.expand_aliased_nodes(std::iter::once(node.clone()));
+        let eff_pins = self.effective_pinned();
+        let frame_reach = effective.read_awake(eff_pins.iter().cloned(), &BTreeSet::new());
+        if !targets.iter().any(|id| frame_reach.contains(id)) {
+            return Ok(());
+        }
+        let state_cone = effective.read_state_awake(std::iter::empty(), &BTreeSet::new());
+        if targets.iter().all(|id| {
+            state_cone.contains(id) && self.ledger.entry(id).is_some() && !self.is_cold(id)
+        }) {
+            return Ok(());
+        }
+        let refresh: BTreeSet<NodeId> = effective
+            .nodes
+            .iter()
+            .map(|n| &n.id)
+            .filter(|id| !state_cone.contains(*id))
+            .cloned()
+            .collect();
+        self.trial = true;
+        let warmed = self
+            .evaluate_with(
+                graph,
+                runtime,
+                externals,
+                context,
+                params,
+                Demand::Materialize {
+                    target: node,
+                    refresh: &refresh,
+                },
+            )
+            .map(|_| ());
+        self.trial = false;
+        warmed
     }
 
     /// Materializes `node`'s outputs on demand under `context` (for example
@@ -1842,6 +1920,15 @@ impl Evaluator {
         })();
         match evaluated {
             Ok(report) => {
+                if !self.trial {
+                    match demand {
+                        Demand::State(_) => self.deferred_after_state = true,
+                        Demand::Every | Demand::Frame | Demand::For(_) => {
+                            self.deferred_after_state = false;
+                        }
+                        Demand::Read(_) | Demand::Materialize { .. } => {}
+                    }
+                }
                 self.release_replaced(runtime);
                 Ok(report)
             }

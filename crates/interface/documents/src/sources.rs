@@ -620,6 +620,22 @@ pub fn declarations_within(
     declarations_keyed(store, origin, base, uses, own).map(|(declarations, _)| declarations)
 }
 
+/// As [`declarations_within`], trying `base` first for each top-level `use`
+/// item and falling back to `fallback` when `base` does not hold that target
+/// and `fallback` does. Nested `use` items inside reached documents still
+/// resolve relative to the document that wrote them.
+pub fn declarations_with_fallback(
+    store: &dyn Store,
+    origin: Option<&Path>,
+    base: &Path,
+    fallback: Option<&Path>,
+    uses: &[entelechy_language::Use],
+    own: entelechy_language::Own<'_>,
+) -> Result<Declarations, String> {
+    let (reach, direct) = reached_with_fallback(store, origin, base, fallback, uses)?;
+    scope_reach(store, own, &reach, &direct)
+}
+
 /// [`declarations_within`], with what they are named from: where the
 /// `use` items are written and what they say, the own declarations, and
 /// every document reached with its stamp ([`scope_key`]). What is worked
@@ -799,6 +815,17 @@ impl<'a> Naming<'a> {
     }
 }
 
+/// Whether `item` resolves to an existing file, directory, or package
+/// starting from `base`.
+fn use_resolves_from(store: &dyn Store, base: &Path, item: &entelechy_language::Use) -> bool {
+    let raw = base.join(&item.path.value);
+    let resolved = resolve_package(store, &raw);
+    if store.exists(&resolved) {
+        return true;
+    }
+    in_package(store, &resolved).is_some()
+}
+
 /// Every document `uses` reaches from `base`, each walked once, and the
 /// ones it names directly; a `use` back to `origin`, or any ring of
 /// uses, is refused.
@@ -806,6 +833,18 @@ fn reached(
     store: &dyn Store,
     origin: Option<&Path>,
     base: &Path,
+    uses: &[entelechy_language::Use],
+) -> Result<(Reach, Vec<PathBuf>), String> {
+    reached_with_fallback(store, origin, base, None, uses)
+}
+
+/// Like [`reached`], checking `fallback` per top-level `use` item when `base`
+/// does not hold that target and `fallback` does.
+fn reached_with_fallback(
+    store: &dyn Store,
+    origin: Option<&Path>,
+    base: &Path,
+    fallback: Option<&Path>,
     uses: &[entelechy_language::Use],
 ) -> Result<(Reach, Vec<PathBuf>), String> {
     /// The documents `uses` names directly, after walking each one.
@@ -870,7 +909,34 @@ fn reached(
         .map(|path| vec![store.canonical(path).unwrap_or_else(|_| path.to_path_buf())])
         .unwrap_or_default();
     let mut reach = Reach::default();
-    let direct = gather(store, base, uses, &mut visited, &mut stack, &mut reach)?;
+    let direct = match fallback {
+        Some(fb) if fb != base => {
+            let mut direct = Vec::new();
+            for item in uses {
+                let item_base = if !use_resolves_from(store, base, item)
+                    && use_resolves_from(store, fb, item)
+                {
+                    fb
+                } else {
+                    base
+                };
+                for file in gather(
+                    store,
+                    item_base,
+                    std::slice::from_ref(item),
+                    &mut visited,
+                    &mut stack,
+                    &mut reach,
+                )? {
+                    if !direct.contains(&file) {
+                        direct.push(file);
+                    }
+                }
+            }
+            direct
+        }
+        _ => gather(store, base, uses, &mut visited, &mut stack, &mut reach)?,
+    };
     Ok((reach, direct))
 }
 

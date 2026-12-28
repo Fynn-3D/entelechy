@@ -295,7 +295,11 @@ impl Session {
                 .kernels
                 .ast(id, version.source())
                 .cloned()
-                .or_else(|| docs.scene.resolve_source(version.source()).ok())
+                .or_else(|| {
+                    docs.scene
+                        .resolve_source_with_owner(version.source(), docs.kernels.owner(id))
+                        .ok()
+                })
                 .or_else(|| {
                     entelechy_language::parse_document(version.source())
                         .ok()
@@ -496,6 +500,7 @@ impl Session {
         path: &Path,
     ) -> Result<Vec<u8>, String> {
         self.confirm().map_err(|error| error.to_string())?;
+        self.warm(node, port).map_err(|error| self.told(&error))?;
         let (producer, out) = self.producer(node, port);
         if self.world.evaluator.cached(&producer, &out).is_none() {
             return Err(self.why_no_value(node, port));
@@ -526,6 +531,7 @@ impl Session {
     ) -> Result<(), String> {
         let path = self.allowed_write(path)?;
         self.confirm().map_err(|error| error.to_string())?;
+        self.warm(node, port).map_err(|error| self.told(&error))?;
         let (producer, out) = self.producer(node, port);
         if self.world.evaluator.cached(&producer, &out).is_none() {
             return Err(self.why_no_value(node, port));
@@ -599,7 +605,13 @@ impl Session {
                 .kernels
                 .unoptimized(&target.kernel, version.source())
                 .or_else(|| {
-                    let kernel = docs.scene.resolve_source(version.source()).ok()?;
+                    let kernel = docs
+                        .scene
+                        .resolve_source_with_owner(
+                            version.source(),
+                            docs.kernels.owner(&target.kernel),
+                        )
+                        .ok()?;
                     entelechy_documents::kernels::Written::compiled(&kernel, &target.kernel, None)
                 }),
             Backing::Bundled(_) => None,
