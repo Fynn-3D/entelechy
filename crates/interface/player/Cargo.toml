@@ -65,7 +65,7 @@ slim-windows-dx12 = ["cpu", "gpu-dx12", "dialogs"]
 [[bin]]
 name = "entelechy-player"
 path = "src/main.rs"
-required-features = ["documents", "studio"]
+required-features = ["documents"]
 
 [[bin]]
 name = "entelechy-runner"

@@ -462,18 +462,76 @@ impl WgpuBackend {
         submission
     }
 
+    /// Opens a `wgpu::Instance` and selects the highest-performance GPU adapter.
+    ///
+    /// Honors `WGPU_BACKEND` when explicitly set. On Windows builds with Vulkan
+    /// enabled, probes `VULKAN` first so a hardware Vulkan GPU skips the ~280 ms
+    /// DX12/DXGI adapter enumeration; if Vulkan is unavailable or yields only a
+    /// software adapter, falls back seamlessly to the remaining backends (DX12).
+    fn open_instance_and_adapter(wait: Wait) -> Result<(wgpu::Instance, wgpu::Adapter), GpuError> {
+        // The fast device where there are two: a machine with a discrete card
+        // beside the processor's own is otherwise often given the processor's,
+        // in a page above all.
+        let opts = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..wgpu::RequestAdapterOptions::default()
+        };
+        let try_backends = |backends: wgpu::Backends| {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            wait.block_on(instance.request_adapter(&opts))
+                .map(|adapter| (instance, adapter))
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(env_backends) = wgpu::Backends::from_env().filter(|b| !b.is_empty()) {
+            return try_backends(env_backends).map_err(|error| GpuError(error.to_string()));
+        }
+
+        #[cfg(all(target_os = "windows", feature = "vulkan"))]
+        {
+            let mut vulkan_cpu: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+            let mut vulkan_err: Option<wgpu::RequestAdapterError> = None;
+            match try_backends(wgpu::Backends::VULKAN) {
+                Ok((instance, adapter)) => {
+                    if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+                        return Ok((instance, adapter));
+                    }
+                    vulkan_cpu = Some((instance, adapter));
+                }
+                Err(err) => vulkan_err = Some(err),
+            }
+            let fallback = wgpu::Backends::all().difference(wgpu::Backends::VULKAN);
+            if !fallback.is_empty() {
+                match try_backends(fallback) {
+                    Ok(opened) => return Ok(opened),
+                    Err(err) => {
+                        if let Some(opened) = vulkan_cpu {
+                            return Ok(opened);
+                        }
+                        return Err(GpuError(err.to_string()));
+                    }
+                }
+            }
+            if let Some(opened) = vulkan_cpu {
+                return Ok(opened);
+            }
+            Err(GpuError(vulkan_err.map(|e| e.to_string()).unwrap_or_else(
+                || "no compatible GPU adapter found".to_owned(),
+            )))
+        }
+
+        #[cfg(not(all(target_os = "windows", feature = "vulkan")))]
+        {
+            let default_backends = wgpu::InstanceDescriptor::new_without_display_handle().backends;
+            try_backends(default_backends).map_err(|error| GpuError(error.to_string()))
+        }
+    }
+
     /// Opens the fastest adapter, waiting for the device as `wait` says.
     pub fn with_wait(wait: Wait) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = wait
-            // The fast device where there are two: a machine with a discrete
-            // card beside the processor's own is otherwise often given the
-            // processor's, in a page above all.
-            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..wgpu::RequestAdapterOptions::default()
-            }))
-            .map_err(|error| GpuError(error.to_string()))?;
+        let (instance, adapter) = Self::open_instance_and_adapter(wait)?;
         let adapter_limits = adapter.limits();
         // Every buffer binding the adapter offers: a Kernel binds one buffer
         // for the output and one per input, so this limit bounds the widest

@@ -16,16 +16,22 @@ use winit::event_loop::ActiveEventLoop;
 use super::agent::AgentSupervisor;
 use super::cli::{Target, resolve_path_target, resolve_spec_target};
 use super::protocol_tap::{
-    ProtocolRequestSummary, ProtocolTap, attention_is_mutating, attention_is_silent_poll,
-    extract_touched_kernels_from_envelope, summarize_protocol_envelope, summarize_protocol_request,
-    summarize_protocol_request_json, truncate_chars,
+    ProtocolRequestSummary, attention_is_mutating, summarize_protocol_envelope,
+    summarize_protocol_request_json,
+};
+#[cfg(feature = "studio")]
+use super::protocol_tap::{
+    ProtocolTap, attention_is_silent_poll, extract_touched_kernels_from_envelope,
+    summarize_protocol_request, truncate_chars,
 };
 use super::stage::{LoadedScene, OpenedCapsuleInfo, PendingLoad, StageEnv};
 
 pub(crate) struct PendingOpen {
     id: Json,
     requested: String,
+    #[cfg(feature = "studio")]
     from: String,
+    #[cfg(feature = "studio")]
     started_at: Instant,
     title: String,
     kind: &'static str,
@@ -47,8 +53,10 @@ pub(crate) struct DevHooks {
     pub(crate) pending_open: Option<PendingOpen>,
     pub(crate) requests: Option<Receiver<entelechy_protocol::Incoming>>,
     pub(crate) requests_tx: Option<std::sync::mpsc::Sender<entelechy_protocol::Incoming>>,
+    #[cfg(feature = "studio")]
     pub(crate) stdio_serving: bool,
     pub(crate) origins: Vec<String>,
+    #[cfg(feature = "studio")]
     pub(crate) protocol_taps: Vec<ProtocolTap>,
     pub(crate) pending_watches: Vec<PendingAttentionWatch>,
     pub(crate) client_agents: std::collections::HashMap<String, String>,
@@ -112,6 +120,7 @@ fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
     }
 }
 
+#[cfg(feature = "studio")]
 fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
     let mut i = 0;
     let mut woke = false;
@@ -252,7 +261,7 @@ impl DevHooks {
                 Err(json!({ "message": "superseded by another `open`" })),
             ));
         }
-        if let Ok((stage_session, mut stage_play)) = self.stage.open_empty(keep_hud) {
+        if let Ok((stage_session, mut stage_play)) = self.stage.open_placeholder(keep_hud) {
             let badge = self.stage.badge();
             let card = loading_card(&badge, &pending.title, &pending.progress);
             stage_play.set_stage_card(Some(card));
@@ -372,9 +381,6 @@ impl WindowHooks for DevHooks {
 
     fn poll_pending(runner: &mut WindowRunner<Self>, event_loop: &ActiveEventLoop) {
         if let Some(loading) = &runner.hooks.loading {
-            if runner.loading_presented {
-                loading.go.store(true, Ordering::Release);
-            }
             match loading.receiver.try_recv() {
                 Ok(Ok(loaded)) => {
                     let capsule_opened = Self::apply_loaded(runner, loaded);
@@ -440,36 +446,48 @@ impl WindowHooks for DevHooks {
                                 &runner.session.overlay_relative_paths(),
                             );
                         }
-                        let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
-                        let summary = format!("opened {} ({})", opened.title, opened.kind);
                         opened
                             .reply
                             .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
-                        runner.inspector_mut().push_protocol_event(
-                            "open",
-                            opened.from,
-                            opened.requested,
-                            true,
-                            summary,
-                            elapsed_ms,
-                        );
+                        #[cfg(feature = "studio")]
+                        {
+                            let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
+                            let summary = format!("opened {} ({})", opened.title, opened.kind);
+                            runner.inspector_mut().push_protocol_event(
+                                "open",
+                                opened.from,
+                                opened.requested,
+                                true,
+                                summary,
+                                elapsed_ms,
+                            );
+                        }
                     }
                 }
                 Ok(Err(why)) => {
                     if let Some(opened) = runner.hooks.pending_open.take() {
-                        let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
                         opened.reply.send(entelechy_protocol::envelope(
                             &opened.id,
                             Err(json!({ "message": &why })),
                         ));
-                        runner.inspector_mut().push_protocol_event(
-                            "open",
-                            opened.from,
-                            opened.requested,
-                            false,
-                            why.clone(),
-                            elapsed_ms,
-                        );
+                        #[cfg(feature = "studio")]
+                        {
+                            let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
+                            runner.inspector_mut().push_protocol_event(
+                                "open",
+                                opened.from,
+                                opened.requested,
+                                false,
+                                why.clone(),
+                                elapsed_ms,
+                            );
+                        }
+                    }
+                    let keep_hud = runner.play.hud();
+                    if let Ok((stage_session, stage_play)) = runner.hooks.stage.open_empty(keep_hud)
+                    {
+                        runner.session = stage_session;
+                        runner.play = stage_play;
                     }
                     runner.hooks.empty_stage = true;
                     runner.hooks.loading = None;
@@ -523,11 +541,14 @@ impl WindowHooks for DevHooks {
             let mut served = ServedRunner(runner);
             answers.poll(&mut served)
         };
+        #[cfg(feature = "studio")]
         drain_protocol_taps(runner);
         const MAX_PROTOCOL_DRAIN: Duration = Duration::from_millis(40);
         let drain_started = Instant::now();
         let mut processed = 0usize;
-        while let Some(mut incoming) = pending.pop_front() {
+        while let Some(incoming) = pending.pop_front() {
+            #[cfg(feature = "studio")]
+            let mut incoming = incoming;
             if should_yield_protocol_drain(processed, drain_started.elapsed(), MAX_PROTOCOL_DRAIN) {
                 pending.push_front(incoming);
                 runner.hooks.deferred = pending;
@@ -587,12 +608,15 @@ impl WindowHooks for DevHooks {
                     runner.hooks.deferred = pending;
                     break;
                 }
+                #[cfg(feature = "studio")]
                 let open_from = incoming.from.clone();
+                #[cfg(feature = "studio")]
                 let open_started = Instant::now();
                 let Ok((id, request)) = incoming.parsed.as_ref() else {
                     continue;
                 };
                 if let Err(error) = entelechy_protocol::ops::check(request) {
+                    #[cfg(feature = "studio")]
                     let msg = error
                         .get("message")
                         .and_then(Json::as_str)
@@ -601,6 +625,7 @@ impl WindowHooks for DevHooks {
                     incoming
                         .reply
                         .send(entelechy_protocol::envelope(id, Err(error)));
+                    #[cfg(feature = "studio")]
                     runner.inspector_mut().push_protocol_event(
                         "open",
                         open_from,
@@ -683,7 +708,9 @@ impl WindowHooks for DevHooks {
                         runner.hooks.pending_open = Some(PendingOpen {
                             id: id.clone(),
                             requested,
+                            #[cfg(feature = "studio")]
                             from: open_from,
+                            #[cfg(feature = "studio")]
                             started_at: open_started,
                             title,
                             kind,
@@ -699,6 +726,7 @@ impl WindowHooks for DevHooks {
                             id,
                             Err(json!({ "message": &why })),
                         ));
+                        #[cfg(feature = "studio")]
                         runner.inspector_mut().push_protocol_event(
                             "open",
                             open_from,
@@ -731,70 +759,74 @@ impl WindowHooks for DevHooks {
                     .client_agents
                     .insert(incoming.from.clone(), norm);
             }
-            let req_sum = summarize_protocol_request(&incoming);
-            let silent_if_ok = incoming
-                .parsed
-                .as_ref()
-                .ok()
-                .is_some_and(|(_, req)| attention_is_silent_poll(req));
-            let tap_from = runner
-                .hooks
-                .client_agents
-                .get(&incoming.from)
-                .map(|name| format!("@{name}"))
-                .unwrap_or_else(|| incoming.from.clone());
-            let (tap_tx, tap_rx) = channel();
-            let original_reply = std::mem::replace(
-                &mut incoming.reply,
-                entelechy_protocol::Reply::Connection(tap_tx),
-            );
-            let tap_universe = req_sum.universe.or_else(|| {
-                if matches!(
-                    req_sum.op.as_str(),
-                    "universe" | "open" | "catalog" | "help"
-                ) {
-                    return None;
-                }
-                if req_sum.op == "attention"
-                    && let Ok((_, req)) = incoming.parsed.as_ref()
-                    && let Some(iid) = req.get("intent_id").and_then(Json::as_u64)
-                    && let Some(u) = runner
-                        .play
-                        .attention()
-                        .mention_by_id(iid)
-                        .and_then(|m| m.universe.clone())
-                {
-                    return Some(u);
-                }
-                runner
-                    .session
-                    .stage_status()
-                    .focused_branch
-                    .or_else(|| {
-                        runner
-                            .session
-                            .multiverse_head()
-                            .and_then(|(b, ..)| b.map(str::to_owned))
-                    })
-                    .or_else(|| Some("main".to_owned()))
-            });
-            runner.hooks.protocol_taps.push(ProtocolTap {
-                op: req_sum.op,
-                from: tap_from,
-                detail: req_sum.detail,
-                req_preview: req_sum.req_preview,
-                touched_params: req_sum.touched_params,
-                universe: tap_universe,
-                silent_if_ok,
-                started_at: Instant::now(),
-                original_reply,
-                rx: tap_rx,
-            });
+            #[cfg(feature = "studio")]
+            {
+                let req_sum = summarize_protocol_request(&incoming);
+                let silent_if_ok = incoming
+                    .parsed
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|(_, req)| attention_is_silent_poll(req));
+                let tap_from = runner
+                    .hooks
+                    .client_agents
+                    .get(&incoming.from)
+                    .map(|name| format!("@{name}"))
+                    .unwrap_or_else(|| incoming.from.clone());
+                let (tap_tx, tap_rx) = channel();
+                let original_reply = std::mem::replace(
+                    &mut incoming.reply,
+                    entelechy_protocol::Reply::Connection(tap_tx),
+                );
+                let tap_universe = req_sum.universe.or_else(|| {
+                    if matches!(
+                        req_sum.op.as_str(),
+                        "universe" | "open" | "catalog" | "help"
+                    ) {
+                        return None;
+                    }
+                    if req_sum.op == "attention"
+                        && let Ok((_, req)) = incoming.parsed.as_ref()
+                        && let Some(iid) = req.get("intent_id").and_then(Json::as_u64)
+                        && let Some(u) = runner
+                            .play
+                            .attention()
+                            .mention_by_id(iid)
+                            .and_then(|m| m.universe.clone())
+                    {
+                        return Some(u);
+                    }
+                    runner
+                        .session
+                        .stage_status()
+                        .focused_branch
+                        .or_else(|| {
+                            runner
+                                .session
+                                .multiverse_head()
+                                .and_then(|(b, ..)| b.map(str::to_owned))
+                        })
+                        .or_else(|| Some("main".to_owned()))
+                });
+                runner.hooks.protocol_taps.push(ProtocolTap {
+                    op: req_sum.op,
+                    from: tap_from,
+                    detail: req_sum.detail,
+                    req_preview: req_sum.req_preview,
+                    touched_params: req_sum.touched_params,
+                    universe: tap_universe,
+                    silent_if_ok,
+                    started_at: Instant::now(),
+                    original_reply,
+                    rx: tap_rx,
+                });
+            }
             let mut served = ServedRunner(runner);
             quit |= answers.answer(&mut served, incoming);
             processed += 1;
         }
         runner.hooks.answers = answers;
+        #[cfg(feature = "studio")]
         drain_protocol_taps(runner);
         drain_pending_watches(runner);
         if composed && runner.hooks.empty_stage && runner.session.graph().is_some() {
@@ -969,6 +1001,7 @@ impl WindowHooks for DevHooks {
         Ok(msg)
     }
 
+    #[cfg(feature = "studio")]
     fn protocol_status(&self) -> entelechy_player::inspector::ProtocolStatus {
         let agent_cmd = self
             .agent_supervisor
@@ -1186,7 +1219,7 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
         }
         let measured = entelechy_protocol::measure_asked(request);
         self.0.session.set_measured(measured);
-        let frame = self.0.frame();
+        let frame = self.0.frame_forced();
         if measured {
             self.0.session.set_measured(false);
         }

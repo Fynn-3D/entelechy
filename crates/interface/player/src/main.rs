@@ -45,6 +45,7 @@ fn main() -> ExitCode {
 
     let mut requests = None;
     let mut requests_tx = None;
+    #[cfg(feature = "studio")]
     let mut stdio_serving = false;
     let mut listen_bound = None;
     let interactive_banner = entelechy_session::banner::should_print();
@@ -85,7 +86,10 @@ fn main() -> ExitCode {
             eprintln!("error: cannot read standard input: {error}");
             return ExitCode::FAILURE;
         }
-        stdio_serving = true;
+        #[cfg(feature = "studio")]
+        {
+            stdio_serving = true;
+        }
         requests = Some(receiver);
         if !interactive_banner {
             eprintln!("serving the creation protocol on stdin/stdout");
@@ -175,17 +179,6 @@ fn main() -> ExitCode {
     if !banner_shown {
         eprintln!("backend: {backend_name}");
     }
-    let gamepad = Gamepad::open();
-    if !banner_shown || gamepad.as_ref().is_some_and(|p| p.connected() > 0) {
-        eprintln!(
-            "gamepad: {}",
-            match &gamepad {
-                Some(pad) if pad.connected() > 0 => "connected, mapped to arrows, Z, X, Enter",
-                Some(_) => "none connected; a pad plugged in later maps to arrows, Z, X, Enter",
-                None => "unavailable",
-            }
-        );
-    }
     let stage = StageEnv {
         warm: Arc::new(warm),
         backend_name,
@@ -196,16 +189,11 @@ fn main() -> ExitCode {
         show_while_building: options.show_while_building,
     };
 
-    let (session, mut play) = match stage.open_empty(false) {
-        Ok(opened) => opened,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Start background scene/capsule compilation BEFORE opening gamepads,
+    // event loop, native window, and GPU swapchain presenter so Kernel sync
+    // overlaps window bring-up instead of sitting idle behind it.
     let mut empty_stage = true;
     let mut loading = None;
-
     if !matches!(initial_target, Target::EmptyStage) {
         let (w, h) = options
             .window
@@ -230,11 +218,42 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let card = loading_card(&stage.badge(), &pending.title, &pending.progress);
-        play.set_stage_card(Some(card));
         empty_stage = false;
         loading = Some(pending);
     }
+
+    let gamepad = Gamepad::open();
+    if !banner_shown || gamepad.as_ref().is_some_and(|p| p.connected() > 0) {
+        eprintln!(
+            "gamepad: {}",
+            match &gamepad {
+                Some(pad) if pad.connected() > 0 => "connected, mapped to arrows, Z, X, Enter",
+                Some(_) => "none connected; a pad plugged in later maps to arrows, Z, X, Enter",
+                None => "unavailable",
+            }
+        );
+    }
+
+    let (session, play) = if let Some(pending) = &loading {
+        let (session, mut play) = match stage.open_placeholder(false) {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let card = loading_card(&stage.badge(), &pending.title, &pending.progress);
+        play.set_stage_card(Some(card));
+        (session, play)
+    } else {
+        match stage.open_empty(false) {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
 
     let hooks = DevHooks {
         stage,
@@ -243,8 +262,10 @@ fn main() -> ExitCode {
         pending_open: None,
         requests,
         requests_tx,
+        #[cfg(feature = "studio")]
         stdio_serving,
         origins: options.origins,
+        #[cfg(feature = "studio")]
         protocol_taps: Vec::new(),
         pending_watches: Vec::new(),
         client_agents: std::collections::HashMap::new(),
@@ -263,6 +284,7 @@ fn main() -> ExitCode {
         fullscreen: options.fullscreen,
     };
     let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
+    #[cfg(feature = "studio")]
     if options.serve && !options.minimal {
         runner
             .inspector_mut()

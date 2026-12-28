@@ -30,6 +30,7 @@ use crate::audio::Audio;
 use crate::gamepad::Gamepad;
 use crate::sound_worker::SoundWorker;
 
+use audio_sync::PendingAudioStart;
 use studio::StudioSlot;
 
 /// The window `window()` reads before one opens, when none was asked for.
@@ -254,12 +255,11 @@ pub struct WindowRunner<H> {
     presenter: Option<Presenter>,
     last_output: Option<entelechy_kernel::Handle>,
     last_frame: Option<entelechy_kernel::Image>,
-    /// Whether the current loading card has been provably presented at least once.
-    pub loading_presented: bool,
     /// Last output picture dimensions in pixels.
     pub last_size: (u32, u32),
     audio: Option<Audio>,
     sound_worker: Option<SoundWorker>,
+    starting_audio: Option<PendingAudioStart>,
     pending_audio_slice: Option<(Arc<Graph>, AudioSlice)>,
     offload_checked: Option<(Arc<Graph>, Option<NodeId>)>,
     gamepad: Option<Gamepad>,
@@ -327,10 +327,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             presenter: None,
             last_output: None,
             last_frame: None,
-            loading_presented: false,
             last_size: (0, 0),
             audio: None,
             sound_worker: None,
+            starting_audio: None,
             pending_audio_slice: None,
             offload_checked: None,
             gamepad,
@@ -470,7 +470,6 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_output = None;
         self.last_frame = None;
         self.last_size = (0, 0);
-        self.loading_presented = false;
         self.last_full_frame_ms = None;
         self.studio.on_scene_switch();
         self.sync_inspector_cursor();

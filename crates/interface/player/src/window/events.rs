@@ -607,6 +607,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             && !has_pad
             && !self.studio.cmd_open(self.play.is_standalone())
         {
+            if self.starting_audio.is_some() {
+                self.pace_resting_redraw(event_loop, Duration::from_millis(16));
+                return;
+            }
             let now_s = self.play.now();
             let mark_alive = self.play.attention().mark(now_s).is_some();
             if mark_alive

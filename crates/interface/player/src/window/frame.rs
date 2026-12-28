@@ -20,6 +20,18 @@ use super::{WindowHooks, WindowRunner, clock, should_download_after_present_erro
 impl<H: WindowHooks> WindowRunner<H> {
     /// Evaluates one frame and presents it to the window (and audio stream).
     pub fn frame(&mut self) -> Option<entelechy_graph::Report> {
+        self.frame_inner(false)
+    }
+
+    /// Evaluates one frame unconditionally (bypassing Studio UI occlusion/gesture
+    /// frame-skipping) for explicit Creation Protocol `evaluate` requests.
+    pub fn frame_forced(&mut self) -> Option<entelechy_graph::Report> {
+        self.frame_inner(true)
+    }
+
+    fn frame_inner(&mut self, force_eval: bool) -> Option<entelechy_graph::Report> {
+        #[cfg(not(feature = "studio"))]
+        let _ = force_eval;
         if let Some(gamepad) = &mut self.gamepad {
             gamepad.poll(&mut self.play);
         }
@@ -42,6 +54,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             && !self.hooks.is_serving()
             && !self.play.replaying()
             && self.audio.is_none()
+            && self.starting_audio.is_none()
         {
             return None;
         }
@@ -74,7 +87,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         let insp_changed = self.studio.insp_rev(standalone) != insp_rev_before;
 
         #[cfg(feature = "studio")]
-        if let Some(output) = self.last_output {
+        if !force_eval && let Some(output) = self.last_output {
             let audio_active = self.audio.is_some();
             let audio_cushioned = !audio_active
                 || self
@@ -120,8 +133,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                             self.play.landed_rect(placement, self.last_size);
                         }
                     }
-                } else if self.play.panel().is_some() && self.show_blank_overlay() {
-                    self.loading_presented = true;
+                } else if self.play.panel().is_some() {
+                    let _ = self.show_blank_overlay();
                 }
                 None
             }
@@ -182,7 +195,10 @@ impl<H: WindowHooks> WindowRunner<H> {
     /// single zero-readback GPU pass (or software blit fallback).
     #[cfg(feature = "studio")]
     fn frame_stage(&mut self, view: View) -> Option<entelechy_graph::Report> {
-        if self.sound_worker.is_some() || self.pending_audio_slice.is_some() {
+        if self.sound_worker.is_some()
+            || self.starting_audio.is_some()
+            || self.pending_audio_slice.is_some()
+        {
             self.stop_sound_worker();
         }
         let window_minimized = self.window.as_ref().is_some_and(|window| {

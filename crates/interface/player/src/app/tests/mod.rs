@@ -321,8 +321,10 @@ fn summarizes_protocol_requests_and_hot_starts_serve() {
         pending_open: None,
         requests: None,
         requests_tx: None,
+        #[cfg(feature = "studio")]
         stdio_serving: false,
         origins: Vec::new(),
+        #[cfg(feature = "studio")]
         protocol_taps: Vec::new(),
         pending_watches: Vec::new(),
         client_agents: std::collections::HashMap::new(),
@@ -332,14 +334,18 @@ fn summarizes_protocol_requests_and_hot_starts_serve() {
         folder: Vec::new(),
         folder_allow: Vec::new(),
     };
+    #[cfg(feature = "studio")]
     assert!(!hooks.protocol_status().serving);
     let started = hooks
         .start_serve(Some("127.0.0.1:0".into()), &mut session, &mut play)
         .expect("hot-start protocol listener");
     assert!(started.contains("entelechy mcp --attach 127.0.0.1:"));
-    let st = hooks.protocol_status();
-    assert!(st.serving);
-    assert!(st.attach_command().is_some());
+    #[cfg(feature = "studio")]
+    {
+        let st = hooks.protocol_status();
+        assert!(st.serving);
+        assert!(st.attach_command().is_some());
+    }
 }
 
 #[test]
@@ -392,8 +398,10 @@ fn desktop_capsule_auto_points_to_real_keygen_command() {
         pending_open: None,
         requests: None,
         requests_tx: None,
+        #[cfg(feature = "studio")]
         stdio_serving: false,
         origins: Vec::new(),
+        #[cfg(feature = "studio")]
         protocol_taps: Vec::new(),
         pending_watches: Vec::new(),
         client_agents: std::collections::HashMap::new(),
@@ -606,7 +614,6 @@ fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
             None,
         )
         .expect("spawn_load multi-capsule");
-    pending.go.store(true, std::sync::atomic::Ordering::Release);
     let mut loaded = pending
         .receiver
         .recv()
@@ -638,4 +645,46 @@ fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn placeholder_stage_renders_loading_card_without_compiling_empty_stage() {
+    let (warm, _, _) = Warm::open_for_window(
+        "jit",
+        entelechy_session::Limits::default(),
+        entelechy_gpu::Wait::blocking(),
+    )
+    .unwrap();
+    let stage = StageEnv {
+        warm: Arc::new(warm),
+        backend_name: "jit",
+        base_options: entelechy_session::SessionOptions::default(),
+        organ_dirs: Vec::new(),
+        serve: false,
+        listen_bound: None,
+        show_while_building: false,
+    };
+    let (mut session, mut play) = stage.open_placeholder(false).unwrap();
+    assert!(
+        session.graph().is_none(),
+        "placeholder skips compiling EMPTY_STAGE void Kernel"
+    );
+    let progress = Progress::default();
+    play.set_stage_card(Some(loading_card(&stage.badge(), "megacity", &progress)));
+    let view = entelechy_stage::View {
+        window: [960.0, 540.0],
+        scale: 2.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    assert!(matches!(
+        play.frame(&mut session, view),
+        entelechy_stage::Frame::Wait
+    ));
+    let panel = play.panel().expect("loading card rendered on placeholder");
+    assert!(panel.centered);
+    assert!(
+        !play.resting(),
+        "active loading card keeps redrawing while progress advances"
+    );
 }

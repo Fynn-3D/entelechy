@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
 
 use entelechy_kernel::Progress;
 use entelechy_player::window::{SystemClipboard, clock};
@@ -40,7 +39,6 @@ pub(crate) struct PendingLoad {
     pub(crate) title: String,
     pub(crate) progress: Progress,
     pub(crate) fusing: Arc<AtomicBool>,
-    pub(crate) go: Arc<AtomicBool>,
     pub(crate) aborted: Arc<AtomicBool>,
     pub(crate) receiver: Receiver<Result<LoadedScene, String>>,
 }
@@ -48,7 +46,6 @@ pub(crate) struct PendingLoad {
 impl Drop for PendingLoad {
     fn drop(&mut self) {
         self.aborted.store(true, Ordering::Release);
-        self.go.store(true, Ordering::Release);
     }
 }
 
@@ -104,6 +101,33 @@ impl StageEnv {
 
         let mut play = Play::new(clock);
         play.set_stage_card(Some(self.empty_card(None)));
+        if self.serve {
+            play.set_always_clocked(&mut session, true);
+        }
+        if keep_hud {
+            play.set_hud(&mut session, true);
+        }
+        Ok((session, play))
+    }
+
+    /// Opens a zero-compile placeholder session while a target scene or capsule
+    /// compiles on the background loader thread. Skips `EMPTY_STAGE` Kernel
+    /// compilation and package directory scanning; `Play::frame` renders the
+    /// active `loading_card` directly via `Frame::Wait`.
+    pub(crate) fn open_placeholder(&self, keep_hud: bool) -> Result<(Session, Play), String> {
+        let mut session_options = self.base_options.clone();
+        session_options.library = None;
+        session_options.overrides = Default::default();
+        session_options.params.clear();
+        session_options.packages.clear();
+        let stage_path = PathBuf::from("__stage__/loading.esn");
+        let kept = Arc::new(Kept::new(session_options.store()));
+        session_options.scene = Some(stage_path);
+
+        let mut session = session_options.open_over_in(self.warm.runtime(), kept)?;
+        session.set_background(true);
+
+        let mut play = Play::new(clock);
         if self.serve {
             play.set_always_clocked(&mut session, true);
         }
@@ -302,20 +326,12 @@ impl StageEnv {
         let progress = Progress::default();
         let fusing = Arc::new(AtomicBool::new(false));
         let fusing_worker = Arc::clone(&fusing);
-        let go = Arc::new(AtomicBool::new(false));
-        let go_worker = Arc::clone(&go);
         let aborted = Arc::new(AtomicBool::new(false));
         let aborted_worker = Arc::clone(&aborted);
         let (sender, receiver) = channel();
         std::thread::Builder::new()
             .name("entelechy-capsule-load".into())
             .spawn(move || {
-                let waited = Instant::now();
-                while !go_worker.load(Ordering::Acquire)
-                    && waited.elapsed() < Duration::from_millis(500)
-                {
-                    std::thread::sleep(Duration::from_millis(4));
-                }
                 if aborted_worker.load(Ordering::Acquire) {
                     return;
                 }
@@ -505,7 +521,6 @@ impl StageEnv {
             title,
             progress,
             fusing,
-            go,
             aborted,
             receiver,
         })
@@ -541,20 +556,12 @@ impl StageEnv {
         let progress = session.progress();
         let fusing = Arc::new(AtomicBool::new(false));
         let fusing_worker = Arc::clone(&fusing);
-        let go = Arc::new(AtomicBool::new(false));
-        let go_worker = Arc::clone(&go);
         let aborted = Arc::new(AtomicBool::new(false));
         let aborted_worker = Arc::clone(&aborted);
         let (sender, receiver) = channel();
         std::thread::Builder::new()
             .name("entelechy-load".into())
             .spawn(move || {
-                let waited = Instant::now();
-                while !go_worker.load(Ordering::Acquire)
-                    && waited.elapsed() < Duration::from_millis(500)
-                {
-                    std::thread::sleep(Duration::from_millis(4));
-                }
                 if aborted_worker.load(Ordering::Acquire) {
                     return;
                 }
@@ -622,7 +629,6 @@ impl StageEnv {
             title,
             progress,
             fusing,
-            go,
             aborted,
             receiver,
         })

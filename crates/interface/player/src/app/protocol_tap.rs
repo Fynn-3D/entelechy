@@ -1,10 +1,13 @@
 //! Human-readable Creation Protocol request & envelope summarizers for `SESSION`.
 
+#[cfg(feature = "studio")]
 use std::sync::mpsc::Receiver;
+#[cfg(feature = "studio")]
 use std::time::Instant;
 
 use serde_json::Value as Json;
 
+#[cfg(feature = "studio")]
 pub(crate) struct ProtocolTap {
     pub(crate) op: String,
     pub(crate) from: String,
@@ -20,9 +23,12 @@ pub(crate) struct ProtocolTap {
 
 pub(crate) struct ProtocolRequestSummary {
     pub(crate) op: String,
+    #[cfg_attr(not(feature = "studio"), allow(dead_code))]
     pub(crate) detail: String,
     pub(crate) req_preview: String,
+    #[cfg_attr(not(feature = "studio"), allow(dead_code))]
     pub(crate) touched_params: Vec<String>,
+    #[cfg_attr(not(feature = "studio"), allow(dead_code))]
     pub(crate) universe: Option<String>,
 }
 
@@ -752,6 +758,7 @@ pub(crate) fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSumm
     }
 }
 
+#[cfg(any(feature = "studio", test))]
 pub(crate) fn summarize_protocol_request(
     incoming: &entelechy_protocol::Incoming,
 ) -> ProtocolRequestSummary {
@@ -1318,6 +1325,7 @@ pub(crate) fn summarize_protocol_envelope(
     (true, lines.join("\n"))
 }
 
+#[cfg(any(feature = "studio", test))]
 pub(crate) fn extract_touched_kernels_from_envelope(line: &str) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Json>(line) else {
         return Vec::new();
@@ -1359,6 +1367,7 @@ pub(crate) fn attention_is_mutating(req: &Json) -> bool {
         || req.get("clear_strokes").and_then(Json::as_bool) == Some(true)
 }
 
+#[cfg(feature = "studio")]
 pub(crate) fn attention_is_silent_poll(req: &Json) -> bool {
     if req.get("op").and_then(Json::as_str) != Some("attention") {
         return false;
