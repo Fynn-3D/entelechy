@@ -820,7 +820,7 @@ impl Inspector {
                         w: chip_w,
                         h: row_h,
                     };
-                    let chip_active = self.scrub.as_ref().is_some_and(|d| {
+                    let chip_active = self.graph_ui.scrub.as_ref().is_some_and(|d| {
                         d.node.as_deref() == it.node_id
                             && d.name == it.name
                             && d.component == Some(ci)
@@ -1005,7 +1005,7 @@ impl Inspector {
                 w: val_w,
                 h: row_h,
             };
-            let val_active = self.scrub.as_ref().is_some_and(|d| {
+            let val_active = self.graph_ui.scrub.as_ref().is_some_and(|d| {
                 d.node.as_deref() == it.node_id && d.name == it.name && d.component.is_none()
             });
             let val_hov = self
@@ -1092,7 +1092,7 @@ impl Inspector {
                 w: val_w,
                 h: row_h,
             };
-            let val_active = self.scrub.as_ref().is_some_and(|d| {
+            let val_active = self.graph_ui.scrub.as_ref().is_some_and(|d| {
                 d.node.as_deref() == it.node_id && d.name == it.name && d.component.is_none()
             });
             let val_hov = self

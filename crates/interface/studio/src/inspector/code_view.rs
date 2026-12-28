@@ -361,7 +361,7 @@ impl Inspector {
         text_cols: usize,
         is_code: bool,
     ) -> Arc<CodeLayoutCache> {
-        let folded = self.folded_blocks.get(&content_hash);
+        let folded = self.capsule_ui.folded_blocks.get(&content_hash);
         let folds_sig = folds_signature(folded);
         let key = CodeLayoutKey {
             text_hash: content_hash,
@@ -371,7 +371,7 @@ impl Inspector {
             is_code,
             folds_sig,
         };
-        if let Some(cached) = &self.code_layout_cache
+        if let Some(cached) = &self.capsule_ui.code_layout_cache
             && cached.key == key
         {
             return Arc::clone(cached);
@@ -380,7 +380,7 @@ impl Inspector {
         // lines for the same document instead of re-wrapping and allocating on
         // every pixel of width change (`draw_text_argb` clips cleanly to `text_cols`).
         if (self.splitter_drag.is_some() || self.panel_resize.is_some())
-            && let Some(cached) = &self.code_layout_cache
+            && let Some(cached) = &self.capsule_ui.code_layout_cache
             && cached.key.text_hash == content_hash
             && cached.key.text_len == text.len()
             && cached.key.theme == self.theme
@@ -390,7 +390,7 @@ impl Inspector {
             return Arc::clone(cached);
         }
         // Reuse block list when only `folds_sig` / `text_cols` / `theme` changed for the same doc.
-        let blocks = if let Some(prev) = &self.code_layout_cache
+        let blocks = if let Some(prev) = &self.capsule_ui.code_layout_cache
             && prev.key.text_hash == content_hash
             && prev.key.text_len == text.len()
             && prev.key.is_code == is_code
@@ -408,7 +408,7 @@ impl Inspector {
             blocks,
             visual_lines,
         });
-        self.code_layout_cache = Some(Arc::clone(&built));
+        self.capsule_ui.code_layout_cache = Some(Arc::clone(&built));
         built
     }
 
@@ -424,7 +424,7 @@ impl Inspector {
             text_len: text.len(),
             query_hash,
         };
-        if let Some(cached) = &self.code_search_cache
+        if let Some(cached) = &self.capsule_ui.code_search_cache
             && cached.key == key
         {
             return Arc::clone(cached);
@@ -438,18 +438,18 @@ impl Inspector {
             }
         }
         let built = Arc::new(CodeSearchCache { key, match_lines });
-        self.code_search_cache = Some(Arc::clone(&built));
+        self.capsule_ui.code_search_cache = Some(Arc::clone(&built));
         built
     }
 
     /// Toggles folding of a single top-level block `start_line` in document `doc_hash`.
     pub(super) fn toggle_code_fold(&mut self, doc_hash: u64, start_line: usize) {
-        let set = self.folded_blocks.entry(doc_hash).or_default();
+        let set = self.capsule_ui.folded_blocks.entry(doc_hash).or_default();
         if !set.remove(&start_line) {
             set.insert(start_line);
         }
         if set.is_empty() {
-            self.folded_blocks.remove(&doc_hash);
+            self.capsule_ui.folded_blocks.remove(&doc_hash);
         }
         self.bump();
     }
@@ -458,6 +458,7 @@ impl Inspector {
     /// cached code document `doc_hash`.
     pub(super) fn toggle_code_fold_all(&mut self, doc_hash: u64) {
         let blocks: Vec<usize> = self
+            .capsule_ui
             .code_layout_cache
             .as_ref()
             .filter(|c| c.key.text_hash == doc_hash)
@@ -467,13 +468,15 @@ impl Inspector {
             return;
         }
         let all_folded = self
+            .capsule_ui
             .folded_blocks
             .get(&doc_hash)
             .is_some_and(|set| blocks.iter().all(|l| set.contains(l)));
         if all_folded {
-            self.folded_blocks.remove(&doc_hash);
+            self.capsule_ui.folded_blocks.remove(&doc_hash);
         } else {
-            self.folded_blocks
+            self.capsule_ui
+                .folded_blocks
                 .insert(doc_hash, blocks.into_iter().collect());
         }
         self.bump();
@@ -483,6 +486,7 @@ impl Inspector {
     /// block in `doc_hash`. Returns `true` if a block was unfolded.
     pub(super) fn unfold_code_line(&mut self, doc_hash: u64, src_line: usize) -> bool {
         let enclosing: Vec<usize> = self
+            .capsule_ui
             .code_layout_cache
             .as_ref()
             .filter(|c| c.key.text_hash == doc_hash)
@@ -498,12 +502,12 @@ impl Inspector {
             return false;
         }
         let mut changed = false;
-        if let Some(set) = self.folded_blocks.get_mut(&doc_hash) {
+        if let Some(set) = self.capsule_ui.folded_blocks.get_mut(&doc_hash) {
             for start in enclosing {
                 changed |= set.remove(&start);
             }
             if set.is_empty() {
-                self.folded_blocks.remove(&doc_hash);
+                self.capsule_ui.folded_blocks.remove(&doc_hash);
             }
         }
         changed
@@ -513,6 +517,7 @@ impl Inspector {
     /// folded, plus the count of foldable blocks (from the latest code layout).
     pub(super) fn code_fold_status(&self, doc_hash: u64) -> (usize, bool) {
         let Some(cache) = self
+            .capsule_ui
             .code_layout_cache
             .as_ref()
             .filter(|c| c.key.text_hash == doc_hash)
@@ -524,6 +529,7 @@ impl Inspector {
             return (0, false);
         }
         let all_folded = self
+            .capsule_ui
             .folded_blocks
             .get(&doc_hash)
             .is_some_and(|set| cache.blocks.iter().all(|b| set.contains(&b.start_line)));
@@ -541,6 +547,7 @@ impl Inspector {
         is_capsule: bool,
     ) {
         let text_cols = self
+            .capsule_ui
             .code_layout_cache
             .as_ref()
             .filter(|c| c.key.text_hash == doc_hash)
@@ -557,9 +564,9 @@ impl Inspector {
         {
             let target = v_idx.saturating_sub(3);
             if is_capsule {
-                self.capsule_view_scroll = target;
+                self.capsule_ui.view_scroll = target;
             } else {
-                self.kernel_scroll = target;
+                self.graph_ui.kernel_scroll = target;
             }
         }
     }
@@ -624,8 +631,8 @@ pub(super) fn render_code_viewport(
     let start = scroll.min(max_scroll);
 
     // Compute cached in-document search matches when Studio Search is active.
-    let query_lower = if inspector.search_open && !inspector.search_query.trim().is_empty() {
-        inspector.search_query.trim().to_lowercase()
+    let query_lower = if inspector.search.open && !inspector.search.query.trim().is_empty() {
+        inspector.search.query.trim().to_lowercase()
     } else {
         String::new()
     };
@@ -638,7 +645,7 @@ pub(super) fn render_code_viewport(
         if sc.match_lines.is_empty() {
             None
         } else {
-            let idx = inspector.search_match_idx % sc.match_lines.len();
+            let idx = inspector.search.match_idx % sc.match_lines.len();
             Some(sc.match_lines[idx])
         }
     });
@@ -647,7 +654,7 @@ pub(super) fn render_code_viewport(
         inspector.layout.search_current = if sc.match_lines.is_empty() {
             0
         } else {
-            (inspector.search_match_idx % sc.match_lines.len()) + 1
+            (inspector.search.match_idx % sc.match_lines.len()) + 1
         };
     }
 

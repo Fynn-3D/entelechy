@@ -63,27 +63,27 @@ pub fn is_global_console_command(raw: &str) -> bool {
 
 impl Inspector {
     pub(super) fn reset_cmd_selection(&mut self) {
-        self.cmd_selected = 0;
-        self.cmd_suggest_scroll = 0;
-        self.cmd_navigated = false;
-        self.cmd_popup_dismissed = false;
+        self.session_ui.cmd_selected = 0;
+        self.session_ui.cmd_suggest_scroll = 0;
+        self.session_ui.cmd_navigated = false;
+        self.session_ui.cmd_popup_dismissed = false;
     }
 
     pub(super) fn submit_cmd_line(&mut self, raw: String) -> InspectorAction {
         let line = raw.trim().to_owned();
-        self.cmd_input.clear();
-        self.cmd_cursor = 0;
-        self.cmd_history_pos = None;
-        self.cmd_catalog_forced = false;
+        self.session_ui.cmd_input.clear();
+        self.session_ui.cmd_cursor = 0;
+        self.session_ui.cmd_history_pos = None;
+        self.session_ui.cmd_catalog_forced = false;
         self.reset_cmd_selection();
         self.bump();
         if line.is_empty() {
             return InspectorAction::Consumed;
         }
-        if self.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
-            self.cmd_history.push(line.clone());
-            if self.cmd_history.len() > MAX_CMD_HISTORY {
-                self.cmd_history.remove(0);
+        if self.session_ui.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.session_ui.cmd_history.push(line.clone());
+            if self.session_ui.cmd_history.len() > MAX_CMD_HISTORY {
+                self.session_ui.cmd_history.remove(0);
             }
         }
         if !line.starts_with('@') {
@@ -95,7 +95,7 @@ impl Inspector {
             let scope = if is_global_console_command(&line) {
                 None
             } else {
-                self.session_universe.clone()
+                self.session_ui.universe.clone()
             };
             self.push_console_line_in(ConsoleLineKind::Prompt, echo, scope);
         }
@@ -111,12 +111,12 @@ impl Inspector {
             return self.submit_cmd_line(exec.clone());
         }
         if let Some(comp) = &sug.completion {
-            self.cmd_input = comp.clone();
-            self.cmd_cursor = self.cmd_input.chars().count();
-            self.cmd_history_pos = None;
-            self.cmd_catalog_forced = false;
+            self.session_ui.cmd_input = comp.clone();
+            self.session_ui.cmd_cursor = self.session_ui.cmd_input.chars().count();
+            self.session_ui.cmd_history_pos = None;
+            self.session_ui.cmd_catalog_forced = false;
             self.reset_cmd_selection();
-            self.cmd_focused = true;
+            self.session_ui.cmd_focused = true;
             self.bump();
         }
         InspectorAction::Consumed
@@ -168,7 +168,7 @@ impl Inspector {
 
         if self.open
             && self.tab == super::InspectorTab::Graph
-            && !self.graph_canvas_collapsed
+            && !self.graph_ui.canvas_collapsed
             && self.graph.picker().is_some()
         {
             return self.handle_picker_key(key_name, text, shortcut, session, clipboard_text);
@@ -182,12 +182,12 @@ impl Inspector {
         if shortcut
             && key_name.eq_ignore_ascii_case("s")
             && self.tab == super::InspectorTab::Capsule
-            && self.capsule_editor.is_some()
+            && self.capsule_ui.editor.is_some()
         {
             return self.apply_capsule_edits(session);
         }
 
-        if self.search_focused {
+        if self.search.focused {
             return self.handle_search_key(
                 key_name,
                 text,
@@ -198,11 +198,11 @@ impl Inspector {
             );
         }
 
-        if self.param_edit.is_some() {
+        if self.graph_ui.param_edit.is_some() {
             return self.handle_param_edit_key(key_name, text, shortcut, session, clipboard_text);
         }
 
-        if self.tab == super::InspectorTab::Capsule && self.capsule_editor.is_some() {
+        if self.tab == super::InspectorTab::Capsule && self.capsule_ui.editor.is_some() {
             return self.handle_capsule_editor_key(
                 key_name,
                 text,
@@ -215,9 +215,9 @@ impl Inspector {
 
         match key_name {
             "Escape" => {
-                let viewing_live_agent = self.selected_event.is_none()
-                    && self.selected_mention.is_some_and(|id| {
-                        self.mention_cache.iter().any(|m| {
+                let viewing_live_agent = self.session_ui.selected_event.is_none()
+                    && self.session_ui.selected_mention.is_some_and(|id| {
+                        self.session_ui.mention_cache.iter().any(|m| {
                             m.id == id
                                 && m.role == entelechy_stage::attention::MentionRole::Human
                                 && matches!(
@@ -228,240 +228,264 @@ impl Inspector {
                         })
                     });
                 if self.cmd_popup_visible() {
-                    self.cmd_catalog_forced = false;
-                    self.cmd_popup_dismissed = true;
-                    self.cmd_navigated = false;
-                } else if self.cmd_input.is_empty()
-                    && self.has_working_agent
+                    self.session_ui.cmd_catalog_forced = false;
+                    self.session_ui.cmd_popup_dismissed = true;
+                    self.session_ui.cmd_navigated = false;
+                } else if self.session_ui.cmd_input.is_empty()
+                    && self.session_ui.has_working_agent
                     && (viewing_live_agent
-                        || (self.selected_event.is_none() && self.selected_mention.is_none()))
+                        || (self.session_ui.selected_event.is_none()
+                            && self.session_ui.selected_mention.is_none()))
                 {
                     self.bump();
                     return InspectorAction::CancelAgent;
-                } else if self.selected_event.is_some() || self.selected_mention.is_some() {
-                    self.selected_event = None;
-                    self.selected_mention = None;
-                    self.detail_scroll = 0;
+                } else if self.session_ui.selected_event.is_some()
+                    || self.session_ui.selected_mention.is_some()
+                {
+                    self.session_ui.selected_event = None;
+                    self.session_ui.selected_mention = None;
+                    self.session_ui.detail_scroll = 0;
                 } else {
-                    self.cmd_focused = false;
+                    self.session_ui.cmd_focused = false;
                 }
                 self.bump();
                 InspectorAction::Consumed
             }
             "Enter" => {
-                if self.cmd_input.trim().is_empty() {
-                    if self.cmd_catalog_forced {
+                if self.session_ui.cmd_input.trim().is_empty() {
+                    if self.session_ui.cmd_catalog_forced {
                         let suggestions = cmd_palette.suggest_with_agents(
-                            &self.cmd_input,
+                            &self.session_ui.cmd_input,
                             session,
-                            &self.cached_online_agents,
+                            &self.session_ui.cached_online_agents,
                         );
-                        let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                        let sel = self
+                            .session_ui
+                            .cmd_selected
+                            .min(suggestions.len().saturating_sub(1));
                         if let Some(sug) = suggestions.get(sel) {
                             return self.apply_cmd_suggestion(sug, true);
                         }
                     }
                     return InspectorAction::Consumed;
                 }
-                if self.cmd_navigated && self.cmd_popup_visible() {
+                if self.session_ui.cmd_navigated && self.cmd_popup_visible() {
                     let suggestions = cmd_palette.suggest_with_agents(
-                        &self.cmd_input,
+                        &self.session_ui.cmd_input,
                         session,
-                        &self.cached_online_agents,
+                        &self.session_ui.cached_online_agents,
                     );
-                    let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                    let sel = self
+                        .session_ui
+                        .cmd_selected
+                        .min(suggestions.len().saturating_sub(1));
                     if let Some(sug) = suggestions.get(sel) {
                         return self.apply_cmd_suggestion(sug, true);
                     }
                 }
-                let line = self.cmd_input.clone();
+                let line = self.session_ui.cmd_input.clone();
                 self.submit_cmd_line(line)
             }
             "Tab" => {
-                if self.cmd_input.is_empty() && !self.cmd_catalog_forced {
-                    self.cmd_catalog_forced = true;
-                    self.cmd_popup_dismissed = false;
-                    self.cmd_selected = 0;
-                    self.cmd_suggest_scroll = 0;
-                    self.cmd_navigated = true;
-                    self.cmd_suggestions = cmd_palette.suggest_with_agents(
-                        &self.cmd_input,
+                if self.session_ui.cmd_input.is_empty() && !self.session_ui.cmd_catalog_forced {
+                    self.session_ui.cmd_catalog_forced = true;
+                    self.session_ui.cmd_popup_dismissed = false;
+                    self.session_ui.cmd_selected = 0;
+                    self.session_ui.cmd_suggest_scroll = 0;
+                    self.session_ui.cmd_navigated = true;
+                    self.session_ui.cmd_suggestions = cmd_palette.suggest_with_agents(
+                        &self.session_ui.cmd_input,
                         session,
-                        &self.cached_online_agents,
+                        &self.session_ui.cached_online_agents,
                     );
                     self.bump();
                     return InspectorAction::Consumed;
                 }
                 let suggestions = cmd_palette.suggest_with_agents(
-                    &self.cmd_input,
+                    &self.session_ui.cmd_input,
                     session,
-                    &self.cached_online_agents,
+                    &self.session_ui.cached_online_agents,
                 );
-                let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                let sel = self
+                    .session_ui
+                    .cmd_selected
+                    .min(suggestions.len().saturating_sub(1));
                 if let Some(sug) = suggestions.get(sel).or_else(|| suggestions.first()) {
                     return self.apply_cmd_suggestion(sug, false);
                 }
                 InspectorAction::Consumed
             }
             "Backspace" => {
-                backspace_at(&mut self.cmd_input, &mut self.cmd_cursor);
-                self.cmd_history_pos = None;
-                if self.cmd_input.is_empty() {
-                    self.cmd_catalog_forced = false;
+                backspace_at(
+                    &mut self.session_ui.cmd_input,
+                    &mut self.session_ui.cmd_cursor,
+                );
+                self.session_ui.cmd_history_pos = None;
+                if self.session_ui.cmd_input.is_empty() {
+                    self.session_ui.cmd_catalog_forced = false;
                 }
                 self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
             }
             "Delete" => {
-                delete_at(&mut self.cmd_input, self.cmd_cursor);
-                self.cmd_history_pos = None;
-                if self.cmd_input.is_empty() {
-                    self.cmd_catalog_forced = false;
+                delete_at(&mut self.session_ui.cmd_input, self.session_ui.cmd_cursor);
+                self.session_ui.cmd_history_pos = None;
+                if self.session_ui.cmd_input.is_empty() {
+                    self.session_ui.cmd_catalog_forced = false;
                 }
                 self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
             }
             "ArrowLeft" => {
-                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+                self.session_ui.cmd_cursor = self.session_ui.cmd_cursor.saturating_sub(1);
                 self.bump();
                 InspectorAction::Consumed
             }
             "ArrowRight" => {
-                let len = self.cmd_input.chars().count();
-                if self.cmd_cursor == len && self.cmd_popup_visible() && !self.cmd_input.is_empty()
+                let len = self.session_ui.cmd_input.chars().count();
+                if self.session_ui.cmd_cursor == len
+                    && self.cmd_popup_visible()
+                    && !self.session_ui.cmd_input.is_empty()
                 {
                     let suggestions = cmd_palette.suggest_with_agents(
-                        &self.cmd_input,
+                        &self.session_ui.cmd_input,
                         session,
-                        &self.cached_online_agents,
+                        &self.session_ui.cached_online_agents,
                     );
-                    let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                    let sel = self
+                        .session_ui
+                        .cmd_selected
+                        .min(suggestions.len().saturating_sub(1));
                     if let Some(sug) = suggestions.get(sel)
                         && let Some(comp) = &sug.completion
-                        && ghost_suffix(&self.cmd_input, comp).is_some()
+                        && ghost_suffix(&self.session_ui.cmd_input, comp).is_some()
                     {
                         return self.apply_cmd_suggestion(sug, false);
                     }
                 }
-                self.cmd_cursor = (self.cmd_cursor + 1).min(len);
+                self.session_ui.cmd_cursor = (self.session_ui.cmd_cursor + 1).min(len);
                 self.bump();
                 InspectorAction::Consumed
             }
             "Home" => {
-                self.cmd_cursor = 0;
+                self.session_ui.cmd_cursor = 0;
                 self.bump();
                 InspectorAction::Consumed
             }
             "End" => {
-                self.cmd_cursor = self.cmd_input.chars().count();
+                self.session_ui.cmd_cursor = self.session_ui.cmd_input.chars().count();
                 self.bump();
                 InspectorAction::Consumed
             }
             "ArrowUp" => {
-                if self.cmd_popup_visible() && self.cmd_history_pos.is_none() {
+                if self.cmd_popup_visible() && self.session_ui.cmd_history_pos.is_none() {
                     let suggestions = cmd_palette.suggest_with_agents(
-                        &self.cmd_input,
+                        &self.session_ui.cmd_input,
                         session,
-                        &self.cached_online_agents,
+                        &self.session_ui.cached_online_agents,
                     );
                     if !suggestions.is_empty() {
                         let vis = self.layout.visible_cmd_suggestions.max(1);
-                        if self.cmd_selected > 0 {
-                            self.cmd_selected -= 1;
-                            if self.cmd_selected < self.cmd_suggest_scroll {
-                                self.cmd_suggest_scroll = self.cmd_selected;
+                        if self.session_ui.cmd_selected > 0 {
+                            self.session_ui.cmd_selected -= 1;
+                            if self.session_ui.cmd_selected < self.session_ui.cmd_suggest_scroll {
+                                self.session_ui.cmd_suggest_scroll = self.session_ui.cmd_selected;
                             }
                         } else {
-                            self.cmd_selected = suggestions.len() - 1;
-                            self.cmd_suggest_scroll = self.cmd_selected.saturating_sub(vis - 1);
+                            self.session_ui.cmd_selected = suggestions.len() - 1;
+                            self.session_ui.cmd_suggest_scroll =
+                                self.session_ui.cmd_selected.saturating_sub(vis - 1);
                         }
-                        self.cmd_navigated = true;
-                        self.cmd_suggestions = suggestions;
+                        self.session_ui.cmd_navigated = true;
+                        self.session_ui.cmd_suggestions = suggestions;
                         self.bump();
                         return InspectorAction::Consumed;
                     }
                 }
-                if !self.cmd_history.is_empty() {
-                    let next = match self.cmd_history_pos {
-                        None => self.cmd_history.len() - 1,
+                if !self.session_ui.cmd_history.is_empty() {
+                    let next = match self.session_ui.cmd_history_pos {
+                        None => self.session_ui.cmd_history.len() - 1,
                         Some(0) => 0,
                         Some(i) => i - 1,
                     };
-                    self.cmd_history_pos = Some(next);
-                    self.cmd_input = self.cmd_history[next].clone();
-                    self.cmd_cursor = self.cmd_input.chars().count();
-                    self.cmd_catalog_forced = false;
-                    self.cmd_selected = 0;
-                    self.cmd_suggest_scroll = 0;
-                    self.cmd_navigated = false;
-                    self.cmd_popup_dismissed = true;
+                    self.session_ui.cmd_history_pos = Some(next);
+                    self.session_ui.cmd_input = self.session_ui.cmd_history[next].clone();
+                    self.session_ui.cmd_cursor = self.session_ui.cmd_input.chars().count();
+                    self.session_ui.cmd_catalog_forced = false;
+                    self.session_ui.cmd_selected = 0;
+                    self.session_ui.cmd_suggest_scroll = 0;
+                    self.session_ui.cmd_navigated = false;
+                    self.session_ui.cmd_popup_dismissed = true;
                     self.bump();
                 }
                 InspectorAction::Consumed
             }
             "ArrowDown" => {
-                if let Some(pos) = self.cmd_history_pos {
-                    if pos + 1 < self.cmd_history.len() {
+                if let Some(pos) = self.session_ui.cmd_history_pos {
+                    if pos + 1 < self.session_ui.cmd_history.len() {
                         let next = pos + 1;
-                        self.cmd_history_pos = Some(next);
-                        self.cmd_input = self.cmd_history[next].clone();
-                        self.cmd_popup_dismissed = true;
+                        self.session_ui.cmd_history_pos = Some(next);
+                        self.session_ui.cmd_input = self.session_ui.cmd_history[next].clone();
+                        self.session_ui.cmd_popup_dismissed = true;
                     } else {
-                        self.cmd_history_pos = None;
-                        self.cmd_input.clear();
-                        self.cmd_popup_dismissed = false;
+                        self.session_ui.cmd_history_pos = None;
+                        self.session_ui.cmd_input.clear();
+                        self.session_ui.cmd_popup_dismissed = false;
                     }
-                    self.cmd_cursor = self.cmd_input.chars().count();
-                    self.cmd_selected = 0;
-                    self.cmd_suggest_scroll = 0;
-                    self.cmd_navigated = false;
+                    self.session_ui.cmd_cursor = self.session_ui.cmd_input.chars().count();
+                    self.session_ui.cmd_selected = 0;
+                    self.session_ui.cmd_suggest_scroll = 0;
+                    self.session_ui.cmd_navigated = false;
                     self.bump();
                     return InspectorAction::Consumed;
                 }
                 if self.cmd_popup_visible() {
                     let suggestions = cmd_palette.suggest_with_agents(
-                        &self.cmd_input,
+                        &self.session_ui.cmd_input,
                         session,
-                        &self.cached_online_agents,
+                        &self.session_ui.cached_online_agents,
                     );
                     if !suggestions.is_empty() {
                         let vis = self.layout.visible_cmd_suggestions.max(1);
-                        if self.cmd_selected + 1 < suggestions.len() {
-                            self.cmd_selected += 1;
-                            if self.cmd_selected >= self.cmd_suggest_scroll + vis {
-                                self.cmd_suggest_scroll = self.cmd_selected + 1 - vis;
+                        if self.session_ui.cmd_selected + 1 < suggestions.len() {
+                            self.session_ui.cmd_selected += 1;
+                            if self.session_ui.cmd_selected
+                                >= self.session_ui.cmd_suggest_scroll + vis
+                            {
+                                self.session_ui.cmd_suggest_scroll =
+                                    self.session_ui.cmd_selected + 1 - vis;
                             }
                         } else {
-                            self.cmd_selected = 0;
-                            self.cmd_suggest_scroll = 0;
+                            self.session_ui.cmd_selected = 0;
+                            self.session_ui.cmd_suggest_scroll = 0;
                         }
-                        self.cmd_navigated = true;
-                        self.cmd_suggestions = suggestions;
+                        self.session_ui.cmd_navigated = true;
+                        self.session_ui.cmd_suggestions = suggestions;
                         self.bump();
                     }
                 }
                 InspectorAction::Consumed
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
-                if self.has_working_agent {
+                if self.session_ui.has_working_agent {
                     self.bump();
                     return InspectorAction::CancelAgent;
                 }
-                if !self.cmd_input.is_empty() {
-                    self.cmd_input.clear();
-                    self.cmd_cursor = 0;
-                    self.cmd_history_pos = None;
+                if !self.session_ui.cmd_input.is_empty() {
+                    self.session_ui.cmd_input.clear();
+                    self.session_ui.cmd_cursor = 0;
+                    self.session_ui.cmd_history_pos = None;
                     self.reset_cmd_selection();
                     self.bump();
                 }
                 InspectorAction::Consumed
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
-                self.cmd_input.clear();
-                self.cmd_cursor = 0;
-                self.cmd_history_pos = None;
+                self.session_ui.cmd_input.clear();
+                self.session_ui.cmd_cursor = 0;
+                self.session_ui.cmd_history_pos = None;
                 self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
@@ -469,8 +493,12 @@ impl Inspector {
             _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
                 if let Some(pasted) = clipboard_text {
                     let single_line = pasted.replace(['\r', '\n'], " ");
-                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, &single_line);
-                    self.cmd_history_pos = None;
+                    insert_at(
+                        &mut self.session_ui.cmd_input,
+                        &mut self.session_ui.cmd_cursor,
+                        &single_line,
+                    );
+                    self.session_ui.cmd_history_pos = None;
                     self.reset_cmd_selection();
                     self.bump();
                 }
@@ -478,8 +506,12 @@ impl Inspector {
             }
             _ if !shortcut => {
                 if let Some(typed) = text {
-                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, typed);
-                    self.cmd_history_pos = None;
+                    insert_at(
+                        &mut self.session_ui.cmd_input,
+                        &mut self.session_ui.cmd_cursor,
+                        typed,
+                    );
+                    self.session_ui.cmd_history_pos = None;
                     self.reset_cmd_selection();
                     self.bump();
                 }
@@ -496,37 +528,41 @@ impl Inspector {
         }
         if self.open
             && self.tab == super::InspectorTab::Graph
-            && !self.graph_canvas_collapsed
+            && !self.graph_ui.canvas_collapsed
             && let Some(picker) = self.graph.picker_mut()
         {
             picker.insert_text(text);
             self.bump_canvas();
             return true;
         }
-        if self.open && self.search_focused {
-            insert_at(&mut self.search_query, &mut self.search_cursor, text);
-            self.search_match_idx = 0;
-            self.debug_preview_scroll = 0;
-            self.cmd_scroll_from_bottom = 0;
+        if self.open && self.search.focused {
+            insert_at(&mut self.search.query, &mut self.search.cursor, text);
+            self.search.match_idx = 0;
+            self.debug_ui.preview_scroll = 0;
+            self.session_ui.cmd_scroll_from_bottom = 0;
             self.bump();
             return true;
         }
-        if let Some(edit) = &mut self.param_edit {
+        if let Some(edit) = &mut self.graph_ui.param_edit {
             insert_at(&mut edit.input, &mut edit.cursor, text);
             self.bump();
             return true;
         }
         if self.open
             && self.tab == super::InspectorTab::Capsule
-            && let Some(ed) = &mut self.capsule_editor
+            && let Some(ed) = &mut self.capsule_ui.editor
         {
             ed.insert_text(text);
             self.bump();
             return true;
         }
-        if self.open && self.cmd_focused {
-            insert_at(&mut self.cmd_input, &mut self.cmd_cursor, text);
-            self.cmd_history_pos = None;
+        if self.open && self.session_ui.cmd_focused {
+            insert_at(
+                &mut self.session_ui.cmd_input,
+                &mut self.session_ui.cmd_cursor,
+                text,
+            );
+            self.session_ui.cmd_history_pos = None;
             self.reset_cmd_selection();
             self.bump();
             return true;
@@ -652,7 +688,7 @@ impl Inspector {
         shortcut: bool,
         session: &mut Session,
     ) -> Option<InspectorAction> {
-        if !self.open || self.tab != super::InspectorTab::Graph || self.graph_canvas_collapsed {
+        if !self.open || self.tab != super::InspectorTab::Graph || self.graph_ui.canvas_collapsed {
             return None;
         }
         match key_name {
@@ -668,8 +704,8 @@ impl Inspector {
                 }
                 if !self.graph.selected_set().is_empty() || self.graph.selected().is_some() {
                     self.graph.select(None);
-                    self.param_scroll = 0;
-                    self.kernel_scroll = 0;
+                    self.graph_ui.param_scroll = 0;
+                    self.graph_ui.kernel_scroll = 0;
                     self.bump();
                     return Some(InspectorAction::Consumed);
                 }
@@ -807,43 +843,43 @@ impl Inspector {
                 return InspectorAction::Consumed;
             }
             "Backspace" => {
-                let before = self.search_query.len();
-                backspace_at(&mut self.search_query, &mut self.search_cursor);
-                query_changed = self.search_query.len() != before;
+                let before = self.search.query.len();
+                backspace_at(&mut self.search.query, &mut self.search.cursor);
+                query_changed = self.search.query.len() != before;
             }
             "Delete" => {
-                let before = self.search_query.len();
-                delete_at(&mut self.search_query, self.search_cursor);
-                query_changed = self.search_query.len() != before;
+                let before = self.search.query.len();
+                delete_at(&mut self.search.query, self.search.cursor);
+                query_changed = self.search.query.len() != before;
             }
             "ArrowLeft" => {
-                self.search_cursor = self.search_cursor.saturating_sub(1);
+                self.search.cursor = self.search.cursor.saturating_sub(1);
                 self.bump();
             }
             "ArrowRight" => {
-                let max = self.search_query.chars().count();
-                self.search_cursor = (self.search_cursor + 1).min(max);
+                let max = self.search.query.chars().count();
+                self.search.cursor = (self.search.cursor + 1).min(max);
                 self.bump();
             }
             "Home" => {
-                self.search_cursor = 0;
+                self.search.cursor = 0;
                 self.bump();
             }
             "End" => {
-                self.search_cursor = self.search_query.chars().count();
+                self.search.cursor = self.search.query.chars().count();
                 self.bump();
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
-                self.search_query.clear();
-                self.search_cursor = 0;
+                self.search.query.clear();
+                self.search.cursor = 0;
                 query_changed = true;
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
                 if let Some(pasted) = clipboard_text {
                     let single_line = pasted.replace(['\r', '\n'], " ");
                     insert_at(
-                        &mut self.search_query,
-                        &mut self.search_cursor,
+                        &mut self.search.query,
+                        &mut self.search.cursor,
                         &single_line,
                     );
                     query_changed = true;
@@ -851,20 +887,20 @@ impl Inspector {
             }
             _ if !shortcut => {
                 if let Some(typed) = text {
-                    let before = self.search_query.len();
-                    insert_at(&mut self.search_query, &mut self.search_cursor, typed);
-                    query_changed = self.search_query.len() != before;
+                    let before = self.search.query.len();
+                    insert_at(&mut self.search.query, &mut self.search.cursor, typed);
+                    query_changed = self.search.query.len() != before;
                 }
             }
             _ => {}
         }
         if query_changed {
-            self.param_popover = None;
-            self.search_match_idx = 0;
-            self.capsule_tree_scroll = 0;
-            self.debug_preview_scroll = 0;
-            self.cmd_scroll_from_bottom = 0;
-            if self.search_query.trim().is_empty() {
+            self.graph_ui.param_popover = None;
+            self.search.match_idx = 0;
+            self.capsule_ui.tree_scroll = 0;
+            self.debug_ui.preview_scroll = 0;
+            self.session_ui.cmd_scroll_from_bottom = 0;
+            if self.search.query.trim().is_empty() {
                 self.graph.set_search_query("");
                 self.bump();
             } else {
@@ -882,7 +918,7 @@ impl Inspector {
         session: &mut Session,
         clipboard_text: Option<String>,
     ) -> InspectorAction {
-        let Some(mut edit) = self.param_edit.take() else {
+        let Some(mut edit) = self.graph_ui.param_edit.take() else {
             return InspectorAction::Consumed;
         };
         match key_name {
@@ -955,43 +991,43 @@ impl Inspector {
             }
             "Backspace" => {
                 backspace_at(&mut edit.input, &mut edit.cursor);
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             "Delete" => {
                 delete_at(&mut edit.input, edit.cursor);
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             "ArrowLeft" => {
                 edit.cursor = edit.cursor.saturating_sub(1);
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             "ArrowRight" => {
                 edit.cursor = (edit.cursor + 1).min(edit.input.chars().count());
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             "Home" => {
                 edit.cursor = 0;
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             "End" => {
                 edit.cursor = edit.input.chars().count();
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
                 let copied = edit.input.clone();
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 InspectorAction::CopyText(copied)
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
@@ -999,14 +1035,14 @@ impl Inspector {
                     let single_line = pasted.replace(['\r', '\n'], "");
                     insert_at(&mut edit.input, &mut edit.cursor, &single_line);
                 }
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
                 edit.input.clear();
                 edit.cursor = 0;
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -1014,12 +1050,12 @@ impl Inspector {
                 if let Some(typed) = text {
                     insert_at(&mut edit.input, &mut edit.cursor, typed);
                 }
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 self.bump();
                 InspectorAction::Consumed
             }
             _ => {
-                self.param_edit = Some(edit);
+                self.graph_ui.param_edit = Some(edit);
                 InspectorAction::Consumed
             }
         }
@@ -1037,7 +1073,7 @@ impl Inspector {
         if shortcut && key_name.eq_ignore_ascii_case("s") {
             return self.apply_capsule_edits(session);
         }
-        let Some(mut ed) = self.capsule_editor.take() else {
+        let Some(mut ed) = self.capsule_ui.editor.take() else {
             return InspectorAction::Consumed;
         };
         let alt = self.alt_held;
@@ -1048,24 +1084,24 @@ impl Inspector {
                     ed.error_line = None;
                     ed.error_col = None;
                     ed.warn_discard = false;
-                    self.capsule_editor = Some(ed);
-                } else if self.search_open {
-                    self.capsule_editor = Some(ed);
+                    self.capsule_ui.editor = Some(ed);
+                } else if self.search.open {
+                    self.capsule_ui.editor = Some(ed);
                     self.close_search();
                     return InspectorAction::Consumed;
                 } else if ed.selection_range().is_some() {
                     ed.anchor = None;
                     ed.warn_discard = false;
-                    self.capsule_editor = Some(ed);
+                    self.capsule_ui.editor = Some(ed);
                 } else if ed.is_dirty() && !ed.warn_discard {
                     ed.warn_discard = true;
                     ed.status_warn = true;
                     ed.status_ok =
                         Some("unsaved changes · Ctrl+S apply · Esc again to discard".to_owned());
-                    self.capsule_editor = Some(ed);
+                    self.capsule_ui.editor = Some(ed);
                 } else {
-                    self.capsule_drafts.remove(&ed.relative);
-                    self.capsule_editor_selecting = false;
+                    self.capsule_ui.drafts.remove(&ed.relative);
+                    self.capsule_ui.editor_selecting = false;
                 }
                 self.bump();
                 return InspectorAction::Consumed;
@@ -1088,12 +1124,12 @@ impl Inspector {
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
                 let txt = ed.copy_selection_or_line();
-                self.capsule_editor = Some(ed);
+                self.capsule_ui.editor = Some(ed);
                 return InspectorAction::CopyText(txt);
             }
             _ if shortcut && key_name.eq_ignore_ascii_case("x") => {
                 let txt = ed.cut_selection_or_line();
-                self.capsule_editor = Some(ed);
+                self.capsule_ui.editor = Some(ed);
                 self.bump();
                 return InspectorAction::CopyText(txt);
             }
@@ -1197,7 +1233,7 @@ impl Inspector {
             }
             _ => InspectorAction::Consumed,
         };
-        self.capsule_editor = Some(ed);
+        self.capsule_ui.editor = Some(ed);
         self.bump();
         action
     }

@@ -126,7 +126,7 @@ impl Inspector {
             return FooterHint::active("WIRE", detail);
         }
 
-        if self.search_focused {
+        if self.search.focused {
             return match self.tab {
                 InspectorTab::Capsule | InspectorTab::Graph => FooterHint::active(
                     "FIND",
@@ -138,7 +138,7 @@ impl Inspector {
             };
         }
 
-        if self.param_edit.is_some() {
+        if self.graph_ui.param_edit.is_some() {
             return FooterHint::active("EDIT", "type value · enter apply · esc cancel");
         }
 
@@ -159,7 +159,7 @@ impl Inspector {
                         "TOUCH GRAPH",
                         "drag pan · pinch zoom · hold menu · drag port wire · tap [+] add",
                     )
-                } else if self.graph_params_collapsed {
+                } else if self.graph_ui.params_collapsed {
                     FooterHint::idle(
                         "GRAPH",
                         "drag box-select · mid/space pan · tab add · ctrl+d dup · ctrl+rdrag cut",
@@ -178,7 +178,7 @@ impl Inspector {
             InspectorTab::Session => {
                 if self.cmd_popup_visible() {
                     FooterHint::active("CMD", "enter run · tab/right fill · up/dn pick · esc hide")
-                } else if self.cmd_focused {
+                } else if self.session_ui.cmd_focused {
                     FooterHint::active(
                         "INPUT",
                         "type command or @agent · tab catalog · ctrl+f filter · esc",
@@ -274,7 +274,7 @@ impl Inspector {
                 ),
             },
             HitTarget::ToggleSearch => FooterHint::active(
-                if self.search_open { "FIND ON" } else { "FIND" },
+                if self.search.open { "FIND ON" } else { "FIND" },
                 "search files, graph nodes, previews, or timeline · Ctrl+F",
             ),
             HitTarget::SearchInputBox => FooterHint::active(
@@ -291,7 +291,7 @@ impl Inspector {
                 "clone verified .entc capsule into a writable local session · :fork",
             ),
             HitTarget::ToggleCapsuleTree => FooterHint::active(
-                if self.capsule_tree_collapsed {
+                if self.capsule_ui.tree_collapsed {
                     "CAPSULE"
                 } else {
                     "HIDE TREE"
@@ -594,7 +594,7 @@ impl Inspector {
                 FooterHint::active(tag, body)
             }
             HitTarget::ToggleGraphParams => FooterHint::active(
-                if self.graph_params_collapsed {
+                if self.graph_ui.params_collapsed {
                     "SHOW PANE"
                 } else {
                     "HIDE PANE"
@@ -602,12 +602,12 @@ impl Inspector {
                 "fold or unfold contextual Params / Kernel inspector · :graph params",
             ),
             HitTarget::ToggleGraphCanvasSolo => FooterHint::active(
-                if self.graph_canvas_collapsed {
+                if self.graph_ui.canvas_collapsed {
                     "SHOW GRAPH"
                 } else {
                     "TOOL SOLO"
                 },
-                if self.graph_canvas_collapsed {
+                if self.graph_ui.canvas_collapsed {
                     "restore full Node Graph + Inspector split view"
                 } else {
                     "hide Node Graph into a slim right-edge Tool Palette (zero canvas overlap)"
@@ -662,7 +662,7 @@ impl Inspector {
                 ),
             ),
             HitTarget::TogglePreviewFilter => FooterHint::active(
-                if self.debug_preview_images_only {
+                if self.debug_ui.preview_images_only {
                     "IMG ONLY"
                 } else {
                     "ALL NODES"
@@ -896,7 +896,7 @@ impl Inspector {
             }
             HitTarget::CmdClear => FooterHint::active("CLEAR", "clear session console log history"),
             HitTarget::ToggleSessionScope => FooterHint::active(
-                if self.session_scope_all {
+                if self.session_ui.scope_all {
                     "SCOPE ALL"
                 } else {
                     "SCOPE THIS"

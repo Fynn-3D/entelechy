@@ -39,7 +39,7 @@ impl Inspector {
         let body_top = body_y + 5 * s;
         let avail_h = body_h.saturating_sub(10 * s);
         let (show_left, left_x, left_w, show_right, right_x, right_w) = if wide {
-            match self.debug_collapse {
+            match self.debug_ui.collapse {
                 PaneCollapse::First => {
                     self.draw_collapsed_pane_edge(
                         panel,
@@ -86,7 +86,7 @@ impl Inspector {
                     self.layout.split_span = usable;
                     let min_l = 180 * s;
                     let max_l = usable.saturating_sub(150 * s).max(min_l);
-                    let lw = ((usable as f32 * self.debug_split_ratio).round() as u32)
+                    let lw = ((usable as f32 * self.dock_geom.debug_split_ratio).round() as u32)
                         .clamp(min_l, max_l);
                     self.draw_pane_splitter(
                         panel,
@@ -342,14 +342,14 @@ impl Inspector {
             };
 
             // 1b. Live Frame-Time Oscilloscope Waveform (96-frame zero-alloc ring).
-            let wave_h = if !self.frame_wave.is_empty() {
+            let wave_h = if !self.debug_ui.frame_wave.is_empty() {
                 if avail_h >= 150 * s { 28 * s } else { 20 * s }
             } else {
                 22 * s
             };
-            let show_wave = !self.frame_wave.is_empty()
+            let show_wave = !self.debug_ui.frame_wave.is_empty()
                 && y + wave_h + 18 * s + hotspot_reserve <= body_bottom
-                || (self.frame_wave.is_empty()
+                || (self.debug_ui.frame_wave.is_empty()
                     && y + wave_h + 20 * s + hotspot_reserve <= body_bottom);
             if show_wave {
                 blend_rect_argb(
@@ -362,7 +362,7 @@ impl Inspector {
                 );
                 let w_inner_x = left_x + 6 * s;
                 let w_inner_w = left_w.saturating_sub(12 * s);
-                if let Some(ws) = self.frame_wave.stats() {
+                if let Some(ws) = self.debug_ui.frame_wave.stats() {
                     let stat_txt = format!(
                         "avg {:.1} · p95 {:.1} · max {:.1}ms",
                         ws.avg, ws.p95, ws.max
@@ -418,13 +418,13 @@ impl Inspector {
                         }
                     }
 
-                    let count = self.frame_wave.len();
+                    let count = self.debug_ui.frame_wave.len();
                     let bar_step =
                         (w_inner_w as f32 / crate::probe::FRAME_WAVE_CAP as f32).max(1.0);
                     let bar_w = (bar_step.floor() as u32).max(1);
                     let offset_slots = crate::probe::FRAME_WAVE_CAP.saturating_sub(count);
                     for i in 0..count {
-                        let ms = self.frame_wave.get(i);
+                        let ms = self.debug_ui.frame_wave.get(i);
                         let bx =
                             w_inner_x + (((offset_slots + i) as f32) * bar_step).floor() as u32;
                         if bx >= w_inner_x + w_inner_w {
@@ -923,7 +923,7 @@ impl Inspector {
             }
         }
         let items: Vec<(Option<String>, String, entelechy_stage::PreviewKind)> =
-            if self.debug_preview_images_only {
+            if self.debug_ui.preview_images_only {
                 all_nodes
                     .into_iter()
                     .filter(|(target, _, kind)| {
@@ -936,8 +936,8 @@ impl Inspector {
                 all_nodes
             };
         let items: Vec<(Option<String>, String, entelechy_stage::PreviewKind)> =
-            if self.search_open && !self.search_query.trim().is_empty() {
-                let q = self.search_query.trim().to_lowercase();
+            if self.search.open && !self.search.query.trim().is_empty() {
+                let q = self.search.query.trim().to_lowercase();
                 let filtered: Vec<_> = items
                     .into_iter()
                     .filter(|(_, label, _)| contains_ci(label, &q))
@@ -949,7 +949,7 @@ impl Inspector {
                 items
             };
 
-        let filter_lbl = if self.debug_preview_images_only {
+        let filter_lbl = if self.debug_ui.preview_images_only {
             format!("img:{img_nodes}")
         } else {
             format!("all:{total_nodes}")
@@ -967,7 +967,7 @@ impl Inspector {
             StudioIcon::DocAsset,
             Some(&filter_lbl),
             s,
-            self.debug_preview_images_only,
+            self.debug_ui.preview_images_only,
             HitTarget::TogglePreviewFilter,
         );
         let cur_pv = info.preview_node.as_deref().unwrap_or("output");
@@ -997,7 +997,8 @@ impl Inspector {
             right_w
         };
         let start = self
-            .debug_preview_scroll
+            .debug_ui
+            .preview_scroll
             .min(items.len().saturating_sub(visible));
         if has_sb {
             self.draw_scrollbar(

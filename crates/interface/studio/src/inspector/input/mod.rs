@@ -1,6 +1,10 @@
 //! Pointer, middle-mouse pan, wheel zoom, scrollbar drag, parameter scrub,
 //! and dock/resize/splitter drag handling for the Studio Inspector.
 
+mod click_chrome;
+mod click_graph;
+mod click_params;
+mod click_session;
 use std::time::Duration;
 
 use entelechy_kernel::clock::now as clock_now;
@@ -19,9 +23,8 @@ use super::helpers::{
 };
 use super::{
     GraphDrag, GraphPaneMode, HitTarget, Inspector, InspectorAction, InspectorDock,
-    InspectorMouseButton, InspectorTab, PaneCollapse, PanelDrag, PanelResize, ParamInlineEdit,
-    ProtocolStatus, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrubDrag, SplitterDrag,
-    SplitterKind,
+    InspectorMouseButton, InspectorTab, PaneCollapse, ParamInlineEdit, ProtocolStatus, ResizeEdge,
+    ScrollKind, ScrollbarDrag, SplitterKind,
 };
 
 impl Inspector {
@@ -76,10 +79,18 @@ impl Inspector {
                         self.set_splitter_collapse(sp.kind, PaneCollapse::None);
                     }
                     match sp.kind {
-                        SplitterKind::Capsule => self.capsule_split_ratio = next.clamp(0.16, 0.65),
-                        SplitterKind::Graph => self.graph_split_ratio = next.clamp(0.22, 0.80),
-                        SplitterKind::Debug => self.debug_split_ratio = next.clamp(0.30, 0.72),
-                        SplitterKind::Session => self.session_split_ratio = next.clamp(0.28, 0.75),
+                        SplitterKind::Capsule => {
+                            self.dock_geom.capsule_split_ratio = next.clamp(0.16, 0.65)
+                        }
+                        SplitterKind::Graph => {
+                            self.dock_geom.graph_split_ratio = next.clamp(0.22, 0.80)
+                        }
+                        SplitterKind::Debug => {
+                            self.dock_geom.debug_split_ratio = next.clamp(0.30, 0.72)
+                        }
+                        SplitterKind::Session => {
+                            self.dock_geom.session_split_ratio = next.clamp(0.28, 0.75)
+                        }
                     }
                     self.bump();
                 }
@@ -102,13 +113,13 @@ impl Inspector {
                     let raw_w = resize.start_w_logical - dx;
                     if raw_w < 110.0 {
                         // Magnetic collapse past outer edge while preserving comfortable pre-drag width.
-                        self.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
+                        self.dock_geom.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
                         self.panel_resize = None;
                         self.close();
                         return InspectorAction::Consumed;
                     }
                     resize.collapse_imminent = raw_w < 200.0;
-                    self.side_w_logical = if raw_w < 200.0 {
+                    self.dock_geom.side_w_logical = if raw_w < 200.0 {
                         (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
                     } else if raw_w >= max_w - 12.0 {
                         // Gentle flush snap to 100% full window width.
@@ -121,13 +132,13 @@ impl Inspector {
                     let max_w = win_w_l.max(200.0);
                     let raw_w = resize.start_w_logical + dx;
                     if raw_w < 110.0 {
-                        self.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
+                        self.dock_geom.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
                         self.panel_resize = None;
                         self.close();
                         return InspectorAction::Consumed;
                     }
                     resize.collapse_imminent = raw_w < 200.0;
-                    self.side_w_logical = if raw_w < 200.0 {
+                    self.dock_geom.side_w_logical = if raw_w < 200.0 {
                         (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
                     } else if raw_w >= max_w - 12.0 {
                         max_w
@@ -140,7 +151,8 @@ impl Inspector {
                     let raw_h = resize.start_h_logical - dy;
                     if raw_h < 72.0 {
                         // Magnetic collapse past bottom edge while remembering pre-drag height.
-                        self.bottom_h_logical = Some(resize.start_h_logical.clamp(120.0, max_h));
+                        self.dock_geom.bottom_h_logical =
+                            Some(resize.start_h_logical.clamp(120.0, max_h));
                         self.panel_resize = None;
                         self.close();
                         return InspectorAction::Consumed;
@@ -154,13 +166,15 @@ impl Inspector {
                     } else {
                         raw_h.clamp(120.0, max_h)
                     };
-                    self.bottom_h_logical = Some(eff_h);
+                    self.dock_geom.bottom_h_logical = Some(eff_h);
                 }
                 ResizeEdge::BottomRight => {
                     let max_w = win_w_l.max(280.0);
                     let max_h = win_h_l.max(200.0);
-                    self.float_w_logical = (resize.start_w_logical + dx).clamp(280.0, max_w);
-                    self.float_h_logical = (resize.start_h_logical + dy).clamp(200.0, max_h);
+                    self.dock_geom.float_w_logical =
+                        (resize.start_w_logical + dx).clamp(280.0, max_w);
+                    self.dock_geom.float_h_logical =
+                        (resize.start_h_logical + dy).clamp(200.0, max_h);
                 }
             }
             self.panel_resize = Some(resize);
@@ -179,15 +193,15 @@ impl Inspector {
             }
             if drag.moved {
                 let (win_w, win_h) = self.last_win;
-                let fw_px =
-                    (self.float_w_logical as f64 * s).min((win_w as f64 - 16.0 * s).max(200.0));
-                let fh_px =
-                    (self.float_h_logical as f64 * s).min((win_h as f64 - 16.0 * s).max(160.0));
+                let fw_px = (self.dock_geom.float_w_logical as f64 * s)
+                    .min((win_w as f64 - 16.0 * s).max(200.0));
+                let fh_px = (self.dock_geom.float_h_logical as f64 * s)
+                    .min((win_h as f64 - 16.0 * s).max(160.0));
                 let max_x = (win_w as f64 - fw_px).max(0.0);
                 let max_y = (win_h as f64 - fh_px).max(0.0);
                 let nx = (px - drag.grab_offset_x).clamp(0.0, max_x);
                 let ny = (py - drag.grab_offset_y).clamp(0.0, max_y);
-                self.float_pos_logical = Some(((nx / s) as f32, (ny / s) as f32));
+                self.dock_geom.float_pos_logical = Some(((nx / s) as f32, (ny / s) as f32));
 
                 let snap_margin = 44.0 * s;
                 drag.snap_preview = if px <= snap_margin {
@@ -240,7 +254,7 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
-        if let Some(mut drag) = self.graph_drag.take() {
+        if let Some(mut drag) = self.graph_ui.drag.take() {
             self.hover_pos = live_hover;
             let s = self.layout.scale.max(1);
             if !drag.moved {
@@ -267,7 +281,7 @@ impl Inspector {
             }
             drag.last_px = px;
             drag.last_py = py;
-            self.graph_drag = Some(drag);
+            self.graph_ui.drag = Some(drag);
             return InspectorAction::Consumed;
         }
 
@@ -277,9 +291,9 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
-        if self.capsule_editor_selecting {
+        if self.capsule_ui.editor_selecting {
             self.hover_pos = live_hover;
-            if let Some(ed) = &mut self.capsule_editor
+            if let Some(ed) = &mut self.capsule_ui.editor
                 && ed.drag_select_to(ux, uy)
             {
                 self.bump();
@@ -287,7 +301,7 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
-        if let Some(mut drag) = self.scrub.take() {
+        if let Some(mut drag) = self.graph_ui.scrub.take() {
             self.hover_pos = live_hover;
             let scale = self.layout.scale.max(1) as f64;
             let dx_logical = (px - drag.start_x) / scale;
@@ -329,14 +343,14 @@ impl Inspector {
             } else {
                 InspectorAction::Consumed
             };
-            self.scrub = Some(drag);
+            self.graph_ui.scrub = Some(drag);
             return action;
         }
 
         let inside = self.contains_point(px, py);
         let next_hover = inside.then_some((ux, uy));
         let mut graph_hover_changed = false;
-        if self.open && self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
+        if self.open && self.tab == InspectorTab::Graph && !self.graph_ui.canvas_collapsed {
             if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, next_hover)
                 && let Some((cx, cy)) = self
                     .graph
@@ -428,8 +442,8 @@ impl Inspector {
             self.hover_pos = self
                 .contains_point(px, py)
                 .then_some((px.max(0.0) as u32, py.max(0.0) as u32));
-            if is_left && self.capsule_editor_selecting {
-                self.capsule_editor_selecting = false;
+            if is_left && self.capsule_ui.editor_selecting {
+                self.capsule_ui.editor_selecting = false;
                 self.bump();
                 return InspectorAction::Consumed;
             }
@@ -512,8 +526,8 @@ impl Inspector {
                     return InspectorAction::Consumed;
                 }
                 self.graph.select(Some(drag.anchor_node));
-                self.param_scroll = 0;
-                self.kernel_scroll = 0;
+                self.graph_ui.param_scroll = 0;
+                self.graph_ui.kernel_scroll = 0;
                 self.bump();
                 return InspectorAction::Consumed;
             }
@@ -532,20 +546,20 @@ impl Inspector {
                     if !bs.additive {
                         self.graph.clear_click_history();
                         self.graph.select(None);
-                        self.param_scroll = 0;
-                        self.kernel_scroll = 0;
+                        self.graph_ui.param_scroll = 0;
+                        self.graph_ui.kernel_scroll = 0;
                     }
                 } else {
                     self.graph.finish_box_select();
-                    self.param_scroll = 0;
-                    self.kernel_scroll = 0;
+                    self.graph_ui.param_scroll = 0;
+                    self.graph_ui.kernel_scroll = 0;
                 }
                 self.bump();
                 return InspectorAction::Consumed;
             }
             // Release of Middle-Mouse or Space+Left canvas pan: end pan cleanly with no selection side effect.
-            if (is_middle || is_left) && self.graph_drag.as_ref().is_some_and(|d| d.middle_pan) {
-                self.graph_drag = None;
+            if (is_middle || is_left) && self.graph_ui.drag.as_ref().is_some_and(|d| d.middle_pan) {
+                self.graph_ui.drag = None;
                 self.bump_canvas();
                 return InspectorAction::Consumed;
             }
@@ -561,15 +575,15 @@ impl Inspector {
                         match sp.kind {
                             SplitterKind::Graph => self.toggle_graph_params(),
                             SplitterKind::Capsule => {
-                                self.capsule_split_ratio = 0.31;
+                                self.dock_geom.capsule_split_ratio = 0.31;
                                 self.bump();
                             }
                             SplitterKind::Debug => {
-                                self.debug_split_ratio = 0.52;
+                                self.dock_geom.debug_split_ratio = 0.52;
                                 self.bump();
                             }
                             SplitterKind::Session => {
-                                self.session_split_ratio = 0.52;
+                                self.dock_geom.session_split_ratio = 0.52;
                                 self.bump();
                             }
                         }
@@ -586,10 +600,10 @@ impl Inspector {
                 if resize.collapse_imminent {
                     match resize.edge {
                         ResizeEdge::Top => {
-                            self.bottom_h_logical = Some(120.0);
+                            self.dock_geom.bottom_h_logical = Some(120.0);
                         }
                         ResizeEdge::Left | ResizeEdge::Right => {
-                            self.side_w_logical = 200.0;
+                            self.dock_geom.side_w_logical = 200.0;
                         }
                         ResizeEdge::BottomRight => {}
                     }
@@ -620,8 +634,8 @@ impl Inspector {
                 return InspectorAction::Consumed;
             }
             if is_left
-                && self.graph_drag.as_ref().is_some_and(|d| !d.middle_pan)
-                && let Some(drag) = self.graph_drag.take()
+                && self.graph_ui.drag.as_ref().is_some_and(|d| !d.middle_pan)
+                && let Some(drag) = self.graph_ui.drag.take()
             {
                 self.graph.set_node_dragging(false);
                 let splice_edge = self.graph.take_splice_target();
@@ -630,8 +644,8 @@ impl Inspector {
                         Some(id) => {
                             if self.shift_held {
                                 self.graph.toggle_select(id);
-                                self.param_scroll = 0;
-                                self.kernel_scroll = 0;
+                                self.graph_ui.param_scroll = 0;
+                                self.graph_ui.kernel_scroll = 0;
                             } else {
                                 let is_double = self.graph.record_click(&id);
                                 if let Some(pfx) = id.strip_prefix("grp:") {
@@ -641,27 +655,27 @@ impl Inspector {
                                         self.auto_focus_tool_for_node(session, &id);
                                         self.graph.select(Some(id));
                                     }
-                                    self.param_scroll = 0;
-                                    self.kernel_scroll = 0;
+                                    self.graph_ui.param_scroll = 0;
+                                    self.graph_ui.kernel_scroll = 0;
                                 } else if id.starts_with("out:") {
                                     self.graph.select(Some(id));
-                                    self.param_scroll = 0;
-                                    self.kernel_scroll = 0;
+                                    self.graph_ui.param_scroll = 0;
+                                    self.graph_ui.kernel_scroll = 0;
                                     if is_double {
                                         self.bump();
                                         return InspectorAction::SelectPreviewNode(None);
                                     }
                                 } else if id.starts_with("in:") {
                                     self.graph.select(Some(id));
-                                    self.param_scroll = 0;
-                                    self.kernel_scroll = 0;
+                                    self.graph_ui.param_scroll = 0;
+                                    self.graph_ui.kernel_scroll = 0;
                                 } else {
                                     self.graph.select(Some(id.clone()));
                                     self.auto_focus_tool_for_node(session, &id);
-                                    self.param_scroll = 0;
-                                    self.kernel_scroll = 0;
+                                    self.graph_ui.param_scroll = 0;
+                                    self.graph_ui.kernel_scroll = 0;
                                     if is_double {
-                                        let next_pv = if self.last_preview_node.as_deref()
+                                        let next_pv = if self.graph_ui.last_preview_node.as_deref()
                                             == Some(id.as_str())
                                         {
                                             None
@@ -677,8 +691,8 @@ impl Inspector {
                         None => {
                             self.graph.clear_click_history();
                             self.graph.select(None);
-                            self.param_scroll = 0;
-                            self.kernel_scroll = 0;
+                            self.graph_ui.param_scroll = 0;
+                            self.graph_ui.kernel_scroll = 0;
                         }
                     }
                     self.bump();
@@ -698,7 +712,7 @@ impl Inspector {
                 self.bump();
                 return InspectorAction::Consumed;
             }
-            if is_left && let Some(drag) = self.scrub.take() {
+            if is_left && let Some(drag) = self.graph_ui.scrub.take() {
                 if !drag.moved {
                     let cur_parent = match &drag.node {
                         Some(nid) => current_node_param_value(session, nid, &drag.name)
@@ -710,7 +724,7 @@ impl Inspector {
                         resolve_field_value(&cur_parent, drag.record_field).unwrap_or(cur_parent);
                     let text = format_edit_value(&cur, drag.component);
                     let cursor = text.chars().count();
-                    self.param_edit = Some(ParamInlineEdit {
+                    self.graph_ui.param_edit = Some(ParamInlineEdit {
                         node: drag.node,
                         name: drag.name,
                         record_field: drag.record_field,
@@ -718,7 +732,7 @@ impl Inspector {
                         input: text,
                         cursor,
                     });
-                    self.cmd_focused = false;
+                    self.session_ui.cmd_focused = false;
                 } else if let Some(nid) = drag.node
                     && drag.current_value != drag.start_value
                 {
@@ -754,7 +768,7 @@ impl Inspector {
         // regardless of whether the cursor sits directly on a node card.
         if is_middle {
             if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas)) {
-                self.graph_drag = Some(GraphDrag {
+                self.graph_ui.drag = Some(GraphDrag {
                     node_id: None,
                     middle_pan: true,
                     start_px: px,
@@ -909,7 +923,7 @@ impl Inspector {
             }
             if self.open
                 && self.tab == InspectorTab::Graph
-                && !self.graph_canvas_collapsed
+                && !self.graph_ui.canvas_collapsed
                 && matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
                 && let Some(bounds) = self.layout.bounds
             {
@@ -999,8 +1013,8 @@ impl Inspector {
                         let mut items = Vec::new();
                         match node_hit.kind {
                             GraphNodeKind::Node => {
-                                let is_pv =
-                                    self.last_preview_node.as_deref() == Some(node_hit.id.as_str());
+                                let is_pv = self.graph_ui.last_preview_node.as_deref()
+                                    == Some(node_hit.id.as_str());
                                 items.push(ContextMenuItem {
                                     label: if is_pv {
                                         "stop preview".to_owned()
@@ -1184,7 +1198,7 @@ impl Inspector {
         }
 
         // Handle active Node Picker or Context Menu clicks before normal canvas hit-testing.
-        if self.open && self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
+        if self.open && self.tab == InspectorTab::Graph && !self.graph_ui.canvas_collapsed {
             if self.graph.picker().is_some() {
                 if let Some(bounds) = self.layout.bounds
                     && let Some((cx, cy)) = self
@@ -1241,8 +1255,8 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
-        if !matches!(target, HitTarget::ParamEditBox) && self.param_edit.is_some() {
-            self.param_edit = None;
+        if !matches!(target, HitTarget::ParamEditBox) && self.graph_ui.param_edit.is_some() {
+            self.graph_ui.param_edit = None;
             self.bump();
         }
         if !matches!(
@@ -1282,9 +1296,9 @@ impl Inspector {
                         | ScrollKind::SessionDetail
                         | ScrollKind::CmdSuggestions
                 )
-        ) && self.cmd_focused
+        ) && self.session_ui.cmd_focused
         {
-            self.cmd_focused = false;
+            self.session_ui.cmd_focused = false;
             self.bump();
         }
 
@@ -1295,1181 +1309,25 @@ impl Inspector {
                 | HitTarget::SearchPrev
                 | HitTarget::SearchNext
                 | HitTarget::CloseSearch
-        ) && self.search_focused
+        ) && self.search.focused
         {
-            self.search_focused = false;
+            self.search.focused = false;
             self.bump();
         }
 
-        match target {
-            HitTarget::ToggleCollapsed => {
-                self.toggle();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleMaximize => {
-                self.toggle_maximize();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleDockBlend => {
-                self.toggle_dock_blend();
-                InspectorAction::Consumed
-            }
-            HitTarget::CycleTheme => {
-                self.cycle_theme();
-                InspectorAction::Consumed
-            }
-            HitTarget::GlassOpacity => {
-                if let Some((rect, _)) = self
-                    .layout
-                    .hits
-                    .iter()
-                    .find(|(_, t)| matches!(t, HitTarget::GlassOpacity))
-                    .cloned()
-                {
-                    self.opacity_drag = Some((rect.x, rect.w));
-                    let next = self.opacity_from_x(px, rect.x, rect.w);
-                    self.set_glass_opacity(next);
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::SetDock(dock) => {
-                self.dock = dock;
-                self.maximized = false;
-                self.panel_drag = None;
-                self.panel_resize = None;
-                self.splitter_drag = None;
-                self.graph.request_fit();
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::HeaderDrag => {
-                let s = self.layout.scale.max(1) as f64;
-                let bounds = self.layout.bounds.unwrap_or(Rect {
-                    x: 0,
-                    y: 0,
-                    w: (self.float_w_logical as f64 * s) as u32,
-                    h: (self.float_h_logical as f64 * s) as u32,
-                });
-                let fw_px = (self.float_w_logical as f64 * s)
-                    .min((self.last_win.0 as f64 - 16.0 * s).max(200.0));
-                let grab_offset_x = if self.dock == InspectorDock::Float {
-                    (px - bounds.x as f64).clamp(16.0 * s, (fw_px - 16.0 * s).max(16.0 * s))
-                } else {
-                    let frac = ((px - bounds.x as f64) / bounds.w.max(1) as f64).clamp(0.08, 0.92);
-                    (frac * fw_px).clamp(20.0 * s, (fw_px - 20.0 * s).max(20.0 * s))
-                };
-                let grab_offset_y = (py - bounds.y as f64).clamp(4.0 * s, 18.0 * s);
-                self.panel_drag = Some(PanelDrag {
-                    start_px: px,
-                    start_py: py,
-                    grab_offset_x,
-                    grab_offset_y,
-                    moved: false,
-                    snap_preview: None,
-                });
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ResizeEdge(edge) => {
-                let s_u32 = self.layout.scale.max(1);
-                let s = s_u32 as f32;
-                let (_, _, dw, dh) = self.drawer_rect(self.last_win.0, self.last_win.1, s_u32);
-                let (cur_w, cur_h) = if dw > 0 && dh > 0 {
-                    (dw as f32 / s, dh as f32 / s)
-                } else {
-                    (self.float_w_logical, self.float_h_logical)
-                };
-                self.panel_resize = Some(PanelResize {
-                    edge,
-                    start_px: px,
-                    start_py: py,
-                    start_w_logical: cur_w,
-                    start_h_logical: cur_h,
-                    collapse_imminent: false,
-                });
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::Tab(tab) => {
-                if tab == InspectorTab::Capsule && self.tab != InspectorTab::Capsule {
-                    self.invalidate_disk_capsule_cache();
-                }
-                self.tab = tab;
-                self.param_popover = None;
-                self.search_match_idx = 0;
-                self.cmd_focused = tab == InspectorTab::Session && !self.search_focused;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleSearch => {
-                self.toggle_search();
-                InspectorAction::Consumed
-            }
-            HitTarget::SearchInputBox => {
-                self.search_open = true;
-                self.search_focused = true;
-                self.cmd_focused = false;
-                self.param_edit = None;
-                self.search_cursor = self.search_query.chars().count();
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SearchPrev => {
-                self.step_search(session, false, true);
-                InspectorAction::Consumed
-            }
-            HitTarget::SearchNext => {
-                self.step_search(session, true, true);
-                InspectorAction::Consumed
-            }
-            HitTarget::CloseSearch => {
-                self.close_search();
-                InspectorAction::Consumed
-            }
-            HitTarget::ActionFork => InspectorAction::ForkCapsule,
-            HitTarget::ToggleCapsuleTree => {
-                self.toggle_capsule_tree();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleCapsuleGroup(group_id) => {
-                self.toggle_capsule_group(group_id);
-                InspectorAction::Consumed
-            }
-            HitTarget::SelectCapsuleItem(rel) => {
-                let now = clock_now();
-                let is_double = now.is_some_and(|t| {
-                    self.last_tree_click.as_ref().is_some_and(|(at, prev)| {
-                        prev == &rel && t.since(*at) <= Duration::from_millis(360)
-                    })
-                });
-                if self.selected_capsule_item.as_deref() != Some(rel.as_str()) {
-                    if self
-                        .capsule_editor
-                        .as_ref()
-                        .is_some_and(|ed| ed.relative != rel)
-                        && let Some(ed) = self.capsule_editor.take()
-                    {
-                        if ed.is_dirty() {
-                            self.capsule_drafts.insert(ed.relative.clone(), ed);
-                        }
-                        self.capsule_editor_selecting = false;
-                    }
-                    self.selected_capsule_item = Some(rel.clone());
-                    self.capsule_view_scroll = 0;
-                    self.search_match_idx = 0;
-                    if self.capsule_editor.is_none()
-                        && let Some(draft) = self.capsule_drafts.remove(&rel)
-                    {
-                        self.capsule_editor = Some(draft);
-                    }
-                    if self.search_open && !self.search_query.trim().is_empty() {
-                        self.step_capsule_search(true, false);
-                    }
-                    self.bump();
-                } else if is_double && self.capsule_editor.is_none() {
-                    self.last_tree_click = None;
-                    let _ = self.start_capsule_edit(session);
-                    return InspectorAction::Consumed;
-                }
-                self.last_tree_click = now.map(|t| (t, rel));
-                InspectorAction::Consumed
-            }
-            HitTarget::CopyCapsuleItem => match self.selected_capsule_text() {
-                Some(text) => InspectorAction::CopyText(text),
-                None => InspectorAction::Consumed,
-            },
-            HitTarget::CapsuleStartEdit => {
-                let _ = self.start_capsule_edit(session);
-                InspectorAction::Consumed
-            }
-            HitTarget::CapsuleApplyEdit => self.apply_capsule_edits(session),
-            HitTarget::CapsuleRevertEdit => {
-                if let Some(ed) = &mut self.capsule_editor {
-                    let rel = ed.relative.clone();
-                    ed.revert();
-                    self.capsule_drafts.remove(&rel);
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::CapsuleCloseEdit => {
-                if let Some(mut ed) = self.capsule_editor.take() {
-                    if ed.is_dirty() && !ed.warn_discard {
-                        ed.warn_discard = true;
-                        ed.status_warn = true;
-                        ed.status_ok = Some(
-                            "unsaved changes · Ctrl+S apply · click × or Esc again to discard"
-                                .to_owned(),
-                        );
-                        self.capsule_editor = Some(ed);
-                    } else {
-                        self.capsule_drafts.remove(&ed.relative);
-                        self.capsule_editor_selecting = false;
-                    }
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::CapsuleEditorDiagnostic => {
-                self.search_focused = false;
-                self.cmd_focused = false;
-                if let Some(ed) = &mut self.capsule_editor
-                    && let Some(line) = ed.error_line
-                {
-                    let col = ed.error_col;
-                    ed.jump_to_line_col(line, col);
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::CapsuleEditorArea => {
-                self.search_focused = false;
-                self.cmd_focused = false;
-                let now = clock_now();
-                let streak = match (now, self.last_editor_click) {
-                    (Some(t), Some((at, lx, ly, prev_count)))
-                        if t.since(at) <= Duration::from_millis(360)
-                            && ux.abs_diff(lx) <= 6
-                            && uy.abs_diff(ly) <= 6 =>
-                    {
-                        (prev_count % 3) + 1
-                    }
-                    _ => 1,
-                };
-                self.last_editor_click = now.map(|t| (t, ux, uy, streak));
-                if let Some(ed) = &mut self.capsule_editor {
-                    let handled = match streak {
-                        2 => {
-                            self.capsule_editor_selecting = false;
-                            ed.select_word_at(ux, uy)
-                        }
-                        3 => {
-                            self.capsule_editor_selecting = false;
-                            ed.select_line_at(ux, uy)
-                        }
-                        _ => {
-                            let ok = ed.click_at(ux, uy, self.shift_held);
-                            self.capsule_editor_selecting = ok;
-                            ok
-                        }
-                    };
-                    if handled {
-                        self.bump();
-                    }
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleCodeFold {
-                doc_hash,
-                start_line,
-            } => {
-                self.toggle_code_fold(doc_hash, start_line);
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleCodeFoldAll(doc_hash) => {
-                self.toggle_code_fold_all(doc_hash);
-                InspectorAction::Consumed
-            }
-            HitTarget::CapsuleTreeArea | HitTarget::GraphKernelArea => InspectorAction::Consumed,
-            HitTarget::CapsuleContentArea => {
-                let now = clock_now();
-                let is_double = now.is_some_and(|t| {
-                    self.last_code_view_click.is_some_and(|(at, lx, ly)| {
-                        t.since(at) <= Duration::from_millis(360)
-                            && ux.abs_diff(lx) <= 6
-                            && uy.abs_diff(ly) <= 6
-                    })
-                });
-                if is_double {
-                    self.last_code_view_click = None;
-                    let clicked_line = self
-                        .layout
-                        .hits
-                        .iter()
-                        .find_map(|(r, t)| matches!(t, HitTarget::CapsuleContentArea).then_some(*r))
-                        .and_then(|area| {
-                            let s = self.layout.scale.max(1);
-                            let inner_y = area.y + 5 * s;
-                            let line_h = 10 * s;
-                            let rel = (uy.saturating_sub(inner_y) / line_h) as usize;
-                            let v_idx = self.capsule_view_scroll + rel;
-                            self.code_layout_cache
-                                .as_ref()
-                                .and_then(|c| c.visual_lines.get(v_idx))
-                                .map(|vl| vl.src_line)
-                        });
-                    let _ = self.start_capsule_edit_at(session, clicked_line, None);
-                } else {
-                    self.last_code_view_click = now.map(|t| (t, ux, uy));
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::SetGraphPane(mode) => {
-                self.set_graph_pane_mode(mode);
-                InspectorAction::Consumed
-            }
-            HitTarget::CopySelectedKernel => match self.selected_kernel_text() {
-                Some(text) => InspectorAction::CopyText(text),
-                None => InspectorAction::Consumed,
-            },
-            HitTarget::OpenCapsuleItem(rel) => {
-                self.open_capsule_item(&rel);
-                InspectorAction::Consumed
-            }
-            HitTarget::EditKernelInCapsule { relative, node_id } => {
-                self.edit_capsule_item(session, &relative, node_id.as_deref());
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphCanvas => {
-                if self.space_held {
-                    self.graph_drag = Some(GraphDrag {
-                        node_id: None,
-                        middle_pan: true,
-                        start_px: px,
-                        start_py: py,
-                        last_px: px,
-                        last_py: py,
-                        moved: true,
-                    });
-                    self.bump_canvas();
-                    return InspectorAction::Consumed;
-                }
-                if let Some(bounds) = self.layout.bounds {
-                    let lx = ux.saturating_sub(bounds.x);
-                    let ly = uy.saturating_sub(bounds.y);
-                    let s = self.layout.scale.max(1);
-                    if self.graph.hit_test_hud_fit(lx, ly) {
-                        if self.motion.ticked_by_host {
-                            self.graph.glide_fit();
-                        } else {
-                            self.graph.request_fit();
-                        }
-                        self.bump_canvas();
-                        return InspectorAction::Consumed;
-                    }
-                    if let Some(port) = self.graph.hit_test_port(lx, ly, s).cloned() {
-                        self.graph.begin_wire_drag(port);
-                        self.bump_canvas();
-                        return InspectorAction::Consumed;
-                    }
-                    if let Some(hit) = self.graph.hit_test_node(lx, ly) {
-                        let id = hit.id.clone();
-                        if !self.shift_held && !self.graph.is_selected(&id) {
-                            self.graph.select(Some(id.clone()));
-                        }
-                        self.graph_drag = Some(GraphDrag {
-                            node_id: Some(id),
-                            middle_pan: false,
-                            start_px: px,
-                            start_py: py,
-                            last_px: px,
-                            last_py: py,
-                            moved: false,
-                        });
-                        self.bump_canvas();
-                        return InspectorAction::Consumed;
-                    }
-                    if self.touch_mode {
-                        // On touch screens, single-finger drag on empty canvas pans cleanly
-                        // (tap still deselects when `!moved`, two-finger pinch zooms/pans).
-                        self.graph_drag = Some(GraphDrag {
-                            node_id: None,
-                            middle_pan: false,
-                            start_px: px,
-                            start_py: py,
-                            last_px: px,
-                            last_py: py,
-                            moved: false,
-                        });
-                    } else {
-                        // Desktop mouse: empty canvas left-drag starts marquee box selection
-                        // (Blender / Pixel Composer standard).
-                        self.graph
-                            .begin_box_select(lx as f64, ly as f64, self.shift_held);
-                    }
-                    self.bump_canvas();
-                    return InspectorAction::Consumed;
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::PaneSplitter { kind, wide } => {
-                let start_ratio = match kind {
-                    SplitterKind::Capsule => self.capsule_split_ratio,
-                    SplitterKind::Graph => self.graph_split_ratio,
-                    SplitterKind::Debug => self.debug_split_ratio,
-                    SplitterKind::Session => self.session_split_ratio,
-                };
-                self.splitter_drag = Some(SplitterDrag {
-                    kind,
-                    wide,
-                    start_px: px,
-                    start_py: py,
-                    start_ratio,
-                    span_px: self.layout.split_span.max(120) as f64,
-                    moved: false,
-                });
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SplitterFold { kind, side } => {
-                self.splitter_drag = None;
-                self.set_splitter_collapse(kind, side);
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleGraphParams => {
-                self.toggle_graph_params();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleGraphCanvasSolo => {
-                self.toggle_graph_canvas_solo();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphLayout(mode) => {
-                self.graph.set_mode(mode);
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphFit => {
-                if self.motion.ticked_by_host {
-                    self.graph.glide_fit();
-                } else {
-                    self.graph.request_fit();
-                }
-                self.bump_canvas();
-                InspectorAction::Consumed
-            }
-            HitTarget::BackdropReset => InspectorAction::BackdropReset,
-            HitTarget::GraphToggleGroups => {
-                self.param_popover = None;
-                self.graph.toggle_all_groups();
-                self.param_scroll = 0;
-                self.kernel_scroll = 0;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphToggleLabels => {
-                self.graph.toggle_labels();
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphAddNode => {
-                if self.graph.picker().is_some() {
-                    self.graph.close_picker();
-                } else {
-                    self.graph.open_picker_centered(session);
-                }
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphUndo => {
-                let out = self.graph.undo(session);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::GraphRedo => {
-                let out = self.graph.redo(session);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::GraphDeleteSelected => {
-                let out = self.graph.delete_selected(session);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::GraphSelectNode(node_opt) => {
-                self.param_popover = None;
-                if let Some(ref nid) = node_opt {
-                    self.auto_focus_tool_for_node(session, nid);
-                }
-                self.graph.select(node_opt);
-                self.param_scroll = 0;
-                self.kernel_scroll = 0;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::GraphExpandGroup(pfx) => {
-                self.param_popover = None;
-                self.graph.expand_group(&pfx);
-                self.param_scroll = 0;
-                self.kernel_scroll = 0;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ProveNode(id) => match self.prove_nodes(session, Some(&id)) {
-                Ok(summary) => InspectorAction::GraphEdited {
-                    summary,
-                    committed: false,
-                },
-                Err(err) => InspectorAction::GraphEditRejected(err),
-            },
-            HitTarget::OptimizeNode(id) => match self.optimize_node_egraph(session, Some(&id)) {
-                Ok(summary) => InspectorAction::GraphEdited {
-                    summary,
-                    committed: true,
-                },
-                Err(err) => InspectorAction::GraphEditRejected(err),
-            },
-            HitTarget::TogglePreviewFilter => {
-                self.debug_preview_images_only = !self.debug_preview_images_only;
-                self.debug_preview_scroll = 0;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleProbe => InspectorAction::ToggleProbe,
-            HitTarget::UnlockProbe => InspectorAction::UnlockProbe,
-            HitTarget::CopyProbeHex(hex) => InspectorAction::CopyText(hex),
-            HitTarget::CopyProbeVec4(v4) => InspectorAction::CopyText(v4),
-            HitTarget::FieldScopeSlice(delta) => InspectorAction::StepFieldScopeSlice(delta),
-            HitTarget::SelectPreviewNode(node) => InspectorAction::SelectPreviewNode(node),
-            HitTarget::StartServe => InspectorAction::StartServe(None),
-            HitTarget::CopyMcp => match protocol.attach_command() {
-                Some(cmd) => InspectorAction::CopyAttachCommand(cmd),
-                None => InspectorAction::Consumed,
-            },
-            HitTarget::SelectProtocolEvent(seq) => {
-                if self.selected_event == Some(seq) {
-                    self.selected_event = None;
-                } else {
-                    self.selected_event = Some(seq);
-                    self.selected_mention = None;
-                    self.detail_scroll = 0;
-                    self.cmd_catalog_forced = false;
-                    self.cmd_popup_dismissed = true;
-                    self.cmd_navigated = false;
-                }
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SelectMention(id) => {
-                if self.selected_mention == Some(id) {
-                    self.selected_mention = None;
-                } else {
-                    self.selected_mention = Some(id);
-                    self.selected_event = None;
-                    self.detail_scroll = 0;
-                    self.cmd_catalog_forced = false;
-                    self.cmd_popup_dismissed = true;
-                    self.cmd_navigated = false;
-                }
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::CopyMention(id) => {
-                use entelechy_stage::attention::{MentionRole, MentionStatus};
-                if let Some(m) = self.mention_cache.iter().find(|rec| rec.id == id) {
-                    let text = if m.role == MentionRole::Human
-                        && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
-                        && let Some(prog) = &m.progress
-                    {
-                        prog.strip_prefix("working: replying\n")
-                            .unwrap_or(prog.as_str())
-                            .to_owned()
-                    } else {
-                        m.text.clone()
-                    };
-                    InspectorAction::CopyText(text)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::DetailCardArea => InspectorAction::Consumed,
-            HitTarget::CopyProtocolEvent(seq) => {
-                if let Some(ev) = self.protocol_events.iter().find(|e| e.seq == seq) {
-                    let msg = if ev.summary.is_empty() {
-                        if ev.ok { "ok" } else { "error" }
-                    } else {
-                        ev.summary.as_str()
-                    };
-                    let detail = if ev.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {}", ev.detail)
-                    };
-                    let sep = if msg.contains('\n') { "\n" } else { ": " };
-                    let text = format!(
-                        "#{} {}{} ({}, {:.1}ms){sep}{}",
-                        ev.seq, ev.op, detail, ev.from, ev.elapsed_ms, msg
-                    );
-                    InspectorAction::CopyText(text)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ToggleParamGroup(group_key) => {
-                self.param_popover = None;
-                if !self.folded_param_groups.remove(&group_key) {
-                    self.folded_param_groups.insert(group_key);
-                }
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleRecordParam(rec_key) => {
-                self.param_popover = None;
-                if !self.expanded_records.remove(&rec_key) {
-                    self.expanded_records.insert(rec_key);
-                }
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamOpenDropdown {
-                node,
-                name,
-                options,
-                anchor,
-            } => {
-                self.open_dropdown_popover(node, name, options, anchor, session);
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamOpenColor { node, name, anchor } => {
-                self.open_color_popover(node, name, anchor, session);
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamOpenXyPad { node, name, anchor } => {
-                self.open_xy_popover(node, name, anchor, session);
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamOpenDirSphere { node, name, anchor } => {
-                self.open_dir_popover(node, name, anchor, session);
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamOpenMatrix { node, name, anchor } => {
-                self.open_matrix_popover(node, name, anchor, session);
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamToggleFlag {
-                node, name, mask, ..
-            } => {
-                let cur = match node.as_deref() {
-                    Some(nid) => current_node_param_value(session, nid, &name),
-                    None => current_param_value(session, &name),
-                };
-                let next = match cur {
-                    Some(Value::Int(i)) => Some(Value::Int(i ^ (mask as i32))),
-                    Some(Value::Long(l)) => Some(Value::Long(l ^ mask)),
-                    _ => None,
-                };
-                if let Some(val) = next {
-                    self.apply_popover_value(node.as_deref(), &name, val, true, session)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::RecordFieldToggleBool { node, name, field } => {
-                let parent = match node.as_deref() {
-                    Some(nid) => current_node_param_value(session, nid, &name),
-                    None => current_param_value(session, &name),
-                };
-                if let Some(parent) = parent
-                    && let Some(Value::Bool(b)) = resolve_field_value(&parent, Some(field))
-                    && let Some(next) = replace_record_field(&parent, field, Value::Bool(!b))
-                {
-                    self.apply_popover_value(node.as_deref(), &name, next, true, session)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::RecordFieldStepInt {
-                node,
-                name,
-                field,
-                delta,
-            } => {
-                let parent = match node.as_deref() {
-                    Some(nid) => current_node_param_value(session, nid, &name),
-                    None => current_param_value(session, &name),
-                };
-                if let Some(parent) = parent
-                    && let Some(child) = resolve_field_value(&parent, Some(field))
-                {
-                    let next_child = match child {
-                        Value::Int(i) => Some(Value::Int(i.saturating_add(delta))),
-                        Value::Long(l) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
-                        _ => None,
-                    };
-                    if let Some(nc) = next_child
-                        && let Some(next) = replace_record_field(&parent, field, nc)
-                    {
-                        return self.apply_popover_value(
-                            node.as_deref(),
-                            &name,
-                            next,
-                            true,
-                            session,
-                        );
-                    }
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::RecordFieldScrub {
-                node,
-                name,
-                field,
-                component,
-            } => {
-                let cur = match node.as_deref() {
-                    Some(nid) => current_node_param_value(session, nid, &name),
-                    None => current_param_value(session, &name),
-                };
-                if let Some(cur) = cur {
-                    self.scrub = Some(ScrubDrag {
-                        node,
-                        name,
-                        record_field: Some(field),
-                        component,
-                        start_x: px,
-                        start_value: cur.clone(),
-                        current_value: cur,
-                        ui_meta: None,
-                        moved: false,
-                    });
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamToggleBool(name) => {
-                let next = match current_param_value(session, &name) {
-                    Some(Value::Bool(b)) => Value::Bool(!b),
-                    _ => Value::Bool(true),
-                };
-                if session.set_param(&name, next.clone()).is_ok() {
-                    self.bump();
-                    InspectorAction::ParamChanged { name, value: next }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ParamReset(name) => {
-                let default_val = session.graph().and_then(|g| {
-                    g.params
-                        .iter()
-                        .find(|p| p.name == name)
-                        .map(|p| p.default.clone())
-                });
-                if let Some(val) = default_val
-                    && session.set_param(&name, val.clone()).is_ok()
-                {
-                    self.sync_popover_value(None, &name, &val);
-                    self.bump();
-                    InspectorAction::ParamChanged { name, value: val }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ParamResetAll => {
-                let to_reset: Vec<(String, Value)> = session
-                    .graph()
-                    .map(|g| {
-                        let overrides = session.params();
-                        g.params
-                            .iter()
-                            .filter(|p| {
-                                overrides
-                                    .get(&p.name)
-                                    .is_some_and(|v| value_differs_from_default(v, &p.default))
-                            })
-                            .map(|p| (p.name.clone(), p.default.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut count = 0usize;
-                for (name, val) in to_reset {
-                    if session.set_param(&name, val).is_ok() {
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    self.param_popover = None;
-                    self.bump();
-                    InspectorAction::ParamsReset(count)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ParamScrub { name, component } => {
-                if let Some(cur) = current_param_value(session, &name) {
-                    let ui_meta = self.lookup_param_ui_meta(session, None, &name);
-                    self.scrub = Some(ScrubDrag {
-                        node: None,
-                        name,
-                        record_field: None,
-                        component,
-                        start_x: px,
-                        start_value: cur.clone(),
-                        current_value: cur,
-                        ui_meta,
-                        moved: false,
-                    });
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamStepInt {
-                name,
-                delta,
-                min,
-                max,
-            } => {
-                let clamp_i32 = |v: i32| {
-                    let lo = min.unwrap_or(i32::MIN);
-                    let hi = max.unwrap_or(i32::MAX);
-                    v.clamp(lo, hi)
-                };
-                let next = match current_param_value(session, &name) {
-                    Some(Value::Int(i)) => Some(Value::Int(clamp_i32(i.saturating_add(delta)))),
-                    Some(Value::Long(l)) => {
-                        let lo = min.map(i64::from).unwrap_or(i64::MIN);
-                        let hi = max.map(i64::from).unwrap_or(i64::MAX);
-                        Some(Value::Long(
-                            l.saturating_add(i64::from(delta)).clamp(lo, hi),
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(val) = next
-                    && session.set_param(&name, val.clone()).is_ok()
-                {
-                    self.bump();
-                    InspectorAction::ParamChanged { name, value: val }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ParamSetInt { name, value, .. } => {
-                let next = match current_param_value(session, &name) {
-                    Some(Value::Long(_)) => Value::Long(i64::from(value)),
-                    _ => Value::Int(value),
-                };
-                if session.set_param(&name, next.clone()).is_ok() {
-                    self.bump();
-                    InspectorAction::ParamChanged { name, value: next }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::ParamSetColor { name, rgb } => {
-                let r = (f32::from(rgb[0]) / 255.0 * 1000.0).round() / 1000.0;
-                let g = (f32::from(rgb[1]) / 255.0 * 1000.0).round() / 1000.0;
-                let b = (f32::from(rgb[2]) / 255.0 * 1000.0).round() / 1000.0;
-                let next = match current_param_value(session, &name) {
-                    Some(Value::Vec4(v)) => Some(Value::Vec4([r, g, b, v[3]])),
-                    Some(Value::Vec3(_)) => Some(Value::Vec3([r, g, b])),
-                    _ => None,
-                };
-                if let Some(val) = next
-                    && session.set_param(&name, val.clone()).is_ok()
-                {
-                    self.bump();
-                    InspectorAction::ParamChanged { name, value: val }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::NodeResetState { node, ports } => {
-                #[cfg(feature = "documents")]
-                let reset_ok = {
-                    let mut ok = 0usize;
-                    for (src_node, src_port) in &ports {
-                        if session
-                            .reset_port(&entelechy_graph::NodeId::from(src_node.as_str()), src_port)
-                            .is_ok()
-                        {
-                            ok += 1;
-                        }
-                    }
-                    ok
-                };
-                #[cfg(not(feature = "documents"))]
-                let reset_ok = {
-                    let _ = &ports;
-                    0usize
-                };
-                if reset_ok == 0 {
-                    session.reset_state();
-                }
-                self.bump();
-                InspectorAction::GraphEdited {
-                    summary: format!("reset state of `{node}`"),
-                    committed: false,
-                }
-            }
-            HitTarget::NodeEnableStateLoop {
-                node,
-                from_port,
-                to_port,
-            } => {
-                let out = self
-                    .graph
-                    .connect_ports(session, &node, &from_port, &node, &to_port);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::NodeParamToggleBool { node, name } => {
-                let next = match current_node_param_value(session, &node, &name) {
-                    Some(Value::Bool(b)) => Value::Bool(!b),
-                    _ => Value::Bool(true),
-                };
-                let out = self
-                    .graph
-                    .set_node_literal_param(session, &node, &name, next);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::NodeParamStepInt {
-                node,
-                name,
-                delta,
-                min,
-                max,
-            } => {
-                let clamp_i32 = |v: i32| {
-                    let lo = min.unwrap_or(i32::MIN);
-                    let hi = max.unwrap_or(i32::MAX);
-                    v.clamp(lo, hi)
-                };
-                let next = match current_node_param_value(session, &node, &name) {
-                    Some(Value::Int(i)) => Some(Value::Int(clamp_i32(i.saturating_add(delta)))),
-                    Some(Value::Long(l)) => {
-                        let lo = min.map(i64::from).unwrap_or(i64::MIN);
-                        let hi = max.map(i64::from).unwrap_or(i64::MAX);
-                        Some(Value::Long(
-                            l.saturating_add(i64::from(delta)).clamp(lo, hi),
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(val) = next {
-                    let out = self
-                        .graph
-                        .set_node_literal_param(session, &node, &name, val);
-                    self.finish_graph_edit(out)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::NodeParamSetInt {
-                node, name, value, ..
-            } => {
-                let next = match current_node_param_value(session, &node, &name) {
-                    Some(Value::Long(_)) => Value::Long(i64::from(value)),
-                    _ => Value::Int(value),
-                };
-                let out = self
-                    .graph
-                    .set_node_literal_param(session, &node, &name, next);
-                self.finish_graph_edit(out)
-            }
-            HitTarget::NodeParamSetColor { node, name, rgb } => {
-                let r = (f32::from(rgb[0]) / 255.0 * 1000.0).round() / 1000.0;
-                let g = (f32::from(rgb[1]) / 255.0 * 1000.0).round() / 1000.0;
-                let b = (f32::from(rgb[2]) / 255.0 * 1000.0).round() / 1000.0;
-                let next = match current_node_param_value(session, &node, &name) {
-                    Some(Value::Vec4(v)) => Some(Value::Vec4([r, g, b, v[3]])),
-                    Some(Value::Vec3(_)) => Some(Value::Vec3([r, g, b])),
-                    _ => None,
-                };
-                if let Some(val) = next {
-                    let out = self
-                        .graph
-                        .set_node_literal_param(session, &node, &name, val);
-                    self.finish_graph_edit(out)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::NodeParamReset { node, name } => {
-                let out = self.graph.reset_node_literal_param(session, &node, &name);
-                if let Some(val) = current_node_param_value(session, &node, &name) {
-                    self.sync_popover_value(Some(&node), &name, &val);
-                } else {
-                    self.param_popover = None;
-                }
-                self.finish_graph_edit(out)
-            }
-            HitTarget::NodeParamPromote { node, name, ty } => {
-                if let Some(cur) = current_node_param_value(session, &node, &name) {
-                    let out = self
-                        .graph
-                        .promote_node_param(session, &node, &name, &ty, cur);
-                    self.finish_graph_edit(out)
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::NodeParamScrub {
-                node,
-                name,
-                component,
-            } => {
-                if let Some(cur) = current_node_param_value(session, &node, &name) {
-                    let ui_meta = self.lookup_param_ui_meta(session, Some(&node), &name);
-                    self.scrub = Some(ScrubDrag {
-                        node: Some(node),
-                        name,
-                        record_field: None,
-                        component,
-                        start_x: px,
-                        start_value: cur.clone(),
-                        current_value: cur,
-                        ui_meta,
-                        moved: false,
-                    });
-                    self.bump();
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::ParamEditBox => InspectorAction::Consumed,
-            HitTarget::CmdInputBox => {
-                self.cmd_focused = true;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::CmdHelp => {
-                self.cmd_focused = true;
-                self.submit_cmd_line("help".to_owned())
-            }
-            HitTarget::CmdClear => {
-                self.cmd_lines.clear();
-                self.protocol_events.clear();
-                self.stream.clear();
-                self.selected_event = None;
-                self.selected_mention = None;
-                self.detail_scroll = 0;
-                self.cmd_scroll_from_bottom = 0;
-                self.cmd_focused = true;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::ToggleSessionScope => {
-                self.session_scope_all = !self.session_scope_all;
-                self.cmd_scroll_from_bottom = 0;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SessionFocusBranch(branch) => {
-                InspectorAction::SubmitCommand(format!("focus {branch}"))
-            }
-            HitTarget::SessionToggleCompare(pair) => match pair {
-                Some((a, b)) => InspectorAction::SubmitCommand(format!("compare {a} {b}")),
-                None => InspectorAction::SubmitCommand("compare off".to_owned()),
-            },
-            HitTarget::SessionSwapCompare => {
-                InspectorAction::SubmitCommand("compare swap".to_owned())
-            }
-            HitTarget::SolveToggleCollapse => {
-                self.solve_card_collapsed = !self.solve_card_collapsed;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SolveDismiss => {
-                self.solve_snapshot = None;
-                self.solve_card_collapsed = false;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::SolveApplyCandidate(rank) => {
-                if let Some(snap) = self.solve_snapshot.clone() {
-                    let cand_vals = snap
-                        .candidates
-                        .iter()
-                        .find(|c| c.rank == rank)
-                        .map(|c| c.values.as_slice())
-                        .unwrap_or(snap.values.as_slice());
-                    match crate::solve_ui::apply_solved_values_to_session(session, cand_vals) {
-                        Ok(applied) => {
-                            let label = applied.join(", ");
-                            if let Some(live) = self.solve_snapshot.as_mut() {
-                                live.applied_params = applied;
-                            }
-                            self.push_console_line(
-                                super::ConsoleLineKind::Ok,
-                                format!("solve #{}: applied {label}", rank + 1),
-                            );
-                            self.bump();
-                            InspectorAction::GraphEdited {
-                                summary: format!("solve #{}: applied {label}", rank + 1),
-                                committed: false,
-                            }
-                        }
-                        Err(_) => {
-                            let text = cand_vals
-                                .iter()
-                                .map(|(k, v)| format!("{k}={}", crate::solve_ui::fmt_scalar(*v)))
-                                .collect::<Vec<_>>()
-                                .join("  ");
-                            if text.is_empty() {
-                                InspectorAction::Consumed
-                            } else {
-                                InspectorAction::CopyText(text)
-                            }
-                        }
-                    }
-                } else {
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::SolveCompareBranch(branch) => {
-                InspectorAction::SubmitCommand(format!("compare {branch}"))
-            }
-            HitTarget::StopAgent => {
-                self.cmd_focused = true;
-                self.bump();
-                InspectorAction::CancelAgent
-            }
-            HitTarget::SelectLiveAgent(id) => {
-                self.selected_mention = Some(id);
-                self.selected_event = None;
-                self.detail_scroll = 0;
-                self.cmd_catalog_forced = false;
-                self.cmd_popup_dismissed = true;
-                self.cmd_navigated = false;
-                self.cmd_focused = true;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::CmdLogArea => {
-                self.cmd_focused = true;
-                self.bump();
-                InspectorAction::Consumed
-            }
-            HitTarget::CmdSuggestionRow(idx) => {
-                self.cmd_focused = true;
-                if let Some(sug) = self.cmd_suggestions.get(idx).cloned() {
-                    self.apply_cmd_suggestion(&sug, true)
-                } else {
-                    self.bump();
-                    InspectorAction::Consumed
-                }
-            }
-            HitTarget::Scrollbar(kind) => {
-                if let Some(sb) = self
-                    .layout
-                    .scrollbars
-                    .iter()
-                    .copied()
-                    .find(|m| m.kind == kind)
-                {
-                    let on_thumb = py >= sb.thumb_y as f64
-                        && py <= (sb.thumb_y.saturating_add(sb.thumb_h)) as f64;
-                    let grab_offset_y = if on_thumb {
-                        py - sb.thumb_y as f64
-                    } else {
-                        (sb.thumb_h as f64) * 0.5
-                    };
-                    let drag = ScrollbarDrag {
-                        kind: sb.kind,
-                        grab_offset_y,
-                        track_y: sb.track.y,
-                        track_h: sb.track.h,
-                        thumb_h: sb.thumb_h,
-                        max_scroll: sb.max_scroll,
-                        inverted: sb.inverted,
-                    };
-                    self.scroll_drag = Some(drag);
-                    if !on_thumb {
-                        self.apply_scrollbar_drag(drag, py);
-                    } else {
-                        self.bump();
-                    }
-                }
-                InspectorAction::Consumed
-            }
-            HitTarget::DrawerBody => InspectorAction::Consumed,
-        }
+        let target = match self.try_handle_chrome_or_capsule_hit(target, px, py, session) {
+            Ok(action) => return action,
+            Err(remaining) => remaining,
+        };
+        let target = match self.try_handle_graph_hit(target, px, py, session) {
+            Ok(action) => return action,
+            Err(remaining) => remaining,
+        };
+        let target = match self.try_handle_param_hit(target, px, session) {
+            Ok(action) => return action,
+            Err(remaining) => remaining,
+        };
+        self.handle_debug_or_session_hit(target, session, protocol)
     }
 
     fn apply_scrollbar_drag(&mut self, drag: ScrollbarDrag, py: f64) {
@@ -2483,7 +1341,7 @@ impl Inspector {
             raw_pos.min(drag.max_scroll)
         };
         if drag.kind == ScrollKind::CapsuleContent
-            && let Some(ed) = &mut self.capsule_editor
+            && let Some(ed) = &mut self.capsule_ui.editor
         {
             if ed.set_scroll_y(next, self.layout.capsule_content_visible.max(1)) {
                 self.bump();
@@ -2491,19 +1349,19 @@ impl Inspector {
             return;
         }
         let slot = match drag.kind {
-            ScrollKind::CapsuleTree => &mut self.capsule_tree_scroll,
-            ScrollKind::CapsuleContent => &mut self.capsule_view_scroll,
-            ScrollKind::Params => &mut self.param_scroll,
-            ScrollKind::GraphKernel => &mut self.kernel_scroll,
-            ScrollKind::DebugNodes => &mut self.debug_preview_scroll,
-            ScrollKind::SessionStream => &mut self.cmd_scroll_from_bottom,
-            ScrollKind::SessionDetail => &mut self.detail_scroll,
-            ScrollKind::CmdSuggestions => &mut self.cmd_suggest_scroll,
+            ScrollKind::CapsuleTree => &mut self.capsule_ui.tree_scroll,
+            ScrollKind::CapsuleContent => &mut self.capsule_ui.view_scroll,
+            ScrollKind::Params => &mut self.graph_ui.param_scroll,
+            ScrollKind::GraphKernel => &mut self.graph_ui.kernel_scroll,
+            ScrollKind::DebugNodes => &mut self.debug_ui.preview_scroll,
+            ScrollKind::SessionStream => &mut self.session_ui.cmd_scroll_from_bottom,
+            ScrollKind::SessionDetail => &mut self.session_ui.detail_scroll,
+            ScrollKind::CmdSuggestions => &mut self.session_ui.cmd_suggest_scroll,
         };
         if *slot != next {
             *slot = next;
             if drag.kind == ScrollKind::Params {
-                self.param_popover = None;
+                self.graph_ui.param_popover = None;
             }
             self.bump();
         }
@@ -2543,7 +1401,7 @@ impl Inspector {
         }
 
         if self.tab == InspectorTab::Graph {
-            if !self.graph_canvas_collapsed {
+            if !self.graph_ui.canvas_collapsed {
                 if let Some(bounds) = self.layout.bounds
                     && let Some((cx, cy)) = self
                         .graph
@@ -2560,7 +1418,7 @@ impl Inspector {
                 {
                     let lx = (px - bounds.x as f64).max(0.0);
                     let ly = (py - bounds.y as f64).max(0.0);
-                    self.last_graph_wheel = clock_now();
+                    self.graph_ui.last_wheel = clock_now();
                     self.graph.zoom_at(lx, ly, steps as f32, self.layout.scale);
                     self.bump_canvas();
                     return InspectorAction::Consumed;
@@ -2719,7 +1577,7 @@ impl Inspector {
                     )
                 );
                 let changed = if on_tree {
-                    let prev = self.capsule_tree_scroll;
+                    let prev = self.capsule_ui.tree_scroll;
                     let max_scroll = self
                         .layout
                         .capsule_tree_total
@@ -2729,9 +1587,9 @@ impl Inspector {
                     } else {
                         (prev + 1).min(max_scroll)
                     };
-                    self.capsule_tree_scroll = next;
+                    self.capsule_ui.tree_scroll = next;
                     next != prev
-                } else if let Some(ed) = &mut self.capsule_editor {
+                } else if let Some(ed) = &mut self.capsule_ui.editor {
                     if shift {
                         ed.scroll_cols(if steps > 0 { -4 } else { 4 })
                     } else {
@@ -2739,7 +1597,7 @@ impl Inspector {
                         ed.scroll_lines(if steps > 0 { -3 } else { 3 }, vis)
                     }
                 } else {
-                    let prev = self.capsule_view_scroll;
+                    let prev = self.capsule_ui.view_scroll;
                     let max_scroll = self
                         .layout
                         .capsule_content_total
@@ -2749,7 +1607,7 @@ impl Inspector {
                     } else {
                         (prev + 3).min(max_scroll)
                     };
-                    self.capsule_view_scroll = next;
+                    self.capsule_ui.view_scroll = next;
                     next != prev
                 };
                 if changed {
@@ -2758,8 +1616,8 @@ impl Inspector {
                 }
             }
             InspectorTab::Graph => {
-                let changed = if self.graph_pane_mode == GraphPaneMode::Kernel {
-                    let prev = self.kernel_scroll;
+                let changed = if self.graph_ui.pane_mode == GraphPaneMode::Kernel {
+                    let prev = self.graph_ui.kernel_scroll;
                     let max_scroll = self
                         .layout
                         .graph_kernel_total
@@ -2769,10 +1627,10 @@ impl Inspector {
                     } else {
                         (prev + 3).min(max_scroll)
                     };
-                    self.kernel_scroll = next;
+                    self.graph_ui.kernel_scroll = next;
                     next != prev
                 } else {
-                    let prev = self.param_scroll;
+                    let prev = self.graph_ui.param_scroll;
                     let total = if self.layout.param_total_count > 0 {
                         self.layout.param_total_count
                     } else {
@@ -2784,9 +1642,9 @@ impl Inspector {
                     } else {
                         (prev + 1).min(max_scroll)
                     };
-                    self.param_scroll = next;
+                    self.graph_ui.param_scroll = next;
                     if next != prev {
-                        self.param_popover = None;
+                        self.graph_ui.param_popover = None;
                     }
                     next != prev
                 };
@@ -2796,7 +1654,7 @@ impl Inspector {
                 }
             }
             InspectorTab::Debug => {
-                let prev = self.debug_preview_scroll;
+                let prev = self.debug_ui.preview_scroll;
                 let total = if self.layout.debug_preview_count > 0 {
                     self.layout.debug_preview_count
                 } else {
@@ -2809,7 +1667,7 @@ impl Inspector {
                     (prev + 1).min(max_scroll)
                 };
                 if next != prev {
-                    self.debug_preview_scroll = next;
+                    self.debug_ui.preview_scroll = next;
                     self.motion.poke_scroll();
                     self.bump();
                 }
@@ -2834,8 +1692,8 @@ impl Inspector {
                     )
                 );
                 let changed = if on_suggestions {
-                    let prev = self.cmd_suggest_scroll;
-                    let total = self.cmd_suggestions.len();
+                    let prev = self.session_ui.cmd_suggest_scroll;
+                    let total = self.session_ui.cmd_suggestions.len();
                     let max_scroll =
                         total.saturating_sub(self.layout.visible_cmd_suggestions.max(1));
                     let next = if steps > 0 {
@@ -2843,10 +1701,10 @@ impl Inspector {
                     } else {
                         (prev + 1).min(max_scroll)
                     };
-                    self.cmd_suggest_scroll = next;
+                    self.session_ui.cmd_suggest_scroll = next;
                     next != prev
                 } else if on_detail {
-                    let prev = self.detail_scroll;
+                    let prev = self.session_ui.detail_scroll;
                     let max_scroll = self
                         .layout
                         .total_detail_lines
@@ -2856,18 +1714,21 @@ impl Inspector {
                     } else {
                         (prev + 2).min(max_scroll)
                     };
-                    self.detail_scroll = next;
+                    self.session_ui.detail_scroll = next;
                     next != prev
                 } else {
-                    let prev = self.cmd_scroll_from_bottom;
-                    let total = self.layout.total_cmd_visual_lines.max(self.stream.len());
+                    let prev = self.session_ui.cmd_scroll_from_bottom;
+                    let total = self
+                        .layout
+                        .total_cmd_visual_lines
+                        .max(self.session_ui.stream.len());
                     let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
                     let next = if steps > 0 {
                         (prev + 2).min(max_scroll)
                     } else {
                         prev.saturating_sub(2)
                     };
-                    self.cmd_scroll_from_bottom = next;
+                    self.session_ui.cmd_scroll_from_bottom = next;
                     next != prev
                 };
                 if changed {
@@ -2883,8 +1744,8 @@ impl Inspector {
         match outcome {
             GraphEditOutcome::Committed { summary, select } => {
                 if select.is_some() {
-                    self.param_scroll = 0;
-                    self.kernel_scroll = 0;
+                    self.graph_ui.param_scroll = 0;
+                    self.graph_ui.kernel_scroll = 0;
                 }
                 self.bump();
                 InspectorAction::GraphEdited {
@@ -2894,8 +1755,8 @@ impl Inspector {
             }
             GraphEditOutcome::DraftUpdated { summary, select } => {
                 if select.is_some() {
-                    self.param_scroll = 0;
-                    self.kernel_scroll = 0;
+                    self.graph_ui.param_scroll = 0;
+                    self.graph_ui.kernel_scroll = 0;
                 }
                 self.bump();
                 InspectorAction::GraphEdited {
@@ -2962,8 +1823,8 @@ impl Inspector {
             }
             ContextMenuAction::ExpandGroup(pfx) => {
                 self.graph.expand_group(&pfx);
-                self.param_scroll = 0;
-                self.kernel_scroll = 0;
+                self.graph_ui.param_scroll = 0;
+                self.graph_ui.kernel_scroll = 0;
                 self.bump();
                 InspectorAction::Consumed
             }

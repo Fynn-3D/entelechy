@@ -603,14 +603,14 @@ impl Inspector {
         active_u: &str,
     ) -> Arc<CapsuleSnapshotCache> {
         let key = capsule_cache_key(session, active_u);
-        if let Some(cached) = &self.capsule_cache
+        if let Some(cached) = &self.capsule_ui.cache
             && cached.key == key
         {
             return Arc::clone(cached);
         }
         let (entries, mode) = collect_capsule_entries(session);
         let snap = Arc::new(CapsuleSnapshotCache { key, mode, entries });
-        self.capsule_cache = Some(Arc::clone(&snap));
+        self.capsule_ui.cache = Some(Arc::clone(&snap));
         snap
     }
 
@@ -623,7 +623,7 @@ impl Inspector {
             snap_key: snap.key,
             query_hash: fnv_str(query_lower),
         };
-        if let Some(cached) = &self.capsule_tree_search_cache
+        if let Some(cached) = &self.capsule_ui.tree_search_cache
             && cached.key == key
         {
             return Arc::clone(cached);
@@ -641,7 +641,7 @@ impl Inspector {
             }
         }
         let built = Arc::new(CapsuleTreeSearchCache { key, matches });
-        self.capsule_tree_search_cache = Some(Arc::clone(&built));
+        self.capsule_ui.tree_search_cache = Some(Arc::clone(&built));
         built
     }
 
@@ -649,11 +649,11 @@ impl Inspector {
     /// `CAPSULE` item (supporting both the live `CodeEditor` buffer and the
     /// read-only X-Ray viewer with auto-unfolding and cross-file fallback).
     pub(super) fn step_capsule_search(&mut self, forward: bool, advance: bool) {
-        let query_lower = self.search_query.trim().to_lowercase();
+        let query_lower = self.search.query.trim().to_lowercase();
         if query_lower.is_empty() {
             return;
         }
-        if let Some(ed) = &mut self.capsule_editor {
+        if let Some(ed) = &mut self.capsule_ui.editor {
             let matches_len = ed.cached_matches(&query_lower).len();
             self.layout.search_total = matches_len;
             if matches_len == 0 {
@@ -662,28 +662,29 @@ impl Inspector {
                 return;
             }
             if advance {
-                self.search_match_idx = if forward {
-                    (self.search_match_idx + 1) % matches_len
+                self.search.match_idx = if forward {
+                    (self.search.match_idx + 1) % matches_len
                 } else {
-                    (self.search_match_idx + matches_len - 1) % matches_len
+                    (self.search.match_idx + matches_len - 1) % matches_len
                 };
             } else {
-                self.search_match_idx %= matches_len;
+                self.search.match_idx %= matches_len;
             }
-            let (ml, mc, mlen) = ed.cached_matches(&query_lower)[self.search_match_idx];
-            self.layout.search_current = self.search_match_idx + 1;
+            let (ml, mc, mlen) = ed.cached_matches(&query_lower)[self.search.match_idx];
+            self.layout.search_current = self.search.match_idx + 1;
             ed.jump_to_match(ml, mc, mlen);
             self.bump();
             return;
         }
-        let Some(cache) = self.capsule_cache.clone() else {
+        let Some(cache) = self.capsule_ui.cache.clone() else {
             return;
         };
         if cache.entries.is_empty() {
             return;
         }
         let mut sel_idx = self
-            .selected_capsule_item
+            .capsule_ui
+            .selected_item
             .as_deref()
             .and_then(|wanted| {
                 cache
@@ -711,9 +712,9 @@ impl Inspector {
                 && next_idx != sel_idx
             {
                 sel_idx = next_idx;
-                self.selected_capsule_item = Some(cache.entries[sel_idx].relative.clone());
-                self.capsule_view_scroll = 0;
-                self.search_match_idx = 0;
+                self.capsule_ui.selected_item = Some(cache.entries[sel_idx].relative.clone());
+                self.capsule_ui.view_scroll = 0;
+                self.search.match_idx = 0;
                 let next_entry = &cache.entries[sel_idx];
                 sc = self.ensure_code_matches(
                     &next_entry.content,
@@ -727,15 +728,15 @@ impl Inspector {
         }
         let len = sc.match_lines.len();
         if advance {
-            self.search_match_idx = if forward {
-                (self.search_match_idx + 1) % len
+            self.search.match_idx = if forward {
+                (self.search.match_idx + 1) % len
             } else {
-                (self.search_match_idx + len - 1) % len
+                (self.search.match_idx + len - 1) % len
             };
         } else {
-            self.search_match_idx %= len;
+            self.search.match_idx %= len;
         }
-        let target_line = sc.match_lines[self.search_match_idx];
+        let target_line = sc.match_lines[self.search.match_idx];
         let active_entry = &cache.entries[sel_idx];
         self.reveal_code_line(
             active_entry.content_hash,
@@ -772,7 +773,8 @@ impl Inspector {
         #[cfg(feature = "documents")]
         {
             let active_u = self
-                .capsule_universe
+                .capsule_ui
+                .universe
                 .clone()
                 .unwrap_or_else(|| "main".to_owned());
             let cache = self.ensure_capsule_cache(session, &active_u);
@@ -780,7 +782,8 @@ impl Inspector {
                 return false;
             }
             let idx = self
-                .selected_capsule_item
+                .capsule_ui
+                .selected_item
                 .as_deref()
                 .and_then(|wanted| {
                     cache
@@ -800,7 +803,7 @@ impl Inspector {
                 return false;
             }
             let is_root = entry.group == CapsuleGroup::Scene;
-            let mut ed = if let Some(mut draft) = self.capsule_drafts.remove(&entry.relative) {
+            let mut ed = if let Some(mut draft) = self.capsule_ui.drafts.remove(&entry.relative) {
                 let _ = draft.sync_external(&entry.content, entry.content_hash);
                 draft
             } else {
@@ -815,12 +818,12 @@ impl Inspector {
             } else if let Some(nid) = node_id {
                 ed.jump_to_node_decl(nid);
             }
-            self.selected_capsule_item = Some(entry.relative.clone());
-            self.capsule_editor = Some(ed);
-            self.capsule_editor_selecting = false;
-            self.search_focused = false;
-            self.cmd_focused = false;
-            self.param_edit = None;
+            self.capsule_ui.selected_item = Some(entry.relative.clone());
+            self.capsule_ui.editor = Some(ed);
+            self.capsule_ui.editor_selecting = false;
+            self.search.focused = false;
+            self.session_ui.cmd_focused = false;
+            self.graph_ui.param_edit = None;
             self.bump();
             true
         }
@@ -834,10 +837,10 @@ impl Inspector {
         relative: &str,
         node_id: Option<&str>,
     ) {
-        if let Some(prev) = self.capsule_editor.take()
+        if let Some(prev) = self.capsule_ui.editor.take()
             && prev.is_dirty()
         {
-            self.capsule_drafts.insert(prev.relative.clone(), prev);
+            self.capsule_ui.drafts.insert(prev.relative.clone(), prev);
         }
         self.open_capsule_item(relative);
         let _ = self.start_capsule_edit_at(session, None, node_id);
@@ -846,12 +849,13 @@ impl Inspector {
     /// Returns the currently selected `CAPSULE` document text directly from the
     /// snapshot cache for one-click clipboard copy without per-frame cloning.
     pub(super) fn selected_capsule_text(&self) -> Option<String> {
-        let cache = self.capsule_cache.as_ref()?;
+        let cache = self.capsule_ui.cache.as_ref()?;
         if cache.entries.is_empty() {
             return None;
         }
         let idx = self
-            .selected_capsule_item
+            .capsule_ui
+            .selected_item
             .as_deref()
             .and_then(|wanted| {
                 cache
@@ -875,11 +879,12 @@ impl Inspector {
     /// [`CapsuleCacheKey`] and stay O(1)-warm across tab switches.
     pub(super) fn invalidate_disk_capsule_cache(&mut self) {
         if self
-            .capsule_cache
+            .capsule_ui
+            .cache
             .as_ref()
             .is_some_and(|c| c.mode == "disk")
         {
-            self.capsule_cache = None;
+            self.capsule_ui.cache = None;
         }
     }
 
@@ -888,32 +893,33 @@ impl Inspector {
         let clean = relative.trim().replace('\\', "/");
         if !clean.is_empty()
             && self
-                .capsule_editor
+                .capsule_ui
+                .editor
                 .as_ref()
                 .is_some_and(|ed| ed.relative != clean)
-            && let Some(prev) = self.capsule_editor.take()
+            && let Some(prev) = self.capsule_ui.editor.take()
         {
             if prev.is_dirty() {
-                self.capsule_drafts.insert(prev.relative.clone(), prev);
+                self.capsule_ui.drafts.insert(prev.relative.clone(), prev);
             }
-            self.capsule_editor_selecting = false;
+            self.capsule_ui.editor_selecting = false;
         }
         self.open = true;
         self.tab = InspectorTab::Capsule;
-        self.param_edit = None;
-        self.scrub = None;
-        self.cmd_focused = false;
-        self.search_focused = false;
+        self.graph_ui.param_edit = None;
+        self.graph_ui.scrub = None;
+        self.session_ui.cmd_focused = false;
+        self.search.focused = false;
         self.invalidate_disk_capsule_cache();
         if !clean.is_empty() {
-            self.selected_capsule_item = Some(clean.clone());
-            if self.capsule_editor.is_none()
-                && let Some(draft) = self.capsule_drafts.remove(&clean)
+            self.capsule_ui.selected_item = Some(clean.clone());
+            if self.capsule_ui.editor.is_none()
+                && let Some(draft) = self.capsule_ui.drafts.remove(&clean)
             {
-                self.capsule_editor = Some(draft);
+                self.capsule_ui.editor = Some(draft);
             }
         }
-        self.capsule_view_scroll = 0;
+        self.capsule_ui.view_scroll = 0;
         self.bump();
     }
 
@@ -952,19 +958,19 @@ impl Inspector {
                     info.stage_branch.clone()
                 }
             });
-        if self.capsule_universe.as_deref() != Some(active_u.as_str()) {
-            self.capsule_universe = Some(active_u.clone());
-            self.capsule_editor = None;
-            self.capsule_drafts.clear();
-            self.capsule_editor_selecting = false;
-            self.capsule_tree_scroll = 0;
-            self.capsule_view_scroll = 0;
+        if self.capsule_ui.universe.as_deref() != Some(active_u.as_str()) {
+            self.capsule_ui.universe = Some(active_u.clone());
+            self.capsule_ui.editor = None;
+            self.capsule_ui.drafts.clear();
+            self.capsule_ui.editor_selecting = false;
+            self.capsule_ui.tree_scroll = 0;
+            self.capsule_ui.view_scroll = 0;
         }
 
         let cache = self.ensure_capsule_cache(session, &active_u);
         let entries = &cache.entries;
         let mode = cache.mode;
-        self.capsule_count_cache = entries.len();
+        self.capsule_ui.count_cache = entries.len();
 
         if entries.is_empty() {
             self.layout.capsule_tree_total = 0;
@@ -981,8 +987,8 @@ impl Inspector {
             return;
         }
 
-        let search_lower = if self.search_open && !self.search_query.trim().is_empty() {
-            self.search_query.trim().to_lowercase()
+        let search_lower = if self.search.open && !self.search.query.trim().is_empty() {
+            self.search.query.trim().to_lowercase()
         } else {
             String::new()
         };
@@ -993,13 +999,14 @@ impl Inspector {
         };
         let tree_rows = build_tree_rows(
             entries,
-            &self.capsule_folded_groups,
+            &self.capsule_ui.folded_groups,
             tree_search.as_ref().map(|c| c.matches.as_slice()),
         );
 
         // Resolve active selection (exact match -> suffix match -> first entry).
         let sel_idx = self
-            .selected_capsule_item
+            .capsule_ui
+            .selected_item
             .as_deref()
             .and_then(|wanted| {
                 entries
@@ -1009,15 +1016,15 @@ impl Inspector {
             })
             .unwrap_or(0);
         let sel_rel = entries[sel_idx].relative.as_str();
-        if self.selected_capsule_item.as_deref() != Some(sel_rel) {
-            self.selected_capsule_item = Some(sel_rel.to_owned());
-            self.capsule_view_scroll = 0;
+        if self.capsule_ui.selected_item.as_deref() != Some(sel_rel) {
+            self.capsule_ui.selected_item = Some(sel_rel.to_owned());
+            self.capsule_ui.view_scroll = 0;
         }
 
         let wide = width >= 480 * s;
         let edge_t = 8 * s;
         let edge_gap = 2 * s;
-        let (tree_pane, view_pane) = if self.capsule_tree_collapsed {
+        let (tree_pane, view_pane) = if self.capsule_ui.tree_collapsed {
             if wide {
                 self.draw_collapsed_pane_edge(
                     panel,
@@ -1053,7 +1060,7 @@ impl Inspector {
                 let vh = avail_h.saturating_sub(edge_t + edge_gap);
                 (None, Some((pad_x, vy, full_w, vh)))
             }
-        } else if self.capsule_view_collapsed {
+        } else if self.capsule_ui.view_collapsed {
             if wide {
                 let tw = full_w.saturating_sub(edge_t + edge_gap).max(48 * s);
                 self.draw_collapsed_pane_edge(
@@ -1099,7 +1106,7 @@ impl Inspector {
             self.layout.split_span = usable_w;
             let min_tree = 108 * s;
             let max_tree = usable_w.saturating_sub(140 * s).max(min_tree);
-            let tw = ((usable_w as f32 * self.capsule_split_ratio).round() as u32)
+            let tw = ((usable_w as f32 * self.dock_geom.capsule_split_ratio).round() as u32)
                 .clamp(min_tree, max_tree);
             let vx = pad_x + tw + gap;
             let vw = usable_w.saturating_sub(tw);
@@ -1125,7 +1132,7 @@ impl Inspector {
             self.layout.split_span = usable_h;
             let min_tree = 48 * s;
             let max_tree = usable_h.saturating_sub(64 * s).max(min_tree);
-            let th = ((usable_h as f32 * self.capsule_split_ratio).round() as u32)
+            let th = ((usable_h as f32 * self.dock_geom.capsule_split_ratio).round() as u32)
                 .clamp(min_tree, max_tree);
             let vy = top_y + th + gap;
             let vh = usable_h.saturating_sub(th);
@@ -1243,8 +1250,8 @@ impl Inspector {
             self.layout.capsule_tree_visible = visible_tree;
             self.layout.capsule_tree_total = total_tree;
             let max_tree_scroll = total_tree.saturating_sub(visible_tree);
-            if self.capsule_tree_scroll > max_tree_scroll {
-                self.capsule_tree_scroll = max_tree_scroll;
+            if self.capsule_ui.tree_scroll > max_tree_scroll {
+                self.capsule_ui.tree_scroll = max_tree_scroll;
             }
             let sb_pad = if total_tree > visible_tree { 8 * s } else { 0 };
             let row_w = tree_w.saturating_sub(sb_pad);
@@ -1262,7 +1269,7 @@ impl Inspector {
             } else {
                 for (vi, row) in tree_rows
                     .iter()
-                    .skip(self.capsule_tree_scroll)
+                    .skip(self.capsule_ui.tree_scroll)
                     .take(visible_tree)
                     .enumerate()
                 {
@@ -1384,10 +1391,11 @@ impl Inspector {
                             let icon_y = ry + row_h.saturating_sub(8 * s) / 2;
                             draw_icon(panel, icon_x, icon_y, s, icon_ink, file_icon);
                             let has_dirty_draft =
-                                self.capsule_editor.as_ref().is_some_and(|ed| {
+                                self.capsule_ui.editor.as_ref().is_some_and(|ed| {
                                     ed.relative == entry.relative && ed.is_dirty()
                                 }) || self
-                                    .capsule_drafts
+                                    .capsule_ui
+                                    .drafts
                                     .get(&entry.relative)
                                     .is_some_and(|ed| ed.is_dirty());
                             if has_dirty_draft {
@@ -1474,7 +1482,7 @@ impl Inspector {
                     list_h,
                     total_tree,
                     visible_tree,
-                    self.capsule_tree_scroll,
+                    self.capsule_ui.tree_scroll,
                     false,
                     ScrollKind::CapsuleTree,
                     s,
@@ -1505,12 +1513,13 @@ impl Inspector {
         let code_h = view_h.saturating_sub(hdr_h + 4 * s);
 
         let editing_this = self
-            .capsule_editor
+            .capsule_ui
+            .editor
             .as_ref()
             .is_some_and(|ed| ed.relative == entry.relative);
         if editing_this {
-            let query_lower = if self.search_open && !self.search_query.trim().is_empty() {
-                self.search_query.trim().to_lowercase()
+            let query_lower = if self.search.open && !self.search.query.trim().is_empty() {
+                self.search.query.trim().to_lowercase()
             } else {
                 String::new()
             };
@@ -1529,7 +1538,7 @@ impl Inspector {
                 search_total,
                 search_cur,
             ) = {
-                let ed = self.capsule_editor.as_mut().expect("checked");
+                let ed = self.capsule_ui.editor.as_mut().expect("checked");
                 let _ = ed.sync_external(&entry.content, entry.content_hash);
                 let (s_total, s_cur) = ed.render(
                     panel,
@@ -1542,7 +1551,7 @@ impl Inspector {
                     s,
                     pal,
                     &query_lower,
-                    self.search_match_idx,
+                    self.search.match_idx,
                 );
                 let (c, r) = ed.diff_counts();
                 let vis = ed
@@ -1606,7 +1615,8 @@ impl Inspector {
 
             // Editor header toolbar: `[apply]` (`Ctrl+S`), `[revert]`, `[close]`.
             let extra_dirty_files = self
-                .capsule_drafts
+                .capsule_ui
+                .drafts
                 .iter()
                 .filter(|(k, d)| *k != &entry.relative && d.is_dirty())
                 .count();
@@ -1723,7 +1733,7 @@ impl Inspector {
             &entry.content,
             entry.content_hash,
             entry.raw_lines,
-            self.capsule_view_scroll,
+            self.capsule_ui.view_scroll,
             entry.syntax,
             ScrollKind::CapsuleContent,
             HitTarget::CapsuleContentArea,
@@ -1732,8 +1742,8 @@ impl Inspector {
         self.layout.capsule_content_visible = stats.visible;
         self.layout.capsule_content_total = stats.total;
         let max_code_scroll = stats.total.saturating_sub(stats.visible.max(1));
-        if self.capsule_view_scroll > max_code_scroll {
-            self.capsule_view_scroll = max_code_scroll;
+        if self.capsule_ui.view_scroll > max_code_scroll {
+            self.capsule_ui.view_scroll = max_code_scroll;
         }
 
         let icon_w = 14 * s;

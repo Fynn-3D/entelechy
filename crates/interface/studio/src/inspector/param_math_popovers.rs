@@ -196,21 +196,21 @@ fn argb_from_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
 impl Inspector {
     pub(super) fn is_xy_popover_open_for(&self, node: Option<&str>, name: &str) -> bool {
         matches!(
-            &self.param_popover,
+            &self.graph_ui.param_popover,
             Some(ParamPopover::XyPad(p)) if p.node.as_deref() == node && p.name == name
         )
     }
 
     pub(super) fn is_dir_popover_open_for(&self, node: Option<&str>, name: &str) -> bool {
         matches!(
-            &self.param_popover,
+            &self.graph_ui.param_popover,
             Some(ParamPopover::DirSphere(p)) if p.node.as_deref() == node && p.name == name
         )
     }
 
     pub(super) fn is_matrix_popover_open_for(&self, node: Option<&str>, name: &str) -> bool {
         matches!(
-            &self.param_popover,
+            &self.graph_ui.param_popover,
             Some(ParamPopover::Matrix(p)) if p.node.as_deref() == node && p.name == name
         )
     }
@@ -223,7 +223,7 @@ impl Inspector {
         session: &Session,
     ) {
         if self.is_xy_popover_open_for(node.as_deref(), &name) {
-            self.param_popover = None;
+            self.graph_ui.param_popover = None;
             self.bump();
             return;
         }
@@ -252,11 +252,11 @@ impl Inspector {
             };
             (-span, span)
         };
-        self.param_edit = None;
-        self.scrub = None;
-        self.cmd_focused = false;
-        self.search_focused = false;
-        self.param_popover = Some(ParamPopover::XyPad(XyPadPopover {
+        self.graph_ui.param_edit = None;
+        self.graph_ui.scrub = None;
+        self.session_ui.cmd_focused = false;
+        self.search.focused = false;
+        self.graph_ui.param_popover = Some(ParamPopover::XyPad(XyPadPopover {
             node,
             name,
             anchor,
@@ -283,7 +283,7 @@ impl Inspector {
         session: &Session,
     ) {
         if self.is_dir_popover_open_for(node.as_deref(), &name) {
-            self.param_popover = None;
+            self.graph_ui.param_popover = None;
             self.bump();
             return;
         }
@@ -294,11 +294,11 @@ impl Inspector {
         let Some((dir, is_double)) = cur_val.as_ref().and_then(value_to_dir3) else {
             return;
         };
-        self.param_edit = None;
-        self.scrub = None;
-        self.cmd_focused = false;
-        self.search_focused = false;
-        self.param_popover = Some(ParamPopover::DirSphere(DirSpherePopover {
+        self.graph_ui.param_edit = None;
+        self.graph_ui.scrub = None;
+        self.session_ui.cmd_focused = false;
+        self.search.focused = false;
+        self.graph_ui.param_popover = Some(ParamPopover::DirSphere(DirSpherePopover {
             node,
             name,
             anchor,
@@ -323,7 +323,7 @@ impl Inspector {
         session: &Session,
     ) {
         if self.is_matrix_popover_open_for(node.as_deref(), &name) {
-            self.param_popover = None;
+            self.graph_ui.param_popover = None;
             self.bump();
             return;
         }
@@ -334,11 +334,11 @@ impl Inspector {
         let Some((dim, is_double, cells)) = cur_val.as_ref().and_then(matrix_cells) else {
             return;
         };
-        self.param_edit = None;
-        self.scrub = None;
-        self.cmd_focused = false;
-        self.search_focused = false;
-        self.param_popover = Some(ParamPopover::Matrix(MatrixPopover {
+        self.graph_ui.param_edit = None;
+        self.graph_ui.scrub = None;
+        self.session_ui.cmd_focused = false;
+        self.search.focused = false;
+        self.graph_ui.param_popover = Some(ParamPopover::Matrix(MatrixPopover {
             node,
             name,
             anchor,
@@ -1044,7 +1044,7 @@ impl Inspector {
     }
 
     pub(super) fn math_popover_cursor_hint(&self, hx: u32, hy: u32) -> Option<InspectorCursor> {
-        match self.param_popover.as_ref()? {
+        match self.graph_ui.param_popover.as_ref()? {
             ParamPopover::XyPad(xy) => {
                 if xy.dragging || xy.pad_rect.contains(hx, hy) {
                     Some(InspectorCursor::Crosshair)
@@ -1077,7 +1077,7 @@ impl Inspector {
     }
 
     pub(super) fn math_popover_hover_hint(&self, hx: u32, hy: u32) -> Option<FooterHint> {
-        match self.param_popover.as_ref()? {
+        match self.graph_ui.param_popover.as_ref()? {
             ParamPopover::XyPad(xy) => {
                 if !xy.panel_rect.contains(hx, hy) && !xy.dragging {
                     return None;
@@ -1117,7 +1117,7 @@ impl Inspector {
         commit_node: bool,
         session: &mut Session,
     ) -> InspectorAction {
-        let Some(ParamPopover::XyPad(xy)) = self.param_popover.as_mut() else {
+        let Some(ParamPopover::XyPad(xy)) = self.graph_ui.param_popover.as_mut() else {
             return InspectorAction::Consumed;
         };
         let w = xy.pad_rect.w.saturating_sub(1).max(1) as f64;
@@ -1146,7 +1146,7 @@ impl Inspector {
         commit_node: bool,
         session: &mut Session,
     ) -> InspectorAction {
-        let Some(ParamPopover::DirSphere(ds)) = self.param_popover.as_mut() else {
+        let Some(ParamPopover::DirSphere(ds)) = self.graph_ui.param_popover.as_mut() else {
             return InspectorAction::Consumed;
         };
         let cx = f64::from(ds.sphere_rect.x) + f64::from(ds.sphere_rect.w) * 0.5;
@@ -1180,7 +1180,7 @@ impl Inspector {
     ) -> Option<InspectorAction> {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
-        match self.param_popover.as_mut()? {
+        match self.graph_ui.param_popover.as_mut()? {
             ParamPopover::XyPad(xy) => {
                 if !xy.dragging {
                     return None;
@@ -1235,7 +1235,7 @@ impl Inspector {
         let uy = py.max(0.0) as u32;
 
         if !pressed {
-            match self.param_popover.as_mut()? {
+            match self.graph_ui.param_popover.as_mut()? {
                 ParamPopover::XyPad(xy) if xy.dragging => {
                     xy.dragging = false;
                     let node = xy.node.clone();
@@ -1295,7 +1295,7 @@ impl Inspector {
         }
 
         if button == InspectorMouseButton::Right {
-            self.param_popover = None;
+            self.graph_ui.param_popover = None;
             self.bump();
             return Some(InspectorAction::Consumed);
         }
@@ -1303,7 +1303,7 @@ impl Inspector {
             return Some(InspectorAction::Consumed);
         }
 
-        let pop = self.param_popover.take()?;
+        let pop = self.graph_ui.param_popover.take()?;
         match pop {
             ParamPopover::XyPad(mut xy) => {
                 if !xy.panel_rect.contains(ux, uy) {
@@ -1312,7 +1312,7 @@ impl Inspector {
                 }
                 if xy.pad_rect.contains(ux, uy) {
                     xy.dragging = true;
-                    self.param_popover = Some(ParamPopover::XyPad(xy));
+                    self.graph_ui.param_popover = Some(ParamPopover::XyPad(xy));
                     return Some(self.update_xy_from_pointer(
                         px,
                         py,
@@ -1327,7 +1327,7 @@ impl Inspector {
                     let node = xy.node.clone();
                     let name = xy.name.clone();
                     let val = xy.current_value();
-                    self.param_popover = Some(ParamPopover::XyPad(xy));
+                    self.graph_ui.param_popover = Some(ParamPopover::XyPad(xy));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1342,7 +1342,7 @@ impl Inspector {
                     let node = xy.node.clone();
                     let name = xy.name.clone();
                     let val = xy.current_value();
-                    self.param_popover = Some(ParamPopover::XyPad(xy));
+                    self.graph_ui.param_popover = Some(ParamPopover::XyPad(xy));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1351,7 +1351,7 @@ impl Inspector {
                         session,
                     ));
                 }
-                self.param_popover = Some(ParamPopover::XyPad(xy));
+                self.graph_ui.param_popover = Some(ParamPopover::XyPad(xy));
                 Some(InspectorAction::Consumed)
             }
             ParamPopover::DirSphere(mut ds) => {
@@ -1361,7 +1361,7 @@ impl Inspector {
                 }
                 if ds.sphere_rect.contains(ux, uy) {
                     ds.dragging = true;
-                    self.param_popover = Some(ParamPopover::DirSphere(ds));
+                    self.graph_ui.param_popover = Some(ParamPopover::DirSphere(ds));
                     return Some(self.update_dir_from_pointer(px, py, false, session));
                 }
                 if ds.hemi_rect.contains(ux, uy) {
@@ -1379,7 +1379,7 @@ impl Inspector {
                     let node = ds.node.clone();
                     let name = ds.name.clone();
                     let val = ds.current_value();
-                    self.param_popover = Some(ParamPopover::DirSphere(ds));
+                    self.graph_ui.param_popover = Some(ParamPopover::DirSphere(ds));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1394,7 +1394,7 @@ impl Inspector {
                     let node = ds.node.clone();
                     let name = ds.name.clone();
                     let val = ds.current_value();
-                    self.param_popover = Some(ParamPopover::DirSphere(ds));
+                    self.graph_ui.param_popover = Some(ParamPopover::DirSphere(ds));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1403,7 +1403,7 @@ impl Inspector {
                         session,
                     ));
                 }
-                self.param_popover = Some(ParamPopover::DirSphere(ds));
+                self.graph_ui.param_popover = Some(ParamPopover::DirSphere(ds));
                 Some(InspectorAction::Consumed)
             }
             ParamPopover::Matrix(mut mp) => {
@@ -1417,7 +1417,7 @@ impl Inspector {
                     let node = mp.node.clone();
                     let name = mp.name.clone();
                     let val = mp.current_value()?;
-                    self.param_popover = Some(ParamPopover::Matrix(mp));
+                    self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1432,7 +1432,7 @@ impl Inspector {
                     let node = mp.node.clone();
                     let name = mp.name.clone();
                     let val = mp.current_value()?;
-                    self.param_popover = Some(ParamPopover::Matrix(mp));
+                    self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                     return Some(self.apply_popover_value(
                         node.as_deref(),
                         &name,
@@ -1449,17 +1449,17 @@ impl Inspector {
                         start_val: mp.cells[idx],
                         moved: false,
                     });
-                    self.param_popover = Some(ParamPopover::Matrix(mp));
+                    self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                     self.bump();
                     return Some(InspectorAction::Consumed);
                 }
                 mp.editing = None;
-                self.param_popover = Some(ParamPopover::Matrix(mp));
+                self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                 self.bump();
                 Some(InspectorAction::Consumed)
             }
             other => {
-                self.param_popover = Some(other);
+                self.graph_ui.param_popover = Some(other);
                 None
             }
         }
@@ -1475,10 +1475,10 @@ impl Inspector {
     ) -> Option<InspectorAction> {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
-        match self.param_popover.as_mut()? {
+        match self.graph_ui.param_popover.as_mut()? {
             ParamPopover::XyPad(xy) => {
                 if !xy.panel_rect.contains(ux, uy) {
-                    self.param_popover = None;
+                    self.graph_ui.param_popover = None;
                     self.bump();
                     return None;
                 }
@@ -1495,7 +1495,7 @@ impl Inspector {
             }
             ParamPopover::DirSphere(ds) => {
                 if !ds.panel_rect.contains(ux, uy) {
-                    self.param_popover = None;
+                    self.graph_ui.param_popover = None;
                     self.bump();
                     return None;
                 }
@@ -1503,7 +1503,7 @@ impl Inspector {
             }
             ParamPopover::Matrix(mp) => {
                 if !mp.panel_rect.contains(ux, uy) {
-                    self.param_popover = None;
+                    self.graph_ui.param_popover = None;
                     self.bump();
                     return None;
                 }
@@ -1537,13 +1537,13 @@ impl Inspector {
         session: &mut Session,
         clipboard_text: Option<String>,
     ) -> Option<InspectorAction> {
-        let pop = self.param_popover.take()?;
+        let pop = self.graph_ui.param_popover.take()?;
         match pop {
             ParamPopover::XyPad(xy) => {
                 if key_name == "Escape" || key_name == "Enter" {
                     self.bump();
                 } else {
-                    self.param_popover = Some(ParamPopover::XyPad(xy));
+                    self.graph_ui.param_popover = Some(ParamPopover::XyPad(xy));
                 }
                 Some(InspectorAction::Consumed)
             }
@@ -1551,7 +1551,7 @@ impl Inspector {
                 if key_name == "Escape" || key_name == "Enter" {
                     self.bump();
                 } else {
-                    self.param_popover = Some(ParamPopover::DirSphere(ds));
+                    self.graph_ui.param_popover = Some(ParamPopover::DirSphere(ds));
                 }
                 Some(InspectorAction::Consumed)
             }
@@ -1560,13 +1560,13 @@ impl Inspector {
                     if key_name == "Escape" || key_name == "Enter" {
                         self.bump();
                     } else {
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                     }
                     return Some(InspectorAction::Consumed);
                 };
                 match key_name {
                     "Escape" => {
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
@@ -1603,7 +1603,7 @@ impl Inspector {
                         let node = mp.node.clone();
                         let name = mp.name.clone();
                         let val_opt = changed.then(|| mp.current_value()).flatten();
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         if let Some(val) = val_opt {
                             Some(self.apply_popover_value(
                                 node.as_deref(),
@@ -1620,42 +1620,42 @@ impl Inspector {
                     "Backspace" => {
                         backspace_at(&mut ed.input, &mut ed.cursor);
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     "Delete" => {
                         delete_at(&mut ed.input, ed.cursor);
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     "ArrowLeft" => {
                         ed.cursor = ed.cursor.saturating_sub(1);
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     "ArrowRight" => {
                         ed.cursor = (ed.cursor + 1).min(ed.input.chars().count());
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     "Home" => {
                         ed.cursor = 0;
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     "End" => {
                         ed.cursor = ed.input.chars().count();
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
@@ -1672,7 +1672,7 @@ impl Inspector {
                             }
                         }
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
@@ -1680,7 +1680,7 @@ impl Inspector {
                         ed.input.clear();
                         ed.cursor = 0;
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
@@ -1697,19 +1697,19 @@ impl Inspector {
                             }
                         }
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         self.bump();
                         Some(InspectorAction::Consumed)
                     }
                     _ => {
                         mp.editing = Some(ed);
-                        self.param_popover = Some(ParamPopover::Matrix(mp));
+                        self.graph_ui.param_popover = Some(ParamPopover::Matrix(mp));
                         Some(InspectorAction::Consumed)
                     }
                 }
             }
             other => {
-                self.param_popover = Some(other);
+                self.graph_ui.param_popover = Some(other);
                 None
             }
         }
