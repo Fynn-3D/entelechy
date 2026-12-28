@@ -119,6 +119,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_in_window = false;
+                self.studio.on_cursor_left(&mut self.play);
+                self.sync_inspector_cursor();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 // On Windows, `SetCapture` keeps delivering `CursorMoved` with
@@ -171,6 +173,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 self.play.focused(focused);
                 if !focused {
                     self.studio.on_release(&mut self.play);
+                    self.sync_inspector_cursor();
                     self.swallowed_button = None;
                     self.let_go();
                     self.play.release_all();
@@ -257,9 +260,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         &mut self.session,
                         &self.play,
                     )
-                    && self.handle_inspector_action(action, event_loop)
                 {
-                    return;
+                    self.sync_inspector_cursor();
+                    if self.handle_inspector_action(action, event_loop) {
+                        return;
+                    }
                 }
                 if !self.play.pen_active() {
                     self.play.wheel(x, y);
@@ -276,6 +281,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 );
                 self.play
                     .modifiers(m.shift_key(), m.control_key(), m.alt_key(), m.super_key());
+                self.sync_inspector_cursor();
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(window) = &self.window {
@@ -382,7 +388,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     } else {
                         text.as_deref()
                     };
-                    let had_custom_cursor = self.studio.cursor_is_custom(self.play.is_standalone());
                     let res = self.studio.host.handle_key_ext(
                         name,
                         typed,
@@ -403,12 +408,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             if next {
                                 self.swallowed_button = None;
                                 self.let_go();
-                            } else if had_custom_cursor
-                                && !self.pen_cursor_applied
-                                && let Some(window) = &self.window
-                            {
-                                window.set_cursor(winit::window::CursorIcon::Default);
                             }
+                            self.sync_inspector_cursor();
                             self.request_ui_redraw();
                             return;
                         }
@@ -425,6 +426,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             if stop_audio {
                                 self.stop_sound_worker();
                             }
+                            self.sync_inspector_cursor();
                             self.update_title();
                             self.request_ui_redraw();
                             return;
@@ -434,10 +436,12 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             from_console,
                         } => {
                             self.execute_command_outcome(outcome, from_console, event_loop);
+                            self.sync_inspector_cursor();
                             return;
                         }
                         entelechy_studio::host::StudioKeyResult::InspectorAction(action) => {
                             let _ = self.handle_inspector_action(action, event_loop);
+                            self.sync_inspector_cursor();
                             return;
                         }
                     }

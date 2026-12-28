@@ -1050,9 +1050,32 @@ impl Inspector {
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
             Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
-            Some(HitTarget::CapsuleEditorArea) => InspectorCursor::Text,
+            Some(HitTarget::CapsuleEditorArea) => {
+                if self.tab == InspectorTab::Capsule && self.capsule_editor.is_some() {
+                    InspectorCursor::Text
+                } else {
+                    InspectorCursor::Default
+                }
+            }
+            Some(HitTarget::SearchInputBox) => {
+                if self.search_open {
+                    InspectorCursor::Text
+                } else {
+                    InspectorCursor::Default
+                }
+            }
+            Some(HitTarget::CmdInputBox) => {
+                if self.tab == InspectorTab::Session {
+                    InspectorCursor::Text
+                } else {
+                    InspectorCursor::Default
+                }
+            }
             Some(HitTarget::GraphCanvas) => {
-                if self.space_held || self.graph.hovered().is_some() {
+                if self.tab == InspectorTab::Graph
+                    && !self.graph_canvas_collapsed
+                    && (self.space_held || self.graph.hovered().is_some())
+                {
                     InspectorCursor::Grab
                 } else {
                     InspectorCursor::Default
@@ -1060,6 +1083,19 @@ impl Inspector {
             }
             _ => InspectorCursor::Default,
         }
+    }
+
+    /// Clears pointer hover state (e.g. when the pointer leaves the host window
+    /// or the window loses focus) so hover highlights and custom cursors never stick.
+    pub fn clear_hover(&mut self) -> bool {
+        let mut changed = self.hover_pos.take().is_some();
+        changed |= self.graph.set_hovered_port(None);
+        changed |= self.graph.set_hovered(None);
+        changed |= self.graph.set_hovered_edge(None);
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     /// Whether the upgraded `DEBUG` telemetry tab is currently visible.
@@ -1553,6 +1589,13 @@ impl Inspector {
                 Some((r.x + r.w / 2, r.y + r.h / 2))
             }
             _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_capsule_editor(&self) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| {
+            matches!(t, HitTarget::CapsuleEditorArea).then_some((r.x + r.w / 2, r.y + r.h / 2))
         })
     }
 

@@ -275,7 +275,13 @@ pub struct WindowRunner<H> {
     composing: bool,
     /// Optional pluggable Studio + Multiverse Stage slot (ZST when built without `studio`).
     studio: StudioSlot,
+    /// Last OS cursor icon applied by Studio / Atom Pen (single source of truth
+    /// so OS cursor always reflects live state even when `StudioHost` already
+    /// refreshed its logical cursor internally).
+    #[cfg(feature = "studio")]
+    applied_cursor: Option<CursorIcon>,
     /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
+    #[cfg(not(feature = "studio"))]
     pen_cursor_applied: bool,
     /// Smoothed wall-clock total frame cost including GPU `show()` present wait
     /// (captures Metal swapchain backpressure missed by CPU submit time alone).
@@ -339,6 +345,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             modifiers: ModifiersState::empty(),
             composing: false,
             studio,
+            #[cfg(feature = "studio")]
+            applied_cursor: None,
+            #[cfg(not(feature = "studio"))]
             pen_cursor_applied: false,
             last_full_frame_ms: None,
             next_resting_redraw: None,
@@ -464,6 +473,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.loading_presented = false;
         self.last_full_frame_ms = None;
         self.studio.on_scene_switch();
+        self.sync_inspector_cursor();
         self.audio = None;
         self.audio_failed = false;
         self.pointer_look = Some(play::PointerLook::System);
@@ -523,60 +533,79 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
     #[cfg(feature = "studio")]
     fn sync_inspector_cursor(&mut self) {
-        if !self.studio_active() || self.play.pen_active() {
-            return;
-        }
-        if !self.studio.sync_cursor_hint() {
-            return;
-        }
-        let want = self.studio.cursor();
         let Some(window) = &self.window else {
             return;
         };
-        let icon = match want {
-            crate::inspector::InspectorCursor::Default => CursorIcon::Default,
-            crate::inspector::InspectorCursor::Grab => CursorIcon::Grab,
-            crate::inspector::InspectorCursor::Grabbing => CursorIcon::Grabbing,
-            crate::inspector::InspectorCursor::ResizeEW => CursorIcon::EwResize,
-            crate::inspector::InspectorCursor::ResizeNS => CursorIcon::NsResize,
-            crate::inspector::InspectorCursor::ResizeNWSE => CursorIcon::NwseResize,
-            crate::inspector::InspectorCursor::Crosshair => CursorIcon::Crosshair,
-            crate::inspector::InspectorCursor::Text => CursorIcon::Text,
+        if !self.play.is_standalone() && self.play.pen_active() {
+            if self.applied_cursor != Some(CursorIcon::Crosshair) {
+                window.set_cursor(CursorIcon::Crosshair);
+                self.applied_cursor = Some(CursorIcon::Crosshair);
+            }
+            return;
+        }
+        let want = if self.studio_active() {
+            let _ = self.studio.sync_cursor_hint();
+            match self.studio.cursor() {
+                crate::inspector::InspectorCursor::Default => CursorIcon::Default,
+                crate::inspector::InspectorCursor::Grab => CursorIcon::Grab,
+                crate::inspector::InspectorCursor::Grabbing => CursorIcon::Grabbing,
+                crate::inspector::InspectorCursor::ResizeEW => CursorIcon::EwResize,
+                crate::inspector::InspectorCursor::ResizeNS => CursorIcon::NsResize,
+                crate::inspector::InspectorCursor::ResizeNWSE => CursorIcon::NwseResize,
+                crate::inspector::InspectorCursor::Crosshair => CursorIcon::Crosshair,
+                crate::inspector::InspectorCursor::Text => CursorIcon::Text,
+            }
+        } else {
+            CursorIcon::Default
         };
-        window.set_cursor(icon);
+        if self.applied_cursor != Some(want) {
+            window.set_cursor(want);
+            self.applied_cursor = Some(want);
+        }
     }
 
     #[cfg(not(feature = "studio"))]
     fn sync_inspector_cursor(&mut self) {}
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.play.is_standalone() && self.play.pen_active() {
-            if !self.pen_cursor_applied
-                && let Some(window) = &self.window
-            {
-                window.set_cursor(CursorIcon::Crosshair);
-                self.pen_cursor_applied = true;
+        #[cfg(not(feature = "studio"))]
+        {
+            if !self.play.is_standalone() && self.play.pen_active() {
+                if !self.pen_cursor_applied
+                    && let Some(window) = &self.window
+                {
+                    window.set_cursor(CursorIcon::Crosshair);
+                    self.pen_cursor_applied = true;
+                }
+                return;
             }
-            return;
-        }
-        if self.pen_cursor_applied {
-            self.pen_cursor_applied = false;
-            self.studio.reset_cursor();
-            if self.pointer_look.is_none()
-                && let Some(window) = &self.window
-            {
-                window.set_cursor(CursorIcon::Default);
+            if self.pen_cursor_applied {
+                self.pen_cursor_applied = false;
+                if self.pointer_look.is_none()
+                    && let Some(window) = &self.window
+                {
+                    window.set_cursor(CursorIcon::Default);
+                }
             }
         }
         self.sync_inspector_cursor();
-        if self.studio.cursor_is_custom(self.play.is_standalone()) {
+        #[cfg(feature = "studio")]
+        if (!self.play.is_standalone() && self.play.pen_active())
+            || self.studio.cursor_is_custom(self.play.is_standalone())
+        {
             return;
         }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {
             return;
         };
         match look {
-            play::PointerLook::System => window.set_cursor(CursorIcon::Default),
+            play::PointerLook::System => {
+                window.set_cursor(CursorIcon::Default);
+                #[cfg(feature = "studio")]
+                {
+                    self.applied_cursor = Some(CursorIcon::Default);
+                }
+            }
             play::PointerLook::Picture {
                 width,
                 height,
@@ -591,7 +620,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                     side(hotspot.0),
                     side(hotspot.1),
                 ) {
-                    Ok(source) => window.set_cursor(event_loop.create_custom_cursor(source)),
+                    Ok(source) => {
+                        window.set_cursor(event_loop.create_custom_cursor(source));
+                        #[cfg(feature = "studio")]
+                        {
+                            self.applied_cursor = Some(CursorIcon::Default);
+                        }
+                    }
                     Err(error) => eprintln!("pointer refused by the system: {error}"),
                 }
             }

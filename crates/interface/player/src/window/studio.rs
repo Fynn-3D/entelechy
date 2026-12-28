@@ -216,6 +216,18 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn on_cursor_left(&mut self, play: &mut Play) {
+        #[cfg(feature = "studio")]
+        {
+            self.host.on_cursor_left(play);
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = play;
+        }
+    }
+
+    #[inline]
     pub(super) fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
         #[cfg(feature = "studio")]
         {
@@ -249,26 +261,11 @@ impl StudioSlot {
         }
     }
 
+    #[cfg(feature = "studio")]
     #[inline]
     pub(super) fn cursor_is_custom(&self, standalone: bool) -> bool {
-        #[cfg(feature = "studio")]
-        {
-            self.is_active(standalone)
-                && self.host.cursor() != crate::inspector::InspectorCursor::Default
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = standalone;
-            false
-        }
-    }
-
-    #[inline]
-    pub(super) fn reset_cursor(&mut self) {
-        #[cfg(feature = "studio")]
-        {
-            self.host.reset_cursor();
-        }
+        self.is_active(standalone)
+            && self.host.cursor() != crate::inspector::InspectorCursor::Default
     }
 
     #[inline]
@@ -521,8 +518,6 @@ impl<H: WindowHooks> WindowRunner<H> {
             if self.play.is_standalone() {
                 return;
             }
-            let had_custom_cursor =
-                self.studio.host.cursor() != crate::inspector::InspectorCursor::Default;
             if !self
                 .studio
                 .host
@@ -530,13 +525,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             {
                 return;
             }
-            if !mounted
-                && had_custom_cursor
-                && !self.pen_cursor_applied
-                && let Some(window) = &self.window
-            {
-                window.set_cursor(winit::window::CursorIcon::Default);
-            }
+            self.sync_inspector_cursor();
             self.play.wake();
             if let Some(window) = &self.window {
                 window.request_redraw();

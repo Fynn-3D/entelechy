@@ -584,15 +584,20 @@ impl StudioHost {
     /// Updates cached cursor shape from [`Inspector::cursor_hint`] and returns
     /// whether it changed.
     pub fn sync_cursor_hint(&mut self) -> bool {
-        let next = if self.backdrop_drag.is_some() {
+        let next = if !self.mounted {
+            InspectorCursor::Default
+        } else if self.backdrop_drag.is_some() {
             InspectorCursor::Grabbing
         } else if self.compare.dragging || self.compare.hover_divider {
             InspectorCursor::ResizeEW
+        } else if self.cmd.is_open() {
+            InspectorCursor::Default
         } else {
             let insp = self.inspector.cursor_hint();
             if insp != InspectorCursor::Default {
                 insp
             } else if self.probe.active
+                && !self.inspector.is_maximized()
                 && !self
                     .inspector
                     .contains_point(self.cursor_pos.0, self.cursor_pos.1)
@@ -607,6 +612,27 @@ impl StudioHost {
             true
         } else {
             false
+        }
+    }
+
+    /// Clears transient hover & cursor state when the OS pointer leaves the
+    /// window without an active Studio drag so edge-hover cursors never stick.
+    pub fn on_cursor_left(&mut self, play: &mut Play) {
+        if self.studio_buttons != 0
+            || self.backdrop_drag.is_some()
+            || self.compare.dragging
+            || self.pen_drag.is_some()
+        {
+            return;
+        }
+        let mut changed = self.inspector.clear_hover();
+        if self.compare.hover_divider {
+            self.compare.hover_divider = false;
+            changed = true;
+        }
+        changed |= self.sync_cursor_hint();
+        if changed {
+            play.wake();
         }
     }
 
@@ -943,7 +969,9 @@ impl StudioHost {
         }
         self.backdrop_drag = None;
         self.compare.on_release();
+        self.compare.hover_divider = false;
         self.inspector.cancel_drags();
+        let _ = self.inspector.clear_hover();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
         self.studio_buttons = 0;
@@ -1948,6 +1976,8 @@ impl StudioHost {
         }
         if self.is_active(suppressed) {
             if self.cmd.is_open() {
+                let _ = self.inspector.clear_hover();
+                self.sync_cursor_hint();
                 return Some(InspectorAction::Consumed);
             }
             let action = self.inspector.on_cursor_moved(
@@ -2346,6 +2376,8 @@ impl StudioHost {
         }
         if self.is_active(suppressed) {
             if self.cmd.is_open() {
+                let _ = self.inspector.clear_hover();
+                self.sync_cursor_hint();
                 return Some(InspectorAction::Consumed);
             }
             // Blender Compositor Backdrop zoom: `Alt+Wheel` anywhere except
@@ -5503,5 +5535,192 @@ output result <- paint.out;
         ));
         let disk_txt = String::from_utf8(store.read(&txt_path).unwrap()).unwrap();
         assert!(disk_txt.contains("灵魂数据"));
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn cursor_transitions_never_stick_across_editor_exit_leave_window_palette_fold_and_drag() {
+        use entelechy_session::{Memory, Store};
+        let root = std::path::PathBuf::from("/virtual/cursor_test/scene.esn");
+        let scene_src = "\
+node paint: kernel {
+    requires { field.write; }
+    output out: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.3, 0.5, 0.7, 1.0); }
+}
+output result <- paint.out;
+";
+        let store = std::sync::Arc::new(Memory::default());
+        store.write(&root, scene_src.as_bytes()).unwrap();
+        let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+        let mut session = Session::open_in(store, &root, None, runtime);
+        let _ = session.sync_settled();
+
+        let mut play = Play::new(|| 0.0);
+        let mut host = StudioHost::new(true);
+        let proto = ProtocolStatus::default();
+
+        host.inspector.open_tab(InspectorTab::Capsule);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.1,
+        );
+
+        let (ex, ey) = host
+            .inspector
+            .test_hit_center_capsule_editor()
+            .expect("editor area hitbox");
+
+        // 1. Moving into `CapsuleEditorArea` sets `Text` (I-beam) cursor.
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+
+        // 2. Moving out of Studio drawer onto bare Player canvas resets to `Default` immediately.
+        let _ = host.handle_pointer(10.0, 10.0, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // 3. Hovering editor (`Text`), then pressing `Esc` to exit editor WITHOUT moving mouse
+        //    must immediately yield `Default` even before the next panel render.
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.sync_cursor_hint();
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // 4. Re-open editor, hover (`Text`), then simulate `CursorLeft` (pointer leaving OS window).
+        assert!(host.inspector.open_capsule_editor(&session));
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.2,
+        );
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        host.on_cursor_left(&mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // 5. Drag-selecting from inside editor to outside Studio keeps `Text` while held,
+        //    then immediately restores `Default` on mouse release outside Studio.
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        let _ = host.handle_button(
+            0,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.25,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_pointer(10.0, 10.0, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        let _ = host.handle_button(
+            0,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.30,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // 6. Opening `:` Command Palette over editor clears `Text` cursor cleanly.
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        host.cmd.open();
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+        host.cmd.close();
+        let _ = host.sync_cursor_hint();
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // 7. Closing Studio (`F12`) or unmounting Studio (`Shift+F12`) while hovering editor
+        //    restores `Default` immediately.
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        let _ = host.handle_key_ext(
+            "F12",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.sync_cursor_hint();
+        assert_eq!(host.cursor(), InspectorCursor::Default);
+
+        // Re-open, hover (`Text`), unmount via `set_mounted(false)` -> `Default`.
+        let _ = host.handle_key_ext(
+            "F12",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+        assert_eq!(host.cursor(), InspectorCursor::Text);
+        let _ = host.set_mounted(false, &mut session, &mut play);
+        let _ = host.sync_cursor_hint();
+        assert_eq!(host.cursor(), InspectorCursor::Default);
     }
 }
