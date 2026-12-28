@@ -1497,3 +1497,278 @@ kernel test.world@1 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kernel_op_bare_source_round_trips_through_prepare_publish_prove_and_snapshot_restore() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-kernel-bare-roundtrip-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("kernels")).unwrap();
+    std::fs::create_dir_all(dir.join("mypkg.entpkg")).unwrap();
+
+    // Local package beside the scene exposing two functions (one unused initially).
+    std::fs::write(
+        dir.join("mypkg.entpkg/package.esn"),
+        "package mypkg@1 { language = 3; ir = 1; }\nuse \"ops.ent\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mypkg.entpkg/ops.ent"),
+        "fn base_scale() -> Float { return 2.0; }\nfn bonus_shift() -> Float { return 7.0; }\n",
+    )
+    .unwrap();
+
+    // Sibling library defining `dup_fn` (which `multi.ent` shadows) and `sib_call` (which calls sibling's `dup_fn`).
+    std::fs::write(
+        dir.join("kernels/sibling.ent"),
+        "fn dup_fn() -> Float { return 1.0; }\nfn sib_call() -> Float { return dup_fn() + 10.0; }\n",
+    )
+    .unwrap();
+    // Extra sibling library added later on top of a bare kernel edit.
+    std::fs::write(
+        dir.join("kernels/extra.ent"),
+        "fn extra_add() -> Float { return 5.0; }\n",
+    )
+    .unwrap();
+
+    // Multi-kernel library file with file-local struct, type alias, shadowing helper, and two Kernels.
+    std::fs::write(
+        dir.join("kernels/multi.ent"),
+        r#"use "../mypkg.entpkg";
+use "sibling.ent";
+
+struct Pair {
+    a: Float;
+    b: Float;
+}
+type PairRows = Rows<Pair>;
+
+fn dup_fn() -> Float { return 3.0; }
+fn local_mix(p: Pair) -> Float {
+    return (p.a + p.b) * mypkg::base_scale() + sib_call() + dup_fn();
+}
+
+kernel lib.primary@1 {
+    requires { field.write; }
+    @range(0.0, 20.0)
+    param k: Float = 1.0;
+    output result: Rows<Float>;
+    compute {
+        let p = Pair { a: k, b: k };
+        return local_mix(p);
+    }
+}
+
+kernel lib.secondary@1 {
+    requires { field.read; field.write; }
+    input src: Rows<Float>;
+    output result: Rows<Float>;
+    compute {
+        return sample(src) + dup_fn();
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"use "kernels/multi.ent";
+node primary: lib.primary@1 { domain = 1; }
+node secondary: lib.secondary@1 { src <- primary.result; domain = 1; }
+output result <- secondary.result;
+"#,
+    )
+    .unwrap();
+
+    let mut s = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    s.sync();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r0 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // local_mix(Pair{1,1}) = (1+1)*2 + (1+10) + 3 = 18; secondary = 18 + 3 = 21.
+    assert!(
+        (r0["values"][0].as_f64().unwrap() - 21.0).abs() < 1e-4,
+        "expected baseline 21.0, got {r0}"
+    );
+
+    // Capture a snapshot before hot-publishing so we can prove `restore(laws: "snapshot")`
+    // also recompiles bare multi-kernel sources cleanly.
+    let snap = handle(&mut s, &json!({ "op": "snapshot" })).unwrap();
+
+    // 1. Fetch bare source from `op: "kernel"`, verify it omits `use`/helpers, edit it
+    //    (including adding a NEW qualified package call `mypkg::bonus_shift()`), and
+    //    round-trip straight through `prepare` + `publish`!
+    let k_info = handle(
+        &mut s,
+        &json!({ "op": "kernel", "kernel": "lib.primary@1" }),
+    )
+    .unwrap();
+    let bare_source = k_info["source"].as_str().unwrap();
+    assert!(
+        !bare_source.contains("use "),
+        "kernel op returns bare kernel: {bare_source}"
+    );
+    assert!(
+        !bare_source.contains("fn local_mix"),
+        "kernel op should not inline sibling file helpers: {bare_source}"
+    );
+    let edited_bare = bare_source.replace(
+        "return local_mix(p);",
+        "return local_mix(p) + mypkg::bonus_shift();",
+    );
+    let prep = handle(&mut s, &json!({ "op": "prepare", "source": edited_bare })).unwrap();
+    assert_eq!(prep["id"], "lib.primary@1");
+    let published = handle(&mut s, &json!({ "op": "publish", "source": edited_bare })).unwrap();
+    assert_eq!(published["id"], "lib.primary@1");
+
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r1 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // 18 + 7 + 3 = 28.
+    assert!(
+        (r1["values"][0].as_f64().unwrap() - 28.0).abs() < 1e-4,
+        "expected 28.0 after bare kernel publish, got {r1}"
+    );
+
+    // `kernel_ui_meta` and `trace` keep working after bare multi-kernel publish.
+    let primary_id: entelechy_kernel::KernelId = "lib.primary@1".parse().unwrap();
+    let meta = s.kernel_ui_meta(&primary_id);
+    let k_meta = meta.params.get("k").expect("k param @range metadata");
+    assert_eq!((k_meta.min, k_meta.max), (Some(0.0), Some(20.0)));
+    let traced = handle(
+        &mut s,
+        &json!({ "op": "trace", "node": "primary", "at": [0] }),
+    )
+    .unwrap();
+    assert_eq!(traced["node"], "primary");
+
+    // 2. `prove({ action: "equivalent", source })` compiles a bare refactored candidate
+    //    (even under a distinct candidate id) using `lib.primary@1`'s owner scope!
+    let refactored = edited_bare
+        .replace("lib.primary@1", "lib.candidate@1")
+        .replace(
+            "return local_mix(p) + mypkg::bonus_shift();",
+            "return mypkg::bonus_shift() + local_mix(p);",
+        );
+    let eq = handle(
+        &mut s,
+        &json!({
+            "op": "prove",
+            "action": "equivalent",
+            "kernel": "lib.primary@1",
+            "source": refactored
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        eq["equivalence"]["verdict"]["status"], "proved",
+        "expected algebraic equivalence: {eq}"
+    );
+
+    // 3. `restore({ laws: "snapshot" })` recompiles the snapshot's bare multi-kernel
+    //    source cleanly and restores the baseline value 21.0.
+    handle(
+        &mut s,
+        &json!({
+            "op": "restore",
+            "snapshot": snap,
+            "laws": "snapshot"
+        }),
+    )
+    .unwrap();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r_restored = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert!(
+        (r_restored["values"][0].as_f64().unwrap() - 21.0).abs() < 1e-4,
+        "expected restored 21.0, got {r_restored}"
+    );
+
+    // 4. Overriding a file-local helper above the bare kernel wins while preserving
+    //    sibling shadowing (`sib_call()` still calls sibling's `dup_fn() == 1.0`).
+    let overridden = format!("fn dup_fn() -> Float {{ return 20.0; }}\n{bare_source}");
+    handle(&mut s, &json!({ "op": "publish", "source": overridden })).unwrap();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r_override = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // local_mix = (1+1)*2 + (1+10) + 20 = 35; secondary still uses owner dup_fn = 3 -> 38.
+    assert!(
+        (r_override["values"][0].as_f64().unwrap() - 38.0).abs() < 1e-4,
+        "expected 38.0 with top-level helper override, got {r_override}"
+    );
+
+    // 5. Adding an extra explicit `use "extra.ent";` above the bare kernel works alongside
+    //    inherited owner-document helpers (`local_mix`, `Pair`).
+    let with_extra = format!(
+        "use \"extra.ent\";\n{}",
+        bare_source.replace("return local_mix(p);", "return local_mix(p) + extra_add();")
+    );
+    handle(&mut s, &json!({ "op": "publish", "source": with_extra })).unwrap();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r_extra = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // 18 + 5 + 3 = 26.
+    assert!(
+        (r_extra["values"][0].as_f64().unwrap() - 26.0).abs() < 1e-4,
+        "expected 26.0 with extra sibling use + inherited owner helpers, got {r_extra}"
+    );
+
+    // 6. Unknown package-qualified call in a bare kernel surfaces a clear package error.
+    let bad_pkg = bare_source.replace("return local_mix(p);", "return bogus::missing();");
+    let pkg_err = handle(&mut s, &json!({ "op": "publish", "source": bad_pkg })).unwrap_err();
+    assert!(
+        pkg_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bogus::missing"),
+        "expected package diagnostic, got {pkg_err}"
+    );
+
+    // 7. A self-contained `publish` still succeeds even if the owning `.ent` file on disk
+    //    currently contains broken syntax.
+    std::fs::write(dir.join("kernels/multi.ent"), "fn broken( { !!!").unwrap();
+    let self_contained = r#"kernel lib.primary@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 99.0; }
+}"#;
+    handle(
+        &mut s,
+        &json!({ "op": "publish", "source": self_contained }),
+    )
+    .unwrap();
+    handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+    let r_recover = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    // 99 + 3 = 102.
+    assert!(
+        (r_recover["values"][0].as_f64().unwrap() - 102.0).abs() < 1e-4,
+        "expected 102.0 when recovering over broken disk owner, got {r_recover}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

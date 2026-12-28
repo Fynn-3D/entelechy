@@ -107,8 +107,14 @@ impl Session {
         let ma = va
             .module()
             .ok_or_else(|| format!("kernel `{id}` has no IR module to compare"))?;
-        let candidate = entelechy_compiler::compile(candidate_source)
-            .map_err(|e| format!("failed to compile candidate source: {e}"))?;
+        let candidate = match &self.world.backing {
+            super::Backing::Documents(docs) => docs
+                .scene
+                .compile_source_for(candidate_source, &docs.kernels, docs.kernels.owner(id))
+                .map_err(|e| format!("failed to compile candidate source: {e}"))?,
+            super::Backing::Bundled(_) => entelechy_compiler::compile(candidate_source)
+                .map_err(|e| format!("failed to compile candidate source: {e}"))?,
+        };
         Ok(prove_equivalent(ma, &candidate, limits))
     }
 

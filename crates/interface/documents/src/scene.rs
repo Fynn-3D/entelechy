@@ -13,8 +13,8 @@ use entelechy_kernel::{Runtime, Value};
 
 use crate::kernels::{Batch, Change, Defined, Kernels};
 use crate::sources::{
-    Expanded, Named, Naming, declarations_with_fallback, functions_checked, is_library,
-    locate_document, named_id,
+    Expanded, Named, Naming, declarations_with_fallback, declarations_within, functions_checked,
+    is_library, locate_document, named_id,
 };
 use crate::store::{Stamp, Store};
 use crate::{Diagnostic, Event};
@@ -1376,28 +1376,41 @@ impl Scene {
         source: &str,
         kernels: &Kernels,
     ) -> Result<entelechy_kernel::Validated, Diagnostic> {
-        let (kernel, owner) = self.resolve_source_inner(source, None, Some(kernels))?;
+        self.compile_source_for(source, kernels, None)
+    }
+
+    /// Compiles a one-Kernel document like [`Scene::compile_source`],
+    /// optionally anchoring owner-document scope inheritance at `owner` when
+    /// `source` uses a different id than the Kernel it is being compared with.
+    pub fn compile_source_for(
+        &self,
+        source: &str,
+        kernels: &Kernels,
+        owner: Option<&Path>,
+    ) -> Result<entelechy_kernel::Validated, Diagnostic> {
+        let (kernel, resolved_owner) = self.resolve_source_inner(source, owner, Some(kernels))?;
         entelechy_compiler::compile_kernel(&kernel, None).map_err(|e| {
             kernels.located(
                 self.store.as_ref(),
                 Diagnostic::from(&e),
-                owner.as_deref().unwrap_or(&self.root),
+                resolved_owner.as_deref().unwrap_or(&self.root),
                 &self.root,
             )
         })
     }
 
     /// `source`, one Kernel, as [`Scene::compile_source`] reads it: its own
-    /// and `use`d declarations, then the scene's shared ones.
+    /// and `use`d declarations, its owning document's scope when known, then
+    /// the scene's shared ones.
     pub fn resolve_source(&self, source: &str) -> Result<entelechy_language::Kernel, Diagnostic> {
         self.resolve_source_inner(source, None, None)
             .map(|(kernel, _)| kernel)
     }
 
-    /// Like [`Scene::resolve_source`], resolving relative `use` items from
-    /// `owner`'s directory first (with cycle checks rooted at `owner`) and
-    /// falling back to the scene root's directory when `owner` is `None` or a
-    /// target lies relative to the scene root.
+    /// Like [`Scene::resolve_source`], resolving relative `use` items and
+    /// document-local declarations from `owner` first (with cycle checks
+    /// rooted at `owner`) and falling back to the scene root's directory when
+    /// `owner` is `None` or a target lies relative to the scene root.
     pub fn resolve_source_with_owner(
         &self,
         source: &str,
@@ -1421,27 +1434,31 @@ impl Scene {
                 document.kernels.len()
             )));
         }
-        let resolved_owner = owner.or_else(|| {
-            kernels.and_then(|k| {
+        let resolved_owner = kernels
+            .and_then(|k| {
                 named_id(&document.kernels[0])
                     .ok()
                     .and_then(|id| k.owner(&id))
             })
-        });
+            .or(owner);
         let scene_base = self.root.parent().unwrap_or_else(|| Path::new("."));
         let (base, fallback) = match resolved_owner.and_then(Path::parent) {
             Some(dir) if dir != scene_base => (dir, Some(scene_base)),
             _ => (scene_base, None),
         };
-        let entelechy_language::Declarations {
-            mut structs,
-            mut types,
-            mut functions,
-            qualified,
-        } = if document.uses.is_empty() {
-            entelechy_language::Declarations::default()
+        let (mut structs, mut types, mut functions) = if document.uses.is_empty() {
+            if let Some(owner_path) = resolved_owner {
+                self.inherit_owner_scope(owner_path, source, &mut document)?
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
         } else {
-            declarations_with_fallback(
+            let entelechy_language::Declarations {
+                mut structs,
+                mut types,
+                mut functions,
+                qualified,
+            } = declarations_with_fallback(
                 self.store.as_ref(),
                 resolved_owner,
                 base,
@@ -1449,44 +1466,248 @@ impl Scene {
                 &document.uses,
                 entelechy_language::Own::of(&document),
             )
-            .map_err(Diagnostic::new)?
+            .map_err(Diagnostic::new)?;
+            document.unqualify(&qualified);
+            if let Some(owner_path) = resolved_owner
+                && let Some((owner_s, owner_t, owner_f)) = self.owner_fallback_decls(owner_path)
+            {
+                merge_undeclared(
+                    &document,
+                    &mut structs,
+                    &mut types,
+                    &mut functions,
+                    (&owner_s, &owner_t, &owner_f),
+                );
+            }
+            (structs, types, functions)
         };
-        document.unqualify(&qualified);
         // Shared declarations fill in names the source does not declare;
         // the source's own win, so a Kernel may redefine a shared struct
         // and change a state's layout while it runs.
-        for shared in &self.structs {
-            let declared = |d: &entelechy_language::StructDecl| d.name.value == shared.name.value;
-            if !document.structs.iter().any(declared)
-                && !structs.iter().any(declared)
-                && !document.kernels[0].structs.iter().any(declared)
-            {
-                structs.push(shared.clone());
-            }
-        }
-        for shared in &self.types {
-            let declared = |d: &entelechy_language::TypeAlias| d.name.value == shared.name.value;
-            if !document.types.iter().any(declared)
-                && !types.iter().any(declared)
-                && !document.kernels[0].types.iter().any(declared)
-            {
-                types.push(shared.clone());
-            }
-        }
-        for shared in &self.functions {
-            let declared = |d: &entelechy_language::FnDecl| d.name.value == shared.name.value;
-            if !document.functions.iter().any(declared)
-                && !functions.iter().any(declared)
-                && !document.kernels[0].functions.iter().any(declared)
-            {
-                functions.push(shared.clone());
-            }
-        }
+        merge_undeclared(
+            &document,
+            &mut structs,
+            &mut types,
+            &mut functions,
+            (&self.structs, &self.types, &self.functions),
+        );
         document.resolve((&structs, &types, &functions));
         Ok((
             document.kernels.swap_remove(0),
             resolved_owner.map(Path::to_path_buf),
         ))
+    }
+
+    /// Inherits the lexical scope of `owner_path` (its `use`d declarations and
+    /// its own non-overridden top-level `struct`/`type`/`fn` declarations) for
+    /// a `source` that omitted top-level `use` items — such as the bare Kernel
+    /// source returned by `op: "kernel"`, `history`, and `snapshot`.
+    fn inherit_owner_scope(
+        &self,
+        owner_path: &Path,
+        source: &str,
+        document: &mut entelechy_language::Document,
+    ) -> Result<ScopedDecls, Diagnostic> {
+        let Ok(cached) = self.store.document(owner_path) else {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        };
+        let mut owner_view = (*cached).clone();
+        owner_view.nodes.clear();
+        owner_view.kernels = vec![document.kernels[0].clone()];
+        // Splice top-level declarations written directly in `source` that
+        // override declarations in `owner_path` into their original slots so
+        // later helpers in `owner_path` see the overrides without forward refs;
+        // trailing non-overriding helpers remain in `document.kernels[0]` after
+        // all `owner_path` declarations.
+        let kept_structs = splice_doc_overrides(
+            &mut owner_view.structs,
+            &document.structs,
+            &mut document.kernels[0].structs,
+            |d| d.name.value.as_str(),
+        );
+        let kept_types = splice_doc_overrides(
+            &mut owner_view.types,
+            &document.types,
+            &mut document.kernels[0].types,
+            |d| d.name.value.as_str(),
+        );
+        let kept_functions = splice_doc_overrides(
+            &mut owner_view.functions,
+            &document.functions,
+            &mut document.kernels[0].functions,
+            |d| d.name.value.as_str(),
+        );
+
+        let owner_dir = owner_path.parent().unwrap_or_else(|| Path::new("."));
+        let (mut structs, mut types, mut functions) = if owner_view.uses.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            match declarations_within(
+                self.store.as_ref(),
+                Some(owner_path),
+                owner_dir,
+                &owner_view.uses,
+                entelechy_language::Own::of(&owner_view),
+            ) {
+                Ok(entelechy_language::Declarations {
+                    structs,
+                    types,
+                    functions,
+                    qualified,
+                }) => {
+                    owner_view.unqualify(&qualified);
+                    document.unqualify(&qualified);
+                    (structs, types, functions)
+                }
+                Err(error) => {
+                    // Surface errors caused by package-qualified names written
+                    // in `source`; otherwise skip broken disk siblings so a
+                    // self-contained `publish` can still recover a live Kernel.
+                    if source.contains("::") && error.contains("::") {
+                        return Err(Diagnostic::new(error));
+                    }
+                    return Ok((Vec::new(), Vec::new(), Vec::new()));
+                }
+            }
+        };
+        structs.extend(owner_view.structs.into_iter().take(kept_structs));
+        types.extend(owner_view.types.into_iter().take(kept_types));
+        functions.extend(owner_view.functions.into_iter().take(kept_functions));
+        Ok((structs, types, functions))
+    }
+
+    /// Scoped declarations of `owner_path` (its `use`d items plus its own
+    /// top-level declarations) used as a non-overriding fallback when `source`
+    /// already wrote explicit `use` items of its own.
+    fn owner_fallback_decls(&self, owner_path: &Path) -> Option<ScopedDecls> {
+        let cached = self.store.document(owner_path).ok()?;
+        let mut owner_doc = (*cached).clone();
+        let owner_dir = owner_path.parent().unwrap_or_else(|| Path::new("."));
+        let (mut structs, mut types, mut functions) = if owner_doc.uses.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let entelechy_language::Declarations {
+                structs,
+                types,
+                functions,
+                qualified,
+            } = declarations_within(
+                self.store.as_ref(),
+                Some(owner_path),
+                owner_dir,
+                &owner_doc.uses,
+                entelechy_language::Own::of(&owner_doc),
+            )
+            .ok()?;
+            owner_doc.unqualify(&qualified);
+            (structs, types, functions)
+        };
+        structs.extend(owner_doc.structs);
+        types.extend(owner_doc.types);
+        functions.extend(owner_doc.functions);
+        Some((structs, types, functions))
+    }
+}
+
+/// Scoped structs, type aliases, and functions inherited by a standalone
+/// Kernel source during resolution.
+type ScopedDecls = (
+    Vec<entelechy_language::StructDecl>,
+    Vec<entelechy_language::TypeAlias>,
+    Vec<entelechy_language::FnDecl>,
+);
+
+/// Splices top-level declarations from `source` (`doc_decls`) into `owner_decls`
+/// so overridden declarations stay in their original positions (preserving
+/// declaration order for later helpers in `owner_decls`), while removing the
+/// spliced copies that `document_scope` had prepended into `kernel_decls`.
+/// Trailing non-overriding declarations from `doc_decls` are appended to
+/// `owner_decls` strictly for `Own::of(&owner_view)` scoping and excluded from
+/// the returned `kept` prefix count so they remain in `kernel_decls`.
+fn splice_doc_overrides<T: Clone>(
+    owner_decls: &mut Vec<T>,
+    doc_decls: &[T],
+    kernel_decls: &mut Vec<T>,
+    name_of: impl Fn(&T) -> &str,
+) -> usize {
+    if doc_decls.is_empty() {
+        return owner_decls.len();
+    }
+    let last_override = doc_decls.iter().rposition(|d| {
+        let name = name_of(d);
+        owner_decls.iter().any(|o| name_of(o) == name)
+    });
+    let mut spliced = Vec::new();
+    let mut trailing_start = 0;
+    if let Some(last_idx) = last_override {
+        trailing_start = last_idx + 1;
+        let mut pending: Vec<T> = Vec::new();
+        for decl in &doc_decls[..=last_idx] {
+            let name = name_of(decl);
+            if let Some(pos) = owner_decls.iter().position(|o| name_of(o) == name) {
+                owner_decls[pos] = decl.clone();
+                for (offset, prior) in pending.drain(..).enumerate() {
+                    spliced.push(name_of(&prior).to_owned());
+                    owner_decls.insert(pos + offset, prior);
+                }
+                spliced.push(name.to_owned());
+            } else {
+                pending.push(decl.clone());
+            }
+        }
+    }
+    // Remove spliced top-level declarations from `kernel_decls` (leaving any
+    // inner Kernel declaration of the same name intact for `Document::resolve`).
+    for name in &spliced {
+        let doc_scoped = format!("{name}@document");
+        if let Some(pos) = kernel_decls.iter().position(|d| name_of(d) == doc_scoped) {
+            kernel_decls.remove(pos);
+        } else if let Some(pos) = kernel_decls.iter().position(|d| name_of(d) == name) {
+            kernel_decls.remove(pos);
+        }
+    }
+    let kept = owner_decls.len();
+    owner_decls.extend(doc_decls[trailing_start..].iter().cloned());
+    kept
+}
+
+fn merge_undeclared(
+    document: &entelechy_language::Document,
+    structs: &mut Vec<entelechy_language::StructDecl>,
+    types: &mut Vec<entelechy_language::TypeAlias>,
+    functions: &mut Vec<entelechy_language::FnDecl>,
+    fallback: (
+        &[entelechy_language::StructDecl],
+        &[entelechy_language::TypeAlias],
+        &[entelechy_language::FnDecl],
+    ),
+) {
+    for shared in fallback.0 {
+        let declared = |d: &entelechy_language::StructDecl| d.name.value == shared.name.value;
+        if !document.structs.iter().any(declared)
+            && !structs.iter().any(declared)
+            && !document.kernels[0].structs.iter().any(declared)
+        {
+            structs.push(shared.clone());
+        }
+    }
+    for shared in fallback.1 {
+        let declared = |d: &entelechy_language::TypeAlias| d.name.value == shared.name.value;
+        if !document.types.iter().any(declared)
+            && !types.iter().any(declared)
+            && !document.kernels[0].types.iter().any(declared)
+        {
+            types.push(shared.clone());
+        }
+    }
+    for shared in fallback.2 {
+        let declared = |d: &entelechy_language::FnDecl| d.name.value == shared.name.value;
+        if !document.functions.iter().any(declared)
+            && !functions.iter().any(declared)
+            && !document.kernels[0].functions.iter().any(declared)
+        {
+            functions.push(shared.clone());
+        }
     }
 }
 
