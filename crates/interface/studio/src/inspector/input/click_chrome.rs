@@ -116,6 +116,18 @@ impl Inspector {
                 if tab == InspectorTab::Capsule && self.tab != InspectorTab::Capsule {
                     self.invalidate_disk_capsule_cache();
                 }
+                if self.graph_ui.kernel_editing && tab != InspectorTab::Graph {
+                    if tab == InspectorTab::Capsule {
+                        self.graph_ui.kernel_editing = false;
+                        self.graph_ui.kernel_edit_target = None;
+                        self.graph_ui.kernel_focus_cache = None;
+                        if let Some(ed) = &self.capsule_ui.editor {
+                            self.capsule_ui.selected_item = Some(ed.relative.clone());
+                        }
+                    } else {
+                        let _ = self.stash_graph_kernel_edit();
+                    }
+                }
                 self.tab = tab;
                 self.graph_ui.param_popover = None;
                 self.search.match_idx = 0;
@@ -231,6 +243,9 @@ impl Inspector {
                     } else {
                         self.capsule_ui.drafts.remove(&ed.relative);
                         self.capsule_ui.editor_selecting = false;
+                        self.graph_ui.kernel_editing = false;
+                        self.graph_ui.kernel_edit_target = None;
+                        self.graph_ui.kernel_focus_cache = None;
                     }
                     self.bump();
                 }
@@ -296,7 +311,43 @@ impl Inspector {
                 self.toggle_code_fold_all(doc_hash);
                 InspectorAction::Consumed
             }
-            HitTarget::CapsuleTreeArea | HitTarget::GraphKernelArea => InspectorAction::Consumed,
+            HitTarget::CapsuleTreeArea => InspectorAction::Consumed,
+            HitTarget::GraphKernelArea => {
+                let now = clock_now();
+                let is_double = now.is_some_and(|t| {
+                    self.graph_ui
+                        .last_kernel_view_click
+                        .is_some_and(|(at, lx, ly)| {
+                            t.since(at) <= Duration::from_millis(360)
+                                && ux.abs_diff(lx) <= 6
+                                && uy.abs_diff(ly) <= 6
+                        })
+                });
+                if is_double {
+                    self.graph_ui.last_kernel_view_click = None;
+                    let clicked_line = self
+                        .layout
+                        .hits
+                        .iter()
+                        .find_map(|(r, t)| matches!(t, HitTarget::GraphKernelArea).then_some(*r))
+                        .and_then(|area| {
+                            let s = self.layout.scale.max(1);
+                            let inner_y = area.y + 5 * s;
+                            let line_h = 10 * s;
+                            let rel = (uy.saturating_sub(inner_y) / line_h) as usize;
+                            let v_idx = self.graph_ui.kernel_scroll + rel;
+                            self.capsule_ui
+                                .code_layout_cache
+                                .as_ref()
+                                .and_then(|c| c.visual_lines.get(v_idx))
+                                .map(|vl| vl.src_line)
+                        });
+                    let _ = self.start_graph_kernel_edit(session, clicked_line);
+                } else {
+                    self.graph_ui.last_kernel_view_click = now.map(|t| (t, ux, uy));
+                }
+                InspectorAction::Consumed
+            }
             HitTarget::CapsuleContentArea => {
                 let now = clock_now();
                 let is_double = now.is_some_and(|t| {

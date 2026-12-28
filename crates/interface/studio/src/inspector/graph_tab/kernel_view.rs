@@ -16,16 +16,31 @@ struct KernelViewKey {
     history_rev: u64,
     graph_ptr: usize,
     capsule_sig: u64,
+    writable: bool,
 }
 
 #[derive(Debug)]
 pub(in crate::inspector) struct KernelViewCache {
     key: KernelViewKey,
-    pub(super) meta_line: String,
-    pub(super) source: String,
-    pub(super) content_hash: u64,
-    pub(super) raw_lines: usize,
-    pub(super) owner_item: Option<String>,
+    pub(in crate::inspector) meta_line: String,
+    pub(in crate::inspector) source: String,
+    pub(in crate::inspector) content_hash: u64,
+    pub(in crate::inspector) raw_lines: usize,
+    pub(in crate::inspector) owner_item: Option<String>,
+    pub(in crate::inspector) kernel_id: Option<String>,
+    pub(in crate::inspector) inline_editable: bool,
+    pub(in crate::inspector) readonly_tag: Option<&'static str>,
+}
+
+/// Returns `true` when `rel` is a UTF-8 text document editable in Studio's shared `CodeEditor`.
+pub(in crate::inspector) fn is_editable_text_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".ent")
+        || lower.ends_with(".esn")
+        || lower.ends_with(".replay")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".json")
+        || lower.ends_with(".txt")
 }
 
 impl Inspector {
@@ -127,7 +142,7 @@ impl Inspector {
         self.ensure_scene_param_ui_meta(session).get(name).cloned()
     }
 
-    pub(super) fn ensure_kernel_view(
+    pub(in crate::inspector) fn ensure_kernel_view(
         &mut self,
         session: &Session,
         detail: Option<&crate::graph_canvas::GraphNodeDetail>,
@@ -143,6 +158,11 @@ impl Inspector {
             .unwrap_or(0)
             ^ ((session.capsule_sources().len() as u64) << 32);
 
+        #[cfg(feature = "documents")]
+        let writable = session.scene_is_writable();
+        #[cfg(not(feature = "documents"))]
+        let writable = false;
+
         let key = KernelViewKey {
             selected_id: detail.map(|d| d.id.clone()),
             runtime_rev: session.runtime().revision(),
@@ -151,22 +171,26 @@ impl Inspector {
                 .graph()
                 .map_or(0, |g| std::ptr::from_ref(g) as usize),
             capsule_sig,
+            writable,
         };
         if let Some(cached) = &self.graph_ui.kernel_view_cache
             && cached.key == key
         {
             return Arc::clone(cached);
         }
-        let (meta_line, source, owner_item) = resolve_selected_kernel(session, detail);
-        let content_hash = fnv_str(&source);
-        let raw_lines = source.lines().count().max(1);
+        let resolved = resolve_selected_kernel(session, detail, writable);
+        let content_hash = fnv_str(&resolved.source);
+        let raw_lines = resolved.source.lines().count().max(1);
         let built = Arc::new(KernelViewCache {
             key,
-            meta_line,
-            source,
+            meta_line: resolved.meta_line,
+            source: resolved.source,
             content_hash,
             raw_lines,
-            owner_item,
+            owner_item: resolved.owner_item,
+            kernel_id: resolved.kernel_id,
+            inline_editable: resolved.inline_editable,
+            readonly_tag: resolved.readonly_tag,
         });
         self.graph_ui.kernel_view_cache = Some(Arc::clone(&built));
         built
@@ -187,6 +211,11 @@ impl Inspector {
         }
         if self.graph_ui.pane_mode == GraphPaneMode::Kernel {
             let query_lower = query.to_lowercase();
+            if self.is_code_editor_active()
+                && self.step_active_editor_search(&query_lower, forward, advance)
+            {
+                return;
+            }
             let detail = self
                 .graph
                 .selected()
@@ -249,8 +278,13 @@ impl Inspector {
     }
 
     /// Returns the currently displayed `GRAPH [kernel]` source directly from
-    /// the cache for clipboard copy without per-frame string cloning.
+    /// the live inline editor or cache for clipboard copy without per-frame cloning.
     pub(in crate::inspector) fn selected_kernel_text(&self) -> Option<String> {
+        if self.is_graph_kernel_editing()
+            && let Some(ed) = &self.capsule_ui.editor
+        {
+            return Some(ed.text());
+        }
         self.graph_ui
             .kernel_view_cache
             .as_ref()
@@ -258,10 +292,25 @@ impl Inspector {
     }
 }
 
+struct ResolvedKernelView {
+    meta_line: String,
+    source: String,
+    owner_item: Option<String>,
+    kernel_id: Option<String>,
+    inline_editable: bool,
+    readonly_tag: Option<&'static str>,
+}
+
 fn resolve_selected_kernel(
     session: &Session,
     detail: Option<&crate::graph_canvas::GraphNodeDetail>,
-) -> (String, String, Option<String>) {
+    writable: bool,
+) -> ResolvedKernelView {
+    let sealed_tag = if session.capsule_trust().is_some() {
+        "sealed"
+    } else {
+        "read-only"
+    };
     let scene_owner = || -> Option<String> {
         #[cfg(feature = "documents")]
         if let Ok(snap) = session.project_documents(false) {
@@ -303,7 +352,14 @@ fn resolve_selected_kernel(
                              // outputs: {outs}\n",
                             detail.id, node.kernel, ins
                         );
-                        return (format!("native host op · {native:?}"), body, scene_owner());
+                        return ResolvedKernelView {
+                            meta_line: format!("native host op · {native:?} · read-only"),
+                            source: body,
+                            owner_item: scene_owner(),
+                            kernel_id: None,
+                            inline_editable: false,
+                            readonly_tag: Some("native"),
+                        };
                     }
 
                     let generation = version.generation().0;
@@ -318,16 +374,17 @@ fn resolve_selected_kernel(
                         .map(|s| format!(" · {s}"))
                         .unwrap_or_default();
                     #[cfg(feature = "documents")]
-                    let mut owner = session.kernel_owner_relative(version.id());
+                    let local_owner = session.kernel_owner_relative(version.id());
                     #[cfg(not(feature = "documents"))]
-                    let mut owner: Option<String> = None;
+                    let local_owner: Option<String> = None;
 
+                    let mut owner = local_owner.clone();
+                    let kid_str = version.id().to_string();
                     let src = if !version.source().trim().is_empty() {
                         version.source().to_owned()
-                    } else if let Some((found_rel, found_src)) = find_kernel_in_capsule_sources(
-                        session.capsule_sources(),
-                        &version.id().to_string(),
-                    ) {
+                    } else if let Some((found_rel, found_src)) =
+                        find_kernel_in_capsule_sources(session.capsule_sources(), &kid_str)
+                    {
                         if owner.is_none() {
                             owner = Some(found_rel);
                         }
@@ -336,12 +393,34 @@ fn resolve_selected_kernel(
                         format_compiled_ir_law(session, &version)
                     };
 
+                    // Inline edit is strictly enabled only for writable local project owners
+                    // (never for external `.entpkg` packages or sealed `.entc` capsules).
+                    let inline_editable =
+                        writable && local_owner.as_deref().is_some_and(is_editable_text_path);
+                    let readonly_tag = if inline_editable {
+                        None
+                    } else if !writable {
+                        Some(sealed_tag)
+                    } else if local_owner.is_none() {
+                        Some("pkg")
+                    } else {
+                        Some("read-only")
+                    };
+
                     let owner_tag = owner
                         .as_deref()
                         .map(|o| format!(" · {o}"))
                         .unwrap_or_default();
-                    let meta = format!("g{generation}{hash}{caps}{owner_tag}");
-                    return (meta, src, owner);
+                    let ro_suffix = readonly_tag.map(|t| format!(" · {t}")).unwrap_or_default();
+                    let meta = format!("g{generation}{hash}{caps}{owner_tag}{ro_suffix}");
+                    return ResolvedKernelView {
+                        meta_line: meta,
+                        source: src,
+                        owner_item: owner,
+                        kernel_id: Some(kid_str),
+                        inline_editable,
+                        readonly_tag,
+                    };
                 }
             }
             GraphNodeKind::Subgraph => {
@@ -358,30 +437,60 @@ fn resolve_selected_kernel(
                         .unwrap_or_default();
                     lines.push(format!("node {child}{k}"));
                 }
-                return (
-                    format!("subgraph · {} nodes", detail.child_nodes.len()),
-                    lines.join("\n"),
-                    scene_owner(),
-                );
+                let owner = scene_owner();
+                let inline_editable =
+                    writable && owner.as_deref().is_some_and(is_editable_text_path);
+                return ResolvedKernelView {
+                    meta_line: format!("subgraph · {} nodes", detail.child_nodes.len()),
+                    source: lines.join("\n"),
+                    owner_item: owner,
+                    kernel_id: None,
+                    inline_editable,
+                    readonly_tag: (!inline_editable).then_some(sealed_tag),
+                };
             }
             GraphNodeKind::Input => {
                 let name = detail.id.trim_start_matches("in:");
                 #[cfg(feature = "documents")]
-                let owner = session
+                let (owner, is_binary_field) = session
                     .project_documents(false)
                     .ok()
-                    .and_then(|snap| {
-                        snap.field_inputs
-                            .iter()
-                            .find(|f| f.name == name)
-                            .map(|f| f.relative.clone())
-                            .or(Some(snap.root_relative))
+                    .map(|snap| {
+                        if let Some(f) = snap.field_inputs.iter().find(|f| f.name == name) {
+                            (Some(f.relative.clone()), true)
+                        } else if let Some(ed_inp) = snap.editable_inputs.iter().find(|d| {
+                            std::path::Path::new(&d.relative)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                == Some(name)
+                        }) {
+                            (Some(ed_inp.relative.clone()), false)
+                        } else {
+                            (Some(snap.root_relative), false)
+                        }
                     })
-                    .or_else(scene_owner);
+                    .unwrap_or_else(|| (scene_owner(), false));
                 #[cfg(not(feature = "documents"))]
-                let owner = scene_owner();
+                let (owner, is_binary_field) = (scene_owner(), false);
+                let inline_editable = !is_binary_field
+                    && writable
+                    && owner.as_deref().is_some_and(is_editable_text_path);
+                let readonly_tag = if inline_editable {
+                    None
+                } else if is_binary_field {
+                    Some("field")
+                } else {
+                    Some(sealed_tag)
+                };
                 let body = format!("// Scene External Input\ninput {name};\n");
-                return (format!("scene input · {name}"), body, owner);
+                return ResolvedKernelView {
+                    meta_line: format!("scene input · {name}"),
+                    source: body,
+                    owner_item: owner,
+                    kernel_id: None,
+                    inline_editable,
+                    readonly_tag,
+                };
             }
             GraphNodeKind::Draft => {
                 let target = detail.kernel.as_deref().unwrap_or("?");
@@ -397,7 +506,14 @@ fn resolve_selected_kernel(
                     detail.id,
                     ins.join("\n")
                 );
-                return (format!("draft · {target}"), body, scene_owner());
+                return ResolvedKernelView {
+                    meta_line: format!("draft · {target} · uncommitted"),
+                    source: body,
+                    owner_item: scene_owner(),
+                    kernel_id: None,
+                    inline_editable: false,
+                    readonly_tag: Some("draft"),
+                };
             }
             GraphNodeKind::Output => {
                 let name = detail.id.trim_start_matches("out:");
@@ -406,8 +522,18 @@ fn resolve_selected_kernel(
                     .first()
                     .map(|(_, s, _)| s.as_str())
                     .unwrap_or("?");
+                let owner = scene_owner();
+                let inline_editable =
+                    writable && owner.as_deref().is_some_and(is_editable_text_path);
                 let body = format!("// Scene Output\noutput {name} <- {src};\n");
-                return (format!("scene output · {name}"), body, scene_owner());
+                return ResolvedKernelView {
+                    meta_line: format!("scene output · {name}"),
+                    source: body,
+                    owner_item: owner,
+                    kernel_id: None,
+                    inline_editable,
+                    readonly_tag: (!inline_editable).then_some(sealed_tag),
+                };
             }
         }
     }
@@ -420,28 +546,206 @@ fn resolve_selected_kernel(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "scene.esn".to_owned());
         let lines = text.lines().count();
-        return (
-            format!("{root_rel} · {lines} lines · select a node for its kernel"),
-            text,
-            Some(root_rel),
-        );
+        let inline_editable = writable && is_editable_text_path(&root_rel);
+        return ResolvedKernelView {
+            meta_line: format!("{root_rel} · {lines} lines · select a node for its kernel"),
+            source: text,
+            owner_item: Some(root_rel),
+            kernel_id: None,
+            inline_editable,
+            readonly_tag: (!inline_editable).then_some(sealed_tag),
+        };
     }
 
     if let Some((rel, text)) = find_capsule_scene_source(session.capsule_sources()) {
         let lines = text.lines().count();
-        return (
-            format!("{rel} · {lines} lines · select a node for its kernel"),
-            text,
-            Some(rel),
-        );
+        return ResolvedKernelView {
+            meta_line: format!("{rel} · {lines} lines · select a node for its kernel"),
+            source: text,
+            owner_item: Some(rel),
+            kernel_id: None,
+            inline_editable: false,
+            readonly_tag: Some(sealed_tag),
+        };
     }
 
-    (
-        "select a graph node to inspect its Kernel law".to_owned(),
-        "// Select any compute node on the graph canvas to inspect its `.ent` Kernel source.\n"
-            .to_owned(),
-        None,
-    )
+    ResolvedKernelView {
+        meta_line: "select a graph node to inspect its Kernel law".to_owned(),
+        source:
+            "// Select any compute node on the graph canvas to inspect its `.ent` Kernel source.\n"
+                .to_owned(),
+        owner_item: None,
+        kernel_id: None,
+        inline_editable: false,
+        readonly_tag: Some("read-only"),
+    }
+}
+
+/// Locates the 0-based inclusive `(start_line, end_line)` range of a top-level
+/// `kernel <kernel_id> { ... }` declaration inside `lines`, skipping strings
+/// and `//` / `/* */` comments. Tolerates an unclosed brace while typing.
+pub(in crate::inspector) fn find_kernel_line_range(
+    lines: &[String],
+    kernel_id: &str,
+) -> Option<(usize, usize)> {
+    if kernel_id.is_empty() || lines.is_empty() {
+        return None;
+    }
+    let unversioned = kernel_id.strip_suffix("@1");
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    let mut found_start: Option<usize> = None;
+    let mut entered_body = false;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            if in_block_comment {
+                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
+            if found_start.is_none() && depth == 0 && bytes[i] == b'k' {
+                let at_word_start = i == 0 || !is_ident_char(bytes[i - 1]);
+                if at_word_start
+                    && i + 6 < len
+                    && &bytes[i..i + 6] == b"kernel"
+                    && bytes[i + 6].is_ascii_whitespace()
+                {
+                    let mut j = i + 6;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let id_start = j;
+                    while j < len && is_ident_char(bytes[j]) {
+                        j += 1;
+                    }
+                    let ident = &line[id_start..j];
+                    let matched =
+                        ident == kernel_id || unversioned.is_some_and(|base| ident == base);
+                    if matched {
+                        found_start = Some(line_idx);
+                        entered_body = false;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    if found_start.is_some() && !entered_body && depth == 1 {
+                        entered_body = true;
+                    }
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if let Some(start) = found_start
+                        && entered_body
+                        && depth == 0
+                    {
+                        return Some((start, line_idx));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    found_start.map(|s| (s, lines.len().saturating_sub(1)))
+}
+
+/// Locates the 0-based inclusive line span of a `node`, `input`, or `output`
+/// declaration inside a `.esn` scene file for Option C focus highlighting.
+pub(in crate::inspector) fn find_scene_decl_line_range(
+    lines: &[String],
+    kind: GraphNodeKind,
+    id: &str,
+) -> Option<(usize, usize)> {
+    let (keyword, target_name) = match kind {
+        GraphNodeKind::Input => ("input", id.strip_prefix("in:").unwrap_or(id)),
+        GraphNodeKind::Output => ("output", id.strip_prefix("out:").unwrap_or(id)),
+        GraphNodeKind::Subgraph => ("node", id.strip_prefix("grp:").unwrap_or(id)),
+        GraphNodeKind::Node | GraphNodeKind::Draft => ("node", id),
+    };
+    if target_name.is_empty() {
+        return None;
+    }
+    let start = lines.iter().position(|line| {
+        let Some(rest) = line.trim_start().strip_prefix(keyword) else {
+            return false;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let after_ws = rest.trim_start();
+        let Some(after_id) = after_ws.strip_prefix(target_name) else {
+            return false;
+        };
+        after_id.is_empty()
+            || after_id.starts_with(':')
+            || after_id.starts_with('{')
+            || after_id.starts_with('<')
+            || after_id.starts_with('=')
+            || after_id.starts_with(';')
+            || after_id.starts_with(char::is_whitespace)
+    })?;
+
+    // Track single-line statement (`;`) or brace-delimited block (`{ ... }`).
+    let mut depth = 0i32;
+    let mut saw_brace = false;
+    for (idx, line) in lines.iter().enumerate().skip(start) {
+        for b in line.bytes() {
+            match b {
+                b'{' => {
+                    depth += 1;
+                    saw_brace = true;
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if saw_brace && depth == 0 {
+                        return Some((start, idx));
+                    }
+                }
+                b';' if !saw_brace && depth == 0 => {
+                    return Some((start, idx));
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((start, start))
 }
 
 fn find_capsule_scene_source(sources: &[(String, String)]) -> Option<(String, String)> {

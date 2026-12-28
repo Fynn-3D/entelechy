@@ -758,6 +758,7 @@ impl StudioHost {
                 let action = self
                     .inspector
                     .on_key_ext(name, typed, shortcut, shift, session, &self.cmd, paste);
+                self.sync_cursor_hint();
                 play.wake();
                 return StudioKeyResult::InspectorAction(action);
             }

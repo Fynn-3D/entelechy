@@ -363,6 +363,7 @@ impl Inspector {
                     }
                 }
                 if self.graph_ui.params_collapsed {
+                    let _ = self.stash_graph_kernel_edit();
                     self.graph_ui.param_edit = None;
                     self.graph_ui.param_popover = None;
                     self.graph_ui.scrub = None;
@@ -418,7 +419,7 @@ impl Inspector {
         self.graph_ui.pane_mode
     }
 
-    /// Switches the `GRAPH` right pane between live `Params` and read-only `Kernel` source.
+    /// Switches the `GRAPH` right pane between live `Params`, `Tool`, and `Kernel` source.
     pub fn set_graph_pane_mode(&mut self, mode: GraphPaneMode) {
         let changed = self.graph_ui.pane_mode != mode || self.graph_ui.params_collapsed;
         self.graph_ui.pane_mode = mode;
@@ -427,8 +428,11 @@ impl Inspector {
             self.graph_ui.param_edit = None;
             self.graph_ui.param_popover = None;
             self.graph_ui.scrub = None;
-        } else if mode == GraphPaneMode::Tool {
-            self.graph_ui.param_popover = None;
+        } else {
+            let _ = self.stash_graph_kernel_edit();
+            if mode == GraphPaneMode::Tool {
+                self.graph_ui.param_popover = None;
+            }
         }
         if changed {
             self.bump();
@@ -440,6 +444,7 @@ impl Inspector {
         if self.graph_ui.params_collapsed != collapsed {
             self.graph_ui.params_collapsed = collapsed;
             if collapsed {
+                let _ = self.stash_graph_kernel_edit();
                 self.graph_ui.canvas_collapsed = false;
                 self.graph_ui.tool_solo = false;
                 self.graph_ui.param_edit = None;
@@ -886,7 +891,7 @@ impl Inspector {
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
             Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
             Some(HitTarget::CapsuleEditorArea) => {
-                if self.tab == InspectorTab::Capsule && self.capsule_ui.editor.is_some() {
+                if self.is_code_editor_active() {
                     InspectorCursor::Text
                 } else {
                     InspectorCursor::Default
@@ -986,6 +991,24 @@ impl Inspector {
         )
     }
 
+    /// Whether the shared live [`CodeEditor`] is actively mounted and visible
+    /// in the current tab (`CAPSULE` source pane or `GRAPH -> [kernel]`).
+    #[inline]
+    pub(super) fn is_code_editor_active(&self) -> bool {
+        if !self.open || self.capsule_ui.editor.is_none() {
+            return false;
+        }
+        match self.tab {
+            InspectorTab::Capsule => !self.capsule_ui.view_collapsed,
+            InspectorTab::Graph => {
+                self.graph_ui.kernel_editing
+                    && !self.graph_ui.params_collapsed
+                    && self.graph_ui.pane_mode == GraphPaneMode::Kernel
+            }
+            InspectorTab::Debug | InspectorTab::Session => false,
+        }
+    }
+
     /// Whether the Inspector currently owns keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
         self.open
@@ -993,7 +1016,7 @@ impl Inspector {
                 || self.session_ui.cmd_focused
                 || self.graph_ui.param_edit.is_some()
                 || self.popover_wants_keyboard()
-                || (self.tab == InspectorTab::Capsule && self.capsule_ui.editor.is_some())
+                || self.is_code_editor_active()
                 || (self.tab == InspectorTab::Graph
                     && !self.graph_ui.canvas_collapsed
                     && self.graph.picker().is_some()))
@@ -1019,7 +1042,7 @@ impl Inspector {
         self.session_ui.cmd_focused = false;
         self.graph_ui.param_edit = None;
         self.graph_ui.scrub = None;
-        if self.tab == InspectorTab::Capsule
+        if self.is_code_editor_active()
             && let Some(ed) = &self.capsule_ui.editor
             && let Some(sel) = ed.selected_text()
             && !sel.contains('\n')
@@ -1248,6 +1271,19 @@ impl Inspector {
         if tab == InspectorTab::Capsule && (!self.open || self.tab != InspectorTab::Capsule) {
             self.invalidate_disk_capsule_cache();
         }
+        if self.graph_ui.kernel_editing && tab != InspectorTab::Graph {
+            if tab == InspectorTab::Capsule {
+                // Seamless handoff: keep the shared live editor active in CAPSULE.
+                self.graph_ui.kernel_editing = false;
+                self.graph_ui.kernel_edit_target = None;
+                self.graph_ui.kernel_focus_cache = None;
+                if let Some(ed) = &self.capsule_ui.editor {
+                    self.capsule_ui.selected_item = Some(ed.relative.clone());
+                }
+            } else {
+                let _ = self.stash_graph_kernel_edit();
+            }
+        }
         self.open = true;
         self.tab = tab;
         self.graph_ui.param_edit = None;
@@ -1270,7 +1306,9 @@ impl Inspector {
 
     /// Collapses the Inspector drawer and releases keyboard/drag captures.
     pub fn close(&mut self) {
+        let stashed_kernel = self.stash_graph_kernel_edit();
         if self.open
+            || stashed_kernel
             || self.search.focused
             || self.session_ui.cmd_focused
             || self.graph_ui.param_edit.is_some()
@@ -1308,12 +1346,14 @@ impl Inspector {
     pub fn blur_keyboard(&mut self) {
         let closed_picker = self.graph.close_picker();
         let closed_menu = self.graph.close_context_menu();
+        let stashed_kernel = self.stash_graph_kernel_edit();
         if self.search.focused
             || self.session_ui.cmd_focused
             || self.graph_ui.param_edit.is_some()
             || self.graph_ui.param_popover.is_some()
             || closed_picker
             || closed_menu
+            || stashed_kernel
         {
             self.search.focused = false;
             self.session_ui.cmd_focused = false;

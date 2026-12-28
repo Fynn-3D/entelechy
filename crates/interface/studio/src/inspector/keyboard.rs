@@ -179,11 +179,7 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
-        if shortcut
-            && key_name.eq_ignore_ascii_case("s")
-            && self.tab == super::InspectorTab::Capsule
-            && self.capsule_ui.editor.is_some()
-        {
+        if shortcut && key_name.eq_ignore_ascii_case("s") && self.is_code_editor_active() {
             return self.apply_capsule_edits(session);
         }
 
@@ -202,7 +198,7 @@ impl Inspector {
             return self.handle_param_edit_key(key_name, text, shortcut, session, clipboard_text);
         }
 
-        if self.tab == super::InspectorTab::Capsule && self.capsule_ui.editor.is_some() {
+        if self.is_code_editor_active() {
             return self.handle_capsule_editor_key(
                 key_name,
                 text,
@@ -548,8 +544,7 @@ impl Inspector {
             self.bump();
             return true;
         }
-        if self.open
-            && self.tab == super::InspectorTab::Capsule
+        if self.is_code_editor_active()
             && let Some(ed) = &mut self.capsule_ui.editor
         {
             ed.insert_text(text);
@@ -1102,6 +1097,9 @@ impl Inspector {
                 } else {
                     self.capsule_ui.drafts.remove(&ed.relative);
                     self.capsule_ui.editor_selecting = false;
+                    self.graph_ui.kernel_editing = false;
+                    self.graph_ui.kernel_edit_target = None;
+                    self.graph_ui.kernel_focus_cache = None;
                 }
                 self.bump();
                 return InspectorAction::Consumed;
@@ -1200,12 +1198,20 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             "PageUp" => {
-                let step = self.layout.capsule_content_visible.max(4);
+                let step = if self.tab == super::InspectorTab::Graph {
+                    self.layout.graph_kernel_visible.max(4)
+                } else {
+                    self.layout.capsule_content_visible.max(4)
+                };
                 ed.move_up(step, shift);
                 InspectorAction::Consumed
             }
             "PageDown" => {
-                let step = self.layout.capsule_content_visible.max(4);
+                let step = if self.tab == super::InspectorTab::Graph {
+                    self.layout.graph_kernel_visible.max(4)
+                } else {
+                    self.layout.capsule_content_visible.max(4)
+                };
                 ed.move_down(step, shift);
                 InspectorAction::Consumed
             }

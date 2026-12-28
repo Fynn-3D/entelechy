@@ -13,6 +13,17 @@ impl Inspector {
         self.start_capsule_edit(session)
     }
 
+    /// Opens the shared live code editor inline inside `GRAPH -> [kernel]` for
+    /// the currently selected node's writable owning document (or root scene).
+    pub fn open_graph_kernel_editor(&mut self, session: &entelechy_session::Session) -> bool {
+        self.start_graph_kernel_edit(session, None)
+    }
+
+    /// Whether `GRAPH -> [kernel]` is currently in live inline edit mode.
+    pub fn is_graph_kernel_editing(&self) -> bool {
+        self.graph_ui.kernel_editing && self.capsule_ui.editor.is_some()
+    }
+
     /// Replaces the open `CAPSULE` live editor buffer text (used by tests & tools).
     pub fn replace_capsule_editor_text(&mut self, text: &str) {
         if let Some(ed) = &mut self.capsule_ui.editor {
@@ -52,6 +63,16 @@ impl Inspector {
     }
 
     #[cfg(test)]
+    pub(crate) fn capsule_editor_cursor_line(&self) -> Option<usize> {
+        self.capsule_ui.editor.as_ref().map(|ed| ed.cursor_line)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_kernel_focus_range(&self) -> Option<(usize, usize)> {
+        self.graph_ui.kernel_focus_cache.and_then(|(_, _, r)| r)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_hit_center_scene_capsule(&self, rel: &str) -> Option<(u32, u32)> {
         self.layout.hits.iter().find_map(|(r, t)| match t {
             HitTarget::SelectCapsuleItem(path) if path == rel => {
@@ -66,6 +87,47 @@ impl Inspector {
         self.layout.hits.iter().find_map(|(r, t)| {
             matches!(t, HitTarget::CapsuleEditorArea).then_some((r.x + r.w / 2, r.y + r.h / 2))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_graph_start_kernel_edit(&self) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| {
+            matches!(t, HitTarget::GraphStartKernelEdit).then_some((r.x + r.w / 2, r.y + r.h / 2))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_graph_kernel_area(&self) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| {
+            matches!(t, HitTarget::GraphKernelArea).then_some((r.x + r.w / 2, r.y + r.h / 2))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_graph_canvas(&self) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| {
+            matches!(t, HitTarget::GraphCanvas).then_some((r.x + r.w / 2, r.y + r.h / 2))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hit_center_tab(&self, tab: InspectorTab) -> Option<(u32, u32)> {
+        self.layout.hits.iter().find_map(|(r, t)| {
+            (*t == HitTarget::Tab(tab)).then_some((r.x + r.w / 2, r.y + r.h / 2))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_dirty_draft(&self, rel: &str) -> bool {
+        self.has_dirty_draft_for(rel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_editor_diagnostic_hit(&self) -> bool {
+        self.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::CapsuleEditorDiagnostic))
     }
 
     /// Commits the open `CAPSULE` editor together with any other dirty stashed
@@ -94,6 +156,8 @@ impl Inspector {
             self.capsule_ui.editor = Some(active);
             self.capsule_ui.cache = None;
             self.graph_ui.kernel_view_cache = None;
+            self.graph_ui.kernel_focus_cache = None;
+            self.graph_ui.scene_param_ui_cache = None;
             self.bump();
             return match res {
                 Ok(summary) => InspectorAction::GraphEdited {
@@ -146,6 +210,8 @@ impl Inspector {
                     self.capsule_ui.editor = Some(active);
                     self.capsule_ui.cache = None;
                     self.graph_ui.kernel_view_cache = None;
+                    self.graph_ui.kernel_focus_cache = None;
+                    self.graph_ui.scene_param_ui_cache = None;
                     self.bump();
                     InspectorAction::GraphEdited {
                         summary,
@@ -174,6 +240,12 @@ impl Inspector {
                         bad_ed.set_error(diag.clone());
                         self.capsule_ui.selected_item = Some(bad_rel);
                         self.capsule_ui.editor = Some(bad_ed);
+                        if self.tab == InspectorTab::Graph {
+                            self.tab = InspectorTab::Capsule;
+                            self.graph_ui.kernel_editing = false;
+                            self.graph_ui.kernel_edit_target = None;
+                            self.graph_ui.kernel_focus_cache = None;
+                        }
                     } else {
                         active.set_error(diag.clone());
                         self.capsule_ui.editor = Some(active);
@@ -308,6 +380,7 @@ impl Inspector {
             self.graph.set_proof_badge(id, new_gen, badge);
         }
         self.graph_ui.kernel_view_cache = None;
+        self.graph_ui.kernel_focus_cache = None;
         self.bump();
         Ok(format!("{node_name}: {summary}"))
     }
@@ -342,6 +415,10 @@ impl Inspector {
         self.graph_ui.param_scroll = 0;
         self.graph_ui.kernel_scroll = 0;
         self.graph_ui.kernel_view_cache = None;
+        self.graph_ui.kernel_editing = false;
+        self.graph_ui.kernel_edit_target = None;
+        self.graph_ui.kernel_focus_cache = None;
+        self.graph_ui.last_kernel_view_click = None;
         self.graph_ui.proof_cache.clear();
         self.graph_ui.scene_param_ui_cache = None;
         self.graph_ui.last_preview_node = None;

@@ -768,6 +768,7 @@ impl Inspector {
         // regardless of whether the cursor sits directly on a node card.
         if is_middle {
             if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas)) {
+                let _ = self.stash_graph_kernel_edit();
                 self.graph_ui.drag = Some(GraphDrag {
                     node_id: None,
                     middle_pan: true,
@@ -927,6 +928,7 @@ impl Inspector {
                 && matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
                 && let Some(bounds) = self.layout.bounds
             {
+                let _ = self.stash_graph_kernel_edit();
                 let lx = ux.saturating_sub(bounds.x);
                 let ly = uy.saturating_sub(bounds.y);
                 if self.ctrl_held {
@@ -1341,10 +1343,16 @@ impl Inspector {
         } else {
             raw_pos.min(drag.max_scroll)
         };
-        if drag.kind == ScrollKind::CapsuleContent
+        if ((drag.kind == ScrollKind::CapsuleContent && self.tab == InspectorTab::Capsule)
+            || (drag.kind == ScrollKind::GraphKernel && self.graph_ui.kernel_editing))
             && let Some(ed) = &mut self.capsule_ui.editor
         {
-            if ed.set_scroll_y(next, self.layout.capsule_content_visible.max(1)) {
+            let vis = if drag.kind == ScrollKind::GraphKernel {
+                self.layout.graph_kernel_visible.max(1)
+            } else {
+                self.layout.capsule_content_visible.max(1)
+            };
+            if ed.set_scroll_y(next, vis) {
                 self.bump();
             }
             return;
@@ -1618,18 +1626,29 @@ impl Inspector {
             }
             InspectorTab::Graph => {
                 let changed = if self.graph_ui.pane_mode == GraphPaneMode::Kernel {
-                    let prev = self.graph_ui.kernel_scroll;
-                    let max_scroll = self
-                        .layout
-                        .graph_kernel_total
-                        .saturating_sub(self.layout.graph_kernel_visible.max(1));
-                    let next = if steps > 0 {
-                        prev.saturating_sub(3)
+                    if self.is_code_editor_active()
+                        && let Some(ed) = &mut self.capsule_ui.editor
+                    {
+                        if shift {
+                            ed.scroll_cols(if steps > 0 { -4 } else { 4 })
+                        } else {
+                            let vis = self.layout.graph_kernel_visible.max(1);
+                            ed.scroll_lines(if steps > 0 { -3 } else { 3 }, vis)
+                        }
                     } else {
-                        (prev + 3).min(max_scroll)
-                    };
-                    self.graph_ui.kernel_scroll = next;
-                    next != prev
+                        let prev = self.graph_ui.kernel_scroll;
+                        let max_scroll = self
+                            .layout
+                            .graph_kernel_total
+                            .saturating_sub(self.layout.graph_kernel_visible.max(1));
+                        let next = if steps > 0 {
+                            prev.saturating_sub(3)
+                        } else {
+                            (prev + 3).min(max_scroll)
+                        };
+                        self.graph_ui.kernel_scroll = next;
+                        next != prev
+                    }
                 } else {
                     let prev = self.graph_ui.param_scroll;
                     let total = if self.layout.param_total_count > 0 {
@@ -1903,7 +1922,6 @@ const fn hit_target_bucket(target: &HitTarget) -> HitBucket {
 
         HitTarget::BackdropReset
         | HitTarget::CopySelectedKernel
-        | HitTarget::EditKernelInCapsule { .. }
         | HitTarget::GraphAddNode
         | HitTarget::GraphCanvas
         | HitTarget::GraphDeleteSelected
@@ -1912,6 +1930,7 @@ const fn hit_target_bucket(target: &HitTarget) -> HitBucket {
         | HitTarget::GraphLayout(_)
         | HitTarget::GraphRedo
         | HitTarget::GraphSelectNode(_)
+        | HitTarget::GraphStartKernelEdit
         | HitTarget::GraphToggleGroups
         | HitTarget::GraphToggleLabels
         | HitTarget::GraphUndo

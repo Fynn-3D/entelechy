@@ -61,6 +61,9 @@ pub(super) struct SearchUiState {
     pub(super) match_idx: usize,
 }
 
+/// O(1) cached active kernel/node block span `(edit_rev, target_sig, range)`.
+pub(super) type KernelFocusCache = (u64, u64, Option<(usize, usize)>);
+
 /// `GRAPH` Houdini parameter/kernel/tool pane state and caches.
 #[derive(Debug, Default)]
 pub(super) struct GraphUiState {
@@ -75,6 +78,14 @@ pub(super) struct GraphUiState {
     pub(super) param_scroll: usize,
     pub(super) kernel_scroll: usize,
     pub(super) kernel_view_cache: Option<Arc<KernelViewCache>>,
+    /// True when `GRAPH -> [kernel]` is actively mounting the shared `CodeEditor`.
+    pub(super) kernel_editing: bool,
+    /// Selected graph node ID when inline `GRAPH -> [kernel]` edit began (`None` = root scene).
+    pub(super) kernel_edit_target: Option<String>,
+    /// O(1) cached active kernel/node block span `(edit_rev, target_sig, range)` for gutter focus.
+    pub(super) kernel_focus_cache: Option<KernelFocusCache>,
+    /// Double-click tracker on read-only `GRAPH -> [kernel]` code pane to enter inline edit.
+    pub(super) last_kernel_view_click: Option<(Moment, u32, u32)>,
     pub(super) proof_cache: ProofCache,
     pub(super) scene_param_ui_cache: Option<(usize, u64, SceneParamUiMap)>,
     pub(super) scrub: Option<ScrubDrag>,

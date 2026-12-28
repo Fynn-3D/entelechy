@@ -1650,4 +1650,86 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
         matches!(refused, crate::graph_canvas::GraphEditOutcome::Rejected(ref m) if m.contains("fork")),
         "expected fork guidance on read-only capsule, got {refused:?}"
     );
+
+    // 4. Sealed `.entc` capsules must keep `GRAPH -> [kernel]` strictly read-only
+    //    (no inline edit button, `open_graph_kernel_editor` returns false).
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::GraphStartKernelEdit)),
+        "sealed forkable capsule must not expose inline kernel edit button"
+    );
+    assert!(!insp.open_graph_kernel_editor(&forkable.session));
+    assert!(!insp2.open_graph_kernel_editor(&nosrc.session));
+}
+
+#[test]
+fn kernel_focus_range_scanner_handles_multi_kernel_comments_strings_and_unclosed_blocks() {
+    use crate::graph_canvas::GraphNodeKind;
+    use crate::inspector::graph_tab::{find_kernel_line_range, find_scene_decl_line_range};
+
+    let src = "\
+// kernel fx.beta@1 { fake in line comment }
+/* kernel fx.beta@1 {
+   fake in block comment
+} */
+fn helper(x: Float) -> Float {
+    let s = \"kernel fx.beta@1 { fake in string }\";
+    return x * 2.0;
+}
+
+kernel fx.alpha@1 {
+    requires { field.write; }
+    output out: Image;
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+
+kernel fx.beta {
+    requires { field.write; }
+    output out: Image;
+    compute {
+        let v = helper(0.4);
+        return vec4(v, 0.5, 0.6, 1.0);
+    }
+}
+";
+    let lines: Vec<String> = src.lines().map(str::to_owned).collect();
+    // Exact versioned match for alpha.
+    assert_eq!(find_kernel_line_range(&lines, "fx.alpha@1"), Some((9, 13)));
+    // Unversioned `@1` match skips comments and string literals and lands on real `fx.beta`.
+    assert_eq!(find_kernel_line_range(&lines, "fx.beta@1"), Some((15, 22)));
+    assert_eq!(find_kernel_line_range(&lines, "fx.missing@1"), None);
+
+    // Temporarily unclosed brace mid-edit still holds focus to EOF without flickering.
+    let unclosed: Vec<String> = "kernel live.k@1 {\n    compute {\n        return vec4(1.0);"
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(find_kernel_line_range(&unclosed, "live.k@1"), Some((0, 2)));
+
+    // Scene declaration scanner locates `input`, multi-line `node`, and `output`.
+    let esn: Vec<String> = "\
+input lut: Rows<Vec3> = \"data/lut.csv\";
+node beta: fx.beta@1 {
+    domain = vec2(8, 8);
+}
+output result <- beta.out;
+"
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        find_scene_decl_line_range(&esn, GraphNodeKind::Input, "in:lut"),
+        Some((0, 0))
+    );
+    assert_eq!(
+        find_scene_decl_line_range(&esn, GraphNodeKind::Node, "beta"),
+        Some((1, 3))
+    );
+    assert_eq!(
+        find_scene_decl_line_range(&esn, GraphNodeKind::Output, "out:result"),
+        Some((4, 4))
+    );
 }

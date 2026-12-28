@@ -556,10 +556,7 @@ pub(super) enum HitTarget {
     CopySelectedKernel,
     OpenCapsuleItem(String),
     #[cfg_attr(not(feature = "documents"), allow(dead_code))]
-    EditKernelInCapsule {
-        relative: String,
-        node_id: Option<String>,
-    },
+    GraphStartKernelEdit,
     GraphKernelArea,
     GraphLayout(GraphLayoutMode),
     GraphFit,

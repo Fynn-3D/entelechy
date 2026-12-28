@@ -598,7 +598,79 @@ fn describe_field_entry(session: &Session, name: &str, relative: &str) -> (Strin
 }
 
 impl Inspector {
-    fn ensure_capsule_cache(
+    /// Synchronizes the active Multiverse universe for shared `CAPSULE` /
+    /// `GRAPH [kernel]` code editing, clearing per-branch drafts on switch.
+    pub(super) fn sync_capsule_universe(
+        &mut self,
+        session: &Session,
+        info: &InspectorFrameInfo,
+    ) -> String {
+        let active_u = session
+            .multiverse_head()
+            .and_then(|(b, ..)| b.map(str::to_owned))
+            .unwrap_or_else(|| {
+                if info.stage_branch.is_empty() {
+                    "main".to_owned()
+                } else {
+                    info.stage_branch.clone()
+                }
+            });
+        if self.capsule_ui.universe.as_deref() != Some(active_u.as_str()) {
+            self.capsule_ui.universe = Some(active_u.clone());
+            self.capsule_ui.editor = None;
+            self.capsule_ui.drafts.clear();
+            self.capsule_ui.editor_selecting = false;
+            self.capsule_ui.tree_scroll = 0;
+            self.capsule_ui.view_scroll = 0;
+            self.graph_ui.kernel_editing = false;
+            self.graph_ui.kernel_edit_target = None;
+            self.graph_ui.kernel_focus_cache = None;
+        }
+        active_u
+    }
+
+    /// Returns `true` when `relative` has unsaved changes in either the active
+    /// `CodeEditor` or the per-file `drafts` store.
+    pub(super) fn has_dirty_draft_for(&self, relative: &str) -> bool {
+        self.capsule_ui
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.relative == relative && ed.is_dirty())
+            || self
+                .capsule_ui
+                .drafts
+                .get(relative)
+                .is_some_and(|ed| ed.is_dirty())
+    }
+
+    /// Looks up `(content, content_hash, is_root_scene, editable)` for `relative`
+    /// from the O(1)-cached [`CapsuleSnapshotCache`].
+    pub(super) fn lookup_capsule_entry_content(
+        &mut self,
+        session: &Session,
+        relative: &str,
+        active_u: &str,
+    ) -> Option<(String, u64, bool, bool)> {
+        let cache = self.ensure_capsule_cache(session, active_u);
+        let entry = cache
+            .entries
+            .iter()
+            .find(|e| e.relative == relative)
+            .or_else(|| {
+                cache
+                    .entries
+                    .iter()
+                    .find(|e| e.relative.ends_with(relative))
+            })?;
+        Some((
+            entry.content.clone(),
+            entry.content_hash,
+            entry.group == CapsuleGroup::Scene,
+            entry.editable,
+        ))
+    }
+
+    pub(super) fn ensure_capsule_cache(
         &mut self,
         session: &Session,
         active_u: &str,
@@ -646,6 +718,40 @@ impl Inspector {
         built
     }
 
+    /// Steps to the next/previous in-buffer search match inside the active
+    /// shared `CodeEditor` (used by both `CAPSULE` and `GRAPH [kernel]`).
+    pub(super) fn step_active_editor_search(
+        &mut self,
+        query_lower: &str,
+        forward: bool,
+        advance: bool,
+    ) -> bool {
+        let Some(ed) = &mut self.capsule_ui.editor else {
+            return false;
+        };
+        let matches_len = ed.cached_matches(query_lower).len();
+        self.layout.search_total = matches_len;
+        if matches_len == 0 {
+            self.layout.search_current = 0;
+            self.bump();
+            return true;
+        }
+        if advance {
+            self.search.match_idx = if forward {
+                (self.search.match_idx + 1) % matches_len
+            } else {
+                (self.search.match_idx + matches_len - 1) % matches_len
+            };
+        } else {
+            self.search.match_idx %= matches_len;
+        }
+        let (ml, mc, mlen) = ed.cached_matches(query_lower)[self.search.match_idx];
+        self.layout.search_current = self.search.match_idx + 1;
+        ed.jump_to_match(ml, mc, mlen);
+        self.bump();
+        true
+    }
+
     /// Jumps to the next/previous in-document search match inside the active
     /// `CAPSULE` item (supporting both the live `CodeEditor` buffer and the
     /// read-only X-Ray viewer with auto-unfolding and cross-file fallback).
@@ -654,27 +760,7 @@ impl Inspector {
         if query_lower.is_empty() {
             return;
         }
-        if let Some(ed) = &mut self.capsule_ui.editor {
-            let matches_len = ed.cached_matches(&query_lower).len();
-            self.layout.search_total = matches_len;
-            if matches_len == 0 {
-                self.layout.search_current = 0;
-                self.bump();
-                return;
-            }
-            if advance {
-                self.search.match_idx = if forward {
-                    (self.search.match_idx + 1) % matches_len
-                } else {
-                    (self.search.match_idx + matches_len - 1) % matches_len
-                };
-            } else {
-                self.search.match_idx %= matches_len;
-            }
-            let (ml, mc, mlen) = ed.cached_matches(&query_lower)[self.search.match_idx];
-            self.layout.search_current = self.search.match_idx + 1;
-            ed.jump_to_match(ml, mc, mlen);
-            self.bump();
+        if self.step_active_editor_search(&query_lower, forward, advance) {
             return;
         }
         let Some(cache) = self.capsule_ui.cache.clone() else {
@@ -830,21 +916,164 @@ impl Inspector {
         }
     }
 
-    /// Jumps from another tab (e.g. `GRAPH [kernel]`) directly into `CAPSULE`
-    /// Live Edit Mode on `relative`, preserving any current dirty draft.
-    pub(super) fn edit_capsule_item(
+    /// Exits inline `GRAPH [kernel]` edit mode without discarding unsaved
+    /// changes: any dirty buffer is stashed into `capsule_ui.drafts` so
+    /// resuming later or opening `CAPSULE` preserves every edit seamlessly.
+    pub(super) fn stash_graph_kernel_edit(&mut self) -> bool {
+        if !self.graph_ui.kernel_editing {
+            return false;
+        }
+        self.graph_ui.kernel_editing = false;
+        self.graph_ui.kernel_edit_target = None;
+        self.graph_ui.kernel_focus_cache = None;
+        self.capsule_ui.editor_selecting = false;
+        if let Some(ed) = self.capsule_ui.editor.take()
+            && ed.is_dirty()
+        {
+            self.capsule_ui.drafts.insert(ed.relative.clone(), ed);
+        }
+        true
+    }
+
+    /// Mounts the shared [`CodeEditor`] inline inside `GRAPH -> [kernel]` on
+    /// the selected node's writable owning document (or root `scene.esn` when
+    /// no node is selected), adopting any open/stashed draft and focusing the
+    /// active `kernel <id> { ... }` block. Returns `false` for read-only
+    /// `.entpkg`, sealed `.entc`, `native.*`, and uncommitted draft nodes.
+    pub(super) fn start_graph_kernel_edit(
         &mut self,
         session: &Session,
-        relative: &str,
-        node_id: Option<&str>,
-    ) {
-        if let Some(prev) = self.capsule_ui.editor.take()
-            && prev.is_dirty()
-        {
-            self.capsule_ui.drafts.insert(prev.relative.clone(), prev);
+        clicked_line_1based: Option<usize>,
+    ) -> bool {
+        #[cfg(feature = "documents")]
+        if !session.scene_is_writable() {
+            return false;
         }
-        self.open_capsule_item(relative);
-        let _ = self.start_capsule_edit_at(session, None, node_id);
+        #[cfg(not(feature = "documents"))]
+        {
+            let _ = (session, clicked_line_1based);
+            false
+        }
+        #[cfg(feature = "documents")]
+        {
+            self.graph.sync_layout(session);
+            let detail = self
+                .graph
+                .selected()
+                .and_then(|id| self.graph.inspect_node(session, id, &[]));
+            let kview = self.ensure_kernel_view(session, detail.as_ref());
+            if !kview.inline_editable {
+                return false;
+            }
+            let Some(rel) = kview.owner_item.clone() else {
+                return false;
+            };
+            let active_u = self
+                .capsule_ui
+                .universe
+                .clone()
+                .unwrap_or_else(|| "main".to_owned());
+            let cache = self.ensure_capsule_cache(session, &active_u);
+            let Some(entry) = cache
+                .entries
+                .iter()
+                .find(|e| e.relative == rel)
+                .or_else(|| cache.entries.iter().find(|e| e.relative.ends_with(&rel)))
+            else {
+                return false;
+            };
+            if !entry.editable {
+                return false;
+            }
+            let target_rel = entry.relative.clone();
+            let is_root = entry.group == CapsuleGroup::Scene;
+            let live_content = entry.content.clone();
+            let live_hash = entry.content_hash;
+
+            // Single Source of Truth: adopt active editor if already open on this
+            // file, otherwise stash any other dirty editor and restore/open target.
+            let mut resumed_existing = false;
+            let mut ed = if self
+                .capsule_ui
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.relative == target_rel)
+            {
+                resumed_existing = true;
+                let mut cur = self.capsule_ui.editor.take().expect("checked");
+                let _ = cur.sync_external(&live_content, live_hash);
+                cur
+            } else {
+                if let Some(prev) = self.capsule_ui.editor.take()
+                    && prev.is_dirty()
+                {
+                    self.capsule_ui.drafts.insert(prev.relative.clone(), prev);
+                }
+                if let Some(mut draft) = self.capsule_ui.drafts.remove(&target_rel) {
+                    resumed_existing = true;
+                    let _ = draft.sync_external(&live_content, live_hash);
+                    draft
+                } else {
+                    super::code_editor::CodeEditor::open(target_rel.clone(), is_root, &live_content)
+                }
+            };
+
+            let focus_range = kview
+                .kernel_id
+                .as_deref()
+                .and_then(|kid| super::graph_tab::find_kernel_line_range(&ed.lines, kid))
+                .or_else(|| {
+                    detail.as_ref().and_then(|d| {
+                        super::graph_tab::find_scene_decl_line_range(&ed.lines, d.kind, &d.id)
+                    })
+                });
+
+            if let Some(clicked_l) = clicked_line_1based {
+                if kview.content_hash == live_hash {
+                    ed.jump_to_line_col(clicked_l, Some(1));
+                } else if let Some((s0, s1)) = focus_range {
+                    let src_lines: Vec<String> = kview
+                        .source
+                        .split('\n')
+                        .map(|l| l.trim_end_matches('\r').to_owned())
+                        .collect();
+                    let src_k_start = kview
+                        .kernel_id
+                        .as_deref()
+                        .and_then(|kid| super::graph_tab::find_kernel_line_range(&src_lines, kid))
+                        .map(|(a, _)| a)
+                        .unwrap_or(0);
+                    let rel_off = clicked_l.saturating_sub(1).saturating_sub(src_k_start);
+                    let target_line = (s0 + rel_off + 1).clamp(s0 + 1, s1 + 1);
+                    ed.jump_to_line_col(target_line, Some(1));
+                } else {
+                    ed.jump_to_line_col(clicked_l, Some(1));
+                }
+            } else if let Some((s0, s1)) = focus_range {
+                let inside_focus = resumed_existing && ed.cursor_line >= s0 && ed.cursor_line <= s1;
+                if !inside_focus {
+                    ed.jump_to_line_col(s0 + 1, Some(1));
+                }
+            } else if !resumed_existing && let Some(d) = detail.as_ref() {
+                ed.jump_to_node_decl(&d.id);
+            }
+
+            self.capsule_ui.selected_item = Some(target_rel);
+            self.capsule_ui.editor = Some(ed);
+            self.capsule_ui.editor_selecting = false;
+            self.graph_ui.pane_mode = super::GraphPaneMode::Kernel;
+            self.graph_ui.params_collapsed = false;
+            self.graph_ui.kernel_editing = true;
+            self.graph_ui.kernel_edit_target = detail.map(|d| d.id);
+            self.graph_ui.kernel_focus_cache = None;
+            self.search.focused = false;
+            self.session_ui.cmd_focused = false;
+            self.graph_ui.param_edit = None;
+            self.graph_ui.param_popover = None;
+            self.graph_ui.scrub = None;
+            self.bump();
+            true
+        }
     }
 
     /// Returns the currently selected `CAPSULE` document text directly from the
@@ -907,6 +1136,9 @@ impl Inspector {
         }
         self.open = true;
         self.tab = InspectorTab::Capsule;
+        self.graph_ui.kernel_editing = false;
+        self.graph_ui.kernel_edit_target = None;
+        self.graph_ui.kernel_focus_cache = None;
         self.graph_ui.param_edit = None;
         self.graph_ui.scrub = None;
         self.session_ui.cmd_focused = false;
@@ -949,24 +1181,7 @@ impl Inspector {
         }
 
         // Sync selected item cleanly when active Multiverse branch changes.
-        let active_u = session
-            .multiverse_head()
-            .and_then(|(b, ..)| b.map(str::to_owned))
-            .unwrap_or_else(|| {
-                if info.stage_branch.is_empty() {
-                    "main".to_owned()
-                } else {
-                    info.stage_branch.clone()
-                }
-            });
-        if self.capsule_ui.universe.as_deref() != Some(active_u.as_str()) {
-            self.capsule_ui.universe = Some(active_u.clone());
-            self.capsule_ui.editor = None;
-            self.capsule_ui.drafts.clear();
-            self.capsule_ui.editor_selecting = false;
-            self.capsule_ui.tree_scroll = 0;
-            self.capsule_ui.view_scroll = 0;
-        }
+        let active_u = self.sync_capsule_universe(session, info);
 
         let cache = self.ensure_capsule_cache(session, &active_u);
         let entries = &cache.entries;
@@ -1553,6 +1768,7 @@ impl Inspector {
                     pal,
                     &query_lower,
                     self.search.match_idx,
+                    None,
                 );
                 let (c, r) = ed.diff_counts();
                 let vis = ed

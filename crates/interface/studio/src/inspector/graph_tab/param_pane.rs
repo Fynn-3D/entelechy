@@ -450,6 +450,7 @@ impl Inspector {
             self.render_kernel_pane_body(
                 panel,
                 session,
+                info,
                 selected_detail.as_ref(),
                 ox,
                 oy,
@@ -2097,6 +2098,7 @@ impl Inspector {
         &mut self,
         panel: &mut hud::Panel,
         session: &Session,
+        info: &InspectorFrameInfo,
         selected_detail: Option<&crate::graph_canvas::GraphNodeDetail>,
         ox: u32,
         oy: u32,
@@ -2111,22 +2113,348 @@ impl Inspector {
         s: u32,
     ) {
         let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let active_u = self.sync_capsule_universe(session, info);
         let kview = self.ensure_kernel_view(session, selected_detail);
         self.layout.param_total_count = 0;
         self.layout.visible_param_rows = 0;
 
+        // If node selection changed away from the inline edit target (e.g. via
+        // programmatic selection or search), stash any dirty draft cleanly and
+        // present the newly selected node in read-only view.
+        let sel_id = selected_detail.map(|d| d.id.as_str());
+        if self.graph_ui.kernel_editing && self.graph_ui.kernel_edit_target.as_deref() != sel_id {
+            let _ = self.stash_graph_kernel_edit();
+        }
+
         let btn_y = list_y;
         let mut body_top = list_y + mode_h + 5 * s;
+
+        // ---- Live Inline Shared CodeEditor Mode (Option C) ----
+        if self.graph_ui.kernel_editing
+            && let Some(ed_rel) = self.capsule_ui.editor.as_ref().map(|e| e.relative.clone())
+        {
+            let live_entry = self.lookup_capsule_entry_content(session, &ed_rel, &active_u);
+            if let Some((live_content, live_hash, _, editable)) = live_entry
+                && editable
+            {
+                let query_lower = if self.search.open && !self.search.query.trim().is_empty() {
+                    self.search.query.trim().to_lowercase()
+                } else {
+                    String::new()
+                };
+
+                // O(1) cached active kernel / scene-declaration focus range for the gutter beam.
+                let target_sig = kview
+                    .kernel_id
+                    .as_deref()
+                    .map(super::super::code_view::fnv_str)
+                    .or_else(|| {
+                        selected_detail
+                            .map(|d| super::super::code_view::fnv_str(&d.id) ^ 0x5A5A_u64)
+                    })
+                    .unwrap_or(0);
+                let focus_range = if target_sig == 0 {
+                    None
+                } else {
+                    let cur_rev = self
+                        .capsule_ui
+                        .editor
+                        .as_ref()
+                        .map_or(0, |ed| ed.edit_rev());
+                    if let Some((cached_rev, cached_sig, cached_range)) =
+                        self.graph_ui.kernel_focus_cache
+                        && cached_rev == cur_rev
+                        && cached_sig == target_sig
+                    {
+                        cached_range
+                    } else {
+                        let computed = self.capsule_ui.editor.as_ref().and_then(|ed| {
+                            kview
+                                .kernel_id
+                                .as_deref()
+                                .and_then(|kid| super::find_kernel_line_range(&ed.lines, kid))
+                                .or_else(|| {
+                                    selected_detail.and_then(|d| {
+                                        super::find_scene_decl_line_range(&ed.lines, d.kind, &d.id)
+                                    })
+                                })
+                        });
+                        self.graph_ui.kernel_focus_cache = Some((cur_rev, target_sig, computed));
+                        computed
+                    }
+                };
+
+                let status_y = body_top;
+                let editor_y = body_top + 11 * s;
+                let editor_h = pane_bottom.saturating_sub(editor_y);
+                let (
+                    dirty,
+                    changed_n,
+                    removed_n,
+                    total_lines,
+                    visible_rows,
+                    scroll_y,
+                    cursor_l,
+                    cursor_c,
+                    sel_tag,
+                    has_err,
+                    metrics,
+                    search_total,
+                    search_cur,
+                ) = {
+                    let ed = self.capsule_ui.editor.as_mut().expect("checked");
+                    let _ = ed.sync_external(&live_content, live_hash);
+                    let (s_total, s_cur) = ed.render(
+                        panel,
+                        ox,
+                        oy,
+                        pane_x,
+                        editor_y,
+                        pane_w,
+                        editor_h,
+                        s,
+                        pal,
+                        &query_lower,
+                        self.search.match_idx,
+                        focus_range,
+                    );
+                    let (c, r) = ed.diff_counts();
+                    let vis = ed
+                        .view_metrics
+                        .map(|m| m.visible_rows)
+                        .unwrap_or_else(|| (editor_h / (10 * s)).max(1) as usize);
+                    (
+                        ed.is_dirty(),
+                        c,
+                        r,
+                        ed.lines.len(),
+                        vis,
+                        ed.scroll_y,
+                        ed.cursor_line + 1,
+                        ed.cursor_col + 1,
+                        ed.selection_summary(),
+                        ed.error_line.is_some(),
+                        ed.view_metrics,
+                        s_total,
+                        s_cur,
+                    )
+                };
+                if !query_lower.is_empty() {
+                    self.layout.search_total = search_total;
+                    self.layout.search_current = search_cur;
+                }
+                self.layout.graph_kernel_total = total_lines;
+                self.layout.graph_kernel_visible = visible_rows;
+                if let Some(vm) = metrics {
+                    if total_lines > visible_rows {
+                        self.draw_scrollbar(
+                            panel,
+                            ox,
+                            oy,
+                            vm.scrollbar_x,
+                            vm.scrollbar_y,
+                            vm.scrollbar_h,
+                            total_lines,
+                            visible_rows,
+                            scroll_y,
+                            false,
+                            ScrollKind::GraphKernel,
+                            s,
+                        );
+                    }
+                    if has_err && let Some(rrect) = vm.ribbon_rect {
+                        self.layout
+                            .hits
+                            .push((rrect, HitTarget::CapsuleEditorDiagnostic));
+                    }
+                }
+                self.layout.hits.push((
+                    Rect {
+                        x: ox + pane_x,
+                        y: oy + editor_y,
+                        w: pane_w,
+                        h: editor_h,
+                    },
+                    HitTarget::CapsuleEditorArea,
+                ));
+
+                // Compact live status strip above the code buffer.
+                if status_y + 9 * s < pane_bottom {
+                    super::super::icons::draw_icon(
+                        panel,
+                        pane_x,
+                        status_y + s,
+                        s,
+                        pal.accent,
+                        StudioIcon::ToolBrush,
+                    );
+                    let diff_tag = if dirty {
+                        if removed_n > 0 {
+                            format!(" · ~{changed_n} -{removed_n}")
+                        } else {
+                            format!(" · ~{changed_n}")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let sel_str = sel_tag
+                        .as_deref()
+                        .map(|t| format!(" ({t})"))
+                        .unwrap_or_default();
+                    let line =
+                        format!("edit {ed_rel} · L{cursor_l}:C{cursor_c}{sel_str}{diff_tag}");
+                    hud::draw_text_argb(
+                        panel,
+                        &line,
+                        pane_x + 10 * s,
+                        status_y,
+                        s,
+                        max_cols.saturating_sub(2),
+                        if dirty { pal.accent } else { pal.ivory },
+                    );
+                }
+
+                // Mode-strip right toolbar: `[open in capsule]`, `[apply]` (`Ctrl+S`), `[revert]`, `[×]`.
+                let extra_dirty_files = self
+                    .capsule_ui
+                    .drafts
+                    .iter()
+                    .filter(|(k, d)| *k != &ed_rel && d.is_dirty())
+                    .count();
+                let total_dirty_files = usize::from(dirty) + extra_dirty_files;
+                let k_btn_w = 14 * s;
+                let mut k_right = mode_strip_right;
+                let close_x = k_right.saturating_sub(k_btn_w);
+                if close_x > mode_strip_end + 2 * s {
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        close_x,
+                        btn_y,
+                        k_btn_w,
+                        mode_h,
+                        StudioIcon::Close,
+                        s,
+                        false,
+                        HitTarget::CapsuleCloseEdit,
+                    );
+                    k_right = close_x.saturating_sub(3 * s);
+                }
+                if dirty {
+                    let rev_x = k_right.saturating_sub(k_btn_w);
+                    if rev_x > mode_strip_end + 2 * s {
+                        self.draw_icon_button(
+                            panel,
+                            ox,
+                            oy,
+                            rev_x,
+                            btn_y,
+                            k_btn_w,
+                            mode_h,
+                            StudioIcon::Undo,
+                            s,
+                            false,
+                            HitTarget::CapsuleRevertEdit,
+                        );
+                        k_right = rev_x.saturating_sub(3 * s);
+                    }
+                }
+                let apply_lbl = if total_dirty_files > 1 {
+                    format!("apply ({total_dirty_files})")
+                } else if total_dirty_files == 1 {
+                    "apply".to_owned()
+                } else {
+                    "saved".to_owned()
+                };
+                let apply_full_w = (apply_lbl.len() as u32 * cell_w + 17) * s;
+                let apply_full_x = k_right.saturating_sub(apply_full_w);
+                if apply_full_x > mode_strip_end + 3 * s {
+                    self.draw_icon_label_button(
+                        panel,
+                        ox,
+                        oy,
+                        apply_full_x,
+                        btn_y,
+                        apply_full_w,
+                        mode_h,
+                        StudioIcon::Bolt,
+                        Some(&apply_lbl),
+                        s,
+                        total_dirty_files > 0,
+                        HitTarget::CapsuleApplyEdit,
+                    );
+                    k_right = apply_full_x.saturating_sub(3 * s);
+                } else {
+                    let apply_icon_x = k_right.saturating_sub(k_btn_w);
+                    if apply_icon_x > mode_strip_end + 2 * s {
+                        self.draw_icon_button(
+                            panel,
+                            ox,
+                            oy,
+                            apply_icon_x,
+                            btn_y,
+                            k_btn_w,
+                            mode_h,
+                            StudioIcon::Bolt,
+                            s,
+                            total_dirty_files > 0,
+                            HitTarget::CapsuleApplyEdit,
+                        );
+                        k_right = apply_icon_x.saturating_sub(3 * s);
+                    }
+                }
+                let open_x = k_right.saturating_sub(k_btn_w);
+                if open_x > mode_strip_end + 3 * s {
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        open_x,
+                        btn_y,
+                        k_btn_w,
+                        mode_h,
+                        StudioIcon::OpenCapsule,
+                        s,
+                        false,
+                        HitTarget::OpenCapsuleItem(ed_rel),
+                    );
+                }
+                return;
+            }
+            // Target file became unavailable/read-only externally: leave edit mode cleanly.
+            let _ = self.stash_graph_kernel_edit();
+        }
+
+        // ---- Read-Only X-Ray Mode (Default) ----
+        let has_stashed_draft = kview
+            .owner_item
+            .as_deref()
+            .is_some_and(|rel| self.has_dirty_draft_for(rel));
         if !kview.meta_line.is_empty() && body_top + 10 * s < pane_bottom {
-            hud::draw_text_argb(
-                panel,
-                &kview.meta_line,
-                pane_x,
-                body_top,
-                s,
-                max_cols,
-                pal.secondary,
-            );
+            if has_stashed_draft {
+                let meta_with_draft = format!("{} · ~draft", kview.meta_line);
+                hud::draw_text_argb(
+                    panel,
+                    &meta_with_draft,
+                    pane_x,
+                    body_top,
+                    s,
+                    max_cols,
+                    pal.node_output,
+                );
+            } else {
+                hud::draw_text_argb(
+                    panel,
+                    &kview.meta_line,
+                    pane_x,
+                    body_top,
+                    s,
+                    max_cols,
+                    pal.secondary,
+                );
+            }
             body_top += 11 * s;
         }
         // Frosted Proof-Carrying Certificate card when this Kernel has been proved.
@@ -2274,14 +2602,7 @@ impl Inspector {
                 k_right = open_x.saturating_sub(3 * s);
             }
             #[cfg(feature = "documents")]
-            if session.scene_is_writable()
-                && (rel.ends_with(".ent")
-                    || rel.ends_with(".esn")
-                    || rel.ends_with(".replay")
-                    || rel.ends_with(".csv")
-                    || rel.ends_with(".json")
-                    || rel.ends_with(".txt"))
-            {
+            if kview.inline_editable {
                 let edit_x = k_right.saturating_sub(k_btn_w);
                 if edit_x > mode_strip_end + 3 * s {
                     self.draw_icon_button(
@@ -2294,11 +2615,8 @@ impl Inspector {
                         mode_h,
                         StudioIcon::ToolBrush,
                         s,
-                        false,
-                        HitTarget::EditKernelInCapsule {
-                            relative: rel.clone(),
-                            node_id: selected_detail.map(|d| d.id.clone()),
-                        },
+                        has_stashed_draft,
+                        HitTarget::GraphStartKernelEdit,
                     );
                     k_right = edit_x.saturating_sub(3 * s);
                 }

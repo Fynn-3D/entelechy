@@ -173,7 +173,20 @@ let msg = \"hello (\";
     for s in [1u32, 2u32] {
         let mut panel = hud::Panel::default();
         hud::reset_panel(&mut panel, 80 * s, 60 * s, 0, false, Some((0, 0)));
-        let (st, sc) = ned.render(&mut panel, 0, 0, 0, 0, 36 * s, 28 * s, s, pal, "vec3", 0);
+        let (st, sc) = ned.render(
+            &mut panel,
+            0,
+            0,
+            0,
+            0,
+            36 * s,
+            28 * s,
+            s,
+            pal,
+            "vec3",
+            0,
+            None,
+        );
         assert_eq!((st, sc), (1, 1));
     }
 
@@ -197,13 +210,26 @@ let msg = \"hello (\";
     let mut panel = hud::Panel::default();
     hud::reset_panel(&mut panel, 1000, 900, 0, false, Some((0, 0)));
     // Warm caches once.
-    let (tot, _) = bed.render(&mut panel, 0, 0, 0, 0, 1000, 900, 2, pal, "vec3", 0);
+    let (tot, _) = bed.render(&mut panel, 0, 0, 0, 0, 1000, 900, 2, pal, "vec3", 0, None);
     assert_eq!(tot, 1998);
 
     let t0 = std::time::Instant::now();
     for frame in 0..20 {
         let _ = bed.sync_external(&big, big_hash);
-        let _ = bed.render(&mut panel, 0, 0, 0, 0, 1000, 900, 2, pal, "vec3", frame);
+        let _ = bed.render(
+            &mut panel,
+            0,
+            0,
+            0,
+            0,
+            1000,
+            900,
+            2,
+            pal,
+            "vec3",
+            frame,
+            Some((0, 50)),
+        );
     }
     let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
     // Generous debug-mode ceiling (release runs ~0.15ms/frame).

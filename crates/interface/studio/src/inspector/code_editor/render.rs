@@ -190,6 +190,7 @@ impl CodeEditor {
         pal: &ThemePalette,
         search_query_lower: &str,
         search_match_idx: usize,
+        focus_range: Option<(usize, usize)>,
     ) -> (usize, usize) {
         if w < 32 * s || h < 20 * s {
             self.view_metrics = None;
@@ -321,6 +322,21 @@ impl CodeEditor {
                     (2 * s).max(1),
                     line_h.saturating_sub(s),
                     pal.ok,
+                );
+            }
+
+            // Calm active-kernel focus range bar along the gutter rule (Option C in GRAPH [kernel]).
+            if let Some((f_start, f_end)) = focus_range
+                && line_idx >= f_start
+                && line_idx <= f_end
+            {
+                blend_rect_argb(
+                    panel,
+                    rule_x,
+                    ry.saturating_sub(s),
+                    (2 * s).max(1),
+                    line_h,
+                    scale_alpha(pal.accent, 3, 5),
                 );
             }
 

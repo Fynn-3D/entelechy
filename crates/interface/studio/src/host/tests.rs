@@ -2448,3 +2448,636 @@ output result <- paint.out;
     let _ = host.sync_cursor_hint();
     assert_eq!(host.cursor(), InspectorCursor::Default);
 }
+
+#[cfg(feature = "documents")]
+#[test]
+fn graph_kernel_inline_edit_soul_loop_focus_drafts_shortcuts_cursor_and_readonly() {
+    use entelechy_session::{Memory, Store};
+    use std::path::PathBuf;
+
+    let root = PathBuf::from("/virtual/graph_inline_edit/scene.esn");
+    let fx_path = PathBuf::from("/virtual/graph_inline_edit/kernels/fx.ent");
+    let fx_src = "\
+struct Vertex {
+    clip: Vec4;
+    normal: Vec3;
+    uv: Vec2;
+}
+
+struct Triangle {
+    a: Int;
+    b: Int;
+    c: Int;
+}
+
+fn scale_rgb(v: Float) -> Float {
+    return clamp(v, 0.0, 1.0);
+}
+
+kernel fx.verts@1 {
+    requires { field.write; }
+    output out: Rows<Vertex>;
+    compute {
+        return Vertex {
+            clip: vec4(0.0, 0.0, 0.5, 1.0),
+            normal: vec3(0.0, 0.0, 1.0),
+            uv: vec2(0.0, 0.0),
+        };
+    }
+}
+
+kernel fx.tris@1 {
+    requires { field.write; }
+    output out: Rows<Triangle>;
+    compute {
+        return Triangle { a: 0, b: 1, c: 2 };
+    }
+}
+
+kernel fx.alpha@1 {
+    requires { field.write; }
+    output out: Image;
+    compute {
+        return vec4(scale_rgb(0.15), 0.25, 0.35, 1.0);
+    }
+}
+
+kernel fx.beta@1 {
+    requires { field.read; field.write; }
+    input src: Image;
+    output out: Image;
+    compute {
+        let base = sample(src);
+        return vec4(scale_rgb(0.20), base.y, base.z, 1.0);
+    }
+}
+";
+    let scene_src = "\
+use \"kernels/fx.ent\";
+node verts: fx.verts@1 {
+    domain = 3;
+}
+node tris: fx.tris@1 {
+    domain = 1;
+}
+node rast: native.rasterize@1 {
+    vertices <- verts.out;
+    triangles <- tris.out;
+    domain = vec2(8, 8);
+}
+node alpha: fx.alpha@1 {
+    domain = vec2(8, 8);
+}
+node beta: fx.beta@1 {
+    domain = vec2(8, 8);
+    src <- alpha.out;
+}
+output result <- beta.out;
+";
+    let store = std::sync::Arc::new(Memory::default());
+    store.write(&fx_path, fx_src.as_bytes()).unwrap();
+    store.write(&root, scene_src.as_bytes()).unwrap();
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(store, &root, None, runtime);
+    let events = session.sync_settled();
+    assert!(session.graph().is_some(), "scene failed: {events:?}");
+
+    let expected_alpha_line = fx_src
+        .lines()
+        .position(|l| l.starts_with("kernel fx.alpha@1"))
+        .expect("alpha line");
+    let expected_beta_start = fx_src
+        .lines()
+        .position(|l| l.starts_with("kernel fx.beta@1"))
+        .expect("beta line");
+    let expected_beta_end = fx_src.lines().count() - 1;
+
+    let mut play = Play::new(|| 0.0);
+    let mut host = StudioHost::new(true);
+    let proto = ProtocolStatus::default();
+    let refresh = |host: &mut StudioHost, session: &mut Session, play: &mut Play, t: f64| {
+        host.refresh_inspector_overlay(session, play, proto.clone(), "cpu", false, 1280, 720, 1, t);
+    };
+
+    // 1. Open `GRAPH -> [kernel]` on `beta` (second kernel in multi-kernel `fx.ent`),
+    //    click inline edit button -> stays on `GRAPH` tab, mounts shared `CodeEditor`,
+    //    auto-focuses `fx.beta@1` line range and positions caret on `kernel fx.beta@1`.
+    host.inspector.open_tab(InspectorTab::Graph);
+    host.inspector.select_graph_node(Some("beta"));
+    host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+    refresh(&mut host, &mut session, &mut play, 0.0);
+    assert_eq!(host.inspector.selected_graph_node(), Some("beta"));
+    assert_eq!(
+        session
+            .kernel_owner_relative(&entelechy_kernel::KernelId::new("fx.beta", 1).unwrap())
+            .as_deref(),
+        Some("kernels/fx.ent"),
+        "events={events:?}",
+    );
+    assert!(!host.inspector.is_graph_kernel_editing());
+    assert!(!host.inspector.wants_keyboard());
+
+    let (edit_x, edit_y) = host
+        .inspector
+        .test_hit_center_graph_start_kernel_edit()
+        .expect("GRAPH [kernel] must render inline edit button for writable local kernel");
+    let _ = host.handle_pointer(edit_x as f32, edit_y as f32, false, &mut session, &mut play);
+    let _ = host.handle_button(
+        0,
+        true,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.05,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    let _ = host.handle_button(
+        0,
+        false,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.06,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    assert_eq!(host.inspector.active_tab(), InspectorTab::Graph);
+    assert!(host.inspector.is_graph_kernel_editing());
+    assert!(host.inspector.wants_keyboard());
+    assert_eq!(
+        host.inspector.capsule_editor_relative(),
+        Some("kernels/fx.ent")
+    );
+    assert_eq!(
+        host.inspector.capsule_editor_cursor_line(),
+        Some(expected_beta_start),
+        "caret must jump straight to `kernel fx.beta@1`"
+    );
+    refresh(&mut host, &mut session, &mut play, 0.1);
+    assert_eq!(
+        host.inspector.test_kernel_focus_range(),
+        Some((expected_beta_start, expected_beta_end)),
+        "Option C gutter focus range must cover `kernel fx.beta@1`"
+    );
+
+    // 2. Cursor is `Text` over editor area and resets immediately when hovering GraphCanvas.
+    let (ex, ey) = host
+        .inspector
+        .test_hit_center_capsule_editor()
+        .expect("inline editor renders CapsuleEditorArea hit rect");
+    let (gx, gy) = host
+        .inspector
+        .test_hit_center_graph_canvas()
+        .expect("graph canvas hit rect");
+    let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+    assert_eq!(host.cursor(), InspectorCursor::Text);
+    let _ = host.handle_pointer(gx as f32, gy as f32, false, &mut session, &mut play);
+    assert_ne!(host.cursor(), InspectorCursor::Text);
+    let _ = host.handle_pointer(ex as f32, ey as f32, false, &mut session, &mut play);
+    assert_eq!(host.cursor(), InspectorCursor::Text);
+
+    // 3. Keyboard mutex: `Space`, `Tab`, and IME type into code buffer without opening
+    //    Graph node picker or starting hand-pan.
+    let _ = host.handle_key_ext(
+        "Space",
+        Some(" "),
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(host.handle_typed_ime("// 灵魂内核\n", false, &mut play));
+    assert!(
+        host.inspector
+            .capsule_editor_text()
+            .unwrap()
+            .contains("// 灵魂内核")
+    );
+
+    // 4. Atomic hot-swap & refusal right inside `GRAPH -> [kernel]`:
+    //    broken code refuses safely with inline diagnostic ribbon; valid fix hot-swaps live.
+    let broken = fx_src.replace("scale_rgb(0.20)", "broken_ident(");
+    host.inspector.replace_capsule_editor_text(&broken);
+    let bad_res = host.handle_key_ext(
+        "s",
+        None,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(matches!(
+        bad_res,
+        StudioKeyResult::InspectorAction(InspectorAction::GraphEditRejected(_))
+    ));
+    refresh(&mut host, &mut session, &mut play, 0.2);
+    assert!(
+        host.inspector.test_has_editor_diagnostic_hit(),
+        "refused inline edit must render clickable diagnostic ribbon in GRAPH [kernel]"
+    );
+    // First `Esc` clears diagnostic ribbon while keeping inline editor open.
+    let _ = host.handle_key_ext(
+        "Escape",
+        None,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(host.inspector.is_graph_kernel_editing());
+
+    // Valid fix -> `Ctrl+S` atomically hot-swaps and updates live runtime output!
+    let fixed = fx_src.replace("scale_rgb(0.20)", "scale_rgb(0.75)");
+    host.inspector.replace_capsule_editor_text(&fixed);
+    let ok_res = host.handle_key_ext(
+        "s",
+        None,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(matches!(
+        ok_res,
+        StudioKeyResult::InspectorAction(InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        })
+    ));
+    assert_eq!(host.inspector.active_tab(), InspectorTab::Graph);
+    assert!(host.inspector.is_graph_kernel_editing());
+    let live_src = session
+        .runtime()
+        .kernel(&entelechy_kernel::KernelId::new("fx.beta", 1).unwrap())
+        .expect("fx.beta kernel present")
+        .source()
+        .to_owned();
+    assert!(
+        live_src.contains("0.75"),
+        "hot-swap from GRAPH [kernel] must update live runtime kernel: {live_src}"
+    );
+
+    // 5. `Ctrl+F` searches inside the live inline editor, and `Esc` exits edit mode
+    //    while immediately resetting the OS I-beam cursor back to `Default`.
+    let _ = host.handle_key_ext(
+        "f",
+        None,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(host.inspector.is_search_open());
+    for ch in "alpha".chars() {
+        let s = ch.to_string();
+        let _ = host.handle_key_ext(
+            &s,
+            Some(&s),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+    }
+    refresh(&mut host, &mut session, &mut play, 0.25);
+    assert_eq!(
+        host.inspector.capsule_editor_cursor_line(),
+        Some(expected_alpha_line),
+        "Ctrl+F inside inline editor must jump to `kernel fx.alpha@1` line"
+    );
+    // Esc 1 closes search bar; Esc 2 clears match selection; Esc 3 exits clean editor.
+    for _ in 0..3 {
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+    }
+    assert!(!host.inspector.is_graph_kernel_editing());
+    assert!(!host.inspector.wants_keyboard());
+    assert_eq!(
+        host.cursor(),
+        InspectorCursor::Default,
+        "Esc exiting inline editor must drop Text cursor immediately without mouse move"
+    );
+
+    // 6. Double-clicking read-only `GraphKernelArea` re-enters inline edit mode cleanly.
+    refresh(&mut host, &mut session, &mut play, 0.3);
+    let (kx, ky) = host
+        .inspector
+        .test_hit_center_graph_kernel_area()
+        .expect("read-only GraphKernelArea hit rect");
+    let _ = host.handle_pointer(kx as f32, ky as f32, false, &mut session, &mut play);
+    for t in [0.31_f64, 0.35_f64] {
+        let _ = host.handle_button(
+            0,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            t,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_button(
+            0,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            t + 0.01,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+    }
+    assert!(
+        host.inspector.is_graph_kernel_editing(),
+        "double-clicking read-only GRAPH [kernel] code must enter live inline edit"
+    );
+
+    // 7. Dirty draft auto-stash on 3D Player click (`blur_keyboard`) + seamless handoff to `CAPSULE`
+    //    + zero keyboard hijack when returning to `GRAPH`.
+    let unsaved = fixed.replace("0.75", "0.88");
+    host.inspector.replace_capsule_editor_text(&unsaved);
+    // Click outside Studio onto the 3D Player viewport (top-left bare area when bottom-docked).
+    let _ = host.handle_pointer(24.0, 24.0, false, &mut session, &mut play);
+    let _ = host.handle_button(
+        0,
+        true,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.5,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    let _ = host.handle_button(
+        0,
+        false,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.51,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    assert!(
+        !host.inspector.is_graph_kernel_editing() && !host.inspector.wants_keyboard(),
+        "clicking 3D viewport must release keyboard to live world"
+    );
+    assert!(
+        host.inspector.test_has_dirty_draft("kernels/fx.ent"),
+        "dirty edits must be safely stashed in shared drafts, never lost"
+    );
+
+    // Re-open inline edit -> exact dirty draft (`0.88`) restored!
+    assert!(host.inspector.open_graph_kernel_editor(&session));
+    assert!(
+        host.inspector
+            .capsule_editor_text()
+            .unwrap()
+            .contains("0.88")
+    );
+    refresh(&mut host, &mut session, &mut play, 0.6);
+
+    // Click `CAPSULE` tab -> seamless handoff keeps the exact live editor open in `CAPSULE`!
+    let (cap_x, cap_y) = host
+        .inspector
+        .test_hit_center_tab(InspectorTab::Capsule)
+        .expect("CAPSULE tab hit rect");
+    let _ = host.handle_pointer(cap_x as f32, cap_y as f32, false, &mut session, &mut play);
+    let _ = host.handle_button(
+        0,
+        true,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.65,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    let _ = host.handle_button(
+        0,
+        false,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.66,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    assert_eq!(host.inspector.active_tab(), InspectorTab::Capsule);
+    assert!(!host.inspector.is_graph_kernel_editing());
+    assert!(host.inspector.wants_keyboard());
+    assert_eq!(
+        host.inspector.capsule_editor_relative(),
+        Some("kernels/fx.ent")
+    );
+    assert!(
+        host.inspector
+            .capsule_editor_text()
+            .unwrap()
+            .contains("0.88")
+    );
+
+    // Switching back to `GRAPH` must NOT let `CAPSULE`'s open editor hijack `GRAPH` shortcuts!
+    host.inspector.open_tab(InspectorTab::Graph);
+    assert!(!host.inspector.is_graph_kernel_editing());
+    assert!(!host.inspector.wants_keyboard());
+
+    // 8. Clicking `GraphCanvas` while inline-editing stashes any dirty draft and
+    //    immediately returns keyboard focus to `GraphCanvas` (`Tab` opens picker),
+    //    and narrow / Retina 2x layouts render cleanly without overlap or panic.
+    host.inspector.select_graph_node(Some("beta"));
+    host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+    assert!(host.inspector.open_graph_kernel_editor(&session));
+    refresh(&mut host, &mut session, &mut play, 0.68);
+    // Narrow panel & Retina 2x layout smoke checks while inline-editing.
+    host.refresh_inspector_overlay(
+        &mut session,
+        &mut play,
+        proto.clone(),
+        "cpu",
+        false,
+        240,
+        540,
+        1,
+        0.69,
+    );
+    host.refresh_inspector_overlay(
+        &mut session,
+        &mut play,
+        proto.clone(),
+        "cpu",
+        false,
+        1280,
+        720,
+        2,
+        0.695,
+    );
+    refresh(&mut host, &mut session, &mut play, 0.70);
+    // Mouse wheel over inline editor scrolls `CodeEditor::scroll_y` cleanly.
+    let (ex2, ey2) = host
+        .inspector
+        .test_hit_center_capsule_editor()
+        .expect("inline editor hit rect");
+    let _ = host.handle_pointer(ex2 as f32, ey2 as f32, false, &mut session, &mut play);
+    let _ = host.handle_wheel(-1.0, false, &mut session, &play);
+    let _ = host.handle_wheel(1.0, false, &mut session, &play);
+    assert!(host.inspector.capsule_editor_scroll_y().is_some());
+
+    // Clicking GraphCanvas stashes dirty edits and hands keyboard back to GraphCanvas.
+    let (gx2, gy2) = host
+        .inspector
+        .test_hit_center_graph_canvas()
+        .expect("graph canvas hit rect");
+    let _ = host.handle_pointer(gx2 as f32, gy2 as f32, false, &mut session, &mut play);
+    let _ = host.handle_button(
+        0,
+        true,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.72,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    let _ = host.handle_button(
+        0,
+        false,
+        false,
+        1280,
+        720,
+        1,
+        (1280, 720),
+        0.73,
+        &proto,
+        &mut session,
+        &mut play,
+    );
+    assert!(!host.inspector.is_graph_kernel_editing());
+    assert!(!host.inspector.wants_keyboard());
+    assert!(host.inspector.test_has_dirty_draft("kernels/fx.ent"));
+    // `Tab` now opens the Node Graph picker instead of inserting spaces into code.
+    let _ = host.handle_key_ext(
+        "Tab",
+        None,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(
+        host.inspector.wants_keyboard(),
+        "Tab on GraphCanvas after stashing inline edit must open node picker"
+    );
+    let _ = host.handle_key_ext(
+        "Escape",
+        None,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        &mut session,
+        &mut play,
+    );
+    assert!(!host.inspector.wants_keyboard());
+
+    // 9. Strict read-only guard on `native.*` host op node (`rast`).
+    host.inspector.select_graph_node(Some("rast"));
+    host.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+    refresh(&mut host, &mut session, &mut play, 0.75);
+    assert!(
+        host.inspector
+            .test_hit_center_graph_start_kernel_edit()
+            .is_none(),
+        "native.* node must never show inline edit button"
+    );
+    assert!(
+        !host.inspector.open_graph_kernel_editor(&session),
+        "native.* node must stay strictly read-only"
+    );
+}

@@ -142,6 +142,17 @@ impl Inspector {
             return FooterHint::active("EDIT", "type value · enter apply · esc cancel");
         }
 
+        if self.is_code_editor_active() {
+            return FooterHint::active(
+                if self.tab == InspectorTab::Graph {
+                    "KERNEL EDIT"
+                } else {
+                    "LIVE EDIT"
+                },
+                "Ctrl+S hot-swap · Ctrl+F find · Ctrl+/ comment · Alt+↑/↓ move · Esc exit",
+            );
+        }
+
         match self.tab {
             InspectorTab::Capsule => FooterHint::idle(
                 "CAPSULE",
@@ -632,14 +643,34 @@ impl Inspector {
             HitTarget::OpenCapsuleItem(rel) => {
                 FooterHint::active("OPEN", format!("jump to {rel} inside CAPSULE tab"))
             }
-            HitTarget::EditKernelInCapsule { relative, .. } => FooterHint::active(
+            HitTarget::GraphStartKernelEdit => FooterHint::active(
                 "LIVE EDIT",
-                format!("edit {relative} directly in CAPSULE with Ctrl+S atomic hot-swap"),
+                "edit this kernel law in place with live diff and Ctrl+S atomic hot-swap (or double-click code)",
             ),
-            HitTarget::GraphKernelArea => FooterHint::active(
-                "KERNEL",
-                "wheel scroll · click v/> gutter to fold · ctrl+f find",
-            ),
+            HitTarget::GraphKernelArea => {
+                if self
+                    .graph_ui
+                    .kernel_view_cache
+                    .as_ref()
+                    .is_some_and(|k| k.inline_editable)
+                {
+                    FooterHint::active(
+                        "KERNEL",
+                        "wheel scroll · click v/> fold · double-click line to live edit · ctrl+f find",
+                    )
+                } else {
+                    let ro = self
+                        .graph_ui
+                        .kernel_view_cache
+                        .as_ref()
+                        .and_then(|k| k.readonly_tag)
+                        .unwrap_or("read-only");
+                    FooterHint::active(
+                        format!("KERNEL · {}", ro.to_ascii_uppercase()),
+                        "read-only law · wheel scroll · click v/> fold · ctrl+f find",
+                    )
+                }
+            }
             HitTarget::GraphSelectNode(None) => FooterHint::active(
                 "ALL PARAMS",
                 "clear node focus and show all scene parameters",

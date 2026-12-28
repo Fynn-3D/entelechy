@@ -27,11 +27,12 @@ impl Inspector {
                 self.open_capsule_item(&rel);
                 InspectorAction::Consumed
             }
-            HitTarget::EditKernelInCapsule { relative, node_id } => {
-                self.edit_capsule_item(session, &relative, node_id.as_deref());
+            HitTarget::GraphStartKernelEdit => {
+                let _ = self.start_graph_kernel_edit(session, None);
                 InspectorAction::Consumed
             }
             HitTarget::GraphCanvas => {
+                let _ = self.stash_graph_kernel_edit();
                 if self.space_held {
                     self.graph_ui.drag = Some(GraphDrag {
                         node_id: None,
@@ -140,6 +141,7 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphAddNode => {
+                let _ = self.stash_graph_kernel_edit();
                 if self.graph.picker().is_some() {
                     self.graph.close_picker();
                 } else {
@@ -149,18 +151,22 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphUndo => {
+                let _ = self.stash_graph_kernel_edit();
                 let out = self.graph.undo(session);
                 self.finish_graph_edit(out)
             }
             HitTarget::GraphRedo => {
+                let _ = self.stash_graph_kernel_edit();
                 let out = self.graph.redo(session);
                 self.finish_graph_edit(out)
             }
             HitTarget::GraphDeleteSelected => {
+                let _ = self.stash_graph_kernel_edit();
                 let out = self.graph.delete_selected(session);
                 self.finish_graph_edit(out)
             }
             HitTarget::GraphSelectNode(node_opt) => {
+                let _ = self.stash_graph_kernel_edit();
                 self.graph_ui.param_popover = None;
                 if let Some(ref nid) = node_opt {
                     self.auto_focus_tool_for_node(session, nid);

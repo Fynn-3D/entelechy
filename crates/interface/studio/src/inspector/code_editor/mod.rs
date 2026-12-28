@@ -200,6 +200,11 @@ impl CodeEditor {
     }
 
     #[inline]
+    pub(in crate::inspector) fn edit_rev(&self) -> u64 {
+        self.edit_rev
+    }
+
+    #[inline]
     pub(in crate::inspector) fn mark_diff_stale(&mut self) {
         self.diff_stale = true;
         self.edit_rev = self.edit_rev.wrapping_add(1);

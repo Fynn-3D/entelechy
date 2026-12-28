@@ -7,7 +7,9 @@ mod param_pane;
 mod records;
 mod widgets;
 
-pub(in crate::inspector) use kernel_view::KernelViewCache;
+pub(in crate::inspector) use kernel_view::{
+    KernelViewCache, find_kernel_line_range, find_scene_decl_line_range,
+};
 
 use entelechy_session::Session;
 use entelechy_stage::hud;
