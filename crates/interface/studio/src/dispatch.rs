@@ -336,6 +336,9 @@ impl StudioHost {
             }
             InspectorAction::ToggleProbe => {
                 let on = self.probe.toggle();
+                if on && play.pen_active() {
+                    play.set_pen_active(false);
+                }
                 self.cmd.show_toast(
                     if on {
                         "pixel probe: on (hover canvas · click to pin)"
@@ -415,12 +418,42 @@ impl StudioHost {
                     let target = (rest != "*").then_some(rest);
                     let res = self.inspector.optimize_node_egraph(session, target);
                     let ok = res.is_ok();
+                    if let Ok(ref msg) = res {
+                        let active_u = active_universe_name(session);
+                        self.inspector.push_protocol_event_in(
+                            "egraph",
+                            "studio",
+                            target.unwrap_or(""),
+                            true,
+                            msg.clone(),
+                            0.0,
+                            active_u,
+                        );
+                    }
                     self.inspector.open_tab(InspectorTab::Graph);
                     self.report_effect_result(res, from_console, play);
                     return StudioEffect::Redraw {
                         stop_audio: ok,
                         refresh_stage: ok,
                     };
+                }
+                if arg
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("compare:open:"))
+                    && session.stage_is_active()
+                {
+                    let _ = session.universe_stage(entelechy_session::StageConfig {
+                        enabled: Some(false),
+                        ..Default::default()
+                    });
+                }
+                if arg
+                    .as_deref()
+                    .is_some_and(|s| s == "probe:on" || s == "probe:toggle")
+                    && !self.probe.active
+                    && play.pen_active()
+                {
+                    play.set_pen_active(false);
                 }
                 self.apply_inspector_command(arg);
                 play.wake();

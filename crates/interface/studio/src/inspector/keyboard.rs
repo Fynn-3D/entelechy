@@ -1026,6 +1026,12 @@ impl Inspector {
                 if ed.error_msg.is_some() {
                     ed.error_msg = None;
                     ed.error_line = None;
+                    ed.warn_discard = false;
+                    self.capsule_editor = Some(ed);
+                } else if ed.is_dirty() && !ed.warn_discard {
+                    ed.warn_discard = true;
+                    ed.status_ok =
+                        Some("unsaved changes · Ctrl+S apply · Esc again to discard".to_owned());
                     self.capsule_editor = Some(ed);
                 }
                 self.bump();

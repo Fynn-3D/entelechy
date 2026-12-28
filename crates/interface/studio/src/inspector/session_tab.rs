@@ -365,10 +365,11 @@ impl Inspector {
                 HitTarget::SessionToggleCompare(cmp_target),
             );
 
-            // Clickable branch pills left-to-right up to `right_edge`.
+            // Clickable branch pills left-to-right up to `right_edge`, with `+N` overflow pill.
             let mut bx = pad_x + 3 * s;
             let limit_x = right_edge.saturating_sub(4 * s);
-            for br in &all_branches {
+            let mut shown_branches = 0usize;
+            for (idx, br) in all_branches.iter().enumerate() {
                 let is_head = br.as_str() == focused_u;
                 let in_cmp = info
                     .compare_branches
@@ -378,9 +379,14 @@ impl Inspector {
                 for ch in br.chars().take(12) {
                     short.push(ch);
                 }
+                let reserve_more = if idx + 1 < all_branches.len() {
+                    22 * s
+                } else {
+                    0
+                };
                 let pw = (hud::str_display_cols(&short).max(2) as u32 * cell_w + 10 * s)
                     .min(limit_x.saturating_sub(bx));
-                if bx + pw > limit_x || pw < 16 * s {
+                if bx + pw + reserve_more > limit_x || pw < 16 * s {
                     break;
                 }
                 let brect = Rect {
@@ -430,6 +436,20 @@ impl Inspector {
                     .hits
                     .push((brect, HitTarget::SessionFocusBranch(br.clone())));
                 bx += pw + 3 * s;
+                shown_branches += 1;
+            }
+            let hidden = all_branches.len().saturating_sub(shown_branches);
+            if hidden > 0 && bx + 14 * s <= limit_x {
+                let more = format!("+{hidden}");
+                hud::draw_text_argb(
+                    panel,
+                    &more,
+                    bx + 2 * s,
+                    rib_y + 2 * s,
+                    s,
+                    more.len(),
+                    pal.muted,
+                );
             }
         }
 

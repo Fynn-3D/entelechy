@@ -603,6 +603,42 @@ impl Session {
         }
     }
 
+    /// Atomically validates, writes, and hot-syncs a single sibling `.ent` or
+    /// `.esn` document inside the active workspace. Isolates the active
+    /// Multiverse branch first when branching is active so edits never leak
+    /// into sibling universes.
+    pub fn apply_document_text(&mut self, path: &Path, next_text: &str) -> Result<(), String> {
+        if !self.scene_is_writable() {
+            return Err(if self.capsule_trust().is_some() {
+                "read-only capsule: click [fork] or run :fork to edit".to_owned()
+            } else {
+                "session has no editable workspace".to_owned()
+            });
+        }
+        let active_branch = self.multiverse.head_branch.clone();
+        if let Some(branch) = active_branch.as_deref()
+            && self.multiverse.is_active()
+        {
+            self.ensure_branch_isolated(branch)?;
+        }
+        match self
+            .write_documents(&[(path.to_path_buf(), next_text.to_owned())])
+            .map_err(|e| e.to_string())?
+        {
+            Ok(()) => {
+                let _ = self.sync();
+                if let Some(branch) = active_branch.as_deref()
+                    && self.multiverse.is_active()
+                {
+                    let _ = self.sync_head_if_dirty();
+                    self.multiverse_invalidate_tile_output(branch);
+                }
+                Ok(())
+            }
+            Err(refusal) => Err(refusal.diagnostic.to_string()),
+        }
+    }
+
     /// Applies ordered structured [`entelechy_scene::edit::Edit`] operations to
     /// the active root `.esn` scene document and hot-syncs the running graph
     /// atomically. Leaves the live world untouched if any edit or check fails.

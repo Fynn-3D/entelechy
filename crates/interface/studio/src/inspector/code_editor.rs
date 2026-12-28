@@ -44,6 +44,8 @@ pub(super) struct CodeEditor {
     pub(super) error_msg: Option<String>,
     /// Brief confirmation banner after a successful atomic hot-swap.
     pub(super) status_ok: Option<String>,
+    /// True after the first `Escape` press on a dirty buffer (second `Escape` discards).
+    pub(super) warn_discard: bool,
     /// Cached viewport metrics `(ox, oy, text_x, text_y, line_h, char_w, visible_rows)`
     /// for exact mouse click-to-caret placement.
     pub(super) view_metrics: Option<(u32, u32, u32, u32, u32, u32, usize)>,
@@ -73,6 +75,7 @@ impl CodeEditor {
             error_line: None,
             error_msg: None,
             status_ok: None,
+            warn_discard: false,
             view_metrics: None,
         }
     }
@@ -114,6 +117,7 @@ impl CodeEditor {
         }
         self.redo.clear();
         self.status_ok = None;
+        self.warn_discard = false;
     }
 
     fn clamp_cursor(&mut self) {
@@ -298,6 +302,7 @@ impl CodeEditor {
         self.cursor_line = l;
         self.cursor_col = c;
         self.status_ok = None;
+        self.warn_discard = false;
         self.clamp_cursor();
         true
     }
@@ -312,6 +317,7 @@ impl CodeEditor {
         self.cursor_line = l;
         self.cursor_col = c;
         self.status_ok = None;
+        self.warn_discard = false;
         self.clamp_cursor();
         true
     }
@@ -355,28 +361,27 @@ impl CodeEditor {
     /// Atomically compiles, validates, writes, and hot-swaps the edited buffer
     /// into `session`. Leaves the live world untouched if compilation fails.
     pub(super) fn apply_to_session(&mut self, session: &mut Session) -> Result<String, String> {
+        self.warn_discard = false;
+        if !self.is_dirty() && self.error_msg.is_none() {
+            let msg = format!("{} already up to date", self.relative);
+            self.status_ok = Some(msg.clone());
+            return Ok(msg);
+        }
         let next_text = self.text();
         #[cfg(feature = "documents")]
         let outcome: Result<String, String> = if self.is_root_scene {
             session
                 .apply_scene_text(&next_text)
                 .map(|_| format!("hot-swapped {}", self.relative))
-        } else if !session.scene_is_writable() {
-            Err("read-only capsule: click [fork] or run :fork to edit".to_owned())
         } else {
             let base_dir = session
                 .root()
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."));
             let target_path = base_dir.join(&self.relative);
-            match session.write_documents(&[(target_path, next_text)]) {
-                Ok(Ok(())) => {
-                    let _ = session.sync();
-                    Ok(format!("hot-swapped {}", self.relative))
-                }
-                Ok(Err(refusal)) => Err(refusal.diagnostic.to_string()),
-                Err(e) => Err(e.to_string()),
-            }
+            session
+                .apply_document_text(&target_path, &next_text)
+                .map(|()| format!("hot-swapped {}", self.relative))
         };
         #[cfg(not(feature = "documents"))]
         let outcome: Result<String, String> = {
@@ -510,11 +515,13 @@ impl CodeEditor {
             };
             hud::draw_text_argb(panel, slice, text_x, ry, s, visible_cols, line_col);
 
-            // Crisp active vertical caret.
+            // Crisp active vertical caret (display-column aware for wide CJK chars).
             if is_cur && self.cursor_col >= self.scroll_x {
-                let rel_c = self.cursor_col - self.scroll_x;
-                if rel_c <= visible_cols {
-                    let cx = (text_x + rel_c as u32 * char_w).min(x + w.saturating_sub(2 * s));
+                let before_caret =
+                    slice_chars(line, self.scroll_x, self.cursor_col - self.scroll_x);
+                let rel_cols = hud::str_display_cols(before_caret);
+                if rel_cols <= visible_cols {
+                    let cx = (text_x + rel_cols as u32 * char_w).min(x + w.saturating_sub(2 * s));
                     hud::fill_rect_argb(
                         panel,
                         cx,

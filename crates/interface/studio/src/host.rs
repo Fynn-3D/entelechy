@@ -623,7 +623,11 @@ impl StudioHost {
         right: (Option<entelechy_kernel::Handle>, &str),
         now_s: f64,
     ) -> bool {
-        if !self.is_active(suppressed) || !self.probe.active {
+        if !self.is_active(suppressed)
+            || !self.probe.active
+            || self.inspector.is_maximized()
+            || session.stage_is_active()
+        {
             return false;
         }
         let place = play.placed_rect();
@@ -671,7 +675,11 @@ impl StudioHost {
         handle: entelechy_kernel::Handle,
         now_s: f64,
     ) -> bool {
-        if !self.is_active(suppressed) || !self.probe.active {
+        if !self.is_active(suppressed)
+            || !self.probe.active
+            || self.inspector.is_maximized()
+            || session.stage_is_active()
+        {
             return false;
         }
         let place = play.placed_rect();
@@ -1625,8 +1633,11 @@ impl StudioHost {
                 label.clone(),
             )
         });
-        let need_probe =
-            self.is_active(suppressed) && self.probe.active && self.probe.sample.is_some();
+        let need_probe = self.is_active(suppressed)
+            && self.probe.active
+            && self.probe.sample.is_some()
+            && !self.inspector.is_maximized()
+            && !session.stage_is_active();
         let need_compare = self.is_active(suppressed)
             && self.compare.is_active()
             && !session.stage_is_active()
@@ -2614,6 +2625,10 @@ impl StudioHost {
             // `Alt+I`: toggle live HDR Pixel / Field Probe over Player canvas.
             if down && !repeat && alt && !shortcut && !shift && name.eq_ignore_ascii_case("i") {
                 let on = self.probe.toggle();
+                if on && play.pen_active() {
+                    play.set_pen_active(false);
+                    self.pen_drag = None;
+                }
                 self.cmd.show_toast(
                     if on {
                         "pixel probe: on (hover canvas · click to pin · Alt+I off)"
@@ -2756,6 +2771,7 @@ impl StudioHost {
                 let on = play.toggle_pen();
                 self.pen_drag = None;
                 if on {
+                    self.probe.set_active(false);
                     release_pointer = true;
                     play.release_all();
                     if active {
@@ -2872,7 +2888,10 @@ impl StudioHost {
         // Multiverse Stage hotkeys (`F2`, `F3`, `PageUp`/`PageDown`/`Ctrl+[`/`Ctrl+]`, `Ctrl+1..9`).
         if down && !repeat && session.stage_tile_count() >= 2 {
             if name == "F2" {
-                session.stage_toggle_enabled();
+                let st = session.stage_toggle_enabled();
+                if st.active {
+                    self.compare.close();
+                }
                 play.wake();
                 return StudioKeyResult::StageChanged { stop_audio: true };
             }
@@ -4554,5 +4573,202 @@ output result <- paint.result;
             0.2,
         );
         assert!(host.inspector_ref(false).is_some());
+    }
+
+    #[test]
+    fn boundary_audit_proof_stale_eviction_double_esc_grid_compare_and_probe_pen_mutex() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let src = "\
+param gain: Float = 0.25;
+node paint: kernel {
+    requires { field.write; }
+    param gain: Float = gain;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(clamp(gain, 0.0, 1.0), 0.3, 0.7, 1.0); }
+}
+output result <- paint.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        // 1. Mutual exclusion between Pixel Probe (`Alt+I`) and Atom Pen (`F4`).
+        let _ = host.handle_key_ext(
+            "i",
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.probe.active && !play.pen_active());
+        let _ = host.handle_key_ext(
+            "F4",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(play.pen_active() && !host.probe.active);
+        let _ = host.handle_key_ext(
+            "i",
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.probe.active && !play.pen_active());
+        host.probe.set_active(false);
+
+        // 2. `:compare` auto-exits active Multiverse Grid (`stage_is_active()`).
+        let fork_out = host.submit_console_command("fork b gain=0.8", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(fork_out, true, &mut session, &mut play, &proto);
+        assert!(session.stage_is_active());
+        let cmp_out = host.submit_console_command("compare b", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(cmp_out, true, &mut session, &mut play, &proto);
+        assert!(!session.stage_is_active());
+        assert_eq!(host.compare.branches(), Some(("main", "b")));
+
+        // Pressing `F2` back to Multiverse Grid closes compare cleanly.
+        let _ = host.handle_key_ext(
+            "F2",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(session.stage_is_active());
+        assert!(!host.compare.is_active());
+        let _ = session.universe_stage(entelechy_session::StageConfig {
+            enabled: Some(false),
+            ..Default::default()
+        });
+
+        // 3. Stale `ProofBadge` auto-evicts when a Kernel hot-swaps to a new generation.
+        let prove_out = host.submit_console_command("prove", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(prove_out, true, &mut session, &mut play, &proto);
+        assert_eq!(
+            host.inspector.proof_badge("paint"),
+            crate::graph_canvas::ProofBadge::Proved
+        );
+        let updated = src.replace("0.7", "0.9");
+        session
+            .apply_scene_text(&updated)
+            .expect("hot-swap scene with modified kernel");
+        host.inspector.open_tab(InspectorTab::Graph);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.3,
+        );
+        assert_eq!(
+            host.inspector.proof_badge("paint"),
+            crate::graph_canvas::ProofBadge::Unchecked
+        );
+
+        // 4. Dirty CAPSULE live editor requires double-Escape before discarding unsaved edits.
+        host.inspector.open_tab(InspectorTab::Capsule);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto,
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.4,
+        );
+        assert!(host.inspector.open_capsule_editor(&session));
+        let _ = host.handle_key_ext(
+            "a",
+            Some("// draft\n"),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        // First Escape warns and preserves draft.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.inspector.wants_keyboard());
+        // Second Escape discards cleanly.
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(!host.inspector.wants_keyboard());
     }
 }

@@ -396,7 +396,15 @@ impl PixelProbe {
                 }
                 false
             }
-            Err(_) => false,
+            Err(_) => {
+                self.last_handle = Some(handle);
+                self.last_sample_s = Some(now_s);
+                if self.sample.take().is_some() {
+                    self.rev = self.rev.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
         }
     }
 

@@ -402,66 +402,98 @@ impl<H: WindowHooks> WindowRunner<H> {
         let mut presented_size = self.last_size;
 
         // Zero-readback GPU A/B wipe curtain presentation (2 clipped tiles sharing Backdrop rect).
-        if self.window.is_some()
-            && self.presenter.is_some()
-            && self.display.is_some()
-            && vp.width > 0
-            && vp.height > 0
-        {
-            let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
-            let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
-            if let (Some((_, wa, ha, _)), Some((_, wb, hb, _))) = (dev_a, dev_b) {
-                let place_a = place_in_viewport(wa, ha, vp, backdrop);
-                let place_b = place_in_viewport(wb, hb, vp, backdrop);
-                presented_size = (wa, ha);
-                let _ = self.studio.sample_probe_compare_if_due(
-                    standalone,
-                    &mut self.session,
-                    &self.play,
-                    vp,
-                    (pair.left.picture, &pair.left.branch),
-                    (pair.right.picture, &pair.right.branch),
-                );
+        if self.window.is_some() && self.presenter.is_some() && self.display.is_some() {
+            if vp.width == 0 || vp.height == 0 {
                 let _ = self.refresh_cmd_overlay(view);
                 self.refresh_inspector_overlay(view);
-                self.refresh_pen_overlay(win_w, win_h, scale_px, place_a);
-
+                self.refresh_pen_overlay(win_w, win_h, scale_px, PlacedRect::default());
+                let overlay = Self::build_overlay(&self.studio, &self.play);
+                let window = self.window.as_ref().expect("checked");
+                let presenter = self.presenter.as_mut().expect("checked");
+                let display = self.display.as_ref().expect("checked");
+                window.pre_present_notify();
+                if display
+                    .present_blank(presenter, win_w, win_h, overlay)
+                    .is_ok()
+                {
+                    self.studio.mark_inspector_uploaded();
+                }
+                presented_place = Some(PlacedRect::default());
+            } else {
                 let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
                 let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
-                if let (Some((da, wa, ha, ea)), Some((db, wb, hb, eb))) = (dev_a, dev_b) {
-                    let gpu_tiles = [
-                        Tile {
-                            device: Some(da),
-                            width: wa,
-                            height: ha,
-                            encoding: ea,
-                            cell: clip_a,
-                            placed: Some(place_a),
-                            reticle: None,
-                        },
-                        Tile {
-                            device: Some(db),
-                            width: wb,
-                            height: hb,
-                            encoding: eb,
-                            cell: clip_b,
-                            placed: Some(place_b),
-                            reticle: None,
-                        },
-                    ];
-                    let overlay = Self::build_overlay(&self.studio, &self.play);
-                    let result = {
-                        let window = self.window.as_ref().expect("checked");
-                        let presenter = self.presenter.as_mut().expect("checked");
-                        let display = self.display.as_ref().expect("checked");
-                        window.pre_present_notify();
-                        display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay)
-                    };
-                    if let Ok(Some(_)) = result {
-                        self.studio.mark_inspector_uploaded();
-                        self.last_present_error = None;
-                        presented_place = Some(place_a);
+                if let (Some((_, wa, ha, _)), Some((_, wb, hb, _))) = (dev_a, dev_b) {
+                    let place_a = place_in_viewport(wa, ha, vp, backdrop);
+                    let place_b = place_in_viewport(wb, hb, vp, backdrop);
+                    presented_size = (wa, ha);
+                    let _ = self.studio.sample_probe_compare_if_due(
+                        standalone,
+                        &mut self.session,
+                        &self.play,
+                        vp,
+                        (pair.left.picture, &pair.left.branch),
+                        (pair.right.picture, &pair.right.branch),
+                    );
+                    let _ = self.refresh_cmd_overlay(view);
+                    self.refresh_inspector_overlay(view);
+                    self.refresh_pen_overlay(win_w, win_h, scale_px, place_a);
+
+                    let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
+                    let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
+                    if let (Some((da, wa, ha, ea)), Some((db, wb, hb, eb))) = (dev_a, dev_b) {
+                        let gpu_tiles = [
+                            Tile {
+                                device: Some(da),
+                                width: wa,
+                                height: ha,
+                                encoding: ea,
+                                cell: clip_a,
+                                placed: Some(place_a),
+                                reticle: None,
+                            },
+                            Tile {
+                                device: Some(db),
+                                width: wb,
+                                height: hb,
+                                encoding: eb,
+                                cell: clip_b,
+                                placed: Some(place_b),
+                                reticle: None,
+                            },
+                        ];
+                        let overlay = Self::build_overlay(&self.studio, &self.play);
+                        let result = {
+                            let window = self.window.as_ref().expect("checked");
+                            let presenter = self.presenter.as_mut().expect("checked");
+                            let display = self.display.as_ref().expect("checked");
+                            window.pre_present_notify();
+                            display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay)
+                        };
+                        if let Ok(Some(_)) = result {
+                            self.studio.mark_inspector_uploaded();
+                            self.last_present_error = None;
+                            presented_place = Some(place_a);
+                        }
                     }
+                } else {
+                    // Fallback when either branch output is host-resident (e.g. CPU/JIT routed
+                    // node on a GPU presenter): compose left/right host pixels cleanly into one
+                    // upload buffer or keep Studio overlays alive over blank stage.
+                    let _ = self.refresh_cmd_overlay(view);
+                    self.refresh_inspector_overlay(view);
+                    self.refresh_pen_overlay(win_w, win_h, scale_px, PlacedRect::default());
+                    let overlay = Self::build_overlay(&self.studio, &self.play);
+                    let window = self.window.as_ref().expect("checked");
+                    let presenter = self.presenter.as_mut().expect("checked");
+                    let display = self.display.as_ref().expect("checked");
+                    window.pre_present_notify();
+                    if display
+                        .present_blank(presenter, win_w, win_h, overlay)
+                        .is_ok()
+                    {
+                        self.studio.mark_inspector_uploaded();
+                    }
+                    presented_place = Some(PlacedRect::default());
                 }
             }
         }

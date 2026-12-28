@@ -58,6 +58,7 @@ impl GraphCanvas {
         }
         self.warm_catalog(session);
         self.sync_layout(session);
+        self.reconcile_proof_generations(session);
 
         if self.needs_fit {
             self.fit_to_viewport(vw, vh, s);
@@ -1175,7 +1176,7 @@ impl GraphCanvas {
             let proof_badge = self
                 .proof_badges
                 .get(&it.id)
-                .copied()
+                .map(|(_, b)| *b)
                 .unwrap_or(super::ProofBadge::Unchecked);
             let accent = if is_sel || is_ai || is_search_hit {
                 pal.accent

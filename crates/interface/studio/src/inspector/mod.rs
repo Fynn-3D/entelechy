@@ -1522,7 +1522,8 @@ impl Inspector {
             let cert = self.proof_cache.prove(session, &node.kernel)?.clone();
             for other in &graph.nodes {
                 if other.kernel == node.kernel {
-                    self.graph.set_proof_badge(&other.id.0, cert.badge);
+                    self.graph
+                        .set_proof_badge(&other.id.0, cert.generation, cert.badge);
                 }
             }
             self.bump();
@@ -1541,7 +1542,8 @@ impl Inspector {
             }
             if let Ok(cert) = self.proof_cache.prove(session, &node.kernel) {
                 let badge = cert.badge;
-                self.graph.set_proof_badge(&node.id.0, badge);
+                let generation = cert.generation;
+                self.graph.set_proof_badge(&node.id.0, generation, badge);
                 total += 1;
                 match badge {
                     crate::graph_canvas::ProofBadge::Proved => proved_ok += 1,
@@ -1590,8 +1592,13 @@ impl Inspector {
             (k, sibs)
         };
         let (summary, badge) = self.proof_cache.optimize(session, &kernel_id)?;
+        let new_gen = session
+            .runtime()
+            .kernel(&kernel_id)
+            .map(|kv| kv.generation().0)
+            .unwrap_or(0);
         for id in &siblings {
-            self.graph.set_proof_badge(id, badge);
+            self.graph.set_proof_badge(id, new_gen, badge);
         }
         self.kernel_view_cache = None;
         self.bump();

@@ -528,7 +528,8 @@ pub struct GraphCanvas {
     pub(super) auto_folded_sig: Option<u64>,
     pub(super) node_offsets: BTreeMap<(GraphLayoutMode, String), (f32, f32)>,
     pub(super) drag_rev: u64,
-    pub(super) proof_badges: BTreeMap<String, ProofBadge>,
+    pub(super) proof_badges: BTreeMap<String, (u64, ProofBadge)>,
+    pub(super) proof_checked_runtime_rev: u64,
     pub(super) proof_rev: u64,
     pub(super) cam_x: f32,
     pub(super) cam_y: f32,
@@ -626,6 +627,7 @@ impl Default for GraphCanvas {
             node_offsets: BTreeMap::new(),
             drag_rev: 0,
             proof_badges: BTreeMap::new(),
+            proof_checked_runtime_rev: u64::MAX,
             proof_rev: 0,
             cam_x: 0.0,
             cam_y: 0.0,
@@ -1263,12 +1265,16 @@ impl GraphCanvas {
         self.cam_glide = None;
     }
 
-    /// Records or updates the cached [`ProofBadge`] for visible node `node_id`
-    /// (zero layout rebuild; repaints only L1 static card/star badges).
-    pub fn set_proof_badge(&mut self, node_id: &str, badge: ProofBadge) {
+    /// Records or updates the cached `(kernel_generation, ProofBadge)` for visible
+    /// node `node_id` (zero layout rebuild; repaints only L1 static card/star badges).
+    pub fn set_proof_badge(&mut self, node_id: &str, generation: u64, badge: ProofBadge) {
         let changed = match badge {
             ProofBadge::Unchecked => self.proof_badges.remove(node_id).is_some(),
-            other => self.proof_badges.insert(node_id.to_owned(), other) != Some(other),
+            other => {
+                self.proof_badges
+                    .insert(node_id.to_owned(), (generation, other))
+                    != Some((generation, other))
+            }
         };
         if changed {
             self.proof_rev = self.proof_rev.wrapping_add(1);
@@ -1280,14 +1286,51 @@ impl GraphCanvas {
     pub fn proof_badge(&self, node_id: &str) -> ProofBadge {
         self.proof_badges
             .get(node_id)
-            .copied()
+            .map(|(_, b)| *b)
             .unwrap_or(ProofBadge::Unchecked)
+    }
+
+    /// Evicts any [`ProofBadge`] whose backing Kernel hot-swapped to a newer
+    /// generation (O(1) no-op on steady frames via `runtime.revision()` fast-path)
+    /// so proof jewels never lie about modified code.
+    pub fn reconcile_proof_generations(&mut self, session: &entelechy_session::Session) {
+        if self.proof_badges.is_empty() {
+            return;
+        }
+        let rev = session.runtime().revision();
+        if rev == self.proof_checked_runtime_rev {
+            return;
+        }
+        self.proof_checked_runtime_rev = rev;
+        let Some(graph) = session.graph() else {
+            self.clear_proof_badges();
+            return;
+        };
+        let mut stale = Vec::new();
+        for (node_id, (proved_gen, _)) in &self.proof_badges {
+            let current_gen = graph
+                .nodes
+                .iter()
+                .find(|n| n.id.0.as_str() == node_id.as_str())
+                .and_then(|n| session.runtime().kernel(&n.kernel))
+                .map(|kv| kv.generation().0);
+            if current_gen != Some(*proved_gen) {
+                stale.push(node_id.clone());
+            }
+        }
+        if !stale.is_empty() {
+            for id in stale {
+                self.proof_badges.remove(&id);
+            }
+            self.proof_rev = self.proof_rev.wrapping_add(1);
+        }
     }
 
     /// Clears all cached proof badges on the canvas.
     pub fn clear_proof_badges(&mut self) {
         if !self.proof_badges.is_empty() {
             self.proof_badges.clear();
+            self.proof_checked_runtime_rev = u64::MAX;
             self.proof_rev = self.proof_rev.wrapping_add(1);
         }
     }
