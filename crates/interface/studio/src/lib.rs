@@ -10,9 +10,11 @@
 pub mod cmd;
 pub mod compare;
 pub mod dispatch;
+pub mod field_scope;
 pub mod graph_canvas;
 pub mod host;
 pub mod inspector;
 pub mod probe;
+pub mod solve_ui;
 pub mod stage;
 pub mod theme;

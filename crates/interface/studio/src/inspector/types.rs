@@ -303,6 +303,8 @@ pub struct InspectorFrameInfo {
     pub probe_sample: Option<crate::probe::ProbeSample>,
     /// Active Multiverse A/B Wipe Curtain branch pair `(left_a, right_b)`, if any.
     pub compare_branches: Option<(String, String)>,
+    /// Live non-image Typed Field Scope snapshot when previewing a non-pixel node.
+    pub field_scope: Option<crate::field_scope::FieldScopeSnapshot>,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -352,6 +354,8 @@ pub enum InspectorAction {
     ToggleProbe,
     /// Release a pinned Pixel / Field Probe back to live hover tracking.
     UnlockProbe,
+    /// Step the active 3D `Volume<T>` Field Scope Z-slice by `delta` (`-1` / `+1`).
+    StepFieldScopeSlice(i32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -574,6 +578,7 @@ pub(super) enum HitTarget {
     UnlockProbe,
     CopyProbeHex(String),
     CopyProbeVec4(String),
+    FieldScopeSlice(i32),
     StartServe,
     CopyMcp,
     SelectProtocolEvent(u64),
@@ -707,6 +712,10 @@ pub(super) enum HitTarget {
     SessionFocusBranch(String),
     SessionToggleCompare(Option<(String, String)>),
     SessionSwapCompare,
+    SolveToggleCollapse,
+    SolveDismiss,
+    SolveApplyCandidate(usize),
+    SolveCompareBranch(String),
     StopAgent,
     SelectLiveAgent(u64),
     CmdLogArea,

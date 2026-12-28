@@ -688,6 +688,10 @@ impl Inspector {
                 "COPY VEC4",
                 "copy linear HDR vec4(r, g, b, a) literal for .ent kernels",
             ),
+            HitTarget::FieldScopeSlice(delta) => FooterHint::active(
+                if *delta < 0 { "SLICE Z-" } else { "SLICE Z+" },
+                "step 3D Volume Field Scope cross-section slice along Z",
+            ),
             HitTarget::SelectPreviewNode(None) => {
                 FooterHint::active("FINAL OUT", "restore live viewport to final scene output")
             }
@@ -913,6 +917,21 @@ impl Inspector {
             HitTarget::SessionSwapCompare => FooterHint::active(
                 "SWAP A|B",
                 "swap left (A) and right (B) comparison universes",
+            ),
+            HitTarget::SolveToggleCollapse => FooterHint::active(
+                "SOLVE CARD",
+                "fold or expand Multiverse x Adjoint solve basin details",
+            ),
+            HitTarget::SolveDismiss => {
+                FooterHint::active("DISMISS", "close active Solve Basin Card · :solve clear")
+            }
+            HitTarget::SolveApplyCandidate(rank) => FooterHint::active(
+                format!("APPLY #{}", rank + 1),
+                "apply solved candidate values to live scene params (or copy assignment)",
+            ),
+            HitTarget::SolveCompareBranch(br) => FooterHint::active(
+                "COMPARE A|B",
+                format!("launch live A/B wipe curtain comparing HEAD vs `{br}`"),
             ),
             HitTarget::StopAgent => {
                 FooterHint::active("STOP", "interrupt active @agent turn cleanly · :stop")

@@ -219,6 +219,7 @@ struct InspectorStaticKey {
     backdrop_zoom_pct: Option<u32>,
     probe_rev: u64,
     compare_rev: u64,
+    field_scope_rev: u64,
     wave_rev: u64,
 }
 
@@ -245,6 +246,7 @@ struct PenOverlayKey {
     mark_label: Option<(i32, i32, u8, String)>,
     probe_rev: u64,
     compare_rev: u64,
+    field_scope_rev: u64,
 }
 
 /// Hardware-independent Studio Host shared by Native Rust Player and Web Player.
@@ -261,6 +263,8 @@ pub struct StudioHost {
     pub probe: crate::probe::PixelProbe,
     /// Live Multiverse A/B Wipe Curtain comparison over the Player viewport.
     pub compare: crate::compare::CompareCurtain,
+    /// Live non-image Typed Field visualizer (zero GPU readback when inactive).
+    pub field_scope: crate::field_scope::FieldScope,
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     inspector_prev_pixels: Vec<u32>,
@@ -320,6 +324,7 @@ impl StudioHost {
             stage: StageComposer::new(),
             probe: crate::probe::PixelProbe::default(),
             compare: crate::compare::CompareCurtain::default(),
+            field_scope: crate::field_scope::FieldScope::default(),
             cmd_overlay: None,
             inspector_overlay: None,
             inspector_prev_pixels: Vec::new(),
@@ -730,6 +735,27 @@ impl StudioHost {
         )
     }
 
+    /// Samples the live non-image Typed Field Scope when a non-pixel node is
+    /// previewed. Strictly zero GPU readbacks (`dl: 0`) when preview is final
+    /// output or an `Image` node.
+    #[inline]
+    pub fn sample_field_scope_if_due(
+        &mut self,
+        suppressed: bool,
+        session: &mut Session,
+        play: &Play,
+        now_s: f64,
+    ) -> bool {
+        if !self.is_active(suppressed) || session.stage_is_active() {
+            if self.field_scope.is_active() {
+                self.field_scope.reset();
+                return true;
+            }
+            return false;
+        }
+        self.field_scope.sample_if_due(session, play, now_s)
+    }
+
     /// Resets the tracked cursor hint to [`InspectorCursor::Default`].
     #[inline]
     pub fn reset_cursor(&mut self) {
@@ -895,6 +921,7 @@ impl StudioHost {
             self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
             self.probe.reset();
             self.compare.reset();
+            self.field_scope.reset();
             self.frozen_resize_dims = None;
             self.scene_buttons = 0;
             self.studio_buttons = 0;
@@ -922,6 +949,7 @@ impl StudioHost {
         self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
         self.probe.reset();
         self.compare.reset();
+        self.field_scope.reset();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
         self.studio_buttons = 0;
@@ -1447,6 +1475,7 @@ impl StudioHost {
                 backdrop_zoom_pct,
                 probe_rev: self.probe.rev(),
                 compare_rev: self.compare.rev(),
+                field_scope_rev: self.field_scope.rev(),
                 wave_rev: if self.inspector.is_open()
                     && self.inspector.active_tab() == InspectorTab::Debug
                 {
@@ -1564,6 +1593,7 @@ impl StudioHost {
                 .compare
                 .branches()
                 .map(|(a, b)| (a.to_owned(), b.to_owned())),
+            field_scope: self.field_scope.snapshot.clone(),
         };
         let mut panel = self
             .inspector_overlay
@@ -1671,14 +1701,22 @@ impl StudioHost {
             && self.compare.is_active()
             && !session.stage_is_active()
             && !self.inspector.is_maximized();
+        let need_field_scope = self.is_active(suppressed)
+            && self.field_scope.is_active()
+            && !session.stage_is_active()
+            && !self.inspector.is_maximized()
+            && !(self.inspector.is_open() && self.inspector.active_tab() == InspectorTab::Debug);
         let need_pen = play.pen_active()
             || play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
         let has_insp = self.inspector_ref(suppressed).is_some();
         let has_hud = play.panel().is_some();
         let has_cmd = self.cmd_panel(suppressed).is_some();
-        let need_composite =
-            need_pen || need_probe || need_compare || (has_insp && (has_hud || has_cmd));
+        let need_composite = need_pen
+            || need_probe
+            || need_compare
+            || need_field_scope
+            || (has_insp && (has_hud || has_cmd));
         if !need_composite {
             self.pen_overlay = None;
             return;
@@ -1716,6 +1754,11 @@ impl StudioHost {
             mark_label: mark_label_sig,
             probe_rev: if need_probe { self.probe.rev() } else { 0 },
             compare_rev: if need_compare { self.compare.rev() } else { 0 },
+            field_scope_rev: if need_field_scope {
+                self.field_scope.rev()
+            } else {
+                0
+            },
         };
         if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -1794,6 +1837,11 @@ impl StudioHost {
             let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
             self.compare
                 .draw_overlay(&mut panel, vp, scale_px, self.inspector.theme());
+        }
+        if need_field_scope {
+            let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            self.field_scope
+                .draw_canvas_overlay(&mut panel, vp, scale_px, self.inspector.theme());
         }
         if need_probe {
             self.probe.draw_canvas_overlay(
@@ -2213,6 +2261,37 @@ impl StudioHost {
 
         let res = if res != StudioButtonResult::PassThrough {
             res
+        } else if active
+            && self.field_scope.is_active()
+            && !self.inspector.is_maximized()
+            && !(self.inspector.is_open() && self.inspector.active_tab() == InspectorTab::Debug)
+            && down
+            && which == 0
+            && !session.stage_is_active()
+            && let Some(hit) = self
+                .field_scope
+                .hit_test(self.cursor_pos.0, self.cursor_pos.1)
+        {
+            match hit {
+                crate::field_scope::FieldScopeHit::Close => {
+                    play.set_preview_node(session, None);
+                    self.field_scope.reset();
+                    self.cmd.show_toast("preview: final output", false);
+                }
+                crate::field_scope::FieldScopeHit::SlicePrev => {
+                    if self.field_scope.step_volume_slice(-1) {
+                        let _ = self.field_scope.sample_if_due(session, play, now_s);
+                    }
+                }
+                crate::field_scope::FieldScopeHit::SliceNext => {
+                    if self.field_scope.step_volume_slice(1) {
+                        let _ = self.field_scope.sample_if_due(session, play, now_s);
+                    }
+                }
+                crate::field_scope::FieldScopeHit::Body => {}
+            }
+            play.wake();
+            StudioButtonResult::Inspector(InspectorAction::Consumed)
         } else if active
             && self.compare.is_active()
             && !self.inspector.is_maximized()

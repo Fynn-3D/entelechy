@@ -56,11 +56,17 @@ impl<H: WindowHooks> WindowRunner<H> {
         } else {
             false
         };
+        let scope_changed =
+            self.studio
+                .sample_field_scope_if_due(standalone, &mut self.session, &self.play);
         let cmd_changed = self.refresh_cmd_overlay(view);
         let insp_rev_before = self.studio.insp_rev(standalone);
         #[cfg(feature = "studio")]
         let insp_user_changed = if self.studio_active() {
-            self.studio.take_inspector_user_changed() || backdrop_changed || probe_changed
+            self.studio.take_inspector_user_changed()
+                || backdrop_changed
+                || probe_changed
+                || scope_changed
         } else {
             false
         };
@@ -80,7 +86,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 standalone,
                 &self.session,
                 &self.play,
-                insp_changed || cmd_changed || backdrop_changed || probe_changed,
+                insp_changed || cmd_changed || backdrop_changed || probe_changed || scope_changed,
                 insp_user_changed,
                 self.hooks.is_serving(),
                 audio_active,
@@ -105,6 +111,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                         || cmd_changed
                         || backdrop_changed
                         || probe_changed
+                        || scope_changed
                         || self.studio.cmd_open(standalone))
                 {
                     if let Some(output) = self.last_output {
@@ -126,18 +133,30 @@ impl<H: WindowHooks> WindowRunner<H> {
             Frame::Shown(shown) => {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
                 self.studio.record_frame_ms(standalone, elapsed_ms);
-                self.last_output = Some(shown.picture);
+                let display_handle = if self.session.is_picture(shown.picture) {
+                    shown.picture
+                } else {
+                    self.session
+                        .picture_of(&shown.report)
+                        .unwrap_or(shown.picture)
+                };
+                self.last_output = Some(display_handle);
                 let _ = self.studio.sample_probe_if_due(
                     standalone,
                     &mut self.session,
                     &self.play,
-                    shown.picture,
+                    display_handle,
+                );
+                let _ = self.studio.sample_field_scope_if_due(
+                    standalone,
+                    &mut self.session,
+                    &self.play,
                 );
                 // Feed or synchronize audio before swapchain presentation so
                 // VSync or display waits never delay the sound ring.
                 self.sync_audio_after_frame(view, shown.sound);
                 let presenting = clock();
-                let (placement, path, downloaded) = self.show(shown.picture);
+                let (placement, path, downloaded) = self.show(display_handle);
                 let full_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_full_frame_ms = Some(match self.last_full_frame_ms {
                     Some(prev) => prev * 0.70 + full_ms * 0.30,

@@ -1252,6 +1252,10 @@ impl Inspector {
                 | HitTarget::CmdHelp
                 | HitTarget::CmdClear
                 | HitTarget::ToggleSessionScope
+                | HitTarget::SolveToggleCollapse
+                | HitTarget::SolveDismiss
+                | HitTarget::SolveApplyCandidate(_)
+                | HitTarget::SolveCompareBranch(_)
                 | HitTarget::StopAgent
                 | HitTarget::SelectLiveAgent(_)
                 | HitTarget::CmdLogArea
@@ -1812,6 +1816,7 @@ impl Inspector {
             HitTarget::UnlockProbe => InspectorAction::UnlockProbe,
             HitTarget::CopyProbeHex(hex) => InspectorAction::CopyText(hex),
             HitTarget::CopyProbeVec4(v4) => InspectorAction::CopyText(v4),
+            HitTarget::FieldScopeSlice(delta) => InspectorAction::StepFieldScopeSlice(delta),
             HitTarget::SelectPreviewNode(node) => InspectorAction::SelectPreviewNode(node),
             HitTarget::StartServe => InspectorAction::StartServe(None),
             HitTarget::CopyMcp => match protocol.attach_command() {
@@ -2344,6 +2349,61 @@ impl Inspector {
             },
             HitTarget::SessionSwapCompare => {
                 InspectorAction::SubmitCommand("compare swap".to_owned())
+            }
+            HitTarget::SolveToggleCollapse => {
+                self.solve_card_collapsed = !self.solve_card_collapsed;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::SolveDismiss => {
+                self.solve_snapshot = None;
+                self.solve_card_collapsed = false;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::SolveApplyCandidate(rank) => {
+                if let Some(snap) = self.solve_snapshot.clone() {
+                    let cand_vals = snap
+                        .candidates
+                        .iter()
+                        .find(|c| c.rank == rank)
+                        .map(|c| c.values.as_slice())
+                        .unwrap_or(snap.values.as_slice());
+                    match crate::solve_ui::apply_solved_values_to_session(session, cand_vals) {
+                        Ok(applied) => {
+                            let label = applied.join(", ");
+                            if let Some(live) = self.solve_snapshot.as_mut() {
+                                live.applied_params = applied;
+                            }
+                            self.push_console_line(
+                                super::ConsoleLineKind::Ok,
+                                format!("solve #{}: applied {label}", rank + 1),
+                            );
+                            self.bump();
+                            InspectorAction::GraphEdited {
+                                summary: format!("solve #{}: applied {label}", rank + 1),
+                                committed: false,
+                            }
+                        }
+                        Err(_) => {
+                            let text = cand_vals
+                                .iter()
+                                .map(|(k, v)| format!("{k}={}", crate::solve_ui::fmt_scalar(*v)))
+                                .collect::<Vec<_>>()
+                                .join("  ");
+                            if text.is_empty() {
+                                InspectorAction::Consumed
+                            } else {
+                                InspectorAction::CopyText(text)
+                            }
+                        }
+                    }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::SolveCompareBranch(branch) => {
+                InspectorAction::SubmitCommand(format!("compare {branch}"))
             }
             HitTarget::StopAgent => {
                 self.cmd_focused = true;

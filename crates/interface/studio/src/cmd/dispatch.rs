@@ -94,8 +94,9 @@ impl CommandPalette {
         };
         let cmd = cmd_raw.to_ascii_lowercase();
         let args = &tokens[1..];
+        let raw_args = trimmed[cmd_raw.len()..].trim();
 
-        match self.dispatch(&cmd, args, session, play) {
+        match self.dispatch(&cmd, args, raw_args, session, play) {
             Ok(DispatchResult::Done(msg)) => {
                 self.open = false;
                 self.input.clear();
@@ -253,7 +254,8 @@ impl CommandPalette {
         };
         let cmd = cmd_raw.to_ascii_lowercase();
         let args = &tokens[1..];
-        match self.dispatch(&cmd, args, session, play) {
+        let raw_args = clean[cmd_raw.len()..].trim();
+        match self.dispatch(&cmd, args, raw_args, session, play) {
             Ok(DispatchResult::Done(msg)) => ConsoleExecution {
                 lines: vec![(msg, false)],
                 outcome: CommandOutcome::Handled,
@@ -321,6 +323,7 @@ impl CommandPalette {
         &mut self,
         cmd: &str,
         args: &[String],
+        raw_args: &str,
         session: &mut Session,
         play: &mut Play,
     ) -> Result<DispatchResult, String> {
@@ -593,6 +596,7 @@ impl CommandPalette {
                 };
                 Ok(DispatchResult::Inspector(target))
             }
+            "solve" => Ok(DispatchResult::Inspector(Some(format!("solve:{raw_args}")))),
             "compare" | "wipe" | "ab" => {
                 let target = match args {
                     [] => {

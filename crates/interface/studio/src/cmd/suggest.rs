@@ -110,6 +110,10 @@ impl CommandPalette {
                     r#"{"op":"param","name":"","value":0}"#,
                     "set a declared param",
                 ),
+                (
+                    r#"{"op":"solve","constraints":[""],"universes":8,"keep_branches":true}"#,
+                    "Multiverse x Adjoint constraint solve",
+                ),
             ];
             let needle = raw_trimmed.to_ascii_lowercase();
             let mut out = Vec::new();
@@ -501,6 +505,52 @@ impl CommandPalette {
                         active: false,
                     })
                     .collect()
+            }
+            "solve" => {
+                let mut out = Vec::new();
+                const OPTS: &[(&str, &str, bool)] = &[
+                    ("u=8", "explore 8 Halton parallel universes", false),
+                    ("min=", "minimize scalar objective expression", false),
+                    ("steps=8", "checkpointed multi-frame BPTT horizon", false),
+                    (
+                        "keep",
+                        "save distinct solution basins as Multiverse branches",
+                        false,
+                    ),
+                    (
+                        "apply",
+                        "atomically apply winning params / CoW-merge winner",
+                        false,
+                    ),
+                    ("clear", "dismiss active Solve Basin Card in SESSION", true),
+                ];
+                for &(opt, desc, quick) in OPTS {
+                    if needle.is_empty() || opt.starts_with(&needle) {
+                        let comp = format!("{base} {opt}");
+                        out.push(PaletteRow {
+                            primary: opt.to_owned(),
+                            detail: desc.to_owned(),
+                            completion: Some(comp.clone()),
+                            quick_exec: (quick && prefix_tokens.len() == 1).then_some(comp),
+                            active: false,
+                        });
+                    }
+                }
+                if let Some(graph) = session.graph() {
+                    for p in &graph.params {
+                        if p.name.to_ascii_lowercase().contains(&needle) {
+                            let comp = format!("{base} {}", p.name);
+                            out.push(PaletteRow {
+                                primary: p.name.clone(),
+                                detail: format!("scene param ({})", p.ty),
+                                completion: Some(comp),
+                                quick_exec: None,
+                                active: session.params().contains_key(&p.name),
+                            });
+                        }
+                    }
+                }
+                out
             }
             "dock" => {
                 const DOCKS: &[(&str, &str)] = &[

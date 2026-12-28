@@ -55,6 +55,20 @@ pub fn preview_port_and_kind(session: &Session, node: &NodeId) -> (String, Previ
         return ("result".to_owned(), PreviewKind::Other);
     };
     let Some(kv) = session.runtime().kernel(&n.kernel) else {
+        if let Some(handle) = session.cached(node, "result")
+            && let (Ok(domain), Ok(schema)) = (
+                session.runtime().host().domain(handle),
+                session.runtime().host().schema(handle),
+            )
+        {
+            let kind = match domain.shape() {
+                Shape::Grid if schema.is_pixel() => PreviewKind::Image,
+                Shape::Grid => PreviewKind::Grid,
+                Shape::Volume => PreviewKind::Volume,
+                Shape::Rows => PreviewKind::Line,
+            };
+            return ("result".to_owned(), kind);
+        }
         return ("result".to_owned(), PreviewKind::Other);
     };
     let ports = &kv.manifest().outputs;

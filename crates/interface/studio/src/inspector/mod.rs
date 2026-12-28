@@ -195,6 +195,10 @@ pub struct Inspector {
     /// When false (default), multi-universe `SESSION` follows the focused
     /// universe just like `GRAPH` and `DEBUG`; when true, shows all universes.
     session_scope_all: bool,
+    /// Latest live `:solve` or MCP `op: "solve"` Multiverse × Adjoint snapshot.
+    solve_snapshot: Option<crate::solve_ui::SolveSnapshot>,
+    /// Whether the frosted Solve Basin Card is folded to a single header strip.
+    solve_card_collapsed: bool,
     /// Self-settling damped micro-motion envelopes (0% CPU when resting).
     motion: UiMotion,
     /// Latest host animation clock mirrored into seam breathing helpers.
@@ -326,6 +330,8 @@ impl Default for Inspector {
             has_working_agent: false,
             session_universe: None,
             session_scope_all: false,
+            solve_snapshot: None,
+            solve_card_collapsed: false,
             motion: UiMotion::default(),
             last_anim_time: 0.0,
             breathing_seams: Vec::new(),
@@ -1836,6 +1842,30 @@ impl Inspector {
         Ok(format!("{node_name}: {summary}"))
     }
 
+    /// Stores the latest `:solve` or MCP `op: "solve"` telemetry snapshot and
+    /// expands the frosted Solve Basin Card in `SESSION`.
+    pub fn set_solve_snapshot(&mut self, snap: crate::solve_ui::SolveSnapshot) {
+        self.solve_snapshot = Some(snap);
+        self.solve_card_collapsed = false;
+        self.bump();
+    }
+
+    /// Dismisses the active Solve Basin Card. Returns `true` if one was visible.
+    pub fn clear_solve_snapshot(&mut self) -> bool {
+        if self.solve_snapshot.take().is_some() {
+            self.solve_card_collapsed = false;
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Latest live `:solve` or MCP `op: "solve"` snapshot, if any.
+    pub fn solve_snapshot(&self) -> Option<&crate::solve_ui::SolveSnapshot> {
+        self.solve_snapshot.as_ref()
+    }
+
     /// Clears transient drag/edit/scene-cache state after a scene or capsule switch
     /// while preserving the human's workspace layout (dock, splits, and collapsed panes).
     pub fn on_scene_switch(&mut self) {
@@ -1867,6 +1897,8 @@ impl Inspector {
         self.search_match_idx = 0;
         self.debug_preview_scroll = 0;
         self.frame_wave.clear();
+        self.solve_snapshot = None;
+        self.solve_card_collapsed = false;
         self.scrub = None;
         self.scroll_drag = None;
         self.panel_drag = None;

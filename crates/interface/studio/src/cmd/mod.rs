@@ -163,6 +163,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "E-Graph optimize a node's Kernel with formal equivalence proof & atomic hot-swap",
     },
     CommandSpec {
+        name: "solve",
+        usage: "solve <c1>[; <c2>] [min=<expr>] [u=<1..64>] [steps=<T>] [keep] [apply]",
+        summary: "bidirectional constraint & Multiverse x Adjoint global-local solver",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

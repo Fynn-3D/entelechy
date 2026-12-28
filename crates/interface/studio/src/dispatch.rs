@@ -244,6 +244,7 @@ impl StudioHost {
                         .map(|n| n.id.clone())
                 });
                 play.set_preview_node(session, target);
+                let _ = self.field_scope.sample_if_due(session, play, play.now());
                 play.wake();
                 Some(StudioEffect::Redraw {
                     stop_audio: false,
@@ -364,6 +365,16 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
+            InspectorAction::StepFieldScopeSlice(delta) => {
+                if self.field_scope.step_volume_slice(delta) {
+                    let _ = self.field_scope.sample_if_due(session, play, play.now());
+                }
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
             InspectorAction::CancelAgent => {
                 Some(self.cancel_active_agent_work(None, false, session, play))
             }
@@ -436,6 +447,78 @@ impl StudioHost {
                         stop_audio: ok,
                         refresh_stage: ok,
                     };
+                }
+                if let Some(rest) = arg.as_deref().and_then(|s| s.strip_prefix("solve:")) {
+                    match crate::solve_ui::parse_solve_command(rest) {
+                        Ok(crate::solve_ui::SolveCommand::Clear) => {
+                            let cleared = self.inspector.clear_solve_snapshot();
+                            let msg = if cleared {
+                                "solve card cleared"
+                            } else {
+                                "no active solve card"
+                            };
+                            self.report_effect_info(msg, from_console, play);
+                            return StudioEffect::Redraw {
+                                stop_audio: false,
+                                refresh_stage: false,
+                            };
+                        }
+                        Ok(crate::solve_ui::SolveCommand::Run(req)) => {
+                            let started = entelechy_kernel::clock::now();
+                            let ctx = session.last_context();
+                            match session.solve_constraints(&ctx, &req) {
+                                Ok(out) => {
+                                    let elapsed_ms = started
+                                        .and_then(|s0| {
+                                            entelechy_kernel::clock::now()
+                                                .map(|s1| s1.since(s0).as_secs_f32() * 1000.0)
+                                        })
+                                        .unwrap_or(0.0);
+                                    let snap = crate::solve_ui::SolveSnapshot::from_session_result(
+                                        &req, &out, elapsed_ms, "studio",
+                                    );
+                                    let summary = snap.summary_line();
+                                    let mutated = req.keep_branches
+                                        || !snap.applied_params.is_empty()
+                                        || snap.merged_into.is_some();
+                                    self.inspector.set_solve_snapshot(snap);
+                                    let active_u = active_universe_name(session);
+                                    self.inspector.push_protocol_event_in(
+                                        "solve",
+                                        "studio",
+                                        rest,
+                                        true,
+                                        summary.clone(),
+                                        elapsed_ms,
+                                        active_u,
+                                    );
+                                    if mutated {
+                                        self.stage.invalidate_badges();
+                                    }
+                                    self.inspector.open_tab(InspectorTab::Session);
+                                    self.report_effect_result(Ok(summary), from_console, play);
+                                    return StudioEffect::Redraw {
+                                        stop_audio: mutated,
+                                        refresh_stage: mutated,
+                                    };
+                                }
+                                Err(err) => {
+                                    self.report_effect_result(Err(err), from_console, play);
+                                    return StudioEffect::Redraw {
+                                        stop_audio: false,
+                                        refresh_stage: false,
+                                    };
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.report_effect_result(Err(err), from_console, play);
+                            return StudioEffect::Redraw {
+                                stop_audio: false,
+                                refresh_stage: false,
+                            };
+                        }
+                    }
                 }
                 if arg
                     .as_deref()
@@ -612,6 +695,17 @@ impl StudioHost {
                 self.inspector.mark_kernel_touched(kid);
             }
             if op == "universe" {
+                self.stage.invalidate_badges();
+            }
+            if op == "solve"
+                && let Some(snap) = crate::solve_ui::SolveSnapshot::from_protocol_json(
+                    request_line,
+                    response_line,
+                    elapsed_ms,
+                    from,
+                )
+            {
+                self.inspector.set_solve_snapshot(snap);
                 self.stage.invalidate_badges();
             }
         }

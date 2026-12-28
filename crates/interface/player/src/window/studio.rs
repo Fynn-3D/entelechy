@@ -344,6 +344,25 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn sample_field_scope_if_due(
+        &mut self,
+        standalone: bool,
+        session: &mut entelechy_session::Session,
+        play: &Play,
+    ) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.host
+                .sample_field_scope_if_due(standalone, session, play, clock())
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = (standalone, session, play);
+            false
+        }
+    }
+
+    #[inline]
     pub(super) fn take_backdrop_changed(&mut self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {

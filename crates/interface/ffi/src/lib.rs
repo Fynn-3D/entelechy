@@ -200,6 +200,9 @@ struct Held {
     /// Last evaluated Multiverse Stage frame while `session.stage_is_active()`.
     #[cfg(feature = "full")]
     stage_frame: Option<entelechy_session::StageFrame>,
+    /// Last evaluated Multiverse A/B Wipe Curtain frame while compare is active.
+    #[cfg(feature = "full")]
+    compare_frame: Option<entelechy_session::ComparePairFrame>,
     /// Last `(width, height, scale)` seen by `entelechy_play_frame`.
     #[cfg(feature = "full")]
     last_view: (f32, f32, f32),
@@ -223,6 +226,11 @@ pub use studio::*;
 /// Where a presented picture landed (`None`: the canvas took no frame)
 /// and its size.
 type Presented = (Option<entelechy_stage::Placement>, (u32, u32));
+
+/// Signed backdrop-aware placement (`PlacedRect`) and image size for Studio
+/// single-view and A/B Wipe Curtain presentation.
+#[cfg(feature = "full")]
+type PresentedRect = (Option<entelechy_stage::PlacedRect>, (u32, u32));
 
 /// Tile placements and image sizes returned from presenting a Multiverse Stage.
 #[cfg(feature = "full")]
@@ -316,22 +324,23 @@ impl Held {
         Ok((window_width, window_height))
     }
 
-    /// Draws `handle` from the GPU into `viewport` on `canvas` while
-    /// compositing the active Studio overlay directly from disjoint `Held`
-    /// fields (zero panel clone).
+    /// Draws `handle` from the GPU into `viewport` on `canvas` with the live
+    /// Backdrop transform while compositing the active Studio overlay directly
+    /// from disjoint `Held` fields (zero panel clone).
     #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn present_with_studio_overlay(
         &mut self,
         canvas: &str,
         handle: Handle,
         viewport: entelechy_stage::Placement,
-    ) -> Result<Option<Presented>, String> {
+    ) -> Result<Option<PresentedRect>, String> {
         let Some(display) = &self.display else {
             return Ok(None);
         };
         let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
             return Ok(None);
         };
+        let backdrop = self.studio.host.backdrop_transform(self.play.replaying());
         let overlay = studio::build_overlay(&self.studio, &self.play);
         if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
             if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
@@ -341,13 +350,14 @@ impl Held {
                 self.presenter = Some((canvas.to_owned(), presenter));
             }
             let (_, presenter) = self.presenter.as_mut().expect("just made");
-            let placed = display.present_in(
+            let placed = display.present_in_view(
                 presenter,
                 device,
                 width,
                 height,
                 encoding,
                 viewport,
+                backdrop,
                 window_width,
                 window_height,
                 overlay,
@@ -357,18 +367,88 @@ impl Held {
         let (window_width, window_height) =
             Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
         let (_, presenter) = self.presenter.as_mut().expect("just made");
-        let placed = display.present_in(
+        let placed = display.present_in_view(
             presenter,
             device,
             width,
             height,
             encoding,
             viewport,
+            backdrop,
             window_width,
             window_height,
             overlay,
         )?;
         Ok(Some((placed, (width, height))))
+    }
+
+    /// Presents the active Multiverse A/B Wipe Curtain directly from WebGPU in
+    /// a single zero-readback pass (2 clipped tiles sharing Backdrop pan/zoom).
+    /// Returns `Ok(None)` on WebGL2 or host-resident outputs so callers cleanly
+    /// fall back to `entelechy_play_pixels`.
+    #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn present_compare_on(
+        &mut self,
+        canvas: &str,
+        viewport: entelechy_stage::Placement,
+    ) -> Result<Option<PresentedRect>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        if display.webgl_canvas_size(canvas)?.is_some() {
+            return Ok(None);
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
+        let Some(pair) = self.compare_frame.as_ref() else {
+            return Ok(None);
+        };
+        if viewport.width == 0 || viewport.height == 0 {
+            let overlay = studio::build_overlay(&self.studio, &self.play);
+            let display = self.display.as_ref().expect("display present");
+            let (_, presenter) = self.presenter.as_mut().expect("just made");
+            let shown = display.present_blank(presenter, window_width, window_height, overlay)?;
+            return Ok(Some((
+                shown.then_some(entelechy_stage::PlacedRect::default()),
+                (0, 0),
+            )));
+        }
+        let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
+        let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
+        let (Some((da, wa, ha, ea)), Some((db, wb, hb, eb))) = (dev_a, dev_b) else {
+            return Ok(None);
+        };
+        let backdrop = self.studio.host.backdrop_transform(self.play.replaying());
+        let (clip_a, clip_b) = self.studio.host.compare.split_clips(viewport);
+        let place_a = entelechy_stage::place_in_viewport(wa, ha, viewport, backdrop);
+        let place_b = entelechy_stage::place_in_viewport(wb, hb, viewport, backdrop);
+        let gpu_tiles = [
+            entelechy_gpu::present::Tile {
+                device: Some(da),
+                width: wa,
+                height: ha,
+                encoding: ea,
+                cell: clip_a,
+                placed: Some(place_a),
+                reticle: None,
+            },
+            entelechy_gpu::present::Tile {
+                device: Some(db),
+                width: wb,
+                height: hb,
+                encoding: eb,
+                cell: clip_b,
+                placed: Some(place_b),
+                reticle: None,
+            },
+        ];
+        let overlay = studio::build_overlay(&self.studio, &self.play);
+        let display = self.display.as_ref().expect("display present");
+        let (_, presenter) = self.presenter.as_mut().expect("just made");
+        match display.present_tiles(presenter, &gpu_tiles, window_width, window_height, overlay)? {
+            Some(_) => Ok(Some((Some(place_a), (wa, ha)))),
+            None => Ok(Some((None, (wa, ha)))),
+        }
     }
 
     #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
@@ -421,7 +501,22 @@ impl Held {
         _canvas: &str,
         _handle: Handle,
         _viewport: entelechy_stage::Placement,
-    ) -> Result<Option<Presented>, String> {
+    ) -> Result<Option<PresentedRect>, String> {
+        Err(
+            "a picture is presented on a page's canvas; a program reads it with entelechy_output"
+                .into(),
+        )
+    }
+
+    #[cfg(all(
+        feature = "full",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(crate) fn present_compare_on(
+        &mut self,
+        _canvas: &str,
+        _viewport: entelechy_stage::Placement,
+    ) -> Result<Option<PresentedRect>, String> {
         Err(
             "a picture is presented on a page's canvas; a program reads it with entelechy_output"
                 .into(),
@@ -778,6 +873,8 @@ fn new_session(
             save_bytes: Vec::new(),
             #[cfg(feature = "full")]
             stage_frame: None,
+            #[cfg(feature = "full")]
+            compare_frame: None,
             #[cfg(feature = "full")]
             last_view: (0.0, 0.0, 1.0),
             #[cfg(feature = "full")]
@@ -3340,6 +3437,160 @@ output picture <- paint.result;
         let att = req(r#"{"op":"attention","probe":true}"#);
         assert!(att.contains("\"window\":true"), "{att}");
         assert!(att.contains("\"universe\":\"blue\""), "{att}");
+
+        unsafe { entelechy_close(sess) };
+    }
+
+    /// WebAssembly / C ABI A/B Wipe Curtain parity: renders two parallel
+    /// universes side-by-side through `entelechy_play_frame` +
+    /// `entelechy_play_pixels`, swaps A <-> B live, and closes cleanly.
+    #[cfg(feature = "full")]
+    #[test]
+    fn multiverse_compare_curtain_renders_split_branches_in_ffi() {
+        let files = entelechy_files();
+        let s_path = CString::new("work/scene.esn").unwrap();
+        let s_src = br#"param hue: Float = 0.0;
+kernel cmp_paint@1 {
+    requires { field.write; }
+    param hue: Float = 0.0;
+    output result: Image;
+    compute {
+        if hue > 0.5 {
+            return vec4(0.1, 0.2, 0.95, 1.0);
+        }
+        return vec4(0.95, 0.2, 0.1, 1.0);
+    }
+}
+node paint: cmp_paint@1 {
+    domain = vec2(64, 32);
+    hue = hue;
+}
+output picture <- paint.result;
+"#;
+        assert_eq!(
+            unsafe { entelechy_files_put(files, s_path.as_ptr(), s_src.as_ptr(), s_src.len()) },
+            0
+        );
+        let cpu = CString::new("cpu").unwrap();
+        let sess = unsafe { entelechy_open_files(files, s_path.as_ptr(), cpu.as_ptr()) };
+        assert!(!sess.is_null());
+        unsafe { entelechy_files_free(files) };
+
+        assert_eq!(unsafe { entelechy_play_set_studio(sess, 1) }, 0);
+
+        let fork_req =
+            CString::new(r#"{"op":"universe","action":"fork","name":"blue","params":{"hue":1.0}}"#)
+                .unwrap();
+        let forked = unsafe { CStr::from_ptr(entelechy_request(sess, fork_req.as_ptr())) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(forked.contains("\"ok\""), "{forked}");
+
+        let run_cmd = |cmd: &str| {
+            let colon = CString::new(":").unwrap();
+            let enter = CString::new("Enter").unwrap();
+            let key = CString::new("A").unwrap();
+            let typed = CString::new(cmd).unwrap();
+            unsafe {
+                assert_eq!(
+                    entelechy_play_key_ext(
+                        sess,
+                        colon.as_ptr(),
+                        colon.as_ptr(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    ),
+                    1
+                );
+                assert_eq!(
+                    entelechy_play_key_ext(
+                        sess,
+                        key.as_ptr(),
+                        typed.as_ptr(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    ),
+                    1
+                );
+                assert_eq!(
+                    entelechy_play_key_ext(
+                        sess,
+                        enter.as_ptr(),
+                        std::ptr::null(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    ),
+                    1
+                );
+            }
+        };
+
+        // Launch A/B Wipe Curtain comparing red `main` (left) vs blue `blue` (right).
+        run_cmd("compare main blue");
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 160.0, 80.0, 1.0, 0.0) },
+            0
+        );
+        let ptr = unsafe { entelechy_play_pixels(sess, 160, 80) };
+        assert!(!ptr.is_null());
+        let buf = unsafe { std::slice::from_raw_parts(ptr, 160 * 80) };
+        let left_px = buf[40 * 160 + 28];
+        let right_px = buf[40 * 160 + 132];
+        let (lr, lb) = ((left_px >> 16) & 255, left_px & 255);
+        let (rr, rb) = ((right_px >> 16) & 255, right_px & 255);
+        assert!(
+            lr > 200 && lb < 60,
+            "left half (A=main) must be red: 0x{left_px:06x}"
+        );
+        assert!(
+            rb > 200 && rr < 60,
+            "right half (B=blue) must be blue: 0x{right_px:06x}"
+        );
+
+        // Swap A <-> B live and verify colors flip across the wipe seam!
+        run_cmd("compare swap");
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 160.0, 80.0, 1.0, 0.0) },
+            0
+        );
+        let ptr2 = unsafe { entelechy_play_pixels(sess, 160, 80) };
+        assert!(!ptr2.is_null());
+        let buf2 = unsafe { std::slice::from_raw_parts(ptr2, 160 * 80) };
+        let left2 = buf2[40 * 160 + 28];
+        let right2 = buf2[40 * 160 + 132];
+        assert!(
+            (left2 & 255) > 200 && ((left2 >> 16) & 255) < 60,
+            "swapped left half (A=blue) must be blue: 0x{left2:06x}"
+        );
+        assert!(
+            ((right2 >> 16) & 255) > 200 && (right2 & 255) < 60,
+            "swapped right half (B=main) must be red: 0x{right2:06x}"
+        );
+
+        // Close A/B wipe cleanly and confirm single-universe rendering resumes.
+        run_cmd("compare off");
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 160.0, 80.0, 1.0, 0.0) },
+            0
+        );
+        let ptr3 = unsafe { entelechy_play_pixels(sess, 160, 80) };
+        assert!(!ptr3.is_null());
 
         unsafe { entelechy_close(sess) };
     }

@@ -301,11 +301,41 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     s.shown = None;
                     s.sound_fresh = false;
                 }
+                s.compare_frame = None;
                 s.stage_frame = Some(stage_frame);
                 return 0;
             }
             s.stage_frame = None;
             s.studio.host.stage.clear();
+            let suppressed = s.play.replaying();
+            if let Some((branch_a, branch_b)) = s
+                .studio
+                .host
+                .compare
+                .branches()
+                .filter(|_| s.studio.host.is_active(suppressed))
+                .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            {
+                let win_w = width.round().max(1.0) as u32;
+                let win_h = height.round().max(1.0) as u32;
+                let scale_px = view.scale.round().max(1.0) as u32;
+                if let Some(pair) = s.studio_evaluate_compare_frame(
+                    view, &branch_a, &branch_b, win_w, win_h, scale_px,
+                ) {
+                    *s.report.borrow_mut() = CString::default();
+                    s.last_report = pair.focused_report.clone();
+                    s.shown = pair.left.picture.map(|pic| (pic, pair.focused_sound));
+                    s.sound_fresh = pair.focused_sound.is_some();
+                    if let Some(report) = &pair.focused_report
+                        && let Some(look) = s.play.pointer_look(&mut s.session, report)
+                    {
+                        s.pointer_look = Some(look);
+                    }
+                    s.compare_frame = Some(pair);
+                    return 0;
+                }
+            }
+            s.compare_frame = None;
         }
         s.sound_fresh = false;
         #[cfg(feature = "full")]
@@ -343,17 +373,37 @@ pub unsafe extern "C" fn entelechy_play_frame(
                 1
             }
             Frame::Shown(shown) => {
+                let display_handle = if s.session.is_picture(shown.picture) {
+                    shown.picture
+                } else {
+                    s.session.picture_of(&shown.report).unwrap_or(shown.picture)
+                };
                 #[cfg(feature = "full")]
                 {
                     s.blank_stage_sig = None;
-                    let elapsed_ms = ((clock() - eval_started) * 1000.0) as f32;
+                    let now = clock();
+                    let elapsed_ms = ((now - eval_started) * 1000.0) as f32;
                     s.studio.record_frame_ms(elapsed_ms);
+                    let suppressed = s.play.replaying();
+                    let _ = s.studio.host.sample_probe_if_due(
+                        suppressed,
+                        &mut s.session,
+                        &s.play,
+                        display_handle,
+                        now,
+                    );
+                    let _ = s.studio.host.sample_field_scope_if_due(
+                        suppressed,
+                        &mut s.session,
+                        &s.play,
+                        now,
+                    );
                     *s.report.borrow_mut() = CString::default();
                     s.last_report = Some(shown.report.clone());
                 }
                 #[cfg(not(feature = "full"))]
                 let _ = eval_started;
-                s.shown = Some((shown.picture, shown.sound));
+                s.shown = Some((display_handle, shown.sound));
                 s.sound_fresh = shown.sound.is_some();
                 if let Some(look) = s.play.pointer_look(&mut s.session, &shown.report) {
                     s.pointer_look = Some(look);
@@ -403,6 +453,29 @@ pub unsafe extern "C" fn entelechy_play_present(
                 Err(message) => return s.fail(message),
             }
         }
+        #[cfg(feature = "full")]
+        if s.compare_frame.is_some() {
+            let started = clock();
+            let win_w = s.last_view.0.round().max(1.0) as u32;
+            let win_h = s.last_view.1.round().max(1.0) as u32;
+            let scale_px = s.last_view.2.round().max(1.0) as u32;
+            let viewport = s.studio_scene_viewport(win_w, win_h, scale_px);
+            match s.present_compare_on(&canvas, viewport) {
+                Ok(Some((placed, size))) => {
+                    s.studio.mark_inspector_uploaded();
+                    let path = if placed.is_some() {
+                        "presented on the device"
+                    } else {
+                        "window not ready"
+                    };
+                    s.play
+                        .placed_in(placed, size, path, false, clock() - started);
+                    return 0;
+                }
+                Ok(None) => return 1,
+                Err(message) => return s.fail(message),
+            }
+        }
         let Some((picture, _)) = s.shown else {
             #[cfg(feature = "full")]
             if s.play.panel().is_some() {
@@ -434,7 +507,7 @@ pub unsafe extern "C" fn entelechy_play_present(
                         "window not ready"
                     };
                     s.play
-                        .placed(placement, size, path, false, clock() - started);
+                        .placed_in(placement, size, path, false, clock() - started);
                     0
                 }
                 Ok(None) => 1,
@@ -569,6 +642,77 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             }
             return 0;
         }
+        #[cfg(feature = "full")]
+        if let Some(pair) = s.compare_frame.clone() {
+            s.pixels.clear();
+            s.pixels
+                .resize(width as usize * height as usize, 0x000A_0B0E);
+            let scale_px = s.last_view.2.round().max(1.0) as u32;
+            let vp = if is_live_size && s.studio_active() {
+                s.studio_scene_viewport(width, height, scale_px)
+            } else {
+                entelechy_stage::Placement {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }
+            };
+            let backdrop = s.studio.host.backdrop_transform(s.play.replaying());
+            let (clip_a, clip_b) = s.studio.host.compare.split_clips(vp);
+            let img_a = pair.left.picture.and_then(|h| s.session.picture(h).ok());
+            let img_b = pair.right.picture.and_then(|h| s.session.picture(h).ok());
+            let mut placed_a = entelechy_stage::PlacedRect::default();
+            let mut size_a = (0u32, 0u32);
+            if let Some(img) = &img_a {
+                size_a = (img.width(), img.height());
+                placed_a = entelechy_stage::place_in_viewport(size_a.0, size_a.1, vp, backdrop);
+                let _ = entelechy_stage::present_into_transformed(
+                    img.pixels(),
+                    size_a.0,
+                    size_a.1,
+                    clip_a,
+                    placed_a,
+                    width,
+                    height,
+                    &mut s.pixels,
+                );
+            }
+            if let Some(img) = &img_b {
+                let (wb, hb) = (img.width(), img.height());
+                let placed_b = entelechy_stage::place_in_viewport(wb, hb, vp, backdrop);
+                let _ = entelechy_stage::present_into_transformed(
+                    img.pixels(),
+                    wb,
+                    hb,
+                    clip_b,
+                    placed_b,
+                    width,
+                    height,
+                    &mut s.pixels,
+                );
+                if size_a == (0, 0) {
+                    size_a = (wb, hb);
+                    placed_a = placed_b;
+                }
+            }
+            if is_live_size {
+                if s.studio_active() {
+                    let mut buf = std::mem::take(&mut s.pixels);
+                    s.studio_stamp_cpu_pixels(&mut buf, width, height);
+                    s.pixels = buf;
+                    s.studio.mark_inspector_uploaded();
+                }
+                s.play.placed_in(
+                    (placed_a.width > 0.0 && placed_a.height > 0.0).then_some(placed_a),
+                    size_a,
+                    "downloaded and blitted",
+                    img_a.is_some() || img_b.is_some(),
+                    clock() - started,
+                );
+            }
+            return 0;
+        }
         // The picture read back; when it cannot be, the last is shown.
         let mut downloaded = false;
         if let Some((picture, _)) = s.shown
@@ -593,15 +737,25 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             }
         };
         #[cfg(feature = "full")]
-        let placement = entelechy_stage::present_into(
-            pixels,
-            *shown_width,
-            *shown_height,
-            viewport,
-            width,
-            height,
-            &mut s.pixels,
-        );
+        let placed_rect = {
+            let backdrop = if is_live_size && s.studio_active() {
+                s.studio.host.backdrop_transform(s.play.replaying())
+            } else {
+                entelechy_stage::BackdropTransform::IDENTITY
+            };
+            let rect =
+                entelechy_stage::place_in_viewport(*shown_width, *shown_height, viewport, backdrop);
+            entelechy_stage::present_into_transformed(
+                pixels,
+                *shown_width,
+                *shown_height,
+                viewport,
+                rect,
+                width,
+                height,
+                &mut s.pixels,
+            )
+        };
         #[cfg(not(feature = "full"))]
         let placement = entelechy_stage::present(
             pixels,
@@ -636,6 +790,15 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                 }
             }
             let size = (*shown_width, *shown_height);
+            #[cfg(feature = "full")]
+            s.play.placed_in(
+                (placed_rect.width > 0.0 && placed_rect.height > 0.0).then_some(placed_rect),
+                size,
+                "downloaded and blitted",
+                downloaded,
+                clock() - started,
+            );
+            #[cfg(not(feature = "full"))]
             s.play.placed(
                 Some(placement),
                 size,

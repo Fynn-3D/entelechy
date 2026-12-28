@@ -258,12 +258,34 @@ impl Held {
         let scale_px = raw_view.scale.round().max(1.0) as u32;
         let now = clock();
 
+        let backdrop_glided = self.studio.host.tick_backdrop(suppressed);
+        let backdrop_changed = backdrop_glided | self.studio.host.take_backdrop_changed();
+        let probe_changed = if let Some((pic, _)) = self.shown {
+            self.studio.host.sample_probe_if_due(
+                suppressed,
+                &mut self.session,
+                &self.play,
+                pic,
+                now,
+            )
+        } else {
+            false
+        };
+        let scope_changed = self.studio.host.sample_field_scope_if_due(
+            suppressed,
+            &mut self.session,
+            &self.play,
+            now,
+        );
         let cmd_changed =
             self.studio
                 .host
                 .refresh_cmd_overlay(&self.session, suppressed, win_w, win_h, scale_px);
         let insp_rev_before = self.studio.host.inspector_overlay_rev();
-        let user_changed = self.studio.host.take_inspector_user_changed();
+        let user_changed = self.studio.host.take_inspector_user_changed()
+            || backdrop_changed
+            || probe_changed
+            || scope_changed;
         let backend_label = self.studio_backend_label();
         let protocol_status = self.studio_protocol_status();
         self.studio.host.refresh_inspector_overlay(
@@ -279,11 +301,11 @@ impl Held {
         );
         let insp_changed = self.studio.host.inspector_overlay_rev() != insp_rev_before;
         let vp = self.studio_scene_viewport(win_w, win_h, scale_px);
-        let place = self.play.placement();
-        let pen_place = if place.width > 0 && place.height > 0 {
+        let place = self.play.placed_rect();
+        let pen_place = if place.width > 0.0 && place.height > 0.0 {
             place
         } else {
-            vp
+            entelechy_stage::PlacedRect::from(vp)
         };
         let out_sz = self.play.output_size();
         self.studio.host.refresh_pen_overlay(
@@ -300,20 +322,118 @@ impl Held {
 
         let audio_active = raw_view.rate > 0.0;
         let audio_cushioned = !audio_active || raw_view.queued >= (raw_view.rate * 0.055) as u32;
+        let ui_changed =
+            insp_changed || cmd_changed || backdrop_changed || probe_changed || scope_changed;
         let ui_only = self.shown.is_some()
             && self.studio.host.should_skip_3d_eval(
                 now,
                 suppressed,
                 &self.session,
                 &self.play,
-                insp_changed || cmd_changed,
+                ui_changed,
                 user_changed,
                 self.studio.bridge_addr.is_some(),
                 audio_active,
                 audio_cushioned,
                 None,
             );
-        (insp_changed || cmd_changed, ui_only)
+        (ui_changed, ui_only)
+    }
+
+    /// Evaluates two parallel Multiverse branches for the live A/B Wipe Curtain
+    /// and refreshes all Studio overlays (parity with native `WindowRunner::frame_compare`).
+    pub(crate) fn studio_evaluate_compare_frame(
+        &mut self,
+        view: View,
+        branch_a: &str,
+        branch_b: &str,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+    ) -> Option<entelechy_session::ComparePairFrame> {
+        let suppressed = self.play.replaying();
+        let now = clock();
+        let _ = self.studio.host.tick_backdrop(suppressed);
+        let _ = self.studio.host.take_backdrop_changed();
+        let vp = self.studio_scene_viewport(win_w, win_h, scale_px);
+        let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
+        let pair = match self.session.evaluate_compare_pair(
+            branch_a,
+            branch_b,
+            &focused_ctx,
+            &base_ctx,
+            vp.width.max(1),
+            vp.height.max(1),
+            view.scale,
+            sync_due,
+        ) {
+            Ok(pair) => pair,
+            Err(why) => {
+                self.studio.host.compare.close();
+                self.studio.host.cmd.show_toast(why, true);
+                return None;
+            }
+        };
+        self.studio.record_frame_ms(pair.left.frame_ms as f32);
+        self.studio.host.compare.update_meta(
+            (pair.left.world_hash_short.clone(), pair.left.frame_ms),
+            (pair.right.world_hash_short.clone(), pair.right.frame_ms),
+        );
+        let _ = self.studio.host.sample_probe_compare_if_due(
+            suppressed,
+            &mut self.session,
+            &self.play,
+            vp,
+            (pair.left.picture, &pair.left.branch),
+            (pair.right.picture, &pair.right.branch),
+            now,
+        );
+        let _ = self.studio.host.sample_field_scope_if_due(
+            suppressed,
+            &mut self.session,
+            &self.play,
+            now,
+        );
+        let _ =
+            self.studio
+                .host
+                .refresh_cmd_overlay(&self.session, suppressed, win_w, win_h, scale_px);
+        let backend_label = self.studio_backend_label();
+        let protocol_status = self.studio_protocol_status();
+        self.studio.host.refresh_inspector_overlay(
+            &mut self.session,
+            &mut self.play,
+            protocol_status,
+            backend_label,
+            suppressed,
+            win_w,
+            win_h,
+            scale_px,
+            now,
+        );
+        let backdrop = self.studio.host.backdrop_transform(suppressed);
+        let out_sz = pair
+            .left
+            .picture
+            .and_then(|h| self.session.runtime().host().image_size(h).ok())
+            .unwrap_or_else(|| self.play.output_size());
+        let place_a = if vp.width > 0 && vp.height > 0 && out_sz.0 > 0 && out_sz.1 > 0 {
+            entelechy_stage::place_in_viewport(out_sz.0, out_sz.1, vp, backdrop)
+        } else {
+            entelechy_stage::PlacedRect::from(vp)
+        };
+        self.studio.host.refresh_pen_overlay(
+            &self.session,
+            &self.play,
+            suppressed,
+            win_w,
+            win_h,
+            scale_px,
+            place_a,
+            out_sz,
+        );
+        self.studio_sync_cursor();
+        Some(pair)
     }
 
     pub(crate) fn studio_stamp_cpu_pixels(&self, pixels: &mut [u32], width: u32, height: u32) {
@@ -610,6 +730,7 @@ impl Held {
                 self.shown = None;
                 self.sound_fresh = false;
                 self.stage_frame = None;
+                self.compare_frame = None;
                 self.blank_stage_sig = None;
                 self.play.set_stage_card(None);
                 self.studio.host.on_scene_switch();

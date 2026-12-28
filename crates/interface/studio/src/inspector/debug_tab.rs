@@ -808,6 +808,98 @@ impl Inspector {
         }
         let mut py = if wide { body_y + 5 * s } else { y + 6 * s };
 
+        // 2b. Live Non-Image Typed Field Scope Card (only when previewing a non-pixel Field).
+        if let Some(scope) = info.field_scope.as_ref() {
+            let scope_h = match &scope.kind {
+                crate::field_scope::FieldScopeKind::Heatmap2D { .. } => 104 * s,
+                crate::field_scope::FieldScopeKind::TableRows { rows, .. } => {
+                    (32 + rows.len().clamp(2, 5) as u32 * 10) * s
+                }
+                crate::field_scope::FieldScopeKind::TooLarge { .. } => 34 * s,
+                _ => 76 * s,
+            }
+            .min(body_bottom.saturating_sub(py + 36 * s));
+            if scope_h >= 34 * s {
+                crate::field_scope::draw_debug_scope_card(
+                    panel, scope, right_x, py, right_w, scope_h, s, self.theme,
+                );
+                let hdr_y = py + 2 * s;
+                let btn_h = 10 * s;
+                let mut r_edge = right_x + right_w.saturating_sub(4 * s);
+                let cls_w = 13 * s;
+                r_edge = r_edge.saturating_sub(cls_w);
+                self.draw_icon_button(
+                    panel,
+                    ox,
+                    oy,
+                    r_edge,
+                    hdr_y,
+                    cls_w,
+                    btn_h,
+                    StudioIcon::Close,
+                    s,
+                    false,
+                    HitTarget::SelectPreviewNode(None),
+                );
+                if let Some((z, depth)) = scope.volume_slice() {
+                    let step_w = 12 * s;
+                    r_edge = r_edge.saturating_sub(step_w + 2 * s);
+                    self.draw_icon_label_button(
+                        panel,
+                        ox,
+                        oy,
+                        r_edge,
+                        hdr_y,
+                        step_w,
+                        btn_h,
+                        StudioIcon::ChevronRight,
+                        None,
+                        s,
+                        false,
+                        HitTarget::FieldScopeSlice(1),
+                    );
+                    let z_lbl = format!("z{z}/{depth}");
+                    let z_w = z_lbl.len() as u32 * char_w + 4 * s;
+                    r_edge = r_edge.saturating_sub(z_w);
+                    hud::draw_text_argb(
+                        panel,
+                        &z_lbl,
+                        r_edge + 2 * s,
+                        hdr_y + s,
+                        s,
+                        z_lbl.len(),
+                        pal.accent,
+                    );
+                    r_edge = r_edge.saturating_sub(step_w + 2 * s);
+                    self.draw_icon_label_button(
+                        panel,
+                        ox,
+                        oy,
+                        r_edge,
+                        hdr_y,
+                        step_w,
+                        btn_h,
+                        StudioIcon::ChevronLeft,
+                        None,
+                        s,
+                        false,
+                        HitTarget::FieldScopeSlice(-1),
+                    );
+                }
+                let title = format!(
+                    "{} · {} · {} {}",
+                    scope.kind_tag(),
+                    scope.node,
+                    scope.domain_label,
+                    scope.schema_label
+                );
+                let t_x = right_x + 6 * s;
+                let t_cols = (r_edge.saturating_sub(t_x + 3 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(panel, &title, t_x, hdr_y + s, s, t_cols, pal.secondary);
+                py += scope_h + 4 * s;
+            }
+        }
+
         // 3. Direct Graph Node Preview Picker (side column when wide, stacked when narrow).
         if py + 20 * s > body_bottom {
             return;
