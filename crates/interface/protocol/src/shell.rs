@@ -24,12 +24,14 @@ use serde_json::{Value as Json, json};
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Standard virtual table filenames projected under `<shell_dir>/__world__/`.
-const VIRTUAL_TABLES: [&str; 5] = [
+const VIRTUAL_TABLES: [&str; 7] = [
     "status.json",
     "params.json",
     "nodes.json",
     "edges.json",
     "timings.json",
+    "ports.json",
+    "kernels.json",
 ];
 
 /// Host-side telemetry snapshot passed from the presentation loop into
@@ -83,6 +85,7 @@ pub struct ShellBridge {
     last_param_sig: u64,
     last_paused: Option<bool>,
     last_failing: Option<String>,
+    last_proto_error: Option<String>,
     last_status_tick: Option<Instant>,
     last_sync: Instant,
     last_error: Option<String>,
@@ -122,6 +125,7 @@ impl ShellBridge {
             last_param_sig: 0,
             last_paused: None,
             last_failing: None,
+            last_proto_error: None,
             last_status_tick: None,
             last_sync: Instant::now(),
             last_error: None,
@@ -227,6 +231,7 @@ impl ShellBridge {
         self.last_param_sig = 0;
         self.last_paused = None;
         self.last_failing = None;
+        self.last_proto_error = None;
         self.last_status_tick = None;
     }
 
@@ -312,6 +317,7 @@ impl ShellBridge {
                     mutated = true;
                 }
                 if !last_reply.is_empty() {
+                    self.last_proto_error = extract_reply_error(&last_reply);
                     let _ = self.session.feed_protocol_reply(&last_reply);
                 }
                 if mutated {
@@ -342,12 +348,14 @@ impl ShellBridge {
     }
 
     fn seed_initial_virtual_tables(&mut self) {
-        let initial: [(&str, Json); 5] = [
+        let initial: [(&str, Json); 7] = [
             ("status.json", json!([empty_status_row()])),
             ("params.json", json!([sentinel_param_row()])),
             ("nodes.json", json!([sentinel_node_row()])),
             ("edges.json", json!([sentinel_edge_row()])),
             ("timings.json", json!([sentinel_timing_row()])),
+            ("ports.json", json!([sentinel_port_row()])),
+            ("kernels.json", json!([sentinel_kernel_row()])),
         ];
         for (file, value) in initial {
             let path = self.virtual_dir.join(file);
@@ -404,7 +412,11 @@ impl ShellBridge {
         for (file, path) in targets {
             match file.as_str() {
                 "status.json" if state_changed || tick_due => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_status_json(target, meta)) {
+                    if let Ok(bytes) = serde_json::to_vec(&build_status_json(
+                        target,
+                        meta,
+                        self.last_proto_error.as_deref(),
+                    )) {
                         self.write_virtual(&path, bytes);
                     }
                 }
@@ -425,6 +437,16 @@ impl ShellBridge {
                 }
                 "timings.json" if graph_changed || tick_due => {
                     if let Ok(bytes) = serde_json::to_vec(&build_timings_json(target)) {
+                        self.write_virtual(&path, bytes);
+                    }
+                }
+                "ports.json" if graph_changed => {
+                    if let Ok(bytes) = serde_json::to_vec(&build_ports_json(target)) {
+                        self.write_virtual(&path, bytes);
+                    }
+                }
+                "kernels.json" if graph_changed => {
+                    if let Ok(bytes) = serde_json::to_vec(&build_kernels_json(target)) {
                         self.write_virtual(&path, bytes);
                     }
                 }
@@ -500,9 +522,16 @@ fn params_signature(target: &Session) -> u64 {
     h.finish()
 }
 
+fn extract_reply_error(reply: &str) -> Option<String> {
+    let val: Json = serde_json::from_str(reply).ok()?;
+    let msg = val.get("error")?.get("message")?.as_str()?;
+    Some(msg.to_owned())
+}
+
 fn empty_status_row() -> Json {
     json!({
         "loaded": false,
+        "editable": false,
         "paused": false,
         "frame": 0,
         "fps": 0.0,
@@ -510,6 +539,8 @@ fn empty_status_row() -> Json {
         "node_count": 0,
         "edge_count": 0,
         "param_count": 0,
+        "port_count": 0,
+        "kernel_count": 0,
         "world_w": 0,
         "world_h": 0,
         "scene": "",
@@ -518,15 +549,19 @@ fn empty_status_row() -> Json {
     })
 }
 
-fn build_status_json(target: &Session, meta: &TargetMeta) -> Json {
+fn build_status_json(target: &Session, meta: &TargetMeta, proto_error: Option<&str>) -> Json {
     let graph = target.graph();
     let node_count = graph.map_or(0, |g| g.nodes.len()) as i32;
     let param_count = graph.map_or(0, |g| g.params.len()) as i32;
     let edge_count = graph.map_or(0, count_edges) as i32;
+    let port_count = count_ports(target) as i32;
+    let kernel_count = count_kernels(target) as i32;
     let scene_name = graph
         .map(|g| g.name.clone())
         .unwrap_or_else(|| target.scene_display_uri());
-    let status_text = if !meta.status_line.is_empty() {
+    let status_text = if let Some(err) = proto_error {
+        err.to_owned()
+    } else if !meta.status_line.is_empty() {
         meta.status_line.clone()
     } else if let Some(err) = target
         .failing()
@@ -540,6 +575,7 @@ fn build_status_json(target: &Session, meta: &TargetMeta) -> Json {
     let (_, frame) = target.position();
     json!([{
         "loaded": graph.is_some(),
+        "editable": !target.is_bundled(),
         "paused": meta.paused,
         "frame": (frame.min(i32::MAX as u64)) as i32,
         "fps": finite_f32(meta.fps),
@@ -547,6 +583,8 @@ fn build_status_json(target: &Session, meta: &TargetMeta) -> Json {
         "node_count": node_count,
         "edge_count": edge_count,
         "param_count": param_count,
+        "port_count": port_count,
+        "kernel_count": kernel_count,
         "world_w": meta.world_size.0 as i32,
         "world_h": meta.world_size.1 as i32,
         "scene": scene_name,
@@ -904,6 +942,220 @@ fn build_timings_json(target: &Session) -> Json {
                 "id": id,
                 "ms": finite_f32(ms),
                 "pct": finite_f32(pct),
+            })
+        })
+        .collect();
+    Json::Array(rows)
+}
+
+fn sentinel_port_row() -> Json {
+    json!({
+        "index": -1,
+        "valid": false,
+        "node": -1,
+        "slot": 0,
+        "is_output": false,
+        "previous": false,
+        "wired_from": -1,
+        "name": "",
+        "type_name": "",
+    })
+}
+
+fn count_ports(target: &Session) -> usize {
+    let Some(graph) = target.graph() else {
+        return 0;
+    };
+    graph
+        .nodes
+        .iter()
+        .map(|node| {
+            if let Some(kv) = target.runtime().kernel(&node.kernel) {
+                kv.manifest().inputs.len() + kv.manifest().outputs.len()
+            } else {
+                node.inputs.len() + 1
+            }
+        })
+        .sum()
+}
+
+fn build_ports_json(target: &Session) -> Json {
+    let Some(graph) = target.graph() else {
+        return json!([sentinel_port_row()]);
+    };
+    let index_of: HashMap<&str, i32> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.0.as_str(), i as i32))
+        .collect();
+    let mut rows = Vec::new();
+    for (node_idx, node) in graph.nodes.iter().enumerate() {
+        if let Some(kv) = target.runtime().kernel(&node.kernel) {
+            let structs = kv.module().map(|m| m.structs.as_slice()).unwrap_or(&[]);
+            for (slot, port) in kv.manifest().inputs.iter().enumerate() {
+                let (wired_from, previous) = match node.inputs.get(&port.name) {
+                    Some(Binding::Now(Source::Node { node: src, .. })) => {
+                        (index_of.get(src.0.as_str()).copied().unwrap_or(-1), false)
+                    }
+                    Some(Binding::Previous {
+                        source: Source::Node { node: src, .. },
+                        ..
+                    }) => (index_of.get(src.0.as_str()).copied().unwrap_or(-1), true),
+                    Some(Binding::Previous { .. }) => (-1, true),
+                    _ => (-1, false),
+                };
+                let idx = rows.len() as i32;
+                rows.push(json!({
+                    "index": idx,
+                    "valid": true,
+                    "node": node_idx as i32,
+                    "slot": slot as i32,
+                    "is_output": false,
+                    "previous": previous,
+                    "wired_from": wired_from,
+                    "name": port.name,
+                    "type_name": entelechy_ir::port_type_name(&port.ty, structs),
+                }));
+            }
+            for (slot, port) in kv.manifest().outputs.iter().enumerate() {
+                let idx = rows.len() as i32;
+                rows.push(json!({
+                    "index": idx,
+                    "valid": true,
+                    "node": node_idx as i32,
+                    "slot": slot as i32,
+                    "is_output": true,
+                    "previous": false,
+                    "wired_from": -1,
+                    "name": port.name,
+                    "type_name": entelechy_ir::port_type_name(&port.ty, structs),
+                }));
+            }
+        } else {
+            for (slot, (name, binding)) in node.inputs.iter().enumerate() {
+                let (wired_from, previous) = match binding {
+                    Binding::Now(Source::Node { node: src, .. }) => {
+                        (index_of.get(src.0.as_str()).copied().unwrap_or(-1), false)
+                    }
+                    Binding::Previous {
+                        source: Source::Node { node: src, .. },
+                        ..
+                    } => (index_of.get(src.0.as_str()).copied().unwrap_or(-1), true),
+                    Binding::Previous { .. } => (-1, true),
+                    _ => (-1, false),
+                };
+                let idx = rows.len() as i32;
+                rows.push(json!({
+                    "index": idx,
+                    "valid": true,
+                    "node": node_idx as i32,
+                    "slot": slot as i32,
+                    "is_output": false,
+                    "previous": previous,
+                    "wired_from": wired_from,
+                    "name": name,
+                    "type_name": "Field",
+                }));
+            }
+            let idx = rows.len() as i32;
+            rows.push(json!({
+                "index": idx,
+                "valid": true,
+                "node": node_idx as i32,
+                "slot": 0,
+                "is_output": true,
+                "previous": false,
+                "wired_from": -1,
+                "name": "result",
+                "type_name": "Field",
+            }));
+        }
+    }
+    if rows.is_empty() {
+        return json!([sentinel_port_row()]);
+    }
+    Json::Array(rows)
+}
+
+fn sentinel_kernel_row() -> Json {
+    json!({
+        "index": -1,
+        "valid": false,
+        "id": "",
+        "inputs": 0,
+        "outputs": 0,
+        "out_is_image": false,
+        "in0": "",
+        "in0_type": "",
+        "in1": "",
+        "in1_type": "",
+        "in2": "",
+        "in2_type": "",
+        "out0": "",
+        "out0_type": "",
+    })
+}
+
+fn count_kernels(target: &Session) -> usize {
+    target
+        .runtime()
+        .kernels()
+        .filter(|v| v.native().is_none())
+        .count()
+}
+
+fn build_kernels_json(target: &Session) -> Json {
+    let mut entries: Vec<_> = target
+        .runtime()
+        .kernels()
+        .filter(|v| v.native().is_none())
+        .collect();
+    entries.sort_by(|a, b| {
+        a.manifest()
+            .id
+            .to_string()
+            .cmp(&b.manifest().id.to_string())
+    });
+    entries.dedup_by(|a, b| a.manifest().id == b.manifest().id);
+    if entries.is_empty() {
+        return json!([sentinel_kernel_row()]);
+    }
+    let rows: Vec<Json> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, kv)| {
+            let m = kv.manifest();
+            let structs = kv.module().map(|md| md.structs.as_slice()).unwrap_or(&[]);
+            let in_spec = |i: usize| -> (String, String) {
+                m.inputs.get(i).map_or_else(
+                    || (String::new(), String::new()),
+                    |p| (p.name.clone(), entelechy_ir::port_type_name(&p.ty, structs)),
+                )
+            };
+            let (in0, in0_type) = in_spec(0);
+            let (in1, in1_type) = in_spec(1);
+            let (in2, in2_type) = in_spec(2);
+            let (out0, out0_type) = match m.outputs.as_slice() {
+                [p, ..] => (p.name.clone(), entelechy_ir::port_type_name(&p.ty, structs)),
+                [] => (String::new(), String::new()),
+            };
+            let out_is_image = out0_type == "Image";
+            json!({
+                "index": index as i32,
+                "valid": true,
+                "id": m.id.to_string(),
+                "inputs": m.inputs.len() as i32,
+                "outputs": m.outputs.len() as i32,
+                "out_is_image": out_is_image,
+                "in0": in0,
+                "in0_type": in0_type,
+                "in1": in1,
+                "in1_type": in1_type,
+                "in2": in2,
+                "in2_type": in2_type,
+                "out0": out0,
+                "out0_type": out0_type,
             })
         })
         .collect();
@@ -1465,5 +1717,167 @@ kernel test.win_view@1 {
             .evaluate(&ctx)
             .expect("target evaluates with floored integer window");
         assert!(target.picture_of(&r1).is_some());
+    }
+
+    #[test]
+    fn shell_projects_ports_and_kernels_and_composes_graph_live() {
+        const TWO_NODE_TARGET: &str = r#"
+kernel demo.gen@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.2, 0.3, 0.4, 1.0); }
+}
+
+kernel demo.tint@1 {
+    requires { field.read; field.write; }
+    input src: Image;
+    output result: Image;
+    compute {
+        let c = at(src, icoord());
+        return vec4(c.rgb * 2.0, 1.0);
+    }
+}
+
+node a: demo.gen@1 { domain = vec2(8, 8); }
+node b: demo.tint@1 { src <- a.result; domain = vec2(8, 8); }
+output result <- b.result;
+"#;
+
+        const COMPOSE_SHELL: &str = r#"
+struct PortRow {
+    index: Int;
+    valid: Bool;
+    node: Int;
+    slot: Int;
+    is_output: Bool;
+    previous: Bool;
+    wired_from: Int;
+    name: [Int; 16];
+    type_name: [Int; 24];
+}
+
+struct KernelRow {
+    index: Int;
+    valid: Bool;
+    id: [Int; 24];
+    inputs: Int;
+    outputs: Int;
+    out_is_image: Bool;
+    in0: [Int; 16];
+    in0_type: [Int; 24];
+    out0: [Int; 16];
+}
+
+input world: Image = stage;
+input ports: Rows<PortRow> = "__world__/ports.json";
+input kernels: Rows<KernelRow> = "__world__/kernels.json";
+input add_cmd: Rows<Int> = text "{\"id\":7,\"op\":\"compose\",\"edits\":[{\"text\":\"node c: demo.tint@1 { src <- b.result; domain = vec2(8, 8); }\"},{\"output\":\"result\",\"text\":\"output result <- c.result;\"}]}";
+
+node probe: test.port_probe@1 {
+    ports <- ports;
+    kernels <- kernels;
+    domain = 2;
+}
+node emit: test.emit_add@1 {
+    ports <- ports;
+    add_cmd <- add_cmd;
+    domain = 256;
+}
+output result <- world;
+output probe_out <- probe.result;
+output proto_cmd <- emit.result to protocol;
+
+kernel test.port_probe@1 {
+    requires { field.read; field.write; }
+    input ports: Rows<PortRow>;
+    input kernels: Rows<KernelRow>;
+    output result: Rows<Int>;
+    compute {
+        return if element() == 0 { size(ports) } else { size(kernels) };
+    }
+}
+
+kernel test.emit_add@1 {
+    requires { field.read; field.write; }
+    input ports: Rows<PortRow>;
+    input add_cmd: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        if size(ports) == 3 && i < size(add_cmd) {
+            return at(add_cmd, i);
+        }
+        return 0;
+    }
+}
+"#;
+
+        let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+        let target_store = make_memory_scene("/target/scene.esn", TWO_NODE_TARGET);
+        let mut target = Session::open_in(
+            target_store,
+            Path::new("/target/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = target.sync();
+
+        let shell_store = make_memory_scene("/shell/scene.esn", COMPOSE_SHELL);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open compose shell");
+
+        let ctx = Context::default();
+        let view = View {
+            window: [8.0, 8.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+
+        // Frame 1: Shell sees 3 ports (`a.result`, `b.src`, `b.result`) & 2 kernels (`demo.gen@1`, `demo.tint@1`)
+        // and emits a `compose` edit adding node `c` + rewiring `output result <- c.result`.
+        let r0 = target.evaluate(&ctx).expect("target frame 1");
+        let p0 = target.picture_of(&r0).expect("target pic 1");
+        let step1 = bridge.step(
+            &mut target,
+            None,
+            view,
+            Some(p0),
+            &ctx,
+            TargetMeta::default(),
+        );
+        assert!(matches!(
+            step1,
+            ShellStepOutcome::Rendered { mutated: true, .. }
+        ));
+        assert_eq!(target.graph().expect("graph").nodes.len(), 3);
+
+        // Frame 2: Target evaluates with node `c` (double tint: 0.2 * 2 * 2 = 0.8) and ports.json updates to 5 ports!
+        let r1 = target.evaluate(&ctx).expect("target frame 2");
+        let p1 = target.picture_of(&r1).expect("target pic 2");
+        let img = target.picture(p1).expect("target img 2");
+        assert!((img.pixels()[0][0] - 0.8).abs() < 1e-4);
+
+        let step2 = bridge.step(
+            &mut target,
+            None,
+            view,
+            Some(p1),
+            &ctx,
+            TargetMeta::default(),
+        );
+        let ShellStepOutcome::Rendered { report, .. } = step2 else {
+            panic!("expected Rendered on frame 2");
+        };
+        let probe_h = report
+            .outputs
+            .iter()
+            .find(|(name, _)| name == "probe_out")
+            .map(|(_, h)| *h)
+            .expect("probe handle");
+        let probe_f = bridge.session_mut().field(probe_h).expect("probe field");
+        assert_eq!(probe_f.storage()[0] as i32, 5); // a.result + b.(src,result) + c.(src,result)
+        assert_eq!(probe_f.storage()[1] as i32, 2); // demo.gen@1, demo.tint@1
     }
 }
