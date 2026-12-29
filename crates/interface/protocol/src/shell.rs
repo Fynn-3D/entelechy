@@ -15,24 +15,142 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use entelechy_graph::{Binding, Compare, DomainExpr, NodeId, ParamValue, Report, Source};
-use entelechy_kernel::{Context, Handle, Value};
-use entelechy_session::{Kept, Laws, Session, ShellRoute, Snapshot, Store, Structure, Warm};
+use entelechy_kernel::{Context, Handle, KernelId, Value};
+use entelechy_session::{
+    Kept, KernelUiMeta, Laws, Session, ShellRoute, Snapshot, Store, Structure, VirtualWorldInput,
+    Warm,
+};
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
 use crate::shell_fields::{
-    Row, SEED_PNG_1X1, build_thumbs_atlas, empty_thumbs_image, pack_rows_for_table,
+    Row, SEED_PNG_1X1, ThumbAtlasState, empty_thumbs_image, pack_rows_for_table,
 };
 
-/// How often `ShellBridge` polls disk for Shell `.ent`/`.esn` hot-reloads and
-/// refreshes live telemetry (`status` / `timings`).
+/// How often `ShellBridge` refreshes live telemetry (`status` / `timings` / `nodes`).
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often `ShellBridge` polls disk for Shell `.ent`/`.esn` hot-reloads (2 Hz).
+const SHELL_DISK_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How often live node thumbnail previews refresh while toggled ON (~8 Hz).
 const SHELL_THUMB_INTERVAL: Duration = Duration::from_millis(120);
 
+/// Hard per-tick wall-clock budget for incremental GPU thumbnail readbacks so
+/// heavy 3A scenes with dozens of 1024p/4K textures never stall the UI loop.
+const SHELL_THUMB_BUDGET: Duration = Duration::from_millis(4);
+
 /// Maximum number of pre-`compose` world snapshots retained in the Shell Undo stack.
 const SHELL_UNDO_LIMIT: usize = 32;
+
+/// Cached per-graph structural metadata & parsed [`KernelUiMeta`] map.
+///
+/// Rebuilt strictly once per `graph_ptr` change (scene open / `compose` edit) so
+/// live frames and 250ms telemetry ticks never re-parse `.ent` source files.
+#[derive(Default)]
+struct CachedGraphMeta {
+    graph_ptr: usize,
+    ui_meta: HashMap<KernelId, KernelUiMeta>,
+    edge_count: i32,
+    port_count: i32,
+    kernel_count: i32,
+    node_param_count: i32,
+    swatch_specs: Vec<(i32, i32, NodeId, String)>,
+    last_swatch_handles: Vec<Option<Handle>>,
+    last_swatch_count: i32,
+}
+
+impl CachedGraphMeta {
+    fn clear(&mut self) {
+        self.graph_ptr = 0;
+        self.ui_meta.clear();
+        self.edge_count = 0;
+        self.port_count = 0;
+        self.kernel_count = 0;
+        self.node_param_count = 0;
+        self.swatch_specs.clear();
+        self.last_swatch_handles.clear();
+        self.last_swatch_count = 0;
+    }
+
+    fn rebuild(&mut self, target: &Session, graph_ptr: usize) {
+        self.clear();
+        self.graph_ptr = graph_ptr;
+
+        // Parse each distinct registered Kernel's UI annotations AT MOST ONCE!
+        let mut kernel_count = 0i32;
+        for kv in target.runtime().kernels() {
+            if kv.native().is_some() {
+                continue;
+            }
+            let id = kv.manifest().id.clone();
+            let meta = self
+                .ui_meta
+                .entry(id.clone())
+                .or_insert_with(|| target.kernel_ui_meta(&id));
+            if !meta.is_internal {
+                kernel_count += 1;
+            }
+        }
+        self.kernel_count = kernel_count;
+
+        let Some(graph) = target.graph() else {
+            return;
+        };
+        for node in &graph.nodes {
+            if !self.ui_meta.contains_key(&node.kernel) {
+                self.ui_meta
+                    .insert(node.kernel.clone(), target.kernel_ui_meta(&node.kernel));
+            }
+        }
+        self.edge_count = count_edges(graph) as i32;
+        self.port_count = count_ports(target) as i32;
+        self.node_param_count = count_node_params(target) as i32;
+
+        // Pre-resolve any `@palette` / `@toolbox` live swatch bindings once per graph.
+        let scene_param_idx: HashMap<&str, i32> = graph
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), i as i32))
+            .collect();
+        for node in &graph.nodes {
+            let Some(ui) = self.ui_meta.get(&node.kernel) else {
+                continue;
+            };
+            let resolve = |in_port: &str, kp_name: &str| -> Option<(i32, NodeId, String)> {
+                let sp_idx = match node.params.get(kp_name) {
+                    Some(ParamValue::Graph(gname)) => *scene_param_idx.get(gname.as_str())?,
+                    _ => -1,
+                };
+                let binding = node.inputs.get(in_port)?;
+                let (src_node, src_port) = match binding {
+                    Binding::Now(Source::Node { node, port })
+                    | Binding::Previous {
+                        source: Source::Node { node, port },
+                        ..
+                    } => (node.clone(), port.clone()),
+                    _ => return None,
+                };
+                Some((sp_idx, src_node, src_port))
+            };
+            if let Some((in_port, kp_name)) = &ui.palette_input
+                && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
+            {
+                self.swatch_specs.push((0, sp_idx, sn, sp));
+            }
+            if let Some((in_port, kp_name)) = &ui.toolbox_input
+                && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
+            {
+                self.swatch_specs.push((1, sp_idx, sn, sp));
+            }
+        }
+    }
+
+    fn ui(&self, id: &KernelId) -> Option<&KernelUiMeta> {
+        self.ui_meta.get(id)
+    }
+}
 
 /// Host-side telemetry snapshot passed from the presentation loop into
 /// [`ShellBridge::step`].
@@ -83,12 +201,14 @@ pub struct ShellBridge {
     last_written: BTreeMap<PathBuf, Vec<u8>>,
     last_graph_ptr: usize,
     last_shell_graph_ptr: usize,
+    cached_shell_inputs: Vec<VirtualWorldInput>,
+    graph_meta: CachedGraphMeta,
     last_param_sig: u64,
     last_paused: Option<bool>,
     last_preview_node: Option<String>,
     thumbs_enabled: bool,
     last_thumbs_enabled: Option<bool>,
-    last_thumb_slots: HashMap<usize, i32>,
+    thumb_atlas: ThumbAtlasState,
     last_thumb_tick: Option<Instant>,
     last_failing: Option<String>,
     last_proto_error: Option<String>,
@@ -130,12 +250,14 @@ impl ShellBridge {
             last_written: BTreeMap::new(),
             last_graph_ptr: 0,
             last_shell_graph_ptr: 0,
+            cached_shell_inputs: Vec::new(),
+            graph_meta: CachedGraphMeta::default(),
             last_param_sig: 0,
             last_paused: None,
             last_preview_node: None,
             thumbs_enabled: false,
             last_thumbs_enabled: None,
-            last_thumb_slots: HashMap::new(),
+            thumb_atlas: ThumbAtlasState::default(),
             last_thumb_tick: None,
             last_failing: None,
             last_proto_error: None,
@@ -242,12 +364,13 @@ impl ShellBridge {
     /// next [`Self::step`] (for example after switching target scenes).
     pub fn invalidate_projection(&mut self) {
         self.last_graph_ptr = 0;
+        self.graph_meta.clear();
         self.last_param_sig = 0;
         self.last_paused = None;
         self.last_preview_node = None;
         self.last_thumbs_enabled = None;
         self.last_thumb_tick = None;
-        self.last_thumb_slots.clear();
+        self.thumb_atlas.clear();
         self.last_failing = None;
         self.last_proto_error = None;
         self.last_status_tick = None;
@@ -271,7 +394,7 @@ impl ShellBridge {
         // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
         //    by live world data updates since `W -> S` feeds native Typed Fields!).
         let now = Instant::now();
-        let disk_due = now.duration_since(self.last_sync) >= SHELL_POLL_INTERVAL;
+        let disk_due = now.duration_since(self.last_sync) >= SHELL_DISK_SYNC_INTERVAL;
         if disk_due {
             let _ = self.session.sync_on_frame();
             self.last_sync = now;
@@ -413,16 +536,17 @@ impl ShellBridge {
         preview_node: Option<&str>,
         meta: &TargetMeta,
     ) {
-        let shell_inputs = self.session.virtual_world_inputs();
-        if shell_inputs.is_empty() {
-            return;
-        }
-
         let shell_graph_ptr = self
             .session
             .shared_graph()
             .map_or(0usize, |g| Arc::as_ptr(&g) as usize);
         let shell_reloaded = shell_graph_ptr != self.last_shell_graph_ptr;
+        if shell_reloaded || self.cached_shell_inputs.is_empty() {
+            self.cached_shell_inputs = self.session.virtual_world_inputs();
+        }
+        if self.cached_shell_inputs.is_empty() {
+            return;
+        }
 
         let graph_ptr = target
             .shared_graph()
@@ -433,7 +557,8 @@ impl ShellBridge {
             .map(str::to_owned)
             .or_else(|| target.why_no_scene());
         let now = Instant::now();
-        let graph_changed = shell_reloaded || graph_ptr != self.last_graph_ptr;
+        let target_graph_changed = graph_ptr != self.last_graph_ptr;
+        let graph_changed = shell_reloaded || target_graph_changed;
         let param_changed = graph_changed || param_sig != self.last_param_sig;
         let preview_changed = self.last_preview_node.as_deref() != preview_node;
         let thumbs_changed = self.last_thumbs_enabled != Some(self.thumbs_enabled);
@@ -455,33 +580,43 @@ impl ShellBridge {
             return;
         }
 
-        // Optional live node thumbnail atlas (0.00 ms when toggled OFF!).
-        let has_thumbs_input = shell_inputs
+        // Rebuild cached Kernel UI annotations & structural counts strictly once per graph!
+        if target_graph_changed || self.graph_meta.graph_ptr != graph_ptr {
+            self.graph_meta.rebuild(target, graph_ptr);
+        }
+
+        // Optional live node thumbnail atlas (0.00 ms when OFF; handle-cached & budgeted when ON).
+        let has_thumbs_input = self
+            .cached_shell_inputs
             .iter()
             .any(|i| i.file_name.starts_with("thumbs."));
         let mut thumbs_slots_changed = thumbs_changed;
         if has_thumbs_input {
             if self.thumbs_enabled && (graph_changed || thumbs_changed || thumb_tick_due) {
-                let (atlas, slots) = build_thumbs_atlas(target);
-                if slots != self.last_thumb_slots {
-                    self.last_thumb_slots = slots;
+                if target_graph_changed {
+                    self.thumb_atlas.clear();
+                }
+                let (maybe_atlas, slots_changed) =
+                    self.thumb_atlas.refresh(target, SHELL_THUMB_BUDGET);
+                if slots_changed {
                     thumbs_slots_changed = true;
                 }
-                for inp in &shell_inputs {
-                    if inp.file_name.starts_with("thumbs.") {
-                        let _ = self
-                            .session
-                            .feed_input_image(&inp.input_name, atlas.clone());
+                if let Some(atlas) = maybe_atlas {
+                    for inp in &self.cached_shell_inputs {
+                        if inp.file_name.starts_with("thumbs.") {
+                            let _ = self
+                                .session
+                                .feed_input_image(&inp.input_name, atlas.clone());
+                        }
                     }
                 }
                 self.last_thumb_tick = Some(now);
             } else if !self.thumbs_enabled && (thumbs_changed || shell_reloaded) {
-                if !self.last_thumb_slots.is_empty() {
-                    self.last_thumb_slots.clear();
+                if self.thumb_atlas.clear() {
                     thumbs_slots_changed = true;
                 }
                 let empty = empty_thumbs_image();
-                for inp in &shell_inputs {
+                for inp in &self.cached_shell_inputs {
                     if inp.file_name.starts_with("thumbs.") {
                         let _ = self
                             .session
@@ -492,24 +627,50 @@ impl ShellBridge {
             }
         }
 
-        let need_swatches = shell_inputs.iter().any(|i| i.file_name == "swatches.json");
-        let swatches_built = if need_swatches && (state_changed || tick_due) {
-            Some(build_swatches_rows(target))
-        } else {
-            None
-        };
-        let swatch_count = swatches_built
-            .as_ref()
-            .map_or_else(|| count_swatches(target) as i32, |(_, valid_n)| *valid_n);
+        // Refresh live `@palette` / `@toolbox` swatches ONLY if the scene actually declares
+        // them and at least one bound swatch Field handle changed (`0.00 ms` on scenes without).
+        let need_swatches = self
+            .cached_shell_inputs
+            .iter()
+            .any(|i| i.file_name == "swatches.json");
+        let mut swatches_built: Option<Vec<Row>> = None;
+        let mut swatches_changed = false;
+        if need_swatches {
+            if self.graph_meta.swatch_specs.is_empty() {
+                if graph_changed {
+                    self.graph_meta.last_swatch_count = 0;
+                    swatches_built = Some(vec![sentinel_swatch_row()]);
+                }
+            } else {
+                let cur_handles: Vec<Option<Handle>> = self
+                    .graph_meta
+                    .swatch_specs
+                    .iter()
+                    .map(|(_, _, sn, sp)| target.cached(sn, sp))
+                    .collect();
+                if graph_changed || cur_handles != self.graph_meta.last_swatch_handles {
+                    let (rows, valid_n) =
+                        build_swatches_rows(target, &self.graph_meta.swatch_specs);
+                    self.graph_meta.last_swatch_handles = cur_handles;
+                    self.graph_meta.last_swatch_count = valid_n;
+                    swatches_built = Some(rows);
+                    swatches_changed = true;
+                }
+            }
+        }
 
-        for inp in &shell_inputs {
+        let swatch_count = self.graph_meta.last_swatch_count;
+        for inp in &self.cached_shell_inputs {
             let Some(table) = inp.table.as_ref() else {
                 continue;
             };
             let rows_opt: Option<Vec<Row>> = match inp.file_name.as_str() {
-                "status.json" if state_changed || tick_due || thumbs_slots_changed => {
+                "status.json"
+                    if state_changed || tick_due || thumbs_slots_changed || swatches_changed =>
+                {
                     Some(build_status_rows(
                         target,
+                        &self.graph_meta,
                         meta,
                         preview_node,
                         !self.undo_stack.is_empty(),
@@ -519,18 +680,22 @@ impl ShellBridge {
                         self.last_proto_error.as_deref(),
                     ))
                 }
-                "params.json" if param_changed || tick_due => Some(build_params_rows(target)),
+                "params.json" if param_changed || swatches_changed => {
+                    Some(build_params_rows(target, &self.graph_meta))
+                }
                 "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => {
-                    Some(build_nodes_rows(target, &self.last_thumb_slots))
+                    Some(build_nodes_rows(target, self.thumb_atlas.slots()))
                 }
                 "edges.json" if graph_changed => Some(build_edges_rows(target)),
                 "timings.json" if graph_changed || tick_due => Some(build_timings_rows(target)),
                 "ports.json" if graph_changed => Some(build_ports_rows(target)),
-                "kernels.json" if graph_changed => Some(build_kernels_rows(target)),
-                "node_params.json" if param_changed => Some(build_node_params_rows(target)),
-                "swatches.json" if state_changed || tick_due => {
-                    swatches_built.as_ref().map(|(rows, _)| rows.clone())
+                "kernels.json" if graph_changed => {
+                    Some(build_kernels_rows(target, &self.graph_meta))
                 }
+                "node_params.json" if param_changed => {
+                    Some(build_node_params_rows(target, &self.graph_meta))
+                }
+                "swatches.json" if swatches_built.is_some() => swatches_built.clone(),
                 _ => None,
             };
             if let Some(rows) = rows_opt
@@ -741,19 +906,96 @@ fn execute_protocol_line_with_history(
     reply
 }
 
+fn hash_value(val: &Value, h: &mut impl Hasher) {
+    match val {
+        Value::Bool(b) => {
+            0u8.hash(h);
+            b.hash(h);
+        }
+        Value::Int(i) => {
+            1u8.hash(h);
+            i.hash(h);
+        }
+        Value::Long(l) => {
+            2u8.hash(h);
+            l.hash(h);
+        }
+        Value::Float(f) => {
+            3u8.hash(h);
+            f.to_bits().hash(h);
+        }
+        Value::Double(d) => {
+            4u8.hash(h);
+            d.to_bits().hash(h);
+        }
+        Value::Vec2(v) => {
+            5u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        Value::Vec3(v) => {
+            6u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        Value::Vec4(v) => {
+            7u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        Value::IVec2(v) => {
+            8u8.hash(h);
+            v.hash(h);
+        }
+        Value::IVec3(v) => {
+            9u8.hash(h);
+            v.hash(h);
+        }
+        Value::IVec4(v) => {
+            10u8.hash(h);
+            v.hash(h);
+        }
+        Value::DVec2(v) => {
+            11u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        Value::DVec3(v) => {
+            12u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        Value::DVec4(v) => {
+            13u8.hash(h);
+            for x in v {
+                x.to_bits().hash(h);
+            }
+        }
+        other => {
+            14u8.hash(h);
+            other.to_string().hash(h);
+        }
+    }
+}
+
 fn params_signature(target: &Session) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let overrides = target.params();
     overrides.len().hash(&mut h);
     for (name, val) in overrides {
         name.hash(&mut h);
-        val.to_string().hash(&mut h);
+        hash_value(val, &mut h);
     }
     if let Some(graph) = target.graph() {
         graph.params.len().hash(&mut h);
         for p in &graph.params {
             p.name.hash(&mut h);
-            p.default.to_string().hash(&mut h);
+            hash_value(&p.default, &mut h);
         }
     }
     h.finish()
@@ -795,6 +1037,7 @@ fn empty_status_seed() -> Json {
 #[allow(clippy::too_many_arguments)]
 fn build_status_rows(
     target: &Session,
+    graph_meta: &CachedGraphMeta,
     meta: &TargetMeta,
     preview_node: Option<&str>,
     can_undo: bool,
@@ -806,10 +1049,10 @@ fn build_status_rows(
     let graph = target.graph();
     let node_count = graph.map_or(0, |g| g.nodes.len()) as i32;
     let param_count = graph.map_or(0, |g| g.params.len()) as i32;
-    let edge_count = graph.map_or(0, count_edges) as i32;
-    let port_count = count_ports(target) as i32;
-    let kernel_count = count_kernels(target) as i32;
-    let node_param_count = count_node_params(target) as i32;
+    let edge_count = graph_meta.edge_count;
+    let port_count = graph_meta.port_count;
+    let kernel_count = graph_meta.kernel_count;
+    let node_param_count = graph_meta.node_param_count;
     let preview_idx = match (graph, preview_node) {
         (Some(g), Some(name)) => g
             .nodes
@@ -987,7 +1230,7 @@ fn apply_param_ui_meta(
     }
 }
 
-fn build_params_rows(target: &Session) -> Vec<Row> {
+fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) -> Vec<Row> {
     let Some(graph) = target.graph() else {
         return vec![sentinel_param_row()];
     };
@@ -1016,9 +1259,11 @@ fn build_params_rows(target: &Session) -> Vec<Row> {
             }
 
             // Pull declarative `@param(...)`, `@palette`, `@toolbox`, and `enum` metadata
-            // from any node binding this scene parameter.
+            // from the cached per-graph UI metadata map (O(1), zero `.ent` re-parsing!).
             for node in &graph.nodes {
-                let ui = target.kernel_ui_meta(&node.kernel);
+                let Some(ui) = graph_meta.ui(&node.kernel) else {
+                    continue;
+                };
                 for (kp_name, pv) in &node.params {
                     if let ParamValue::Graph(gname) = pv
                         && gname == &decl.name
@@ -1585,19 +1830,17 @@ fn kernel_category(id_str: &str, ui: &entelechy_session::KernelUiMeta) -> String
         .to_owned()
 }
 
-fn count_kernels(target: &Session) -> usize {
-    target
-        .runtime()
-        .kernels()
-        .filter(|v| v.native().is_none() && !target.kernel_ui_meta(&v.manifest().id).is_internal)
-        .count()
-}
-
-fn build_kernels_rows(target: &Session) -> Vec<Row> {
+fn build_kernels_rows(target: &Session, graph_meta: &CachedGraphMeta) -> Vec<Row> {
+    let empty_ui = KernelUiMeta::default();
     let mut entries: Vec<_> = target
         .runtime()
         .kernels()
-        .filter(|v| v.native().is_none() && !target.kernel_ui_meta(&v.manifest().id).is_internal)
+        .filter(|v| {
+            v.native().is_none()
+                && !graph_meta
+                    .ui(&v.manifest().id)
+                    .is_some_and(|u| u.is_internal)
+        })
         .collect();
     entries.sort_by(|a, b| {
         a.manifest()
@@ -1614,10 +1857,10 @@ fn build_kernels_rows(target: &Session) -> Vec<Row> {
         .enumerate()
         .map(|(index, kv)| {
             let m = kv.manifest();
-            let ui = target.kernel_ui_meta(&m.id);
+            let ui = graph_meta.ui(&m.id).unwrap_or(&empty_ui);
             let id_str = m.id.to_string();
-            let category = kernel_category(&id_str, &ui);
-            let domain_expr = ui.default_domain.unwrap_or_default();
+            let category = kernel_category(&id_str, ui);
+            let domain_expr = ui.default_domain.clone().unwrap_or_default();
             let structs = kv.module().map(|md| md.structs.as_slice()).unwrap_or(&[]);
             let in_spec = |i: usize| -> (String, String) {
                 m.inputs.get(i).map_or_else(
@@ -1709,10 +1952,11 @@ fn count_node_params(target: &Session) -> usize {
         .sum()
 }
 
-fn build_node_params_rows(target: &Session) -> Vec<Row> {
+fn build_node_params_rows(target: &Session, graph_meta: &CachedGraphMeta) -> Vec<Row> {
     let Some(graph) = target.graph() else {
         return vec![sentinel_node_param_row()];
     };
+    let empty_ui = KernelUiMeta::default();
     let scene_param_idx: HashMap<&str, (i32, &Value)> = graph
         .params
         .iter()
@@ -1725,7 +1969,7 @@ fn build_node_params_rows(target: &Session) -> Vec<Row> {
         let Some(kv) = target.runtime().kernel(&node.kernel) else {
             continue;
         };
-        let ui = target.kernel_ui_meta(&node.kernel);
+        let ui = graph_meta.ui(&node.kernel).unwrap_or(&empty_ui);
         for decl in &kv.manifest().params {
             let (current, sp_idx) = match node.params.get(&decl.name) {
                 Some(ParamValue::Literal(v)) => (v.clone(), -1),
@@ -1805,71 +2049,19 @@ fn sentinel_swatch_row() -> Row {
         .float("a", 1.0)
 }
 
-fn count_swatches(target: &Session) -> usize {
-    let Some(graph) = target.graph() else {
-        return 0;
-    };
-    let mut total = 0usize;
-    for node in &graph.nodes {
-        let ui = target.kernel_ui_meta(&node.kernel);
-        if let Some((in_port, _)) = &ui.palette_input
-            && let Some(cnt) = bound_input_element_count(target, node, in_port)
-        {
-            total += cnt.min(32);
-        }
-        if let Some((in_port, _)) = &ui.toolbox_input
-            && let Some(cnt) = bound_input_element_count(target, node, in_port)
-        {
-            total += cnt.min(16);
-        }
-    }
-    total
-}
-
-fn build_swatches_rows(target: &mut Session) -> (Vec<Row>, i32) {
-    let Some(graph) = target.shared_graph() else {
+fn build_swatches_rows(
+    target: &mut Session,
+    specs: &[(i32, i32, NodeId, String)],
+) -> (Vec<Row>, i32) {
+    if specs.is_empty() {
         return (vec![sentinel_swatch_row()], 0);
-    };
-    let scene_param_idx: HashMap<String, i32> = graph
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.clone(), i as i32))
-        .collect();
-    let mut specs: Vec<(i32, i32, NodeId, String)> = Vec::new();
-    for node in &graph.nodes {
-        let ui = target.kernel_ui_meta(&node.kernel);
-        let resolve = |in_port: &str, kp_name: &str| -> Option<(i32, NodeId, String)> {
-            let sp_idx = match node.params.get(kp_name) {
-                Some(ParamValue::Graph(gname)) => *scene_param_idx.get(gname)?,
-                _ => -1,
-            };
-            let binding = node.inputs.get(in_port)?;
-            let (src_node, src_port) = match binding {
-                Binding::Now(Source::Node { node, port })
-                | Binding::Previous {
-                    source: Source::Node { node, port },
-                    ..
-                } => (node.clone(), port.clone()),
-                _ => return None,
-            };
-            Some((sp_idx, src_node, src_port))
-        };
-        if let Some((in_port, kp_name)) = &ui.palette_input
-            && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
-        {
-            specs.push((0, sp_idx, sn, sp));
-        }
-        if let Some((in_port, kp_name)) = &ui.toolbox_input
-            && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
-        {
-            specs.push((1, sp_idx, sn, sp));
-        }
     }
 
     let mut rows = Vec::new();
     for (kind, param_index, src_node, src_port) in specs {
-        let Some(handle) = target.cached(&src_node, &src_port) else {
+        let kind = *kind;
+        let param_index = *param_index;
+        let Some(handle) = target.cached(src_node, src_port) else {
             continue;
         };
         let Ok(data) = target.field(handle) else {
