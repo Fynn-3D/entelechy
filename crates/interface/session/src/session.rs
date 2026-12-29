@@ -258,6 +258,10 @@ pub(super) struct Docs {
     /// Candidate documents retained in memory after a refused `compose` until
     /// accepted, cleared, or replaced by another refusal.
     pub(super) compose_draft: Option<ComposeDraft>,
+    /// Optional in-memory [`Kept`] working buffer layered over the session's
+    /// underlying store so interactive Studio edits stay unsaved until explicit
+    /// `save_working_buffer` (or discarded cleanly by `revert_working_buffer`).
+    pub(super) working_buffer: Option<Arc<entelechy_documents::store::Kept>>,
 }
 
 /// A request's claim on the scene it wrote, from asked to landed.

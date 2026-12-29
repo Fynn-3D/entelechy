@@ -1440,6 +1440,81 @@ impl Kept {
             .collect()
     }
 
+    /// Whether any file staged in this [`Kept`] overlay currently differs from
+    /// `base` (returns `false` immediately when empty, and also returns `false`
+    /// if staged bytes match `base` again, e.g. after undoing back to disk).
+    pub fn is_dirty(&self) -> bool {
+        let held = self.held_read();
+        if held.files.is_empty() {
+            return false;
+        }
+        for (path, entry) in &held.files {
+            match entry {
+                Some((bytes, _)) => {
+                    if self.base.read(path).ok().as_deref() != Some(bytes.as_ref()) {
+                        return true;
+                    }
+                }
+                None => {
+                    if self.base.stamp(path).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Persists every file currently staged in this [`Kept`] overlay back to
+    /// `base`, clears the overlay, and returns the persisted paths.
+    pub fn flush_to_base(&self) -> std::io::Result<Vec<PathBuf>> {
+        let pending: Vec<(PathBuf, Option<Arc<[u8]>>)> = {
+            let held = self.held_read();
+            held.files
+                .iter()
+                .map(|(path, entry)| (path.clone(), entry.as_ref().map(|(b, _)| Arc::clone(b))))
+                .collect()
+        };
+        let mut flushed = Vec::with_capacity(pending.len());
+        for (path, entry) in pending {
+            match entry {
+                Some(bytes) => {
+                    self.base.write(&path, bytes.as_ref())?;
+                    flushed.push(path);
+                }
+                None => {
+                    let _ = self.base.remove(&path);
+                    flushed.push(path);
+                }
+            }
+        }
+        {
+            let mut held = self.held_write();
+            held.files.clear();
+            held.dirs.clear();
+            held.dir_stamps.clear();
+            held.removals = 0;
+        }
+        self.forget_landed();
+        Ok(flushed)
+    }
+
+    /// Discards every in-memory edit staged in this [`Kept`] overlay without
+    /// touching `base`, returning how many staged file entries were dropped.
+    pub fn discard(&self) -> usize {
+        let dropped = {
+            let mut held = self.held_write();
+            let n = held.files.len();
+            held.files.clear();
+            held.dirs.clear();
+            held.dir_stamps.clear();
+            held.removals = 0;
+            n
+        };
+        self.forget_landed();
+        dropped
+    }
+
     fn held_read(&self) -> std::sync::RwLockReadGuard<'_, KeptState> {
         self.held
             .read()

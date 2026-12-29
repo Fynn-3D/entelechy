@@ -213,6 +213,21 @@ impl Scene {
         &self.store
     }
 
+    /// Swaps the backing [`Store`] in place (for example wrapping disk in an
+    /// in-memory [`crate::store::Kept`] working buffer) and refreshes stamps
+    /// so no spurious reload occurs.
+    pub fn replace_store(&mut self, store: Arc<dyn Store>) {
+        self.store = store;
+        self.stamp = self.store.stamp(&self.root);
+        self.restamp_documents();
+    }
+
+    /// Refreshes the root stamp alongside all sub-graph and dependency stamps.
+    pub fn restamp_all(&mut self) {
+        self.stamp = self.store.stamp(&self.root);
+        self.restamp_documents();
+    }
+
     /// The directory its documents are under.
     pub fn root(&self) -> &Path {
         &self.root

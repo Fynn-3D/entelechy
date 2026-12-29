@@ -842,11 +842,14 @@ impl Play {
     }
 
     /// The modifier keys the system says are held: Shift, Control, Alt
-    /// and Command (or Windows) that are not are let go, whichever
-    /// window their release went to.
+    /// and Command (or Windows). Syncs both held and released state so
+    /// shortcuts stay consistent even when a modifier was pressed before
+    /// focus moved into a Shell or window.
     pub fn modifiers(&mut self, shift: bool, control: bool, alt: bool, command: bool) {
         for (code, held) in [(16, shift), (17, control), (18, alt), (91, command)] {
-            if !held {
+            if held {
+                self.input.set_key(code, true);
+            } else {
                 self.pressed.retain(|h| *h != Held::Key(code));
                 self.late.retain(|h| *h != Held::Key(code));
                 self.input.set_key(code, false);

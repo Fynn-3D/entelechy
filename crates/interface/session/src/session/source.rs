@@ -64,6 +64,7 @@ impl Session {
             accepted: BTreeMap::new(),
             organ: None,
             compose_draft: None,
+            working_buffer: None,
         }))
     }
 

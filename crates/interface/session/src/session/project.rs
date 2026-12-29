@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use entelechy_documents::store::Store;
 use entelechy_kernel::KernelId;
 
 use super::Session;
-use crate::SessionError;
+use crate::{Event, SessionError};
 
 /// Resolves `path` (relative to `dir` or whole) strictly under `home` and
 /// outside every directory in `package_dirs`.
@@ -601,6 +602,70 @@ impl Session {
             return false;
         };
         docs.compose_draft.take().is_some()
+    }
+
+    /// Wraps this document-backed session's store in an in-memory [`Kept`]
+    /// working buffer (if not already wrapped) so subsequent `compose` edits
+    /// apply live in memory without overwriting files on disk until
+    /// [`Session::save_working_buffer`] is called. Untouched files (such as
+    /// external `.ent` edits) continue to hot-reload live from the underlying
+    /// store.
+    pub fn enable_working_buffer(&mut self) -> bool {
+        let Some(docs) = self.world.backing.try_docs_mut() else {
+            return false;
+        };
+        if docs.working_buffer.is_some() {
+            return true;
+        }
+        let base = Arc::clone(docs.scene.store());
+        let kept = Arc::new(entelechy_documents::store::Kept::new(base));
+        docs.scene
+            .replace_store(Arc::clone(&kept) as Arc<dyn Store>);
+        docs.kernels.restamp(kept.as_ref());
+        docs.working_buffer = Some(kept);
+        true
+    }
+
+    /// Whether the active working buffer holds unsaved in-memory edits that
+    /// differ from the underlying disk/base store.
+    pub fn is_dirty(&self) -> bool {
+        self.world
+            .backing
+            .try_docs()
+            .and_then(|docs| docs.working_buffer.as_ref())
+            .is_some_and(|kept| kept.is_dirty())
+    }
+
+    /// Flushes all staged in-memory edits from the working buffer back to the
+    /// underlying disk/base store, returning the saved paths.
+    pub fn save_working_buffer(&mut self) -> Result<Vec<PathBuf>, String> {
+        let Some(docs) = self.world.backing.try_docs_mut() else {
+            return Err("cannot save: session is bundled or read-only".to_owned());
+        };
+        let Some(kept) = docs.working_buffer.as_ref().map(Arc::clone) else {
+            return Ok(Vec::new());
+        };
+        let saved = kept
+            .flush_to_base()
+            .map_err(|e| format!("save failed: {e}"))?;
+        docs.scene.restamp_all();
+        docs.kernels.restamp(kept.as_ref());
+        Ok(saved)
+    }
+
+    /// Discards all unsaved edits in the working buffer and reloads the clean
+    /// scene from the underlying disk/base store.
+    pub fn revert_working_buffer(&mut self) -> Vec<Event> {
+        if let Some(kept) = self
+            .world
+            .backing
+            .try_docs()
+            .and_then(|docs| docs.working_buffer.as_ref())
+            .map(Arc::clone)
+        {
+            kept.discard();
+        }
+        self.sync_settled()
     }
 
     fn relative_under_root(&self, path: &Path) -> Option<String> {
