@@ -1557,65 +1557,23 @@ impl WebGlDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
-        let vp = Placement {
-            x: 0,
-            y: 0,
-            width: window_width,
-            height: window_height,
-        };
-        self.present_in_view(
-            presenter,
-            device,
-            width,
-            height,
-            encoding,
-            vp,
-            crate::present::BackdropTransform::IDENTITY,
-            window_width,
-            window_height,
-            overlay,
-        )
-        .map(|opt| {
-            opt.map(|r| Placement {
-                x: r.x.round().max(0.0) as u32,
-                y: r.y.round().max(0.0) as u32,
-                width: r.width.round().max(0.0) as u32,
-                height: r.height.round().max(0.0) as u32,
-            })
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn present_in_view(
-        &self,
-        presenter: &mut WebGlPresenter,
-        device: &(dyn Any + Send + Sync),
-        width: u32,
-        height: u32,
-        encoding: Encoding,
-        viewport: Placement,
-        transform: crate::present::BackdropTransform,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<crate::present::PlacedRect>, String> {
         let enc = crate::present::encoding_code(encoding)?;
         let image = device
             .downcast_ref::<WebGlImage>()
             .ok_or_else(|| "image is resident on a different backend".to_string())?;
-        if window_width == 0 || window_height == 0 || viewport.width == 0 || viewport.height == 0 {
+        if window_width == 0 || window_height == 0 {
             return Ok(None);
         }
-        let placed = crate::present::place_in_viewport(width, height, viewport, transform);
+        let placed = crate::present::placement(width, height, window_width, window_height);
         let frame: [f32; 12] = [
             window_width as f32,
             window_height as f32,
             width as f32,
             height as f32,
-            placed.x,
-            placed.y,
-            placed.width,
-            placed.height,
+            placed.x as f32,
+            placed.y as f32,
+            placed.width as f32,
+            placed.height as f32,
             enc,
             overlay.map_or(0.0, |o| o.width as f32),
             overlay.map_or(0.0, |o| o.height as f32),

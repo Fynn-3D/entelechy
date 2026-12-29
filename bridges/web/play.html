@@ -327,11 +327,14 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     return cachedPackages;
   };
 
-  const openTargetFromCommand = async (rawTarget) => {
+  const openTargetFromCommand = async (rawTarget, { interactive = true } = {}) => {
     const target = (rawTarget || "").trim();
     if (!target || target === ".") {
-      picker.click();
-      return;
+      if (interactive) {
+        picker.click();
+        return;
+      }
+      throw new Error("`open` requires a scene or capsule target");
     }
     if (/\.(entc|bundle)(\?.*)?$/i.test(target) || /^https?:\/\//i.test(target) || target.startsWith("/")) {
       const candidates =
@@ -348,8 +351,11 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
           return;
         } catch {}
       }
-      picker.click();
-      return;
+      if (interactive) {
+        picker.click();
+        return;
+      }
+      throw new Error(`cannot open \`${target}\`: resource not found`);
     }
     const normalized = target.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     const sceneOrReplay = /\.(esn|replay)$/i.test(normalized)
@@ -396,7 +402,11 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
         return;
       }
     } catch {}
-    picker.click();
+    if (interactive) {
+      picker.click();
+      return;
+    }
+    throw new Error(`cannot open \`${target}\`: scene not found`);
   };
 
   const attachPlayerHandlers = (player) => {
@@ -456,7 +466,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       const reqId = parsed?.id ?? null;
       if (parsed?.op === "open" && typeof parsed.scene === "string" && parsed.scene.trim()) {
         try {
-          await openTargetFromCommand(parsed.scene.trim());
+          await openTargetFromCommand(parsed.scene.trim(), { interactive: false });
           if (!activePlayer) throw new Error("scene did not open in browser");
           const statusLine = await activePlayer.requestLine(JSON.stringify({ id: reqId, op: "status" }));
           sendReply(statusLine);

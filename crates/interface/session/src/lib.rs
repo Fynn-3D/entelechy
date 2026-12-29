@@ -80,11 +80,11 @@ pub use entelechy_scene::edit as scene_edit;
 #[cfg(feature = "documents")]
 pub use entelechy_scene::literal_text as scene_literal_text;
 pub use multiverse::{
-    ComparePairFrame, CompareSide, DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MAX_STAGE_TILES,
-    MultiverseSharing, MultiverseStatus, MultiverseTree, StageBackground, StageConfig, StageFrame,
-    StageStatus, StageTileFrame, StageTileSummary, StateDivergence, UniverseAdoptResult,
-    UniverseDiff, UniverseDropResult, UniverseId, UniverseNode, UniverseSaveResult,
-    UniverseSleepResult, UniverseSpawnRequest, UniverseStepResult, UniverseSummary, stage_grid,
+    DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MAX_STAGE_TILES, MultiverseSharing,
+    MultiverseStatus, MultiverseTree, StageBackground, StageConfig, StageFrame, StageStatus,
+    StageTileFrame, StageTileSummary, StateDivergence, UniverseAdoptResult, UniverseDiff,
+    UniverseDropResult, UniverseId, UniverseNode, UniverseSaveResult, UniverseSleepResult,
+    UniverseSpawnRequest, UniverseStepResult, UniverseSummary, stage_grid,
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, builtin_std_packages_dir, environment_packages};

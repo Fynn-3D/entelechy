@@ -34,8 +34,8 @@ use entelechy_kernel::{
 
 use stage::MultiverseStage;
 pub use stage::{
-    ComparePairFrame, CompareSide, MAX_STAGE_TILES, StageBackground, StageConfig, StageFrame,
-    StageStatus, StageTileFrame, StageTileSummary, stage_grid,
+    MAX_STAGE_TILES, StageBackground, StageConfig, StageFrame, StageStatus, StageTileFrame,
+    StageTileSummary, stage_grid,
 };
 
 /// Domain separator baked into every multiverse `world_hash` digest.

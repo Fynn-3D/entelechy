@@ -144,135 +144,19 @@ fn the_busiest_nodes_follow_the_line_averaged_and_held_half_a_second() {
 }
 
 #[test]
-fn draw_stroke_keyed_renders_anti_aliased_ink_and_badge_inside_clip() {
-    let mut panel = Panel {
-        width: 120,
-        height: 80,
-        pixels: vec![0u32; 120 * 80],
+fn stamp_keyed_blends_alpha_overlay_pixels() {
+    let panel = Panel {
+        width: 3,
+        height: 1,
+        pixels: vec![0x0000_0000, 0x80FF_0000, 0xFFFF_B000],
         centered: false,
         origin: Some((0, 0)),
     };
-    let clip = crate::Placement {
-        x: 10,
-        y: 10,
-        width: 100,
-        height: 60,
-    };
-    draw_stroke_keyed(
-        &mut panel,
-        &[(20.0, 40.0), (90.0, 40.0)],
-        false,
-        0x00FF_3B30,
-        1,
-        Some(1),
-        Some(clip),
-    );
-    // Center of line should have solid crimson core ink.
-    assert_eq!(panel.pixels[40 * 120 + 55], 0xFFFF_3B30);
-    // Outside the clip rectangle must remain completely transparent.
-    assert_eq!(panel.pixels[40 * 120 + 5], 0);
-    assert_eq!(panel.pixels[5 * 120 + 55], 0);
-    // Software-blit alpha compositing blends smoothly onto a background frame.
-    let mut frame = vec![0x0020_2020u32; 120 * 80];
-    stamp_keyed(&panel, &mut frame, 120, 80);
-    assert_eq!(frame[40 * 120 + 55], 0x00FF_3B30);
-    assert_eq!(frame[5 * 120 + 55], 0x0020_2020);
-
-    let pill = pen_status_pill("crimson", 0x00FF_3B30, 2, 640, 360, 1);
-    assert!(pill.width > 0 && pill.height > 0);
-    assert!(pill.origin.unwrap().0 + pill.width <= 640);
-
-    // AI reticle label pill renders cleanly beside reticle and respects clip.
-    let mut label_panel = Panel {
-        width: 320,
-        height: 180,
-        pixels: vec![0u32; 320 * 180],
-        centered: false,
-        origin: Some((0, 0)),
-    };
-    draw_mark_label_keyed(
-        &mut label_panel,
-        100.0,
-        90.0,
-        18.0,
-        1.0,
-        "Brick House #2",
-        1,
-        None,
-    );
-    assert!(
-        label_panel
-            .pixels
-            .iter()
-            .any(|&p| (p & 0x00FF_FFFF) == 0x00FF_B000),
-        "Solar-Gold label border should be drawn"
-    );
-    assert!(
-        label_panel
-            .pixels
-            .iter()
-            .any(|&p| (p & 0x00FF_FFFF) == 0x00FF_F4D6),
-        "Ivory label glyphs should be drawn"
-    );
-}
-
-#[test]
-fn wide_cjk_display_columns_and_text_render_cleanly() {
-    assert_eq!(char_display_cols('a'), 1);
-    assert_eq!(char_display_cols('·'), 1);
-    assert_eq!(char_display_cols('°'), 1);
-    assert_eq!(char_display_cols('火'), 2);
-    assert_eq!(char_display_cols('，'), 2);
-    assert_eq!(str_display_cols("@agent 你好"), 11);
-
-    // Native 5x7 degree glyph must render crisply even without OS font fallback.
-    let mut deg_panel = Panel {
-        width: 40,
-        height: 20,
-        pixels: vec![0xFF10_1218; 40 * 20],
-        centered: false,
-        origin: Some((0, 0)),
-    };
-    draw_text_argb(&mut deg_panel, "°", 4, 4, 2, 4, 0xFFFF_F4D6);
-    let deg_lit = deg_panel
-        .pixels
-        .iter()
-        .filter(|&&p| p != 0xFF10_1218)
-        .count();
-    assert!(
-        deg_lit >= 20,
-        "native 5x7 degree glyph must light pixels directly, got {deg_lit}"
-    );
-
-    let mut panel = Panel {
-        width: 240,
-        height: 36,
-        pixels: vec![0xFF10_1218; 240 * 36],
-        centered: false,
-        origin: Some((0, 0)),
-    };
-    draw_text_argb(&mut panel, "@agent 你好火焰", 6, 8, 2, 20, 0xFFFF_F4D6);
-    let lit = panel.pixels.iter().filter(|&&p| p != 0xFF10_1218).count();
-    assert!(lit > 40, "expected ASCII + CJK text pixels, got {lit}");
-
-    #[cfg(all(feature = "documents", not(target_arch = "wasm32")))]
-    if entelechy_documents::rasterize_ui_glyph('火', 2, 2).is_some() {
-        let mut cjk_only = Panel {
-            width: 120,
-            height: 36,
-            pixels: vec![0xFF10_1218; 120 * 36],
-            centered: false,
-            origin: Some((0, 0)),
-        };
-        draw_text_argb(&mut cjk_only, "火焰魔法", 6, 8, 2, 20, 0xFFFF_F4D6);
-        let cjk_lit = cjk_only
-            .pixels
-            .iter()
-            .filter(|&&p| p != 0xFF10_1218)
-            .count();
-        assert!(
-            cjk_lit > 80,
-            "expected crisp CJK-only pixels from system font, got {cjk_lit}"
-        );
-    }
+    let mut frame = vec![0x0000_00FFu32; 3];
+    stamp_keyed(&panel, &mut frame, 3, 1);
+    assert_eq!(frame[0], 0x0000_00FF, "alpha 0 preserves background");
+    assert_eq!(frame[2], 0x00FF_B000, "alpha 255 replaces background");
+    let r = (frame[1] >> 16) & 0xFF;
+    let b = frame[1] & 0xFF;
+    assert!((126..=130).contains(&r) && (125..=129).contains(&b));
 }

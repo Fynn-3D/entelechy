@@ -23,8 +23,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: panel.origin,
                 keyed: false,
                 reticle,
-                revision: None,
-                dirty_rows: None,
             }),
             (None, Some(reticle)) => Some(Overlay {
                 pixels: &[],
@@ -34,8 +32,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: None,
                 keyed: false,
                 reticle: Some(reticle),
-                revision: None,
-                dirty_rows: None,
             }),
             (None, None) => None,
         }

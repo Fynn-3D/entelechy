@@ -449,7 +449,6 @@ impl Held {
                     height: h,
                     encoding,
                     cell: tile.cell,
-                    placed: None,
                     reticle: if tile.focused { focused_reticle } else { None },
                 });
             } else {
@@ -459,7 +458,6 @@ impl Held {
                     height: 0,
                     encoding: entelechy_kernel::Encoding::Word,
                     cell: tile.cell,
-                    placed: None,
                     reticle: None,
                 });
             }
@@ -479,8 +477,6 @@ impl Held {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle: None,
-                revision: None,
-                dirty_rows: None,
             });
         let display = self.display.as_ref().expect("display present");
         let (_, presenter) = self.presenter.as_mut().expect("just made");
@@ -3258,6 +3254,18 @@ output picture <- paint.result;
         assert!(
             status.contains("\"focused_branch\":\"blue\""),
             "clicking right tile should focus blue: {status}"
+        );
+
+        // Negative or non-finite coordinates outside the window must never saturate to (0, 0) and steal focus.
+        unsafe {
+            entelechy_play_pointer(sess, -10.0, -10.0);
+            entelechy_play_button(sess, 0, 1);
+            entelechy_play_button(sess, 0, 0);
+        }
+        let status_neg = req(r#"{"op":"universe","action":"status"}"#);
+        assert!(
+            status_neg.contains("\"focused_branch\":\"blue\""),
+            "negative pointer coordinates must not focus tile 0: {status_neg}"
         );
 
         // Live window attention reports the live browser/FFI pointer & universe context.

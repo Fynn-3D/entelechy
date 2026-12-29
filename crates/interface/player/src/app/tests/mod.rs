@@ -413,3 +413,43 @@ fn placeholder_stage_renders_loading_card_without_compiling_empty_stage() {
         "active loading card keeps redrawing while progress advances"
     );
 }
+
+#[test]
+fn standalone_empty_stage_skips_compiling_void_kernel_and_rests() {
+    let (warm, _, _) = Warm::open_for_window(
+        "jit",
+        entelechy_session::Limits::default(),
+        entelechy_gpu::Wait::blocking(),
+    )
+    .unwrap();
+    let stage = StageEnv {
+        warm: Arc::new(warm),
+        backend_name: "jit",
+        base_options: entelechy_session::SessionOptions::default(),
+        organ_dirs: Vec::new(),
+        serve: false,
+        listen_bound: None,
+        show_while_building: false,
+    };
+    let (mut session, mut play) = stage.open_empty(false).unwrap();
+    assert!(
+        session.graph().is_none(),
+        "standalone zero-arg empty stage skips compiling EMPTY_STAGE"
+    );
+    let view = entelechy_stage::View {
+        window: [960.0, 540.0],
+        scale: 2.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    assert!(matches!(
+        play.frame(&mut session, view),
+        entelechy_stage::Frame::Wait
+    ));
+    let panel = play.panel().expect("centered Entelechy card is rendered");
+    assert!(panel.centered);
+    assert!(
+        play.resting(),
+        "standalone empty stage settles to 0 Hz resting quiescence immediately"
+    );
+}

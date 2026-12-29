@@ -80,6 +80,15 @@ impl StageEnv {
     }
 
     pub(crate) fn open_empty(&self, keep_hud: bool) -> Result<(Session, Play), String> {
+        if !self.serve {
+            // Standalone zero-arg empty stage renders the Living Seed card directly
+            // via `present_blank`, skipping package directory scanning and
+            // `EMPTY_STAGE` shader compilation entirely.
+            let (mut session, mut play) = self.open_placeholder(keep_hud)?;
+            session.give_clipboard(Box::new(SystemClipboard));
+            play.set_stage_card(Some(self.empty_card(None)));
+            return Ok((session, play));
+        }
         let mut session_options = self.base_options.clone();
         session_options.library = None;
         session_options.overrides = Default::default();
@@ -93,17 +102,13 @@ impl StageEnv {
 
         let mut session = session_options.open_over_in(self.warm.runtime(), kept)?;
         session.give_clipboard(Box::new(SystemClipboard));
-        if self.serve {
-            session.restrict_reads()?;
-        }
+        session.restrict_reads()?;
         let _ = session.sync();
         session.set_background(true);
 
         let mut play = Play::new(clock);
         play.set_stage_card(Some(self.empty_card(None)));
-        if self.serve {
-            play.set_always_clocked(&mut session, true);
-        }
+        play.set_always_clocked(&mut session, true);
         if keep_hud {
             play.set_hud(&mut session, true);
         }

@@ -71,9 +71,7 @@ impl GpuBackend {
 
 /// Where a picture lands in a window: one rule for the device's presenter
 /// and a CPU blit alike.
-pub use entelechy_rules::placement::{
-    BackdropTransform, PlacedRect, Placement, place_in_viewport, placement,
-};
+pub use entelechy_rules::placement::{Placement, placement};
 
 /// The WGSL that blits a resident pixel storage buffer (`Vec4`, `Vec4 as f16`,
 /// or `Vec4 as unorm8`) onto the surface.
@@ -81,9 +79,9 @@ pub const BLIT: &str = "
 struct Frame {
     // window width, window height, image width, image height
     sizes: vec4<f32>,
-    // placement x, y, width, height (signed floating-point for Backdrop pan/zoom)
+    // placement x, y, width, height in physical window pixels
     place: vec4<f32>,
-    // x: bit 0 = surface encodes sRGB itself; bit 1 = draw subtle 1px backdrop canvas hairline;
+    // x: 1 when surface encodes sRGB itself;
     // y, z: the overlay's width and height, zero for none;
     // w: 1 when the overlay is centered in the window, 0 for anchored
     flags: vec4<f32>,
@@ -114,8 +112,7 @@ fn vs(@builtin(vertex_index) index: u32) -> Vertex {
 }
 
 fn encode(c: vec3<f32>) -> vec4<f32> {
-    let fbits = u32(frame.flags.x + 0.5);
-    if ((fbits & 1u) != 0u) {
+    if (frame.flags.x > 0.5) {
         return vec4<f32>(select(pow(max(c, vec3<f32>(1e-12)), vec3<f32>(2.2)), vec3<f32>(0.0), c <= vec3<f32>(0.0)), 1.0);
     }
     return vec4<f32>(c, 1.0);
@@ -232,10 +229,6 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let y = min(u32(p.y * frame.sizes.w / frame.place.w), h - 1u);
             base = sample_pixel(x, y, w, enc);
         }
-    } else if (in_clip && (u32(frame.flags.x + 0.5) & 2u) != 0u && frame.place.z > 0.5 && frame.place.w > 0.5) {
-        if (p.x >= -1.0 && p.y >= -1.0 && p.x <= frame.place.z && p.y <= frame.place.w) {
-            base = vec3<f32>(0.16, 0.16, 0.20);
-        }
     }
     var out_c = blend_reticle(base, position.xy);
     if (ov_alpha > 0.0) {
@@ -279,14 +272,6 @@ pub struct Overlay<'a> {
     pub keyed: bool,
     /// Optional anti-aliased co-creation attention reticle.
     pub reticle: Option<Reticle>,
-    /// Optional monotonic content revision. When `Some`, [`Display`] skips
-    /// per-frame full-pixel hashing and only uploads when `(width, height, rev)` changes.
-    pub revision: Option<u64>,
-    /// Optional dirty row range `(y0, y1)` within `0..height` for incremental GPU
-    /// uploads. Honored only when the previous upload had identical `(width, height)`
-    /// and the immediately preceding monotonic `revision`; otherwise falls back to
-    /// a full buffer upload automatically.
-    pub dirty_rows: Option<(u32, u32)>,
 }
 
 /// One resident GPU image drawn into a sub-rectangle of the window by
@@ -302,9 +287,6 @@ pub struct Tile<'a> {
     pub encoding: Encoding,
     /// Target sub-rectangle `(x, y, width, height)` in physical window pixels (clipping region).
     pub cell: Placement,
-    /// Optional explicit signed placement rect (e.g., shared Backdrop pan/zoom across clipped
-    /// A/B compare halves). When `None`, fits the image cleanly inside [`Self::cell`].
-    pub placed: Option<PlacedRect>,
     /// Optional reticle rendered inside this tile (for the focused universe).
     pub reticle: Option<Reticle>,
 }
@@ -347,8 +329,8 @@ struct WgpuPresenter {
     overlay: wgpu::Buffer,
     /// Bumped whenever `overlay` is reallocated so cached bind groups invalidate.
     overlay_gen: u64,
-    /// `(width, height, is_revision, key)` currently resident in `overlay`.
-    overlay_key: Option<(u32, u32, bool, u64)>,
+    /// `(width, height, content_hash)` currently resident in `overlay`.
+    overlay_key: Option<(u32, u32, u64)>,
     /// Reusable CPU byte scratch for converting `u32` overlay words to bytes.
     overlay_scratch: Vec<u8>,
     /// Cached bind group for `(image_id, overlay_gen)` (`image_id == 0` is `blank`).
@@ -471,187 +453,33 @@ impl Display {
         }
     }
 
-    /// Presents an image resident on the device into an explicit sub-rectangle
-    /// `viewport` of the window (for docked split-screen workbenches), keeping
-    /// the image's aspect ratio inside `viewport` while still compositing
-    /// `overlay` over the full window surface.
+    /// Presents a host-resident RGBA `f32` pixel image into the window
+    /// (used when a scene's output or `F6` preview lives on the host rather
+    /// than on the GPU device), compositing `overlay` over the window surface.
     #[allow(clippy::too_many_arguments)]
-    pub fn present_in(
-        &self,
-        presenter: &mut Presenter,
-        device: &(dyn Any + Send + Sync),
-        width: u32,
-        height: u32,
-        encoding: Encoding,
-        viewport: Placement,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<Placement>, String> {
-        match (&self.0, &mut presenter.0) {
-            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_in(
-                p,
-                device,
-                width,
-                height,
-                encoding,
-                viewport,
-                window_width,
-                window_height,
-                overlay,
-            ),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => {
-                let _ = viewport;
-                d.present(
-                    p,
-                    device,
-                    width,
-                    height,
-                    encoding,
-                    window_width,
-                    window_height,
-                    overlay,
-                )
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            _ => Err("presenter belongs to a different GPU driver".to_string()),
-        }
-    }
-
-    /// Presents a host-resident RGBA `f32` pixel image into an explicit
-    /// sub-rectangle `viewport` of the window (used when a scene's output or
-    /// `F6` preview lives on the host rather than on the GPU device), while
-    /// still compositing `overlay` over the full window surface.
-    #[allow(clippy::too_many_arguments)]
-    pub fn present_pixels_in(
+    pub fn present_pixels(
         &self,
         presenter: &mut Presenter,
         pixels: &[[f32; 4]],
         width: u32,
         height: u32,
-        viewport: Placement,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
         match (&self.0, &mut presenter.0) {
-            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_pixels_in(
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_pixels(
                 p,
                 pixels,
                 width,
                 height,
-                viewport,
                 window_width,
                 window_height,
                 overlay,
             ),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
-                let _ = (
-                    pixels,
-                    width,
-                    height,
-                    viewport,
-                    window_width,
-                    window_height,
-                    overlay,
-                );
-                Ok(None)
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            _ => Err("presenter belongs to a different GPU driver".to_string()),
-        }
-    }
-
-    /// Presents an image resident on the device into `viewport` with a 2D
-    /// [`BackdropTransform`] (pan/zoom), cleanly clipping the scene to `viewport`
-    /// while compositing `overlay` over the full window surface.
-    #[allow(clippy::too_many_arguments)]
-    pub fn present_in_view(
-        &self,
-        presenter: &mut Presenter,
-        device: &(dyn Any + Send + Sync),
-        width: u32,
-        height: u32,
-        encoding: Encoding,
-        viewport: Placement,
-        transform: BackdropTransform,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<PlacedRect>, String> {
-        match (&self.0, &mut presenter.0) {
-            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_in_view(
-                p,
-                device,
-                width,
-                height,
-                encoding,
-                viewport,
-                transform,
-                window_width,
-                window_height,
-                overlay,
-            ),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => d.present_in_view(
-                p,
-                device,
-                width,
-                height,
-                encoding,
-                viewport,
-                transform,
-                window_width,
-                window_height,
-                overlay,
-            ),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            _ => Err("presenter belongs to a different GPU driver".to_string()),
-        }
-    }
-
-    /// Presents a host-resident RGBA `f32` pixel image into `viewport` with a
-    /// 2D [`BackdropTransform`] (pan/zoom), cleanly clipping to `viewport`
-    /// while compositing `overlay` over the full window surface.
-    #[allow(clippy::too_many_arguments)]
-    pub fn present_pixels_in_view(
-        &self,
-        presenter: &mut Presenter,
-        pixels: &[[f32; 4]],
-        width: u32,
-        height: u32,
-        viewport: Placement,
-        transform: BackdropTransform,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<PlacedRect>, String> {
-        match (&self.0, &mut presenter.0) {
-            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_pixels_in_view(
-                p,
-                pixels,
-                width,
-                height,
-                viewport,
-                transform,
-                window_width,
-                window_height,
-                overlay,
-            ),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
-                let _ = (
-                    pixels,
-                    width,
-                    height,
-                    viewport,
-                    transform,
-                    window_width,
-                    window_height,
-                    overlay,
-                );
+                let _ = (pixels, width, height, window_width, window_height, overlay);
                 Ok(None)
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -991,78 +819,6 @@ impl WgpuDisplay {
             "resident compressed texture cannot be presented directly without unpacking".to_string()
         })?;
         let placed = placement(width, height, window_width, window_height);
-        let full_clip = Placement {
-            x: 0,
-            y: 0,
-            width: window_width,
-            height: window_height,
-        };
-        self.present_buffer(
-            presenter,
-            ImageSource::Device(image.id, buffer),
-            enc,
-            width,
-            height,
-            PlacedRect::from(placed),
-            full_clip,
-            false,
-            window_width,
-            window_height,
-            overlay,
-        )
-        .map(|opt| opt.map(PlacedRect::to_placement))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn present_in(
-        &self,
-        presenter: &mut WgpuPresenter,
-        device: &(dyn Any + Send + Sync),
-        width: u32,
-        height: u32,
-        encoding: Encoding,
-        viewport: Placement,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<Placement>, String> {
-        self.present_in_view(
-            presenter,
-            device,
-            width,
-            height,
-            encoding,
-            viewport,
-            BackdropTransform::IDENTITY,
-            window_width,
-            window_height,
-            overlay,
-        )
-        .map(|opt| opt.map(PlacedRect::to_placement))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn present_in_view(
-        &self,
-        presenter: &mut WgpuPresenter,
-        device: &(dyn Any + Send + Sync),
-        width: u32,
-        height: u32,
-        encoding: Encoding,
-        viewport: Placement,
-        transform: BackdropTransform,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<PlacedRect>, String> {
-        let enc = encoding_code(encoding)?;
-        let image = device
-            .downcast_ref::<DeviceImage>()
-            .ok_or_else(|| "image is resident on a different backend".to_string())?;
-        let buffer = image.buffer.as_ref().ok_or_else(|| {
-            "resident compressed texture cannot be presented directly without unpacking".to_string()
-        })?;
-        let placed = place_in_viewport(width, height, viewport, transform);
         self.present_buffer(
             presenter,
             ImageSource::Device(image.id, buffer),
@@ -1070,8 +826,6 @@ impl WgpuDisplay {
             width,
             height,
             placed,
-            viewport,
-            !transform.is_identity(),
             window_width,
             window_height,
             overlay,
@@ -1079,44 +833,16 @@ impl WgpuDisplay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn present_pixels_in(
+    fn present_pixels(
         &self,
         presenter: &mut WgpuPresenter,
         pixels: &[[f32; 4]],
         width: u32,
         height: u32,
-        viewport: Placement,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
-        self.present_pixels_in_view(
-            presenter,
-            pixels,
-            width,
-            height,
-            viewport,
-            BackdropTransform::IDENTITY,
-            window_width,
-            window_height,
-            overlay,
-        )
-        .map(|opt| opt.map(PlacedRect::to_placement))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn present_pixels_in_view(
-        &self,
-        presenter: &mut WgpuPresenter,
-        pixels: &[[f32; 4]],
-        width: u32,
-        height: u32,
-        viewport: Placement,
-        transform: BackdropTransform,
-        window_width: u32,
-        window_height: u32,
-        overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<PlacedRect>, String> {
         if self.is_device_lost() {
             return Err(self.device_lost_error());
         }
@@ -1126,7 +852,7 @@ impl WgpuDisplay {
         if width == 0 || height == 0 || pixels.is_empty() {
             return self
                 .present_blank(presenter, window_width, window_height, overlay)
-                .map(|shown| shown.then(PlacedRect::default));
+                .map(|shown| shown.then(Placement::default));
         }
         let pixel_count = (width as usize)
             .saturating_mul(height as usize)
@@ -1173,7 +899,7 @@ impl WgpuDisplay {
                     .write_buffer(buf, 0, &presenter.host_image_scratch);
             }
         })?;
-        let placed = place_in_viewport(width, height, viewport, transform);
+        let placed = placement(width, height, window_width, window_height);
         self.present_buffer(
             presenter,
             ImageSource::HostUploaded,
@@ -1181,8 +907,6 @@ impl WgpuDisplay {
             width,
             height,
             placed,
-            viewport,
-            !transform.is_identity(),
             window_width,
             window_height,
             overlay,
@@ -1202,9 +926,7 @@ impl WgpuDisplay {
             0.0,
             0,
             0,
-            PlacedRect::default(),
             Placement::default(),
-            false,
             window_width,
             window_height,
             overlay,
@@ -1220,13 +942,11 @@ impl WgpuDisplay {
         encoding: f32,
         width: u32,
         height: u32,
-        placement: PlacedRect,
-        clip: Placement,
-        backdrop_framed: bool,
+        placement: Placement,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
-    ) -> Result<Option<PlacedRect>, String> {
+    ) -> Result<Option<Placement>, String> {
         if self.is_device_lost() {
             return Err(self.device_lost_error());
         }
@@ -1241,17 +961,16 @@ impl WgpuDisplay {
         let mark = overlay
             .and_then(|o| o.reticle)
             .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
-        let flag_bits = u32::from(presenter.srgb) | (u32::from(backdrop_framed) << 1);
         let frame: [f32; 24] = [
             window_width as f32,
             window_height as f32,
             width as f32,
             height as f32,
-            placement.x,
-            placement.y,
-            placement.width,
-            placement.height,
-            flag_bits as f32,
+            placement.x as f32,
+            placement.y as f32,
+            placement.width as f32,
+            placement.height as f32,
+            presenter.srgb as u8 as f32,
             overlay.map_or(0.0, |o| o.width as f32),
             overlay.map_or(0.0, |o| o.height as f32),
             overlay.map_or(0.0, |o| f32::from(u8::from(o.centered))),
@@ -1263,10 +982,10 @@ impl WgpuDisplay {
             mark[1],
             mark[2],
             mark[3],
-            clip.x as f32,
-            clip.y as f32,
-            clip.x.saturating_add(clip.width) as f32,
-            clip.y.saturating_add(clip.height) as f32,
+            0.0,
+            0.0,
+            window_width as f32,
+            window_height as f32,
         ];
         let Some(texture) = self.acquire_surface_texture(presenter, window_width, window_height)?
         else {
@@ -1381,45 +1100,27 @@ impl WgpuDisplay {
             presenter.overlay_gen = presenter.overlay_gen.wrapping_add(1);
             presenter.overlay_key = None;
         }
-        let key = match o.revision {
-            Some(rev) => (o.width, o.height, true, rev),
-            None => (o.width, o.height, false, hash_overlay_pixels(o.pixels)),
-        };
+        let key = (o.width, o.height, hash_overlay_pixels(o.pixels));
         if presenter.overlay_key != Some(key) {
-            let (src_words, dst_offset_bytes) = if let Some((start_px, end_px)) =
-                partial_upload_word_range(
-                    presenter.overlay_key,
-                    o.width,
-                    o.height,
-                    o.revision,
-                    o.dirty_rows,
-                    o.pixels.len(),
-                ) {
-                (&o.pixels[start_px..end_px], (start_px * 4) as u64)
-            } else {
-                (o.pixels, 0u64)
-            };
-
-            let upload_bytes = src_words.len() * 4;
             if presenter.overlay_scratch.capacity() > byte_len.saturating_mul(4)
                 && byte_len < 65_536
             {
                 presenter.overlay_scratch.clear();
                 presenter.overlay_scratch.shrink_to(byte_len);
             }
-            presenter.overlay_scratch.resize(upload_bytes, 0);
-            for (dst, &p) in presenter.overlay_scratch[..upload_bytes]
+            presenter.overlay_scratch.resize(byte_len, 0);
+            for (dst, &p) in presenter.overlay_scratch[..byte_len]
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(src_words)
+                .zip(o.pixels)
             {
                 *dst = p.to_le_bytes();
             }
             self.queue.write_buffer(
                 &presenter.overlay,
-                dst_offset_bytes,
-                &presenter.overlay_scratch[..upload_bytes],
+                0,
+                &presenter.overlay_scratch[..byte_len],
             );
             presenter.overlay_key = Some(key);
         }
@@ -1449,13 +1150,13 @@ impl WgpuDisplay {
             width: u32,
             height: u32,
             cell: Placement,
-            placed: PlacedRect,
+            placed: Placement,
             reticle: Option<Reticle>,
         }
         let mut resolved = Vec::with_capacity(tiles.len());
         let mut placements = Vec::with_capacity(tiles.len());
         for tile in tiles {
-            let (image, enc, out_place, placed_rect) = match tile.device {
+            let (image, enc, out_place) = match tile.device {
                 Some(dev) => {
                     let enc = encoding_code(tile.encoding)?;
                     let img = dev
@@ -1466,10 +1167,9 @@ impl WgpuDisplay {
                             .to_string()
                     })?;
                     let fit = placement_in(tile.width, tile.height, tile.cell);
-                    let placed_rect = tile.placed.unwrap_or_else(|| PlacedRect::from(fit));
-                    (Some((img.id, buf)), enc, fit, placed_rect)
+                    (Some((img.id, buf)), enc, fit)
                 }
-                None => (None, 0.0, Placement::default(), PlacedRect::default()),
+                None => (None, 0.0, Placement::default()),
             };
             placements.push(out_place);
             resolved.push(ResolvedTile {
@@ -1478,7 +1178,7 @@ impl WgpuDisplay {
                 width: tile.width,
                 height: tile.height,
                 cell: tile.cell,
-                placed: placed_rect,
+                placed: out_place,
                 reticle: tile.reticle,
             });
         }
@@ -1515,10 +1215,10 @@ impl WgpuDisplay {
                     window_height as f32,
                     rt.width as f32,
                     rt.height as f32,
-                    rt.placed.x,
-                    rt.placed.y,
-                    rt.placed.width,
-                    rt.placed.height,
+                    rt.placed.x as f32,
+                    rt.placed.y as f32,
+                    rt.placed.width as f32,
+                    rt.placed.height as f32,
                     srgb,
                     0.0,
                     0.0,
@@ -1725,39 +1425,6 @@ pub(crate) fn encoding_code(encoding: Encoding) -> Result<f32, String> {
             "pixel encoding `{other}` cannot be presented directly on the GPU"
         )),
     }
-}
-
-/// Computes a sound partial `(start_word, end_word)` upload window when
-/// `dirty_rows` applies to an already-resident overlay of identical dimensions
-/// and the immediately preceding monotonic `revision`.
-fn partial_upload_word_range(
-    prev_key: Option<(u32, u32, bool, u64)>,
-    width: u32,
-    height: u32,
-    revision: Option<u64>,
-    dirty_rows: Option<(u32, u32)>,
-    total_words: usize,
-) -> Option<(usize, usize)> {
-    let (y0, y1) = dirty_rows?;
-    let (pw, ph, prev_is_rev, prev_rev) = prev_key?;
-    let rev = revision?;
-    if !prev_is_rev
-        || pw != width
-        || ph != height
-        || prev_rev.wrapping_add(1).max(1) != rev
-        || width == 0
-        || height == 0
-    {
-        return None;
-    }
-    let cy0 = y0.min(height);
-    let cy1 = y1.min(height);
-    if cy0 >= cy1 {
-        return None;
-    }
-    let start_px = (cy0 as usize).saturating_mul(width as usize);
-    let end_px = ((cy1 as usize).saturating_mul(width as usize)).min(total_words);
-    (start_px < end_px).then_some((start_px, end_px))
 }
 
 /// Fast 64-bit content digest over `0x00RRGGBB` overlay words so steady-state
@@ -2290,43 +1957,6 @@ mod tests {
                 "byte {i}: got {g}, expected {e} (all={got:?})"
             );
         }
-    }
-
-    #[test]
-    fn partial_overlay_upload_requires_matching_geometry_and_consecutive_revision() {
-        let prev = Some((100, 80, true, 10));
-        assert_eq!(
-            partial_upload_word_range(prev, 100, 80, Some(11), Some((10, 50)), 8000),
-            Some((1000, 5000)),
-            "consecutive revision on same size uploads only the dirty row band"
-        );
-        assert_eq!(
-            partial_upload_word_range(prev, 100, 80, Some(12), Some((10, 50)), 8000),
-            None,
-            "skipped revision must fall back to full upload so intermediate chrome edits are never dropped"
-        );
-        assert_eq!(
-            partial_upload_word_range(prev, 120, 80, Some(11), Some((10, 50)), 9600),
-            None,
-            "resized overlay must fall back to full upload"
-        );
-        assert_eq!(
-            partial_upload_word_range(
-                Some((100, 80, true, u64::MAX)),
-                100,
-                80,
-                Some(1),
-                Some((0, 10)),
-                8000
-            ),
-            Some((0, 1000)),
-            "wrapping revision 0->1 stays consecutive"
-        );
-        assert_eq!(
-            partial_upload_word_range(None, 100, 80, Some(1), Some((10, 50)), 8000),
-            None,
-            "initial or post-grow upload must always be full"
-        );
     }
 
     #[test]

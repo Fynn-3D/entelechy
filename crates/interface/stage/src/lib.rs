@@ -16,87 +16,40 @@ use entelechy_graph::{NodeId, Report};
 use entelechy_ir::{Shape, Type};
 use entelechy_kernel::{Context, Handle, InputState};
 
-/// Visual classification of a graph node's primary previewable output port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreviewKind {
-    /// 2D RGBA pixel image (`Image` / `Grid<Vec4>`).
-    Image,
-    /// 2D non-pixel grid (e.g. `Grid<Float>` heightmap, depth, or mask).
-    Grid,
-    /// 3D voxel/SDF volume (`Volume<T>`).
-    Volume,
-    /// 1D buffer (`Line<T>`).
-    Line,
-    /// Unknown or unresolved kernel output.
-    Other,
-}
-
-impl PreviewKind {
-    /// Short lowercase badge shown beside a node in the Inspector `DEBUG` picker.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Image => "img",
-            Self::Grid => "2d",
-            Self::Volume => "3d",
-            Self::Line => "1d",
-            Self::Other => "",
-        }
-    }
-}
-
-/// Resolves the best output port name and [`PreviewKind`] for previewing `node`
-/// inside `session`, preferring any 2D `Image` output port over a hardcoded
-/// `"result"` fallback.
-pub fn preview_port_and_kind(session: &Session, node: &NodeId) -> (String, PreviewKind) {
+/// Resolves the best output port name for previewing `node` inside `session`,
+/// preferring any 2D `Image` output port over a hardcoded `"result"` fallback.
+fn preview_port(session: &Session, node: &NodeId) -> String {
     let Some(graph) = session.graph() else {
-        return ("result".to_owned(), PreviewKind::Other);
+        return "result".to_owned();
     };
     let Some(n) = graph.nodes.iter().find(|n| &n.id == node) else {
-        return ("result".to_owned(), PreviewKind::Other);
+        return "result".to_owned();
     };
     let Some(kv) = session.runtime().kernel(&n.kernel) else {
-        if let Some(handle) = session.cached(node, "result")
-            && let (Ok(domain), Ok(schema)) = (
-                session.runtime().host().domain(handle),
-                session.runtime().host().schema(handle),
-            )
-        {
-            let kind = match domain.shape() {
-                Shape::Grid if schema.is_pixel() => PreviewKind::Image,
-                Shape::Grid => PreviewKind::Grid,
-                Shape::Volume => PreviewKind::Volume,
-                Shape::Rows => PreviewKind::Line,
-            };
-            return ("result".to_owned(), kind);
-        }
-        return ("result".to_owned(), PreviewKind::Other);
+        return "result".to_owned();
     };
     let ports = &kv.manifest().outputs;
     if let Some(p) = ports
         .iter()
         .find(|p| p.shape() == Shape::Grid && p.element() == Type::Vec4)
     {
-        return (p.name.clone(), PreviewKind::Image);
+        return p.name.clone();
     }
     if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Grid) {
-        return (p.name.clone(), PreviewKind::Grid);
+        return p.name.clone();
     }
     if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Volume) {
-        return (p.name.clone(), PreviewKind::Volume);
+        return p.name.clone();
     }
     if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Rows) {
-        return (p.name.clone(), PreviewKind::Line);
+        return p.name.clone();
     }
-    if let Some(p) = ports.first() {
-        return (p.name.clone(), PreviewKind::Other);
-    }
-    ("result".to_owned(), PreviewKind::Other)
+    ports
+        .first()
+        .map_or_else(|| "result".to_owned(), |p| p.name.clone())
 }
 
-pub use entelechy_rules::placement::{
-    BackdropTransform, MAX_BACKDROP_ZOOM, MIN_BACKDROP_ZOOM, PlacedRect, Placement,
-    place_in_viewport, placement, zoom_for_native_1_to_1,
-};
+pub use entelechy_rules::placement::{Placement, placement};
 pub use pad::{Pad, PadAxis, PadButton};
 
 use entelechy_session::Session;
@@ -165,43 +118,6 @@ pub fn to_output_unbounded(
     [
         (window_x - placement.x as f32) * width as f32 / placement.width as f32,
         (window_y - placement.y as f32) * height as f32 / placement.height as f32,
-    ]
-}
-
-/// Maps a window position through a signed [`PlacedRect`] (supporting Backdrop
-/// pan/zoom) to unbounded output pixel coordinates.
-pub fn to_output_rect_unbounded(
-    rect: PlacedRect,
-    window_x: f32,
-    window_y: f32,
-    width: u32,
-    height: u32,
-) -> [f32; 2] {
-    if rect.width <= 0.0 || rect.height <= 0.0 {
-        return [window_x, window_y];
-    }
-    [
-        (window_x - rect.x) * width as f32 / rect.width,
-        (window_y - rect.y) * height as f32 / rect.height,
-    ]
-}
-
-/// Maps a window position through a signed [`PlacedRect`] to clamped output
-/// pixel coordinates.
-pub fn to_output_rect(
-    rect: PlacedRect,
-    window_x: f32,
-    window_y: f32,
-    width: u32,
-    height: u32,
-) -> [f32; 2] {
-    if rect.width <= 0.0 || rect.height <= 0.0 {
-        return [0.0, 0.0];
-    }
-    let [x, y] = to_output_rect_unbounded(rect, window_x, window_y, width, height);
-    [
-        x.clamp(0.0, width.saturating_sub(1) as f32),
-        y.clamp(0.0, height.saturating_sub(1) as f32),
     ]
 }
 
@@ -296,62 +212,6 @@ pub fn present_into(
         }
     }
     placed
-}
-
-/// CPU presentation into `clip` with an explicit signed [`PlacedRect`]
-/// (supporting Blender-style Backdrop pan/zoom), clipping strictly to `clip`
-/// without touching pixels outside it.
-#[allow(clippy::too_many_arguments)]
-pub fn present_into_transformed(
-    pixels: &[[f32; 4]],
-    width: u32,
-    height: u32,
-    clip: Placement,
-    rect: PlacedRect,
-    target_width: u32,
-    target_height: u32,
-    frame: &mut [u32],
-) -> PlacedRect {
-    if width == 0
-        || height == 0
-        || clip.width == 0
-        || clip.height == 0
-        || rect.width <= 0.0
-        || rect.height <= 0.0
-        || pixels.is_empty()
-    {
-        return PlacedRect::default();
-    }
-    let cx0 = clip.x.min(target_width);
-    let cy0 = clip.y.min(target_height);
-    let cx1 = clip.x.saturating_add(clip.width).min(target_width);
-    let cy1 = clip.y.saturating_add(clip.height).min(target_height);
-    let x0 = (rect.x.floor() as i32).max(cx0 as i32) as u32;
-    let y0 = (rect.y.floor() as i32).max(cy0 as i32) as u32;
-    let x1 = ((rect.x + rect.width).ceil() as i32)
-        .min(cx1 as i32)
-        .max(x0 as i32) as u32;
-    let y1 = ((rect.y + rect.height).ceil() as i32)
-        .min(cy1 as i32)
-        .max(y0 as i32) as u32;
-    let inv_w = width as f32 / rect.width;
-    let inv_h = height as f32 / rect.height;
-    let max_sx = width.saturating_sub(1);
-    let max_sy = height.saturating_sub(1);
-    for py in y0..y1 {
-        let sy = ((((py as f32 + 0.5) - rect.y) * inv_h).floor() as i32).clamp(0, max_sy as i32)
-            as usize;
-        let row = &pixels[sy * width as usize..(sy + 1) * width as usize];
-        let target_row = py as usize * target_width as usize;
-        for px in x0..x1 {
-            let sx = ((((px as f32 + 0.5) - rect.x) * inv_w).floor() as i32).clamp(0, max_sx as i32)
-                as usize;
-            let [r, g, b, _] = row[sx];
-            let channel = |v: f32| u32::from(entelechy_formats::byte(v));
-            frame[target_row + px as usize] = (channel(r) << 16) | (channel(g) << 8) | channel(b);
-        }
-    }
-    rect
 }
 
 /// The browser's code for a key, by the key's name or the character it
@@ -543,7 +403,6 @@ pub struct Play {
     cursor: (f32, f32),
     pointer_roaming: bool,
     placement: Placement,
-    placed_rect: PlacedRect,
     shown_size: (u32, u32),
     /// The node shown instead of the graph's picture.
     preview: Option<NodeId>,
@@ -597,12 +456,6 @@ pub struct Play {
     /// Keep asynchronous GPU frame clocking active even when the F10 HUD is hidden
     /// (for example in `--serve` sessions attached by an AI agent).
     keep_clocked: bool,
-    /// Collects full per-node GPU/wait telemetry into [`Self::stats`] without
-    /// rendering the top-left F10 text panel (for external inspectors).
-    telemetry_active: bool,
-    /// Latest per-frame execution, resolution, clock/tick, offload, and budget
-    /// telemetry captured when `hud || telemetry_active`.
-    last_telemetry: hud::FrameTelemetry,
     /// Monotonic counter advanced whenever a rendered frame actually changes
     /// visually (new evaluation work, state commit, scene/kernel edit, or input).
     visual_seq: u64,
@@ -639,7 +492,6 @@ impl Play {
             cursor: (0.0, 0.0),
             pointer_roaming: false,
             placement: Placement::default(),
-            placed_rect: PlacedRect::default(),
             shown_size: (0, 0),
             preview: None,
             standalone: false,
@@ -667,8 +519,6 @@ impl Play {
             pointer_refused: None,
             attention: attention::Attention::new(now),
             keep_clocked: false,
-            telemetry_active: false,
-            last_telemetry: hud::FrameTelemetry::default(),
             visual_seq: 0,
             visual_reason: "init",
         }
@@ -796,19 +646,6 @@ impl Play {
         );
     }
 
-    /// Structured timing and per-node GPU/wait telemetry snapshot for
-    /// external inspectors and telemetry consumers.
-    pub fn stats_snapshot(&self) -> hud::StatsSnapshot {
-        let mut snap = self.stats.snapshot();
-        let mut frame = self.last_telemetry.clone();
-        frame.scene_time_s = self.time();
-        frame.downloads = self.downloads;
-        frame.present_path = self.path.clone();
-        frame.sound_desc = self.sound.clone();
-        snap.frame = frame;
-        snap
-    }
-
     /// Snapshot of currently held pointer, keyboard, and gamepad inputs
     /// without one-shot wheel or text-typing impulses, for an offloaded
     /// real-time sound worker.
@@ -855,27 +692,14 @@ impl Play {
         self.panel = None;
         self.panel_cache = None;
         self.resting = false;
-        session.set_clocked(on || self.keep_clocked || self.telemetry_active);
+        session.set_clocked(on || self.keep_clocked);
     }
 
     /// Keeps asynchronous GPU hardware timestamp clocking enabled even while
     /// the F10 HUD overlay is hidden (e.g. for live `--serve` AI telemetry).
     pub fn set_always_clocked(&mut self, session: &mut Session, on: bool) {
         self.keep_clocked = on;
-        session.set_clocked(self.hud || self.keep_clocked || self.telemetry_active);
-    }
-
-    /// Enables or disables live per-node GPU telemetry collection into
-    /// [`Self::stats_snapshot`] without showing the legacy top-left F10 HUD.
-    pub fn set_telemetry_active(&mut self, session: &mut Session, on: bool) {
-        if self.telemetry_active == on {
-            return;
-        }
-        self.telemetry_active = on;
-        if on {
-            self.resting = false;
-        }
-        session.set_clocked(self.hud || self.keep_clocked || self.telemetry_active);
+        session.set_clocked(self.hud || self.keep_clocked);
     }
 
     /// Monotonic visual-change sequence number; stays constant while resting.
@@ -1160,7 +984,7 @@ impl Play {
     /// Active AI reticle geometry mapped to physical window pixels, if any.
     pub fn active_reticle(&self) -> Option<attention::ActiveMark> {
         self.attention
-            .active_mark_rect(&self.placed_rect, self.shown_size, (self.clock)())
+            .active_mark(&self.placement, self.shown_size, (self.clock)())
     }
 
     /// Places a live visual AI attention reticle (with optional short label and
@@ -1296,11 +1120,6 @@ impl Play {
     /// Last presented picture placement in physical window pixels.
     pub fn placement(&self) -> Placement {
         self.placement
-    }
-
-    /// Last presented signed floating-point picture rectangle (including Backdrop pan/zoom).
-    pub fn placed_rect(&self) -> PlacedRect {
-        self.placed_rect
     }
 
     fn attention_point(&self) -> attention::AttentionPoint {
@@ -1535,7 +1354,7 @@ impl Play {
                 let preview_port = self
                     .preview
                     .as_ref()
-                    .map(|node| preview_port_and_kind(session, node).0);
+                    .map(|node| preview_port(session, node));
                 if let (Some(node), Some(port)) = (&self.preview, &preview_port) {
                     let _ = session.warm(node, port);
                 }
@@ -1548,10 +1367,6 @@ impl Play {
                 let sound = sound(session, &report);
                 self.fault_place = None;
                 let frame_index = session.eval_frames();
-                self.last_telemetry.frame_count = frame_index;
-                if self.hud || self.telemetry_active {
-                    self.capture_frame_telemetry(session, &report, picture, &context, frame_index);
-                }
                 self.attention
                     .sync_frame(frame_index, view.window, view.scale, self.shown_size);
                 let mark_alive = self.attention.expire_mark(begun);
@@ -1563,7 +1378,7 @@ impl Play {
                 } else if mark_alive
                     && let Some(active) =
                         self.attention
-                            .active_mark_rect(&self.placed_rect, self.shown_size, begun)
+                            .active_mark(&self.placement, self.shown_size, begun)
                     && let Some(label) = self.attention.mark(begun).and_then(|m| m.label.as_deref())
                 {
                     let scale = view.scale.round().max(1.0) as u32;
@@ -1605,13 +1420,13 @@ impl Play {
                 );
                 self.stats.record(
                     std::time::Duration::from_secs_f64(working.max(0.0)),
-                    if self.hud || self.telemetry_active {
+                    if self.hud {
                         session.frame_device_time()
                     } else {
                         None
                     },
                 );
-                if (self.hud || self.telemetry_active)
+                if self.hud
                     && let Some(times) = session.device_times()
                 {
                     self.stats.told(&times);
@@ -1864,42 +1679,11 @@ impl Play {
             .presented(std::time::Duration::from_secs_f64(presenting.max(0.0)));
     }
 
-    /// Records how the device showed the picture using a signed [`PlacedRect`]
-    /// (supporting Backdrop pan/zoom).
-    pub fn placed_in(
-        &mut self,
-        rect: Option<PlacedRect>,
-        size: (u32, u32),
-        path: &str,
-        downloaded: bool,
-        presenting: f64,
-    ) {
-        self.landed_rect(rect, size);
-        path.clone_into(&mut self.path);
-        if downloaded {
-            self.downloads += 1;
-        }
-        self.stats
-            .presented(std::time::Duration::from_secs_f64(presenting.max(0.0)));
-    }
-
     /// Records the picture's placement (`None`: unchanged) and size,
     /// which map the pointer.
     pub fn landed(&mut self, placement: Option<Placement>, size: (u32, u32)) {
         if let Some(placement) = placement {
             self.placement = placement;
-            self.placed_rect = PlacedRect::from(placement);
-        }
-        self.shown_size = size;
-        self.update_pointer();
-    }
-
-    /// Records a signed floating-point [`PlacedRect`] (including Backdrop pan/zoom)
-    /// and updates pointer mapping accordingly.
-    pub fn landed_rect(&mut self, rect: Option<PlacedRect>, size: (u32, u32)) {
-        if let Some(rect) = rect {
-            self.placed_rect = rect;
-            self.placement = rect.to_placement();
         }
         self.shown_size = size;
         self.update_pointer();
@@ -1929,12 +1713,12 @@ impl Play {
 
     fn update_pointer(&mut self) {
         let map = if self.pointer_roaming {
-            to_output_rect_unbounded
+            to_output_unbounded
         } else {
-            to_output_rect
+            to_output
         };
         self.input.pointer = map(
-            self.placed_rect,
+            &self.placement,
             self.cursor.0,
             self.cursor.1,
             self.shown_size.0,
@@ -2035,63 +1819,6 @@ impl Play {
     #[cfg(not(feature = "documents"))]
     fn replay_frame(&mut self, _session: &mut Session) -> Replayed {
         Replayed::Not
-    }
-
-    fn capture_frame_telemetry(
-        &mut self,
-        session: &Session,
-        report: &Report,
-        shown: Handle,
-        context: &Context,
-        frame_count: u64,
-    ) {
-        let host = session.runtime().host();
-        let output_size = host.image_size(shown).unwrap_or((0, 0));
-        let fused_nodes: usize = report
-            .fused
-            .iter()
-            .map(|(_, absorbed)| absorbed.len())
-            .sum();
-        let mut routed_count = 0usize;
-        let mut routed_backend = String::new();
-        let mut routed_bytes = 0u64;
-        for placed in &report.placements {
-            if placed.routed.is_some() {
-                if routed_count == 0 {
-                    routed_backend = placed.backend.to_owned();
-                }
-                routed_count += 1;
-                routed_bytes += placed.uploaded + placed.downloaded;
-            } else {
-                routed_bytes += placed.uploaded;
-            }
-        }
-        if routed_count == 0 {
-            routed_bytes = 0;
-        }
-        self.last_telemetry = hud::FrameTelemetry {
-            scene_time_s: context.time,
-            frame_count,
-            window_size: (
-                context.window[0].round().max(0.0) as u32,
-                context.window[1].round().max(0.0) as u32,
-            ),
-            window_scale: context.scale.round().max(1.0) as u32,
-            output_size,
-            ran_nodes: report.executed.len(),
-            reused_nodes: report.reused.len(),
-            fused_nodes,
-            async_pending: report.pending.len(),
-            let_go: report.let_go,
-            routed_count,
-            routed_backend,
-            routed_bytes,
-            mem_used_bytes: host.used_words() as u64 * 4,
-            mem_budget_bytes: host.budget_words() as u64 * 4,
-            downloads: self.downloads,
-            present_path: self.path.clone(),
-            sound_desc: self.sound.clone(),
-        };
     }
 
     /// Updates the F10 panel: groups laid left to right as the window has room,

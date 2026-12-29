@@ -135,38 +135,6 @@ impl Session {
         out
     }
 
-    /// Cheap content-version signature across every entry currently written in
-    /// the topmost writable in-memory [`crate::Kept`] overlay (combining both
-    /// path and monotonic in-memory write generation so in-place overwrites
-    /// invalidate UI caches immediately with zero disk I/O). Returns `0` on
-    /// disk-only or bundled sessions.
-    pub fn overlay_stamp_signature(&self) -> u64 {
-        if self.world.backing.try_docs().is_none() {
-            return 0;
-        }
-        let store = self.store();
-        let Some(mut paths) = store.overlay_paths() else {
-            return 0;
-        };
-        paths.sort();
-        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ (paths.len() as u64);
-        for p in &paths {
-            for &b in p.as_os_str().as_encoded_bytes() {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            hash ^= 0xFF;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            if let Some(gen_id) = store.stamp(p).and_then(|s| s.memory_write_gen()) {
-                for b in gen_id.to_le_bytes() {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            }
-        }
-        hash
-    }
-
     /// Returns the store path of the document that owns published Kernel `id`,
     /// if the session is document-backed and a document defines it.
     pub fn kernel_owner(&self, id: &KernelId) -> Option<PathBuf> {

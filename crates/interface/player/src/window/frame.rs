@@ -8,7 +8,7 @@ use entelechy_gpu::present::{Overlay, Reticle, Tile};
 #[cfg(feature = "software-blit")]
 use entelechy_stage as play;
 use entelechy_stage::hud::{self, MultiverseTileBadge};
-use entelechy_stage::{BackdropTransform, Frame, PlacedRect, Placement, View};
+use entelechy_stage::{Frame, Placement, View};
 
 use super::{WindowHooks, WindowRunner, clock, should_download_after_present_error};
 
@@ -24,11 +24,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         // When minimized on Windows (`0x0`), avoid burning GPU work or touching
         // swapchain unless background protocol serving, replay, or audio needs ticks.
-        let window_minimized = self.window.as_ref().is_some_and(|w| {
-            let s = w.inner_size();
-            s.width == 0 || s.height == 0
-        });
-        if window_minimized
+        if self.is_minimized()
             && !self.hooks.is_serving()
             && !self.play.replaying()
             && self.audio.is_none()
@@ -49,7 +45,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             Frame::Failed => {
                 let placement = self.show_failed();
-                self.play.landed_rect(placement, self.last_size);
+                self.play.landed(placement, self.last_size);
                 None
             }
             Frame::Shown(shown) => {
@@ -66,7 +62,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.sync_audio_after_frame(view, shown.sound);
                 let presenting = clock();
                 let (placement, path, downloaded) = self.show(display_handle);
-                self.play.placed_in(
+                self.play.placed(
                     placement,
                     self.last_size,
                     path,
@@ -90,10 +86,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         {
             self.stop_sound_worker();
         }
-        let window_minimized = self.window.as_ref().is_some_and(|window| {
-            let s = window.inner_size();
-            s.width == 0 || s.height == 0
-        });
+        let window_minimized = self.is_minimized();
         let (win_w, win_h) = self.window_pixel_size(view);
         let scale_px = view.scale.round().max(1.0) as u32;
         let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
@@ -162,7 +155,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                             height: h,
                             encoding,
                             cell: tile.cell,
-                            placed: None,
                             reticle: if tile.focused { focused_reticle } else { None },
                         });
                     } else {
@@ -172,7 +164,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                             height: 0,
                             encoding: entelechy_kernel::Encoding::Word,
                             cell: tile.cell,
-                            placed: None,
                             reticle: None,
                         });
                     }
@@ -185,8 +176,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                     origin: Some((0, 0)),
                     keyed: true,
                     reticle: None,
-                    revision: None,
-                    dirty_rows: None,
                 });
                 let result = {
                     let window = self.window.as_ref().expect("checked");
@@ -267,11 +256,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             if focused_size != (0, 0) {
                 self.last_size = focused_size;
             }
-            let placed = placements
-                .get(stage_frame.focused_index)
-                .copied()
-                .map(PlacedRect::from);
-            self.play.landed_rect(placed, self.last_size);
+            let placed = placements.get(stage_frame.focused_index).copied();
+            self.play.landed(placed, self.last_size);
         }
         stage_frame.focused_report
     }
@@ -290,7 +276,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.blit().is_some()
     }
 
-    fn show_failed(&mut self) -> Option<PlacedRect> {
+    fn show_failed(&mut self) -> Option<Placement> {
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
@@ -298,25 +284,17 @@ impl<H: WindowHooks> WindowRunner<H> {
             if size.width == 0 || size.height == 0 {
                 return None;
             }
-            let vp = Placement {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            };
             let overlay = Self::build_overlay(&self.play);
             if let Some(output) = self.last_output
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
                 window.pre_present_notify();
-                if let Ok(placement) = display.present_in_view(
+                if let Ok(placement) = display.present(
                     presenter,
                     device,
                     width,
                     height,
                     encoding,
-                    vp,
-                    BackdropTransform::IDENTITY,
                     size.width,
                     size.height,
                     overlay,
@@ -334,18 +312,12 @@ impl<H: WindowHooks> WindowRunner<H> {
     fn show(
         &mut self,
         output: entelechy_kernel::Handle,
-    ) -> (Option<PlacedRect>, &'static str, bool) {
+    ) -> (Option<Placement>, &'static str, bool) {
         if self.window.is_some() && self.presenter.is_some() && self.display.is_some() {
             let size = self.window.as_ref().expect("checked").inner_size();
             if size.width == 0 || size.height == 0 {
                 return (None, "window minimized", false);
             }
-            let vp = Placement {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            };
             if let Some((device, width, height, encoding)) = self.session.on_device(output) {
                 let overlay = Self::build_overlay(&self.play);
                 let result = {
@@ -353,14 +325,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let presenter = self.presenter.as_mut().expect("checked");
                     let display = self.display.as_ref().expect("checked");
                     window.pre_present_notify();
-                    display.present_in_view(
+                    display.present(
                         presenter,
                         device,
                         width,
                         height,
                         encoding,
-                        vp,
-                        BackdropTransform::IDENTITY,
                         size.width,
                         size.height,
                         overlay,
@@ -394,13 +364,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let display = self.display.as_ref().expect("checked");
                     let overlay = Self::build_overlay(&self.play);
                     window.pre_present_notify();
-                    display.present_pixels_in_view(
+                    display.present_pixels(
                         presenter,
                         image.pixels(),
                         w,
                         h,
-                        vp,
-                        BackdropTransform::IDENTITY,
                         size.width,
                         size.height,
                         overlay,
@@ -428,7 +396,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             let overlay = Self::build_overlay(&self.play);
             window.pre_present_notify();
             let _ = display.present_blank(presenter, size.width, size.height, overlay);
-            return (Some(PlacedRect::default()), "blank with overlay", false);
+            return (Some(Placement::default()), "blank with overlay", false);
         }
         let downloaded = match self.session.picture(output) {
             Ok(image) => {
@@ -442,7 +410,7 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     #[cfg(feature = "software-blit")]
-    fn blit(&mut self) -> Option<PlacedRect> {
+    fn blit(&mut self) -> Option<Placement> {
         if self.presenter.is_some() && self.last_frame.is_none() {
             return None;
         }
@@ -481,11 +449,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             hud::stamp(panel, &mut buffer, size.width, size.height);
         }
         let _ = buffer.present();
-        Some(PlacedRect::from(placement))
+        Some(placement)
     }
 
     #[cfg(not(feature = "software-blit"))]
-    fn blit(&mut self) -> Option<PlacedRect> {
+    fn blit(&mut self) -> Option<Placement> {
         None
     }
 }

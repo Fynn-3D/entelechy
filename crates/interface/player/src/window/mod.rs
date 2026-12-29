@@ -180,7 +180,6 @@ pub struct WindowRunner<H> {
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
     composing: bool,
-    pen_cursor_applied: bool,
     /// Next scheduled periodic redraw deadline while the scene is resting so
     /// `about_to_wait` never spin-loops `window.request_redraw()` on Windows.
     next_resting_redraw: Option<Instant>,
@@ -238,7 +237,6 @@ impl<H: WindowHooks> WindowRunner<H> {
             swallowed_button: None,
             modifiers: ModifiersState::empty(),
             composing: false,
-            pen_cursor_applied: false,
             next_resting_redraw: None,
             last_present_error: None,
             fatal_error: None,
@@ -288,6 +286,14 @@ impl<H: WindowHooks> WindowRunner<H> {
             rate: self.audio.as_ref().map_or(0.0, |audio| audio.rate() as f32),
             queued: self.audio.as_ref().map_or(0, Audio::queued),
         }
+    }
+
+    /// Whether the native window is currently minimized (`0x0` inner size).
+    pub(super) fn is_minimized(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| {
+            let s = w.inner_size();
+            s.width == 0 || s.height == 0
+        })
     }
 
     fn window_pixel_size(&self, view: View) -> (u32, u32) {
@@ -394,23 +400,6 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.play.is_standalone() && self.play.pen_active() {
-            if !self.pen_cursor_applied
-                && let Some(window) = &self.window
-            {
-                window.set_cursor(CursorIcon::Crosshair);
-                self.pen_cursor_applied = true;
-            }
-            return;
-        }
-        if self.pen_cursor_applied {
-            self.pen_cursor_applied = false;
-            if self.pointer_look.is_none()
-                && let Some(window) = &self.window
-            {
-                window.set_cursor(CursorIcon::Default);
-            }
-        }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {
             return;
         };

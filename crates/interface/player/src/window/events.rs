@@ -112,10 +112,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
-                if self.held.is_none()
-                    && self.pointer_mode != PointerMode::Lock
-                    && !self.play.pen_active()
-                {
+                if self.held.is_none() && self.pointer_mode != PointerMode::Lock {
                     self.play.pointer(position.x as f32, position.y as f32);
                 }
             }
@@ -133,6 +130,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     && button == MouseButton::Left
                     && self.held.is_none()
                     && self.session.stage_is_active()
+                    && self.cursor.0.is_finite()
+                    && self.cursor.1.is_finite()
+                    && self.cursor.0 >= 0.0
+                    && self.cursor.1 >= 0.0
                 {
                     let (cx, cy) = (self.cursor.0 as u32, self.cursor.1 as u32);
                     if let Some(idx) = self.stage_cells.iter().position(|c| {
@@ -172,9 +173,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
                 };
-                if !self.play.pen_active() {
-                    self.play.wheel(x, y);
-                }
+                self.play.wheel(x, y);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -202,9 +201,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.composing = !text.is_empty(),
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.composing = false;
-                if !self.play.pen_active() {
-                    self.play.typed(&text);
-                }
+                self.play.typed(&text);
             }
             WindowEvent::Ime(Ime::Disabled) => self.composing = false,
             WindowEvent::KeyboardInput { event, .. } => {
@@ -403,6 +400,21 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             .is_some_and(|gamepad| gamepad.connected() > 0);
         if self.hooks.is_loading() {
             self.pace_resting_redraw(event_loop, Duration::from_millis(16));
+            return;
+        }
+        // Sleep cleanly when minimized on Windows (`0x0`) instead of spinning
+        // `ControlFlow::Poll` while `frame()` early-returns `None`.
+        if self.is_minimized()
+            && !self.hooks.has_deferred()
+            && !self.play.replaying()
+            && self.audio.is_none()
+            && self.starting_audio.is_none()
+        {
+            self.next_resting_redraw = None;
+            let sleep_ms = if self.hooks.is_serving() { 16 } else { 250 };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(sleep_ms),
+            ));
             return;
         }
         if self.play.resting() && !self.hooks.has_deferred() && !has_pad {

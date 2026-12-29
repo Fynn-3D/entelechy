@@ -1,4 +1,4 @@
-//! Smoothed frame timing and device-hotspot telemetry for F10 and `DEBUG`.
+//! Smoothed frame timing and device-hotspot telemetry for the F10 HUD.
 
 use std::time::Duration;
 
@@ -107,102 +107,7 @@ fn smooth(average: &mut f64, sample: Duration) {
     };
 }
 
-/// Per-frame execution, resolution, budget, and offload telemetry captured
-/// alongside [`Stats`] when F10 / Inspector `DEBUG` telemetry is active.
-#[derive(Clone, Debug, Default)]
-pub struct FrameTelemetry {
-    /// Scene simulation clock in seconds (`context.time`, pauses on `F8`, steps on `F7`/`F9`).
-    pub scene_time_s: f64,
-    /// Monotonic evaluated frame / tick counter (`session.eval_frames`).
-    pub frame_count: u64,
-    /// Scene viewport dimensions `(width, height)` passed to `window()` in physical pixels.
-    pub window_size: (u32, u32),
-    /// Window DPI scale factor (`1`, `2`, ...).
-    pub window_scale: u32,
-    /// Rendered output (or previewed node) image dimensions `(width, height)`.
-    pub output_size: (u32, u32),
-    /// Nodes actually evaluated this frame.
-    pub ran_nodes: usize,
-    /// Nodes reused from cache this frame.
-    pub reused_nodes: usize,
-    /// Nodes absorbed by kernel fusion this frame.
-    pub fused_nodes: usize,
-    /// Pending asynchronous GPU/compute nodes.
-    pub async_pending: usize,
-    /// Fields evicted to stay inside Host memory budget this frame.
-    pub let_go: usize,
-    /// Number of nodes routed off the primary backend (e.g. GPU -> CPU).
-    pub routed_count: usize,
-    /// Name of the offloaded backend when `routed_count > 0`.
-    pub routed_backend: String,
-    /// Total upload + download transfer bytes for routed nodes this frame.
-    pub routed_bytes: u64,
-    /// Host pool bytes currently in use (`used_words * 4`).
-    pub mem_used_bytes: u64,
-    /// Configured Host pool budget in bytes (`budget_words * 4`).
-    pub mem_budget_bytes: u64,
-    /// Total GPU-to-CPU picture readbacks (`0` on zero-copy device presentation).
-    pub downloads: u64,
-    /// Short presentation path description (`presented on the device`, `downloaded and blitted`, ...).
-    pub present_path: String,
-    /// Opened hardware audio device description, when sound output is active.
-    pub sound_desc: Option<String>,
-}
-
-/// Structured snapshot of [`Stats`] for inspectors and telemetry tools.
-#[derive(Clone, Debug, Default)]
-pub struct StatsSnapshot {
-    /// Smoothed frame-to-frame interval in milliseconds.
-    pub interval_ms: f64,
-    /// Instantaneous FPS derived from `interval_ms`.
-    pub fps: f64,
-    /// Smoothed CPU evaluation time (excluding device waits) in milliseconds.
-    pub cpu_ms: f64,
-    /// Smoothed CPU-side wait for the device in milliseconds.
-    pub wait_ms: f64,
-    /// Smoothed GPU busy time from hardware timestamps, when clocked.
-    pub gpu_ms: Option<f64>,
-    /// Smoothed presentation + vsync time in milliseconds.
-    pub present_ms: f64,
-    /// Average time spent on the device between nodes in milliseconds.
-    pub between_ms: f64,
-    /// Busiest GPU nodes sorted descending by average milliseconds.
-    pub busiest_nodes: Vec<(String, f64)>,
-    /// Nodes that waited longest for the device, sorted descending.
-    pub wait_nodes: Vec<(String, f64)>,
-    /// Wait time at the end of the frame not attributable to a single node.
-    pub wait_after_ms: f64,
-    /// Per-frame clock/tick, resolution, scheduler, offload, budget, and audio telemetry.
-    pub frame: FrameTelemetry,
-}
-
 impl Stats {
-    /// Returns a structured telemetry snapshot for visual debugging panels.
-    pub fn snapshot(&self) -> StatsSnapshot {
-        let mut busiest_nodes = self.nodes.clone();
-        busiest_nodes.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut wait_nodes = self.waits.clone();
-        wait_nodes.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let fps = if self.interval > 0.01 {
-            1000.0 / self.interval
-        } else {
-            0.0
-        };
-        StatsSnapshot {
-            interval_ms: self.interval,
-            fps,
-            cpu_ms: self.cpu,
-            wait_ms: self.wait,
-            gpu_ms: self.gpu,
-            present_ms: self.present,
-            between_ms: self.between,
-            busiest_nodes,
-            wait_nodes,
-            wait_after_ms: self.wait_after,
-            frame: FrameTelemetry::default(),
-        }
-    }
-
     /// Marks a frame's start; the time since the last one is its interval.
     pub fn begin(&mut self, now: f64) {
         self.now = now;

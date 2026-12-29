@@ -237,6 +237,10 @@ pub unsafe extern "C" fn entelechy_play_button(
         if which == 0
             && down != 0
             && s.session.stage_is_active()
+            && s.last_pointer.0.is_finite()
+            && s.last_pointer.1.is_finite()
+            && s.last_pointer.0 >= 0.0
+            && s.last_pointer.1 >= 0.0
             && let Some(stage_frame) = &s.stage_frame
         {
             let (cx, cy) = (s.last_pointer.0 as u32, s.last_pointer.1 as u32);
@@ -530,11 +534,8 @@ pub unsafe extern "C" fn entelechy_play_present(
                             .get(stage_frame.focused_index)
                             .copied()
                             .unwrap_or((0, 0));
-                        let placed = placements
-                            .get(stage_frame.focused_index)
-                            .copied()
-                            .map(entelechy_stage::PlacedRect::from);
-                        s.play.landed_rect(placed, focused_size);
+                        let placed = placements.get(stage_frame.focused_index).copied();
+                        s.play.landed(placed, focused_size);
                     }
                     return 0;
                 }
@@ -561,8 +562,6 @@ pub unsafe extern "C" fn entelechy_play_present(
                 origin: panel.origin,
                 keyed: false,
                 reticle,
-                revision: None,
-                dirty_rows: None,
             }),
             None => reticle.map(|reticle| entelechy_gpu::present::Overlay {
                 pixels: &[],
@@ -572,8 +571,6 @@ pub unsafe extern "C" fn entelechy_play_present(
                 origin: None,
                 keyed: false,
                 reticle: Some(reticle),
-                revision: None,
-                dirty_rows: None,
             }),
         };
         let Some((picture, _)) = s.shown else {
@@ -678,11 +675,8 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                     .get(stage_frame.focused_index)
                     .copied()
                     .unwrap_or((0, 0));
-                let placed = placements
-                    .get(stage_frame.focused_index)
-                    .copied()
-                    .map(entelechy_stage::PlacedRect::from);
-                s.play.landed_rect(placed, focused_size);
+                let placed = placements.get(stage_frame.focused_index).copied();
+                s.play.landed(placed, focused_size);
             }
             return 0;
         }
