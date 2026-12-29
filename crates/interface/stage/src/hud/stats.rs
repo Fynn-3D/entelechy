@@ -259,6 +259,22 @@ impl Stats {
         smooth(&mut self.present, present);
     }
 
+    /// Smoothed presentation frame rate in frames per second, or `0.0` before
+    /// the second frame.
+    pub fn fps(&self) -> f32 {
+        if self.interval > 0.0 {
+            (1000.0 / self.interval) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Smoothed evaluation time in milliseconds (GPU busy time when clocked,
+    /// otherwise CPU frame work).
+    pub fn frame_ms(&self) -> f32 {
+        self.gpu.unwrap_or(self.cpu) as f32
+    }
+
     /// The smoothed times, each number in a fixed width.
     pub fn times(&self) -> String {
         let fps = if self.interval > 0.0 {

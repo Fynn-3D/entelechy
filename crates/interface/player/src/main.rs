@@ -11,14 +11,15 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use entelechy_gpu::present::Display;
 use entelechy_player::gamepad::Gamepad;
-use entelechy_player::window::{BootHooks, ReadyWindow, WindowConfig, WindowRunner};
-use entelechy_session::{Session, Warm};
+use entelechy_player::window::{BootHooks, ReadyWindow, WindowConfig, WindowRunner, clock};
+use entelechy_protocol::shell::ShellBridge;
+use entelechy_session::{Disk, Session, Warm};
 use entelechy_stage::hud::{StageCard, loading_card};
-use entelechy_stage::{Play, View};
+use entelechy_stage::{Placement, Play, View};
 
 use app::agent::AgentSupervisor;
-use app::cli::{Options, Target, USAGE, parse};
-use app::dev_hooks::DevHooks;
+use app::cli::{Options, Target, USAGE, discover_packages, parse};
+use app::dev_hooks::{DevHooks, ShellHost};
 use app::stage::StageEnv;
 
 struct BootedPlayer {
@@ -30,6 +31,7 @@ struct BootedPlayer {
     loading: Option<app::stage::PendingLoad>,
     folder: Vec<String>,
     folder_allow: Vec<String>,
+    shell: Option<ShellHost>,
     banner_shown: bool,
 }
 
@@ -144,6 +146,42 @@ impl BootHooks<DevHooks> for PlayerBoot {
                         stage.open_empty(false)?
                     };
 
+                    let shell = if let Some(shell_path) = options.shell {
+                        let shell_packages =
+                            discover_packages(&stage.base_options.packages, Some(&shell_path));
+                        let shell_store = Arc::new(Disk::with_packages(shell_packages));
+                        match ShellBridge::open_on_warm(&stage.warm, shell_store, &shell_path, None)
+                        {
+                            Ok(bridge) => {
+                                let mut shell_play = Play::new(clock);
+                                shell_play.set_standalone(true);
+                                shell_play.landed(
+                                    Some(Placement {
+                                        x: 0,
+                                        y: 0,
+                                        width: size.0.max(1),
+                                        height: size.1.max(1),
+                                    }),
+                                    (size.0.max(1), size.1.max(1)),
+                                );
+                                eprintln!(
+                                    "shell mounted: {} (F12 to toggle)",
+                                    shell_path.display()
+                                );
+                                Some(ShellHost {
+                                    bridge,
+                                    play: shell_play,
+                                })
+                            }
+                            Err(err) => {
+                                eprintln!("shell load failed ({}): {err}", shell_path.display());
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     Ok(BootedPlayer {
                         session,
                         play,
@@ -153,6 +191,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                         loading,
                         folder: options.folder,
                         folder_allow: options.folder_allow,
+                        shell,
                         banner_shown,
                     })
                 })();
@@ -199,6 +238,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     answers: entelechy_protocol::Answers::new(),
                     folder: booted.folder,
                     folder_allow: booted.folder_allow,
+                    shell: booted.shell,
                 };
                 Ok(Some(ReadyWindow {
                     session: booted.session,

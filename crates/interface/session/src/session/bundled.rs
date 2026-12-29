@@ -546,6 +546,7 @@ impl Session {
             b.said.push("scene loaded".to_owned());
         }
         self.sync_bundled_clipboard();
+        self.seed_shell_devices();
         self.finish_used();
         Ok(())
     }

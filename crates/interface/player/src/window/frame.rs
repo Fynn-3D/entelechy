@@ -33,8 +33,18 @@ impl<H: WindowHooks> WindowRunner<H> {
             return None;
         }
         self.reconcile_audio_before_frame();
-        let view = self.view();
-        let frame = self.play.frame(&mut self.session, view);
+        let full_view = self.view();
+        let target_view = if self.hooks.shell_active()
+            && let Some([_, _, vw, vh]) = self.hooks.shell_route().viewport
+        {
+            View {
+                window: [vw.max(1.0), vh.max(1.0)],
+                ..full_view
+            }
+        } else {
+            full_view
+        };
+        let frame = self.play.frame(&mut self.session, target_view);
         self.say();
         match frame {
             Frame::Wait => {
@@ -44,7 +54,19 @@ impl<H: WindowHooks> WindowRunner<H> {
                 None
             }
             Frame::Failed => {
-                let placement = self.show_failed();
+                let placement = if self.hooks.shell_active()
+                    && let Some(shell_pic) = self.hooks.shell_step(
+                        &mut self.session,
+                        &mut self.play,
+                        full_view,
+                        target_view,
+                        self.last_output,
+                        self.last_size,
+                    ) {
+                    self.present_handle(true, shell_pic).0
+                } else {
+                    self.show_failed()
+                };
                 self.play.landed(placement, self.last_size);
                 None
             }
@@ -59,12 +81,48 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.last_output = Some(display_handle);
                 // Feed or synchronize audio before swapchain presentation so
                 // VSync or display waits never delay the sound ring.
-                self.sync_audio_after_frame(view, shown.sound);
+                self.sync_audio_after_frame(target_view, shown.sound);
+                let world_size = self
+                    .session
+                    .runtime()
+                    .host()
+                    .image_size(display_handle)
+                    .unwrap_or(self.last_size);
                 let presenting = clock();
-                let (placement, path, downloaded) = self.show(display_handle);
+                let (placement, path, downloaded) = if self.hooks.shell_active()
+                    && let Some(shell_pic) = self.hooks.shell_step(
+                        &mut self.session,
+                        &mut self.play,
+                        full_view,
+                        target_view,
+                        Some(display_handle),
+                        world_size,
+                    ) {
+                    let (shell_placement, path, downloaded) = self.present_handle(true, shell_pic);
+                    let target_placement = self
+                        .hooks
+                        .shell_route()
+                        .viewport
+                        .map(|[vx, vy, vw, vh]| {
+                            let vp_w = vw.max(1.0).round() as u32;
+                            let vp_h = vh.max(1.0).round() as u32;
+                            let inner =
+                                entelechy_stage::placement(world_size.0, world_size.1, vp_w, vp_h);
+                            Placement {
+                                x: (vx.max(0.0).round() as u32).saturating_add(inner.x),
+                                y: (vy.max(0.0).round() as u32).saturating_add(inner.y),
+                                width: inner.width,
+                                height: inner.height,
+                            }
+                        })
+                        .or(shell_placement);
+                    (target_placement, path, downloaded)
+                } else {
+                    self.present_handle(false, display_handle)
+                };
                 self.play.placed(
                     placement,
-                    self.last_size,
+                    world_size,
                     path,
                     downloaded,
                     clock() - presenting,
@@ -309,8 +367,9 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.blit()
     }
 
-    fn show(
+    fn present_handle(
         &mut self,
+        use_shell: bool,
         output: entelechy_kernel::Handle,
     ) -> (Option<Placement>, &'static str, bool) {
         if self.window.is_some() && self.presenter.is_some() && self.display.is_some() {
@@ -318,7 +377,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             if size.width == 0 || size.height == 0 {
                 return (None, "window minimized", false);
             }
-            if let Some((device, width, height, encoding)) = self.session.on_device(output) {
+            let resident = if use_shell {
+                self.hooks.shell_session().and_then(|s| s.on_device(output))
+            } else {
+                self.session.on_device(output)
+            };
+            if let Some((device, width, height, encoding)) = resident {
                 let overlay = Self::build_overlay(&self.play);
                 let result = {
                     let window = self.window.as_ref().expect("checked");
@@ -356,7 +420,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
-            if let Ok(image) = self.session.picture(output) {
+            let host_image = if use_shell {
+                self.hooks
+                    .shell_session_mut()
+                    .and_then(|s| s.picture(output).ok())
+            } else {
+                self.session.picture(output).ok()
+            };
+            if let Some(image) = host_image {
                 let (w, h) = (image.width(), image.height());
                 let result = {
                     let window = self.window.as_ref().expect("checked");
@@ -398,13 +469,20 @@ impl<H: WindowHooks> WindowRunner<H> {
             let _ = display.present_blank(presenter, size.width, size.height, overlay);
             return (Some(Placement::default()), "blank with overlay", false);
         }
-        let downloaded = match self.session.picture(output) {
-            Ok(image) => {
+        let downloaded_image = if use_shell {
+            self.hooks
+                .shell_session_mut()
+                .and_then(|s| s.picture(output).ok())
+        } else {
+            self.session.picture(output).ok()
+        };
+        let downloaded = match downloaded_image {
+            Some(image) => {
                 self.last_size = (image.width(), image.height());
                 self.last_frame = Some(image);
                 true
             }
-            Err(_) => false,
+            None => false,
         };
         (self.blit(), "downloaded and blitted", downloaded)
     }

@@ -453,3 +453,29 @@ fn standalone_empty_stage_skips_compiling_void_kernel_and_rests() {
         "standalone empty stage settles to 0 Hz resting quiescence immediately"
     );
 }
+
+#[test]
+fn parses_shell_flag_for_file_and_directory_and_refuses_missing() {
+    let logo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/logo");
+    let logo_file = logo_dir.join("scene.esn");
+
+    let by_file = parse(&[
+        logo_file.display().to_string(),
+        "--shell".to_owned(),
+        logo_file.display().to_string(),
+    ])
+    .expect("--shell with .esn file parses");
+    assert_eq!(by_file.shell.as_deref(), Some(logo_file.as_path()));
+
+    let by_dir = parse(&["--shell".to_owned(), logo_dir.display().to_string()])
+        .expect("--shell with project directory resolves scene.esn");
+    assert_eq!(by_dir.shell.as_deref(), Some(logo_file.as_path()));
+
+    let missing = parse(&[
+        "--shell".to_owned(),
+        "no_such_shell_dir_12345.esn".to_owned(),
+    ])
+    .err()
+    .expect("missing --shell path must fail");
+    assert!(missing.contains("--shell"), "unexpected error: {missing}");
+}

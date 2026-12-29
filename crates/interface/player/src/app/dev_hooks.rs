@@ -8,9 +8,10 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use entelechy_player::window::{SystemClipboard, WindowHooks, WindowRunner};
-use entelechy_session::Session;
+use entelechy_protocol::shell::{ShellBridge, ShellStepOutcome, TargetMeta};
+use entelechy_session::{Session, ShellRoute};
 use entelechy_stage::hud::{StageCard, loading_card};
-use entelechy_stage::{Play, View};
+use entelechy_stage::{Placement, Play, View};
 use serde_json::{Value as Json, json};
 use winit::event_loop::ActiveEventLoop;
 
@@ -34,6 +35,11 @@ pub(crate) struct PendingAttentionWatch {
     deadline: Instant,
 }
 
+pub(crate) struct ShellHost {
+    pub(crate) bridge: ShellBridge,
+    pub(crate) play: Play,
+}
+
 pub(crate) struct DevHooks {
     pub(crate) stage: StageEnv,
     pub(crate) empty_stage: bool,
@@ -46,6 +52,7 @@ pub(crate) struct DevHooks {
     pub(crate) answers: entelechy_protocol::Answers,
     pub(crate) folder: Vec<String>,
     pub(crate) folder_allow: Vec<String>,
+    pub(crate) shell: Option<ShellHost>,
 }
 
 fn attention_is_mutating(req: &Json) -> bool {
@@ -290,7 +297,8 @@ impl WindowHooks for DevHooks {
             .and_then(|dir| dir.file_name())
             .map(|name| format!(" — {}", name.to_string_lossy()))
             .unwrap_or_default();
-        format!("Entelechy Player: {name}{fork_tag}{folder}{listen}")
+        let shell_tag = if self.shell_active() { " [Shell]" } else { "" };
+        format!("Entelechy Player: {name}{fork_tag}{folder}{shell_tag}{listen}")
     }
 
     fn poll_pending(runner: &mut WindowRunner<Self>, event_loop: &ActiveEventLoop) {
@@ -681,6 +689,154 @@ impl WindowHooks for DevHooks {
         view: View,
     ) -> bool {
         self.switch_to(&path, session, play, view)
+    }
+
+    fn shell_active(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|shell| shell.bridge.is_active())
+    }
+
+    fn shell_route(&self) -> ShellRoute {
+        self.shell
+            .as_ref()
+            .map_or_else(ShellRoute::default, |shell| shell.bridge.route())
+    }
+
+    fn shell_needs_frame(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|shell| shell.bridge.is_active() && !shell.play.resting())
+    }
+
+    fn shell_toggle(&mut self) -> Option<bool> {
+        let shell = self.shell.as_mut()?;
+        let active = shell.bridge.toggle();
+        eprintln!(
+            "shell: {}",
+            if active {
+                "active (F12 to hide)"
+            } else {
+                "hidden (F12 to show)"
+            }
+        );
+        Some(active)
+    }
+
+    fn shell_pointer(&mut self, x: f32, y: f32) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.pointer(x, y);
+        }
+    }
+
+    fn shell_button(&mut self, which: u8, down: bool) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.button(which, down);
+        }
+    }
+
+    fn shell_wheel(&mut self, x: f32, y: f32) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.wheel(x, y);
+        }
+    }
+
+    fn shell_modifiers(&mut self, shift: bool, control: bool, alt: bool, command: bool) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.modifiers(shift, control, alt, command);
+        }
+    }
+
+    fn shell_key(&mut self, name: &str, down: bool) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.key(shell.bridge.session_mut(), name, down);
+        }
+    }
+
+    fn shell_typed(&mut self, text: &str) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.typed(text);
+        }
+    }
+
+    fn shell_release_all(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.play.release_all();
+        }
+    }
+
+    fn shell_on_scene_switch(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.bridge.invalidate_projection();
+            shell.play.wake();
+        }
+    }
+
+    fn shell_session(&self) -> Option<&Session> {
+        self.shell.as_ref().map(|shell| shell.bridge.session())
+    }
+
+    fn shell_session_mut(&mut self) -> Option<&mut Session> {
+        self.shell.as_mut().map(|shell| shell.bridge.session_mut())
+    }
+
+    fn shell_step(
+        &mut self,
+        target: &mut Session,
+        target_play: &mut Play,
+        full_view: View,
+        target_view: View,
+        target_picture: Option<entelechy_kernel::Handle>,
+        world_size: (u32, u32),
+    ) -> Option<entelechy_kernel::Handle> {
+        let shell = self.shell.as_mut()?;
+        if !shell.bridge.is_active() {
+            return None;
+        }
+        let win_w = full_view.window[0].round().max(1.0) as u32;
+        let win_h = full_view.window[1].round().max(1.0) as u32;
+        shell.play.landed(
+            Some(Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            }),
+            (win_w, win_h),
+        );
+        let shell_ctx = shell.play.take_shell_context(full_view);
+        let meta = TargetMeta {
+            paused: target_play.paused(),
+            fps: target_play.fps(),
+            frame_ms: target_play.frame_ms(),
+            world_size,
+            status_line: target_play.status().to_owned(),
+        };
+        let prev_vp = shell.bridge.route().viewport;
+        match shell.bridge.step(
+            target,
+            Some(target_play),
+            target_view,
+            target_picture,
+            &shell_ctx,
+            meta,
+        ) {
+            ShellStepOutcome::Rendered {
+                picture, mutated, ..
+            } => {
+                if mutated || shell.bridge.route().viewport != prev_vp {
+                    target_play.wake();
+                }
+                Some(picture)
+            }
+            ShellStepOutcome::Fallback { new_error } => {
+                if let Some(err) = new_error {
+                    eprintln!("shell fallback: {err}");
+                }
+                None
+            }
+            ShellStepOutcome::Inactive => None,
+        }
     }
 }
 

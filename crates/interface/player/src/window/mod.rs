@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use entelechy_gpu::present::{Display, Presenter};
 use entelechy_graph::{Graph, NodeId};
-use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
 pub use entelechy_session::bundle::PointerMode;
+use entelechy_session::{Session, ShellRoute};
 use entelechy_stage::{self as play, Placement, Play, View};
 use winit::dpi::LogicalSize;
 use winit::event::MouseButton;
@@ -144,6 +144,85 @@ pub trait WindowHooks: Sized {
     ) -> bool {
         false
     }
+
+    /// Whether a mounted self-hosted Shell scene is currently active.
+    fn shell_active(&self) -> bool {
+        false
+    }
+
+    /// Latest input and sub-viewport routing emitted by the Shell (`to stage`).
+    fn shell_route(&self) -> ShellRoute {
+        ShellRoute::default()
+    }
+
+    /// Whether the Shell has pending input requiring a redraw even if the
+    /// target world is resting.
+    fn shell_needs_frame(&self) -> bool {
+        false
+    }
+
+    /// Toggles the mounted Shell on or off (`F12`), returning `Some(active)`
+    /// when a Shell is mounted.
+    fn shell_toggle(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Delivers a window cursor position in physical pixels to the Shell.
+    fn shell_pointer(&mut self, _x: f32, _y: f32) {}
+
+    /// Delivers a pointer button press/release to the Shell.
+    fn shell_button(&mut self, _which: u8, _down: bool) {}
+
+    /// Delivers a mouse scroll wheel delta to the Shell.
+    fn shell_wheel(&mut self, _x: f32, _y: f32) {}
+
+    /// Syncs held modifier flags to the Shell.
+    fn shell_modifiers(&mut self, _shift: bool, _control: bool, _alt: bool, _command: bool) {}
+
+    /// Delivers a named key press/release to the Shell.
+    fn shell_key(&mut self, _name: &str, _down: bool) {}
+
+    /// Delivers typed/IME text to the Shell.
+    fn shell_typed(&mut self, _text: &str) {}
+
+    /// Releases all held keys and pointer buttons in the Shell.
+    fn shell_release_all(&mut self) {}
+
+    /// Notifies the Shell that the target scene switched so projected world
+    /// tables refresh immediately.
+    fn shell_on_scene_switch(&mut self) {}
+
+    /// Borrows the active Shell [`Session`] for zero-copy GPU presentation.
+    fn shell_session(&self) -> Option<&Session> {
+        None
+    }
+
+    /// Mutably borrows the active Shell [`Session`] for Host picture fallback.
+    fn shell_session_mut(&mut self) -> Option<&mut Session> {
+        None
+    }
+
+    /// Steps the mounted Shell over the target world's freshly rendered frame,
+    /// returning the Shell's output picture handle to present, or `None` to
+    /// fall back atomically to the target world's own picture.
+    fn shell_step(
+        &mut self,
+        _target: &mut Session,
+        _target_play: &mut Play,
+        _full_view: View,
+        _target_view: View,
+        _target_picture: Option<entelechy_kernel::Handle>,
+        _world_size: (u32, u32),
+    ) -> Option<entelechy_kernel::Handle> {
+        None
+    }
+}
+
+/// Which world owns the current mouse button drag when a Shell is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerOwner {
+    Shell,
+    Target,
 }
 
 /// Live window state driving `Session` + `Play` over `winit`.
@@ -181,6 +260,8 @@ pub struct WindowRunner<H> {
     cursor: (f64, f64),
     held: Option<(f64, f64)>,
     swallowed_button: Option<MouseButton>,
+    pointer_owner: Option<PointerOwner>,
+    buttons_down: u8,
     modifiers: ModifiersState,
     composing: bool,
     /// Next scheduled periodic redraw deadline while the scene is resting so
@@ -238,6 +319,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             cursor: (0.0, 0.0),
             held: None,
             swallowed_button: None,
+            pointer_owner: None,
+            buttons_down: 0,
             modifiers: ModifiersState::empty(),
             composing: false,
             next_resting_redraw: None,
@@ -347,7 +430,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_cells.clear();
         self.audio = None;
         self.audio_failed = false;
+        self.pointer_owner = None;
+        self.buttons_down = 0;
         self.pointer_look = Some(play::PointerLook::System);
+        self.hooks.shell_on_scene_switch();
         self.say();
         self.update_title();
         if let Some(window) = &self.window {

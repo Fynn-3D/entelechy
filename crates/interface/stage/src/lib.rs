@@ -1214,6 +1214,32 @@ impl Play {
         self.sound = Some(description.into());
     }
 
+    /// Smoothed presentation frame rate in frames per second.
+    pub fn fps(&self) -> f32 {
+        self.stats.fps()
+    }
+
+    /// Smoothed evaluation duration in milliseconds.
+    pub fn frame_ms(&self) -> f32 {
+        self.stats.frame_ms()
+    }
+
+    /// Builds a [`Context`] for a Shell session on `view`, draining one-frame
+    /// typing, scroll wheel, and press-release impulses, and marking the Shell
+    /// input state resting until the next OS input arrives.
+    pub fn take_shell_context(&mut self, view: View) -> Context {
+        self.settle_pad();
+        let mut ctx = self.context(view);
+        self.typing = ctx.input.type_text(&self.typing).to_owned();
+        self.input.wheel = [0.0, 0.0];
+        self.pressed.clear();
+        for held in std::mem::take(&mut self.late) {
+            self.set(held, false);
+        }
+        self.resting = self.typing.is_empty();
+        ctx
+    }
+
     /// Whether developer hotkeys (F2/F3/F5–F10) are turned off (standalone app).
     pub fn is_standalone(&self) -> bool {
         self.standalone

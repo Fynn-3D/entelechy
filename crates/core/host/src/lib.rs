@@ -20,6 +20,7 @@ pub use mip::MipPyramid;
 
 use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 
 /// Opaque handle to a Host-owned Field, images included. Its generation
 /// keeps a released slot out of reach of stale copies.
@@ -1212,14 +1213,30 @@ enum Storage {
     Data(FieldData),
     /// Words on a device, held by an object its backend understands, and
     /// in Host memory too when they were uploaded from it: a Field is a
-    /// value, so the two never differ.
+    /// value, so the two never differ. Held behind an [`Arc`] so two
+    /// sessions on the same backend device can share a resident picture
+    /// zero-copy without aliasing or premature buffer recycling.
     Resident {
         schema: Schema,
         domain: Domain,
-        device: Box<dyn Any + Send + Sync>,
+        device: Arc<dyn Any + Send + Sync>,
         kept: Option<FieldData>,
         device_bytes: Option<u64>,
     },
+}
+
+/// A device-resident Field's layout and shared handle, returned by
+/// [`Host::resident_shared`] for zero-copy cross-Host adoption via
+/// [`Host::adopt_resident_shared`].
+pub struct SharedResident {
+    /// Element layout.
+    pub schema: Schema,
+    /// Lattice extent.
+    pub domain: Domain,
+    /// Explicit compressed device byte footprint, when set.
+    pub device_bytes: Option<u64>,
+    /// Shared backend device object.
+    pub device: Arc<dyn Any + Send + Sync>,
 }
 
 /// Where one Field's bytes are ([`Host::field_bytes`]).
@@ -1468,17 +1485,7 @@ impl Host {
         domain: Domain,
         device: Box<dyn Any + Send + Sync>,
     ) -> Result<Handle, HostError> {
-        let requested = words_for(&schema, domain)?;
-        self.place(
-            requested,
-            Storage::Resident {
-                schema,
-                domain,
-                device,
-                kept: None,
-                device_bytes: None,
-            },
-        )
+        self.adopt_resident_shared(schema, domain, None, Arc::from(device))
     }
 
     /// Takes ownership of a device-resident Field whose actual device footprint
@@ -1490,8 +1497,23 @@ impl Host {
         device_bytes: u64,
         device: Box<dyn Any + Send + Sync>,
     ) -> Result<Handle, HostError> {
-        let _ = words_for(&schema, domain)?;
-        let requested = usize::try_from(device_bytes.div_ceil(4)).unwrap_or(usize::MAX);
+        self.adopt_resident_shared(schema, domain, Some(device_bytes), Arc::from(device))
+    }
+
+    /// Adopts a shared device-resident handle originating from another Host on
+    /// the same backend device with zero device copy or Host readback.
+    pub fn adopt_resident_shared(
+        &mut self,
+        schema: Schema,
+        domain: Domain,
+        device_bytes: Option<u64>,
+        device: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Handle, HostError> {
+        let words = words_for(&schema, domain)?;
+        let requested = match device_bytes {
+            Some(bytes) => usize::try_from(bytes.div_ceil(4)).unwrap_or(usize::MAX),
+            None => words,
+        };
         self.place(
             requested,
             Storage::Resident {
@@ -1499,7 +1521,7 @@ impl Host {
                 domain,
                 device,
                 kept: None,
-                device_bytes: Some(device_bytes),
+                device_bytes,
             },
         )
     }
@@ -1730,6 +1752,28 @@ impl Host {
         })
     }
 
+    /// Clones a shared handle to a resident Field's device object and layout
+    /// so another Host on the same backend device can bind it zero-copy via
+    /// [`Host::adopt_resident_shared`]. Returns `Ok(None)` when `handle` is
+    /// in Host memory only.
+    pub fn resident_shared(&self, handle: Handle) -> Result<Option<SharedResident>, HostError> {
+        Ok(match &self.slot(handle)?.storage {
+            Storage::Resident {
+                schema,
+                domain,
+                device,
+                device_bytes,
+                ..
+            } => Some(SharedResident {
+                schema: schema.clone(),
+                domain: *domain,
+                device_bytes: *device_bytes,
+                device: Arc::clone(device),
+            }),
+            _ => None,
+        })
+    }
+
     /// Whether `handle` holds hardware block-compressed texels (in Host memory
     /// or resident on a device with an explicit compressed byte footprint).
     pub fn is_block_compressed(&self, handle: Handle) -> bool {
@@ -1783,7 +1827,7 @@ impl Host {
         slot.storage = Storage::Resident {
             schema,
             domain,
-            device,
+            device: Arc::from(device),
             kept,
             device_bytes,
         };
@@ -1833,9 +1877,19 @@ impl Host {
     }
 
     /// Whether `handle` has exactly one owner and is safe to mutate or move in
-    /// place without affecting another owner.
+    /// place without affecting another owner (within this Host or shared across
+    /// Hosts on the same device).
     pub fn is_unique(&self, handle: Handle) -> Result<bool, HostError> {
-        Ok(self.slot(handle)?.refs == 1)
+        let slot = self.slot(handle)?;
+        if slot.refs != 1 {
+            return Ok(false);
+        }
+        if let Storage::Resident { device, .. } = &slot.storage
+            && Arc::strong_count(device) > 1
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Releases one reference to a Field, resident or not. Returns `Ok(true)`
@@ -2803,5 +2857,77 @@ mod tests {
         assert_eq!(host.resident_count(), 0);
         assert_eq!(host.refcount(handle), Err(HostError::InvalidHandle(handle)));
         assert_eq!(host.retain(handle), Err(HostError::InvalidHandle(handle)));
+    }
+
+    #[test]
+    fn resident_shared_hands_off_device_object_zero_copy_across_hosts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeDevice {
+            tag: u32,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for FakeDevice {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut host_a = Host::new(4096);
+        let mut host_b = Host::new(4096);
+
+        let handle_a = host_a
+            .adopt_resident(
+                Schema::pixel(),
+                Domain::Grid(2, 2),
+                Box::new(FakeDevice {
+                    tag: 77,
+                    drops: Arc::clone(&drops),
+                }),
+            )
+            .unwrap();
+        assert_eq!(host_a.is_unique(handle_a), Ok(true));
+        assert_eq!(
+            host_a
+                .resident(handle_a)
+                .unwrap()
+                .unwrap()
+                .downcast_ref::<FakeDevice>()
+                .map(|d| d.tag),
+            Some(77)
+        );
+
+        let shared = host_a.resident_shared(handle_a).unwrap().expect("resident");
+        let handle_b = host_b
+            .adopt_resident_shared(
+                shared.schema,
+                shared.domain,
+                shared.device_bytes,
+                shared.device,
+            )
+            .unwrap();
+
+        // While shared across two Hosts, neither considers it unique for in-place mutation.
+        assert_eq!(host_a.is_unique(handle_a), Ok(false));
+        assert_eq!(host_b.is_unique(handle_b), Ok(false));
+        assert_eq!(
+            host_b
+                .resident(handle_b)
+                .unwrap()
+                .unwrap()
+                .downcast_ref::<FakeDevice>()
+                .map(|d| d.tag),
+            Some(77)
+        );
+
+        // Releasing Host A keeps the device object alive and restores uniqueness in Host B.
+        host_a.release(handle_a).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(host_b.is_unique(handle_b), Ok(true));
+
+        // Final release drops the device object exactly once.
+        host_b.release(handle_b).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

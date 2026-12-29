@@ -216,7 +216,13 @@ active remix into a child capsule inheriting its `parent_world_hash`). It takes 
 
 - `--scale <n>`, `--window <w>x<h>`, `--fullscreen`: the initial magnification,
   logical window size, or native borderless fullscreen launch (`F11` /
-  `Alt+Enter` / `:fullscreen` toggles fullscreen at any time).
+  `Alt+Enter` toggles fullscreen at any time).
+- `--shell <scene.esn|dir>`: mounts a self-hosted Entelechy Shell scene over
+  the running world on the same warm GPU device (`F12` toggles it on/off).
+  The target world's picture flows zero-copy into `= stage`, live metadata
+  projects into `__world__/*.json`, `to stage` arbitrates input/viewport
+  routing, and `to protocol` sends Creation Protocol commands; any Shell
+  fault falls back atomically to the target world.
 - `--no-audio` leaves the sound card closed.
 - `--show-while-building` opens the window before the device has built
   what only shows, drawing it on the processor meanwhile.

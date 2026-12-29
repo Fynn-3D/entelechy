@@ -27,6 +27,7 @@ mod clocked;
 mod devices;
 mod memory;
 pub mod multiverse;
+pub use devices::ShellRoute;
 pub use multiverse::stage as multiverse_stage;
 #[cfg(feature = "documents")]
 mod observe;

@@ -441,6 +441,7 @@ impl Session {
                 error: crate::Diagnostic::new(why),
             }));
         }
+        self.seed_shell_devices();
         self.finish_used();
         if self.runtime.prepares_in_turns() && entelechy_kernel::clock::since(began) < TURN {
             self.finish_turn();

@@ -51,9 +51,15 @@ pub const SOUND: &str = "sound";
 pub const POINTER: &str = "pointer";
 /// The pixel of the pointer's picture it points with.
 pub const POINTER_TIP: &str = "pointer_tip";
+/// The live target stage: feeds a target world's rendered picture and takes
+/// input/viewport routing rows `[capture_pointer, capture_keyboard, vp_x, vp_y, vp_w, vp_h]`.
+pub const STAGE: &str = "stage";
+/// The live Creation Protocol bridge: feeds the latest JSON reply line and
+/// takes JSON request line(s) executed against the target world.
+pub const PROTOCOL: &str = "protocol";
 
 /// Every device, in the order a refusal lists them.
-pub const DEVICES: [Device; 5] = [
+pub const DEVICES: [Device; 7] = [
     Device {
         name: CLIPBOARD,
         every_frame: false,
@@ -112,6 +118,30 @@ pub const DEVICES: [Device; 5] = [
             },
         }),
         gives: None,
+    },
+    Device {
+        name: STAGE,
+        every_frame: true,
+        takes: Some(Port {
+            says: "routing numbers, a `Rows<Float>` of [capture_pointer, capture_keyboard, vp_x, vp_y, vp_w, vp_h]",
+            fits: |shape, schema| shape == Shape::Rows && schema.scalars() == [Scalar::Float],
+        }),
+        gives: Some(Port {
+            says: "a picture, a `Grid` of four floats a pixel",
+            fits: |shape, schema| shape == Shape::Grid && schema.is_pixel(),
+        }),
+    },
+    Device {
+        name: PROTOCOL,
+        every_frame: false,
+        takes: Some(Port {
+            says: "JSON request text, a `Rows<Int>` of characters to the first 0",
+            fits: text,
+        }),
+        gives: Some(Port {
+            says: "JSON reply text, a `Rows<Int>` of characters and a 0 after the last",
+            fits: text,
+        }),
     },
 ];
 
@@ -221,6 +251,10 @@ mod tests {
         );
         assert_eq!(fault(CLIPBOARD, Shape::Rows, &schema(&[Scalar::Int])), None);
         assert!(fault(CLIPBOARD, Shape::Rows, &schema(&[float])).is_some());
+        assert_eq!(fault(STAGE, Shape::Rows, &schema(&[float])), None);
+        assert!(fault(STAGE, Shape::Grid, &schema(&[float; 4])).is_some());
+        assert_eq!(fault(PROTOCOL, Shape::Rows, &schema(&[Scalar::Int])), None);
+        assert!(fault(PROTOCOL, Shape::Rows, &schema(&[float])).is_some());
         assert!(
             fault(PROGRESS, Shape::Rows, &schema(&[Scalar::Int]))
                 .unwrap()
@@ -232,6 +266,11 @@ mod tests {
     fn each_device_feeds_its_structure_and_none_another() {
         assert_eq!(feed_fault(CLIPBOARD, "Rows<Int>"), None);
         assert_eq!(feed_fault(PROGRESS, "Rows<Int>"), None);
+        assert_eq!(feed_fault(STAGE, "Image"), None);
+        assert_eq!(feed_fault(STAGE, "Grid<Vec4>"), None);
+        assert!(feed_fault(STAGE, "Rows<Float>").is_some());
+        assert_eq!(feed_fault(PROTOCOL, "Rows<Int>"), None);
+        assert!(feed_fault(PROTOCOL, "Rows<Float>").is_some());
         assert!(
             feed_fault(CLIPBOARD, "Rows<Float>")
                 .unwrap()

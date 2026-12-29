@@ -29,6 +29,7 @@ pub mod organ;
 mod prove;
 mod request;
 mod run;
+pub mod shell;
 mod solve;
 mod transport;
 mod trial;
