@@ -2200,6 +2200,70 @@ impl Session {
             .collect()
     }
 
+    /// Declared `__world__/` inputs together with each input's scene name and
+    /// compiled [`entelechy_documents::inputs::TableElement`] layout, enabling
+    /// direct zero-JSON [`FieldData`] projection into Shell inputs.
+    #[cfg(feature = "documents")]
+    pub fn virtual_world_inputs(&self) -> Vec<crate::VirtualWorldInput> {
+        let Some(docs) = self.world.backing.try_docs() else {
+            return Vec::new();
+        };
+        let tables = entelechy_documents::inputs::table_elements(self.graph(), &self.runtime);
+        docs.scene
+            .files()
+            .assets
+            .iter()
+            .filter(|asset| {
+                asset
+                    .path
+                    .components()
+                    .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
+            })
+            .filter_map(|asset| {
+                let file_name = asset.path.file_name()?.to_str()?.to_owned();
+                let table = tables.get(&asset.name).cloned();
+                Some(crate::VirtualWorldInput {
+                    input_name: asset.name.clone(),
+                    file_name,
+                    table,
+                })
+            })
+            .collect()
+    }
+
+    /// Adopts a native [`entelechy_kernel::FieldData`] directly into external
+    /// input `name` without serializing through text files or triggering a
+    /// document reload.
+    pub fn feed_input_field(
+        &mut self,
+        name: &str,
+        data: entelechy_kernel::FieldData,
+    ) -> Result<(), String> {
+        let handle = self
+            .runtime
+            .host_mut()
+            .adopt(data)
+            .map_err(|e| e.to_string())?;
+        self.hold_device_input(name, handle);
+        Ok(())
+    }
+
+    /// Adopts a native [`entelechy_kernel::Image`] directly into external input
+    /// `name` without PNG encoding or disk IO.
+    pub fn feed_input_image(
+        &mut self,
+        name: &str,
+        image: entelechy_kernel::Image,
+    ) -> Result<(), String> {
+        let handle = self
+            .runtime
+            .host_mut()
+            .adopt_image(image)
+            .map_err(|e| e.to_string())?;
+        self.hold_device_input(name, handle);
+        Ok(())
+    }
+
     /// Holds `handle` as the Field for external input `name`, releasing any
     /// previous Field held by `name`.
     fn hold_device_input(&mut self, name: &str, handle: Handle) {

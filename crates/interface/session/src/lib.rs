@@ -52,7 +52,23 @@ use entelechy_kernel::{Generation, KernelId, Validated};
 #[cfg(feature = "documents")]
 pub use entelechy_documents::history::{Attempt, Change, Origin, Record};
 #[cfg(feature = "documents")]
+pub use entelechy_documents::inputs::TableElement;
+#[cfg(feature = "documents")]
 pub use entelechy_documents::ir_cache;
+
+/// One declared `__world__/` Shell input together with its scene name and
+/// compiled [`TableElement`] layout for zero-JSON [`entelechy_kernel::FieldData`]
+/// projection.
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug)]
+pub struct VirtualWorldInput {
+    /// Declared input name in the Shell `.esn` scene (e.g. `"nodes"`).
+    pub input_name: String,
+    /// Virtual asset file name under `__world__/` (e.g. `"nodes.json"` or `"thumbs.png"`).
+    pub file_name: String,
+    /// Compiled table element layout when read by a Kernel as structured `Rows<T>`.
+    pub table: Option<TableElement>,
+}
 #[cfg(feature = "documents")]
 pub use entelechy_documents::store::{Arrived, FetchFn, FetchLaterFn, Kept, Later, Memory, Parsed};
 pub use entelechy_documents::store::{Disk, Store};

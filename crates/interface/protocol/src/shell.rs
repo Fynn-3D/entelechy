@@ -2,10 +2,11 @@
 //! target world (`W`) sharing one [`Warm`] backend.
 //!
 //! Host stays minimal and product-agnostic: it exposes only general IO
-//! primitives (`= stage` / `to stage`, `= protocol` / `to protocol`) and lazy
-//! virtual `__world__/*.json` tables overlaid in memory via [`Kept`]. All UI,
-//! layout, widgets, and editing workflows live inside `S`'s `.ent` Kernels and
-//! `.esn` Graph.
+//! primitives (`= stage` / `to stage`, `= protocol` / `to protocol`) and direct
+//! native Typed-Field (`FieldData` / `Image`) projections into the Shell's
+//! declared `__world__/*` inputs — zero JSON round-trip on the `W -> S` data
+//! plane. All UI, layout, widgets, and editing workflows live inside `S`'s
+//! `.ent` Kernels and `.esn` Graph.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -19,25 +20,19 @@ use entelechy_session::{Kept, Laws, Session, ShellRoute, Snapshot, Store, Struct
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
+use crate::shell_fields::{
+    Row, SEED_PNG_1X1, build_thumbs_atlas, empty_thumbs_image, pack_rows_for_table,
+};
+
 /// How often `ShellBridge` polls disk for Shell `.ent`/`.esn` hot-reloads and
-/// refreshes live telemetry (`status.json` / `timings.json`).
+/// refreshes live telemetry (`status` / `timings`).
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often live node thumbnail previews refresh while toggled ON (~8 Hz).
+const SHELL_THUMB_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Maximum number of pre-`compose` world snapshots retained in the Shell Undo stack.
 const SHELL_UNDO_LIMIT: usize = 32;
-
-/// Standard virtual table filenames projected under `<shell_dir>/__world__/`.
-const VIRTUAL_TABLES: [&str; 9] = [
-    "status.json",
-    "params.json",
-    "nodes.json",
-    "edges.json",
-    "timings.json",
-    "ports.json",
-    "kernels.json",
-    "node_params.json",
-    "swatches.json",
-];
 
 /// Host-side telemetry snapshot passed from the presentation loop into
 /// [`ShellBridge::step`].
@@ -87,9 +82,14 @@ pub struct ShellBridge {
     last_cmd: Option<String>,
     last_written: BTreeMap<PathBuf, Vec<u8>>,
     last_graph_ptr: usize,
+    last_shell_graph_ptr: usize,
     last_param_sig: u64,
     last_paused: Option<bool>,
     last_preview_node: Option<String>,
+    thumbs_enabled: bool,
+    last_thumbs_enabled: Option<bool>,
+    last_thumb_slots: HashMap<usize, i32>,
+    last_thumb_tick: Option<Instant>,
     last_failing: Option<String>,
     last_proto_error: Option<String>,
     undo_stack: Vec<Snapshot>,
@@ -97,7 +97,6 @@ pub struct ShellBridge {
     last_status_tick: Option<Instant>,
     last_sync: Instant,
     last_error: Option<String>,
-    dirty_tables: bool,
 }
 
 impl ShellBridge {
@@ -130,9 +129,14 @@ impl ShellBridge {
             last_cmd: None,
             last_written: BTreeMap::new(),
             last_graph_ptr: 0,
+            last_shell_graph_ptr: 0,
             last_param_sig: 0,
             last_paused: None,
             last_preview_node: None,
+            thumbs_enabled: false,
+            last_thumbs_enabled: None,
+            last_thumb_slots: HashMap::new(),
+            last_thumb_tick: None,
             last_failing: None,
             last_proto_error: None,
             undo_stack: Vec::new(),
@@ -140,7 +144,6 @@ impl ShellBridge {
             last_status_tick: None,
             last_sync: Instant::now(),
             last_error: None,
-            dirty_tables: false,
         };
         bridge.seed_initial_virtual_tables();
         let events = bridge.session.sync();
@@ -241,6 +244,10 @@ impl ShellBridge {
         self.last_graph_ptr = 0;
         self.last_param_sig = 0;
         self.last_paused = None;
+        self.last_preview_node = None;
+        self.last_thumbs_enabled = None;
+        self.last_thumb_tick = None;
+        self.last_thumb_slots.clear();
         self.last_failing = None;
         self.last_proto_error = None;
         self.last_status_tick = None;
@@ -261,21 +268,21 @@ impl ShellBridge {
             return ShellStepOutcome::Inactive;
         }
 
-        // 1. Project target world metadata into virtual `__world__/*.json` tables
-        //    inside the Shell's in-memory `Kept` overlay (no-op when unchanged).
+        // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
+        //    by live world data updates since `W -> S` feeds native Typed Fields!).
+        let now = Instant::now();
+        let disk_due = now.duration_since(self.last_sync) >= SHELL_POLL_INTERVAL;
+        if disk_due {
+            let _ = self.session.sync_on_frame();
+            self.last_sync = now;
+        }
+
+        // 2. Project target world metadata & optional live node thumbnail atlas
+        //    directly as native Typed Fields (`FieldData` / `Image`, zero JSON!).
         let preview_name = target_play
             .as_deref()
             .and_then(|p| p.preview_node().map(ToString::to_string));
         self.project_target(target, preview_name.as_deref(), &meta);
-
-        // 2. Sync Shell when virtual tables updated or periodic disk watch fires.
-        let now = Instant::now();
-        let disk_due = now.duration_since(self.last_sync) >= SHELL_POLL_INTERVAL;
-        if self.dirty_tables || disk_due {
-            let _ = self.session.sync_on_frame();
-            self.dirty_tables = false;
-            self.last_sync = now;
-        }
 
         // 3. Feed target world's picture zero-copy into `= stage` (when available).
         if let Some(picture) = target_picture
@@ -328,6 +335,7 @@ impl ShellBridge {
                         line,
                         &mut self.undo_stack,
                         &mut self.redo_stack,
+                        &mut self.thumbs_enabled,
                     );
                     last_reply = reply;
                     mutated = true;
@@ -337,9 +345,10 @@ impl ShellBridge {
                     let _ = self.session.feed_protocol_reply(&last_reply);
                 }
                 if mutated {
-                    // Refresh `__world__/*.json` promptly on the next step.
+                    // Refresh projected Typed Fields promptly on the next step.
                     self.last_param_sig = 0;
                     self.last_status_tick = None;
+                    self.last_thumb_tick = None;
                 }
             }
         }
@@ -363,33 +372,38 @@ impl ShellBridge {
         ShellStepOutcome::Fallback { new_error }
     }
 
+    /// Seeds minimal neutral startup placeholders once before the Shell's first
+    /// `sync()` so memory-backed Shells without disk fixtures load cleanly.
+    /// Live frame updates bypass `Kept` and JSON completely, injecting native
+    /// `FieldData` / `Image` handles directly via [`Session::feed_input_field`].
     fn seed_initial_virtual_tables(&mut self) {
         let initial: [(&str, Json); 9] = [
-            ("status.json", json!([empty_status_row()])),
-            ("params.json", json!([sentinel_param_row()])),
-            ("nodes.json", json!([sentinel_node_row()])),
-            ("edges.json", json!([sentinel_edge_row()])),
-            ("timings.json", json!([sentinel_timing_row()])),
-            ("ports.json", json!([sentinel_port_row()])),
-            ("kernels.json", json!([sentinel_kernel_row()])),
-            ("node_params.json", json!([sentinel_node_param_row()])),
-            ("swatches.json", json!([sentinel_swatch_row()])),
+            ("status.json", json!([empty_status_seed()])),
+            ("params.json", json!([sentinel_param_seed()])),
+            ("nodes.json", json!([sentinel_node_seed()])),
+            ("edges.json", json!([sentinel_edge_seed()])),
+            ("timings.json", json!([sentinel_timing_seed()])),
+            ("ports.json", json!([sentinel_port_seed()])),
+            ("kernels.json", json!([sentinel_kernel_seed()])),
+            ("node_params.json", json!([sentinel_node_param_seed()])),
+            ("swatches.json", json!([sentinel_swatch_seed()])),
         ];
         for (file, value) in initial {
             let path = self.virtual_dir.join(file);
             if let Ok(bytes) = serde_json::to_vec(&value) {
-                self.write_virtual(&path, bytes);
+                self.write_virtual_seed(&path, bytes);
             }
         }
+        let thumbs_path = self.virtual_dir.join("thumbs.png");
+        self.write_virtual_seed(&thumbs_path, SEED_PNG_1X1.to_vec());
     }
 
-    fn write_virtual(&mut self, path: &Path, bytes: Vec<u8>) {
+    fn write_virtual_seed(&mut self, path: &Path, bytes: Vec<u8>) {
         if self.last_written.get(path).map(Vec::as_slice) == Some(bytes.as_slice()) {
             return;
         }
         if self.overlay.write(path, &bytes).is_ok() {
             self.last_written.insert(path.to_path_buf(), bytes);
-            self.dirty_tables = true;
         }
     }
 
@@ -399,15 +413,16 @@ impl ShellBridge {
         preview_node: Option<&str>,
         meta: &TargetMeta,
     ) {
-        let assets = self.session.virtual_world_assets();
-        let targets: Vec<(String, PathBuf)> = if assets.is_empty() {
-            VIRTUAL_TABLES
-                .iter()
-                .map(|name| ((*name).to_owned(), self.virtual_dir.join(name)))
-                .collect()
-        } else {
-            assets
-        };
+        let shell_inputs = self.session.virtual_world_inputs();
+        if shell_inputs.is_empty() {
+            return;
+        }
+
+        let shell_graph_ptr = self
+            .session
+            .shared_graph()
+            .map_or(0usize, |g| Arc::as_ptr(&g) as usize);
+        let shell_reloaded = shell_graph_ptr != self.last_shell_graph_ptr;
 
         let graph_ptr = target
             .shared_graph()
@@ -418,97 +433,119 @@ impl ShellBridge {
             .map(str::to_owned)
             .or_else(|| target.why_no_scene());
         let now = Instant::now();
-        let graph_changed = graph_ptr != self.last_graph_ptr;
+        let graph_changed = shell_reloaded || graph_ptr != self.last_graph_ptr;
         let param_changed = graph_changed || param_sig != self.last_param_sig;
         let preview_changed = self.last_preview_node.as_deref() != preview_node;
+        let thumbs_changed = self.last_thumbs_enabled != Some(self.thumbs_enabled);
         let state_changed = graph_changed
             || param_changed
             || preview_changed
+            || thumbs_changed
             || self.last_paused != Some(meta.paused)
             || self.last_failing != failing;
         let tick_due = self
             .last_status_tick
             .is_none_or(|t| now.duration_since(t) >= SHELL_POLL_INTERVAL);
+        let thumb_tick_due = self.thumbs_enabled
+            && self
+                .last_thumb_tick
+                .is_none_or(|t| now.duration_since(t) >= SHELL_THUMB_INTERVAL);
 
-        if !state_changed && !tick_due {
+        if !state_changed && !tick_due && !thumb_tick_due {
             return;
         }
 
-        let need_swatches = targets.iter().any(|(f, _)| f == "swatches.json");
-        let swatches_rows = if need_swatches && (state_changed || tick_due) {
-            Some(build_swatches_json(target))
+        // Optional live node thumbnail atlas (0.00 ms when toggled OFF!).
+        let has_thumbs_input = shell_inputs
+            .iter()
+            .any(|i| i.file_name.starts_with("thumbs."));
+        let mut thumbs_slots_changed = thumbs_changed;
+        if has_thumbs_input {
+            if self.thumbs_enabled && (graph_changed || thumbs_changed || thumb_tick_due) {
+                let (atlas, slots) = build_thumbs_atlas(target);
+                if slots != self.last_thumb_slots {
+                    self.last_thumb_slots = slots;
+                    thumbs_slots_changed = true;
+                }
+                for inp in &shell_inputs {
+                    if inp.file_name.starts_with("thumbs.") {
+                        let _ = self
+                            .session
+                            .feed_input_image(&inp.input_name, atlas.clone());
+                    }
+                }
+                self.last_thumb_tick = Some(now);
+            } else if !self.thumbs_enabled && (thumbs_changed || shell_reloaded) {
+                if !self.last_thumb_slots.is_empty() {
+                    self.last_thumb_slots.clear();
+                    thumbs_slots_changed = true;
+                }
+                let empty = empty_thumbs_image();
+                for inp in &shell_inputs {
+                    if inp.file_name.starts_with("thumbs.") {
+                        let _ = self
+                            .session
+                            .feed_input_image(&inp.input_name, empty.clone());
+                    }
+                }
+                self.last_thumb_tick = None;
+            }
+        }
+
+        let need_swatches = shell_inputs.iter().any(|i| i.file_name == "swatches.json");
+        let swatches_built = if need_swatches && (state_changed || tick_due) {
+            Some(build_swatches_rows(target))
         } else {
             None
         };
-        let swatch_count = swatches_rows
+        let swatch_count = swatches_built
             .as_ref()
-            .map_or_else(|| count_swatches(target) as i32, count_valid_rows);
+            .map_or_else(|| count_swatches(target) as i32, |(_, valid_n)| *valid_n);
 
-        for (file, path) in targets {
-            match file.as_str() {
-                "status.json" if state_changed || tick_due => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_status_json(
+        for inp in &shell_inputs {
+            let Some(table) = inp.table.as_ref() else {
+                continue;
+            };
+            let rows_opt: Option<Vec<Row>> = match inp.file_name.as_str() {
+                "status.json" if state_changed || tick_due || thumbs_slots_changed => {
+                    Some(build_status_rows(
                         target,
                         meta,
                         preview_node,
                         !self.undo_stack.is_empty(),
                         !self.redo_stack.is_empty(),
+                        self.thumbs_enabled,
                         swatch_count,
                         self.last_proto_error.as_deref(),
-                    )) {
-                        self.write_virtual(&path, bytes);
-                    }
+                    ))
                 }
-                "params.json" if param_changed || tick_due => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_params_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
+                "params.json" if param_changed || tick_due => Some(build_params_rows(target)),
+                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => {
+                    Some(build_nodes_rows(target, &self.last_thumb_slots))
                 }
-                "nodes.json" if graph_changed || tick_due => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_nodes_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
-                "edges.json" if graph_changed => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_edges_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
-                "timings.json" if graph_changed || tick_due => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_timings_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
-                "ports.json" if graph_changed => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_ports_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
-                "kernels.json" if graph_changed => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_kernels_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
-                "node_params.json" if param_changed => {
-                    if let Ok(bytes) = serde_json::to_vec(&build_node_params_json(target)) {
-                        self.write_virtual(&path, bytes);
-                    }
-                }
+                "edges.json" if graph_changed => Some(build_edges_rows(target)),
+                "timings.json" if graph_changed || tick_due => Some(build_timings_rows(target)),
+                "ports.json" if graph_changed => Some(build_ports_rows(target)),
+                "kernels.json" if graph_changed => Some(build_kernels_rows(target)),
+                "node_params.json" if param_changed => Some(build_node_params_rows(target)),
                 "swatches.json" if state_changed || tick_due => {
-                    if let Some(ref val) = swatches_rows
-                        && let Ok(bytes) = serde_json::to_vec(val)
-                    {
-                        self.write_virtual(&path, bytes);
-                    }
+                    swatches_built.as_ref().map(|(rows, _)| rows.clone())
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(rows) = rows_opt
+                && let Ok(field_data) = pack_rows_for_table(table, &rows)
+            {
+                let _ = self.session.feed_input_field(&inp.input_name, field_data);
             }
         }
 
+        self.last_shell_graph_ptr = shell_graph_ptr;
         self.last_graph_ptr = graph_ptr;
         self.last_param_sig = param_sig;
         self.last_paused = Some(meta.paused);
         self.last_preview_node = preview_node.map(str::to_owned);
+        self.last_thumbs_enabled = Some(self.thumbs_enabled);
         self.last_failing = failing;
         if state_changed || tick_due {
             self.last_status_tick = Some(now);
@@ -526,6 +563,7 @@ fn execute_protocol_line(
 ) -> String {
     let mut u = Vec::new();
     let mut r = Vec::new();
+    let mut t = false;
     execute_protocol_line_with_history(
         target,
         target_play,
@@ -534,11 +572,14 @@ fn execute_protocol_line(
         line,
         &mut u,
         &mut r,
+        &mut t,
     )
 }
 
 /// Executes one Creation Protocol JSON line emitted by a Shell against `target`,
-/// handling live window `pause`, non-destructive `preview`, and atomic `undo`/`redo`.
+/// handling live window `pause`, non-destructive `preview`, toggleable `thumbs`,
+/// and atomic `undo`/`redo`.
+#[allow(clippy::too_many_arguments)]
 fn execute_protocol_line_with_history(
     target: &mut Session,
     mut target_play: Option<&mut Play>,
@@ -547,9 +588,22 @@ fn execute_protocol_line_with_history(
     line: &str,
     undo_stack: &mut Vec<Snapshot>,
     redo_stack: &mut Vec<Snapshot>,
+    thumbs_enabled: &mut bool,
 ) -> String {
     if let Ok((id, req)) = crate::parse_request(line) {
         let op = req.get("op").and_then(Json::as_str);
+        if op == Some("thumbs") {
+            *thumbs_enabled = match req.get("enabled").and_then(Json::as_bool) {
+                Some(v) => v,
+                None => !*thumbs_enabled,
+            };
+            return crate::envelope(
+                &id,
+                Ok(json!({
+                    "thumbs_enabled": *thumbs_enabled,
+                })),
+            );
+        }
         if op == Some("pause")
             && let Some(play) = target_play.as_deref_mut()
         {
@@ -711,13 +765,14 @@ fn extract_reply_error(reply: &str) -> Option<String> {
     Some(msg.to_owned())
 }
 
-fn empty_status_row() -> Json {
+fn empty_status_seed() -> Json {
     json!({
         "loaded": false,
         "editable": false,
         "paused": false,
         "can_undo": false,
         "can_redo": false,
+        "thumbs_enabled": false,
         "preview_node": -1,
         "frame": 0,
         "fps": 0.0,
@@ -737,15 +792,17 @@ fn empty_status_row() -> Json {
     })
 }
 
-fn build_status_json(
+#[allow(clippy::too_many_arguments)]
+fn build_status_rows(
     target: &Session,
     meta: &TargetMeta,
     preview_node: Option<&str>,
     can_undo: bool,
     can_redo: bool,
+    thumbs_enabled: bool,
     swatch_count: i32,
     proto_error: Option<&str>,
-) -> Json {
+) -> Vec<Row> {
     let graph = target.graph();
     let node_count = graph.map_or(0, |g| g.nodes.len()) as i32;
     let param_count = graph.map_or(0, |g| g.params.len()) as i32;
@@ -778,32 +835,34 @@ fn build_status_json(
         "ok".to_owned()
     };
     let (_, frame) = target.position();
-    json!([{
-        "loaded": graph.is_some(),
-        "editable": !target.is_bundled(),
-        "paused": meta.paused,
-        "can_undo": can_undo,
-        "can_redo": can_redo,
-        "preview_node": preview_idx,
-        "frame": (frame.min(i32::MAX as u64)) as i32,
-        "fps": finite_f32(meta.fps),
-        "frame_ms": finite_f32(meta.frame_ms),
-        "node_count": node_count,
-        "edge_count": edge_count,
-        "param_count": param_count,
-        "port_count": port_count,
-        "kernel_count": kernel_count,
-        "node_param_count": node_param_count,
-        "swatch_count": swatch_count,
-        "world_w": meta.world_size.0 as i32,
-        "world_h": meta.world_size.1 as i32,
-        "scene": scene_name,
-        "backend": target.runtime().backend_name(),
-        "status": status_text,
-    }])
+    vec![
+        Row::new()
+            .bool("loaded", graph.is_some())
+            .bool("editable", !target.is_bundled())
+            .bool("paused", meta.paused)
+            .bool("can_undo", can_undo)
+            .bool("can_redo", can_redo)
+            .bool("thumbs_enabled", thumbs_enabled)
+            .int("preview_node", preview_idx)
+            .int("frame", (frame.min(i32::MAX as u64)) as i32)
+            .float("fps", meta.fps)
+            .float("frame_ms", meta.frame_ms)
+            .int("node_count", node_count)
+            .int("edge_count", edge_count)
+            .int("param_count", param_count)
+            .int("port_count", port_count)
+            .int("kernel_count", kernel_count)
+            .int("node_param_count", node_param_count)
+            .int("swatch_count", swatch_count)
+            .int("world_w", meta.world_size.0 as i32)
+            .int("world_h", meta.world_size.1 as i32)
+            .str("scene", scene_name)
+            .str("backend", target.runtime().backend_name())
+            .str("status", status_text),
+    ]
 }
 
-fn sentinel_param_row() -> Json {
+fn sentinel_param_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -820,6 +879,14 @@ fn sentinel_param_row() -> Json {
         "step": 0.01,
         "overridden": false,
     })
+}
+
+fn sentinel_param_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .float("max", 1.0)
+        .float("step", 0.01)
 }
 
 fn domain_expr_number(expr: &DomainExpr) -> Option<f32> {
@@ -920,15 +987,15 @@ fn apply_param_ui_meta(
     }
 }
 
-fn build_params_json(target: &Session) -> Json {
+fn build_params_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_param_row()]);
+        return vec![sentinel_param_row()];
     };
     if graph.params.is_empty() {
-        return json!([sentinel_param_row()]);
+        return vec![sentinel_param_row()];
     }
     let overrides = target.params();
-    let rows: Vec<Json> = graph
+    graph
         .params
         .iter()
         .enumerate()
@@ -993,25 +1060,23 @@ fn build_params_json(target: &Session) -> Json {
                 max = min + 1.0;
             }
 
-            json!({
-                "index": index as i32,
-                "valid": true,
-                "name": decl.name,
-                "kind": kind,
-                "widget": widget,
-                "value": finite_f32(value),
-                "x": finite_f32(lanes[0]),
-                "y": finite_f32(lanes[1]),
-                "z": finite_f32(lanes[2]),
-                "w": finite_f32(lanes[3]),
-                "min": finite_f32(min),
-                "max": finite_f32(max),
-                "step": finite_f32(step),
-                "overridden": overridden,
-            })
+            Row::new()
+                .int("index", index as i32)
+                .bool("valid", true)
+                .str("name", decl.name.clone())
+                .int("kind", kind)
+                .int("widget", widget)
+                .float("value", value)
+                .float("x", lanes[0])
+                .float("y", lanes[1])
+                .float("z", lanes[2])
+                .float("w", lanes[3])
+                .float("min", min)
+                .float("max", max)
+                .float("step", step)
+                .bool("overridden", overridden)
         })
-        .collect();
-    Json::Array(rows)
+        .collect()
 }
 
 fn unpack_value(val: &Value) -> (i32, f32, [f32; 4]) {
@@ -1103,7 +1168,7 @@ fn infer_range(
     }
 }
 
-fn sentinel_node_row() -> Json {
+fn sentinel_node_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1113,8 +1178,16 @@ fn sentinel_node_row() -> Json {
         "outputs": 0,
         "is_stateful": false,
         "is_output": false,
+        "thumb_slot": -1,
         "ms": 0.0,
     })
+}
+
+fn sentinel_node_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("thumb_slot", -1)
 }
 
 fn node_timings_map(target: &Session) -> HashMap<String, f32> {
@@ -1133,12 +1206,12 @@ fn node_timings_map(target: &Session) -> HashMap<String, f32> {
     map
 }
 
-fn build_nodes_json(target: &Session) -> Json {
+fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_node_row()]);
+        return vec![sentinel_node_row()];
     };
     if graph.nodes.is_empty() {
-        return json!([sentinel_node_row()]);
+        return vec![sentinel_node_row()];
     }
     let timings = node_timings_map(target);
     let output_nodes: std::collections::HashSet<&str> = graph
@@ -1149,7 +1222,7 @@ fn build_nodes_json(target: &Session) -> Json {
             Source::External(_) => None,
         })
         .collect();
-    let rows: Vec<Json> = graph
+    graph
         .nodes
         .iter()
         .enumerate()
@@ -1169,23 +1242,23 @@ fn build_nodes_json(target: &Session) -> Json {
                 .values()
                 .any(|binding| matches!(binding, Binding::Previous { .. }));
             let ms = timings.get(&id).copied().unwrap_or(0.0);
-            json!({
-                "index": index as i32,
-                "valid": true,
-                "id": id,
-                "kernel": kernel,
-                "inputs": node.inputs.len() as i32,
-                "outputs": outputs as i32,
-                "is_stateful": is_stateful,
-                "is_output": output_nodes.contains(node.id.0.as_str()),
-                "ms": finite_f32(ms),
-            })
+            let thumb_slot = thumb_slots.get(&index).copied().unwrap_or(-1);
+            Row::new()
+                .int("index", index as i32)
+                .bool("valid", true)
+                .str("id", id)
+                .str("kernel", kernel)
+                .int("inputs", node.inputs.len() as i32)
+                .int("outputs", outputs as i32)
+                .bool("is_stateful", is_stateful)
+                .bool("is_output", output_nodes.contains(node.id.0.as_str()))
+                .int("thumb_slot", thumb_slot)
+                .float("ms", ms)
         })
-        .collect();
-    Json::Array(rows)
+        .collect()
 }
 
-fn sentinel_edge_row() -> Json {
+fn sentinel_edge_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1195,6 +1268,14 @@ fn sentinel_edge_row() -> Json {
         "from_port": "",
         "to_port": "",
     })
+}
+
+fn sentinel_edge_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("from", -1)
+        .int("to", -1)
 }
 
 fn count_edges(graph: &entelechy_graph::Graph) -> usize {
@@ -1215,9 +1296,9 @@ fn count_edges(graph: &entelechy_graph::Graph) -> usize {
         .count()
 }
 
-fn build_edges_json(target: &Session) -> Json {
+fn build_edges_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_edge_row()]);
+        return vec![sentinel_edge_row()];
     };
     let index_of: HashMap<&str, i32> = graph
         .nodes
@@ -1239,25 +1320,26 @@ fn build_edges_json(target: &Session) -> Json {
                 && let Some(&from_idx) = index_of.get(from_node.0.as_str())
             {
                 let edge_index = rows.len() as i32;
-                rows.push(json!({
-                    "index": edge_index,
-                    "valid": true,
-                    "from": from_idx,
-                    "to": to_idx as i32,
-                    "previous": previous,
-                    "from_port": from_port,
-                    "to_port": to_port,
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", edge_index)
+                        .bool("valid", true)
+                        .int("from", from_idx)
+                        .int("to", to_idx as i32)
+                        .bool("previous", previous)
+                        .str("from_port", from_port.clone())
+                        .str("to_port", to_port.clone()),
+                );
             }
         }
     }
     if rows.is_empty() {
-        return json!([sentinel_edge_row()]);
+        return vec![sentinel_edge_row()];
     }
-    Json::Array(rows)
+    rows
 }
 
-fn sentinel_timing_row() -> Json {
+fn sentinel_timing_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1268,13 +1350,20 @@ fn sentinel_timing_row() -> Json {
     })
 }
 
-fn build_timings_json(target: &Session) -> Json {
+fn sentinel_timing_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("node_index", -1)
+}
+
+fn build_timings_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_timing_row()]);
+        return vec![sentinel_timing_row()];
     };
     let timings = node_timings_map(target);
     if timings.is_empty() {
-        return json!([sentinel_timing_row()]);
+        return vec![sentinel_timing_row()];
     }
     let mut entries: Vec<(i32, String, f32)> = graph
         .nodes
@@ -1287,11 +1376,11 @@ fn build_timings_json(target: &Session) -> Json {
         })
         .collect();
     if entries.is_empty() {
-        return json!([sentinel_timing_row()]);
+        return vec![sentinel_timing_row()];
     }
     let total: f32 = entries.iter().map(|(_, _, ms)| *ms).sum();
     entries.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let rows: Vec<Json> = entries
+    entries
         .into_iter()
         .enumerate()
         .map(|(index, (node_index, id, ms))| {
@@ -1300,20 +1389,18 @@ fn build_timings_json(target: &Session) -> Json {
             } else {
                 0.0
             };
-            json!({
-                "index": index as i32,
-                "valid": true,
-                "node_index": node_index,
-                "id": id,
-                "ms": finite_f32(ms),
-                "pct": finite_f32(pct),
-            })
+            Row::new()
+                .int("index", index as i32)
+                .bool("valid", true)
+                .int("node_index", node_index)
+                .str("id", id)
+                .float("ms", ms)
+                .float("pct", pct)
         })
-        .collect();
-    Json::Array(rows)
+        .collect()
 }
 
-fn sentinel_port_row() -> Json {
+fn sentinel_port_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1325,6 +1412,14 @@ fn sentinel_port_row() -> Json {
         "name": "",
         "type_name": "",
     })
+}
+
+fn sentinel_port_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("node", -1)
+        .int("wired_from", -1)
 }
 
 fn count_ports(target: &Session) -> usize {
@@ -1344,9 +1439,9 @@ fn count_ports(target: &Session) -> usize {
         .sum()
 }
 
-fn build_ports_json(target: &Session) -> Json {
+fn build_ports_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_port_row()]);
+        return vec![sentinel_port_row()];
     };
     let index_of: HashMap<&str, i32> = graph
         .nodes
@@ -1371,31 +1466,33 @@ fn build_ports_json(target: &Session) -> Json {
                     _ => (-1, false),
                 };
                 let idx = rows.len() as i32;
-                rows.push(json!({
-                    "index": idx,
-                    "valid": true,
-                    "node": node_idx as i32,
-                    "slot": slot as i32,
-                    "is_output": false,
-                    "previous": previous,
-                    "wired_from": wired_from,
-                    "name": port.name,
-                    "type_name": entelechy_ir::port_type_name(&port.ty, structs),
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", idx)
+                        .bool("valid", true)
+                        .int("node", node_idx as i32)
+                        .int("slot", slot as i32)
+                        .bool("is_output", false)
+                        .bool("previous", previous)
+                        .int("wired_from", wired_from)
+                        .str("name", port.name.clone())
+                        .str("type_name", entelechy_ir::port_type_name(&port.ty, structs)),
+                );
             }
             for (slot, port) in kv.manifest().outputs.iter().enumerate() {
                 let idx = rows.len() as i32;
-                rows.push(json!({
-                    "index": idx,
-                    "valid": true,
-                    "node": node_idx as i32,
-                    "slot": slot as i32,
-                    "is_output": true,
-                    "previous": false,
-                    "wired_from": -1,
-                    "name": port.name,
-                    "type_name": entelechy_ir::port_type_name(&port.ty, structs),
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", idx)
+                        .bool("valid", true)
+                        .int("node", node_idx as i32)
+                        .int("slot", slot as i32)
+                        .bool("is_output", true)
+                        .bool("previous", false)
+                        .int("wired_from", -1)
+                        .str("name", port.name.clone())
+                        .str("type_name", entelechy_ir::port_type_name(&port.ty, structs)),
+                );
             }
         } else {
             for (slot, (name, binding)) in node.inputs.iter().enumerate() {
@@ -1411,39 +1508,41 @@ fn build_ports_json(target: &Session) -> Json {
                     _ => (-1, false),
                 };
                 let idx = rows.len() as i32;
-                rows.push(json!({
-                    "index": idx,
-                    "valid": true,
-                    "node": node_idx as i32,
-                    "slot": slot as i32,
-                    "is_output": false,
-                    "previous": previous,
-                    "wired_from": wired_from,
-                    "name": name,
-                    "type_name": "Field",
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", idx)
+                        .bool("valid", true)
+                        .int("node", node_idx as i32)
+                        .int("slot", slot as i32)
+                        .bool("is_output", false)
+                        .bool("previous", previous)
+                        .int("wired_from", wired_from)
+                        .str("name", name.clone())
+                        .str("type_name", "Field"),
+                );
             }
             let idx = rows.len() as i32;
-            rows.push(json!({
-                "index": idx,
-                "valid": true,
-                "node": node_idx as i32,
-                "slot": 0,
-                "is_output": true,
-                "previous": false,
-                "wired_from": -1,
-                "name": "result",
-                "type_name": "Field",
-            }));
+            rows.push(
+                Row::new()
+                    .int("index", idx)
+                    .bool("valid", true)
+                    .int("node", node_idx as i32)
+                    .int("slot", 0)
+                    .bool("is_output", true)
+                    .bool("previous", false)
+                    .int("wired_from", -1)
+                    .str("name", "result")
+                    .str("type_name", "Field"),
+            );
         }
     }
     if rows.is_empty() {
-        return json!([sentinel_port_row()]);
+        return vec![sentinel_port_row()];
     }
-    Json::Array(rows)
+    rows
 }
 
-fn sentinel_kernel_row() -> Json {
+fn sentinel_kernel_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1470,6 +1569,10 @@ fn sentinel_kernel_row() -> Json {
     })
 }
 
+fn sentinel_kernel_row() -> Row {
+    Row::new().int("index", -1).bool("valid", false)
+}
+
 fn kernel_category(id_str: &str, ui: &entelechy_session::KernelUiMeta) -> String {
     if let Some(cat) = &ui.tool_category
         && !cat.is_empty()
@@ -1490,7 +1593,7 @@ fn count_kernels(target: &Session) -> usize {
         .count()
 }
 
-fn build_kernels_json(target: &Session) -> Json {
+fn build_kernels_rows(target: &Session) -> Vec<Row> {
     let mut entries: Vec<_> = target
         .runtime()
         .kernels()
@@ -1504,9 +1607,9 @@ fn build_kernels_json(target: &Session) -> Json {
     });
     entries.dedup_by(|a, b| a.manifest().id == b.manifest().id);
     if entries.is_empty() {
-        return json!([sentinel_kernel_row()]);
+        return vec![sentinel_kernel_row()];
     }
-    let rows: Vec<Json> = entries
+    entries
         .into_iter()
         .enumerate()
         .map(|(index, kv)| {
@@ -1533,36 +1636,34 @@ fn build_kernels_json(target: &Session) -> Json {
                 [] => (String::new(), String::new()),
             };
             let out_is_image = out0_type == "Image";
-            json!({
-                "index": index as i32,
-                "valid": true,
-                "id": id_str,
-                "category": category,
-                "domain_expr": domain_expr,
-                "inputs": m.inputs.len() as i32,
-                "outputs": m.outputs.len() as i32,
-                "out_is_image": out_is_image,
-                "in0": in0,
-                "in0_type": in0_type,
-                "in1": in1,
-                "in1_type": in1_type,
-                "in2": in2,
-                "in2_type": in2_type,
-                "in3": in3,
-                "in3_type": in3_type,
-                "in4": in4,
-                "in4_type": in4_type,
-                "in5": in5,
-                "in5_type": in5_type,
-                "out0": out0,
-                "out0_type": out0_type,
-            })
+            Row::new()
+                .int("index", index as i32)
+                .bool("valid", true)
+                .str("id", id_str)
+                .str("category", category)
+                .str("domain_expr", domain_expr)
+                .int("inputs", m.inputs.len() as i32)
+                .int("outputs", m.outputs.len() as i32)
+                .bool("out_is_image", out_is_image)
+                .str("in0", in0)
+                .str("in0_type", in0_type)
+                .str("in1", in1)
+                .str("in1_type", in1_type)
+                .str("in2", in2)
+                .str("in2_type", in2_type)
+                .str("in3", in3)
+                .str("in3_type", in3_type)
+                .str("in4", in4)
+                .str("in4_type", in4_type)
+                .str("in5", in5)
+                .str("in5_type", in5_type)
+                .str("out0", out0)
+                .str("out0_type", out0_type)
         })
-        .collect();
-    Json::Array(rows)
+        .collect()
 }
 
-fn sentinel_node_param_row() -> Json {
+fn sentinel_node_param_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1582,6 +1683,16 @@ fn sentinel_node_param_row() -> Json {
     })
 }
 
+fn sentinel_node_param_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("node", -1)
+        .int("scene_param", -1)
+        .float("max", 1.0)
+        .float("step", 0.01)
+}
+
 fn count_node_params(target: &Session) -> usize {
     let Some(graph) = target.graph() else {
         return 0;
@@ -1598,9 +1709,9 @@ fn count_node_params(target: &Session) -> usize {
         .sum()
 }
 
-fn build_node_params_json(target: &Session) -> Json {
+fn build_node_params_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
-        return json!([sentinel_node_param_row()]);
+        return vec![sentinel_node_param_row()];
     };
     let scene_param_idx: HashMap<&str, (i32, &Value)> = graph
         .params
@@ -1645,32 +1756,33 @@ fn build_node_params_json(target: &Session) -> Json {
                 step = 0.01;
             }
             let idx = rows.len() as i32;
-            rows.push(json!({
-                "index": idx,
-                "valid": true,
-                "node": node_idx as i32,
-                "scene_param": sp_idx,
-                "name": decl.name,
-                "kind": kind,
-                "widget": widget,
-                "value": finite_f32(value),
-                "x": finite_f32(lanes[0]),
-                "y": finite_f32(lanes[1]),
-                "z": finite_f32(lanes[2]),
-                "w": finite_f32(lanes[3]),
-                "min": finite_f32(min),
-                "max": finite_f32(max),
-                "step": finite_f32(step),
-            }));
+            rows.push(
+                Row::new()
+                    .int("index", idx)
+                    .bool("valid", true)
+                    .int("node", node_idx as i32)
+                    .int("scene_param", sp_idx)
+                    .str("name", decl.name.clone())
+                    .int("kind", kind)
+                    .int("widget", widget)
+                    .float("value", value)
+                    .float("x", lanes[0])
+                    .float("y", lanes[1])
+                    .float("z", lanes[2])
+                    .float("w", lanes[3])
+                    .float("min", min)
+                    .float("max", max)
+                    .float("step", step),
+            );
         }
     }
     if rows.is_empty() {
-        return json!([sentinel_node_param_row()]);
+        return vec![sentinel_node_param_row()];
     }
-    Json::Array(rows)
+    rows
 }
 
-fn sentinel_swatch_row() -> Json {
+fn sentinel_swatch_seed() -> Json {
     json!({
         "index": -1,
         "valid": false,
@@ -1685,12 +1797,12 @@ fn sentinel_swatch_row() -> Json {
     })
 }
 
-fn count_valid_rows(val: &Json) -> i32 {
-    val.as_array().map_or(0, |arr| {
-        arr.iter()
-            .filter(|r| r.get("valid").and_then(Json::as_bool) == Some(true))
-            .count() as i32
-    })
+fn sentinel_swatch_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("param_index", -1)
+        .float("a", 1.0)
 }
 
 fn count_swatches(target: &Session) -> usize {
@@ -1714,9 +1826,9 @@ fn count_swatches(target: &Session) -> usize {
     total
 }
 
-fn build_swatches_json(target: &mut Session) -> Json {
+fn build_swatches_rows(target: &mut Session) -> (Vec<Row>, i32) {
     let Some(graph) = target.shared_graph() else {
-        return json!([sentinel_swatch_row()]);
+        return (vec![sentinel_swatch_row()], 0);
     };
     let scene_param_idx: HashMap<String, i32> = graph
         .params
@@ -1775,44 +1887,40 @@ fn build_swatches_json(target: &mut Session) -> Json {
                 let g = words.get(1).copied().map(f32::from_bits).unwrap_or(0.0);
                 let b = words.get(2).copied().map(f32::from_bits).unwrap_or(0.0);
                 let a = words.get(3).copied().map(f32::from_bits).unwrap_or(1.0);
-                rows.push(json!({
-                    "index": idx,
-                    "valid": true,
-                    "kind": 0,
-                    "param_index": param_index,
-                    "slot": slot as i32,
-                    "r": finite_f32(r.clamp(0.0, 1.0)),
-                    "g": finite_f32(g.clamp(0.0, 1.0)),
-                    "b": finite_f32(b.clamp(0.0, 1.0)),
-                    "a": finite_f32(a.clamp(0.0, 1.0)),
-                    "icon": 0,
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", idx)
+                        .bool("valid", true)
+                        .int("kind", 0)
+                        .int("param_index", param_index)
+                        .int("slot", slot as i32)
+                        .float("r", r.clamp(0.0, 1.0))
+                        .float("g", g.clamp(0.0, 1.0))
+                        .float("b", b.clamp(0.0, 1.0))
+                        .float("a", a.clamp(0.0, 1.0))
+                        .int("icon", 0),
+                );
             } else {
                 let tool_kind = words.first().copied().unwrap_or(0) as i32;
                 let tool_icon = words.get(1).copied().unwrap_or(tool_kind as u32) as i32;
-                rows.push(json!({
-                    "index": idx,
-                    "valid": true,
-                    "kind": 1,
-                    "param_index": param_index,
-                    "slot": slot as i32,
-                    "r": 0.0,
-                    "g": 0.0,
-                    "b": 0.0,
-                    "a": 1.0,
-                    "icon": if tool_icon > 0 { tool_icon } else { tool_kind },
-                }));
+                rows.push(
+                    Row::new()
+                        .int("index", idx)
+                        .bool("valid", true)
+                        .int("kind", 1)
+                        .int("param_index", param_index)
+                        .int("slot", slot as i32)
+                        .float("a", 1.0)
+                        .int("icon", if tool_icon > 0 { tool_icon } else { tool_kind }),
+                );
             }
         }
     }
+    let valid_count = rows.len() as i32;
     if rows.is_empty() {
-        return json!([sentinel_swatch_row()]);
+        return (vec![sentinel_swatch_row()], 0);
     }
-    Json::Array(rows)
-}
-
-fn finite_f32(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
+    (rows, valid_count)
 }
 
 #[cfg(test)]
@@ -2791,5 +2899,171 @@ output probe_out <- probe.result;
         assert_eq!(p4[7], 2.0);
         assert_eq!(p4[9], 1.0);
         assert_eq!(target.graph().expect("g").nodes.len(), 3);
+    }
+
+    #[test]
+    fn shell_projects_zero_json_typed_fields_and_toggleable_thumbs() {
+        const IMG_WORLD: &str = r#"
+kernel img.gold@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.95, 0.72, 0.20, 1.0); }
+}
+node gold: img.gold@1 { domain = vec2(16, 16); }
+output picture <- gold.result;
+"#;
+
+        const THUMB_SHELL: &str = r#"
+struct StatusRow {
+    loaded: Bool;
+    thumbs_enabled: Bool;
+    node_count: Int;
+}
+struct NodeRow {
+    index: Int;
+    valid: Bool;
+    thumb_slot: Int;
+}
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+input nodes: Rows<NodeRow> = "__world__/nodes.json";
+input thumbs: Image = "__world__/thumbs.png";
+input cmd_on: Rows<Int> = text "{\"id\":1,\"op\":\"thumbs\",\"enabled\":true}";
+input cmd_off: Rows<Int> = text "{\"id\":2,\"op\":\"thumbs\",\"enabled\":false}";
+
+kernel th.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return sample(prev) + 1; }
+}
+kernel th.cmd@1 {
+    requires { field.read; field.write; }
+    input step: Rows<Int>;
+    input c_on: Rows<Int>;
+    input c_off: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let s = at(step, 0);
+        let i = element();
+        if s == 1 { return if i < size(c_on) { at(c_on, i) } else { 0 }; }
+        if s == 2 { return if i < size(c_off) { at(c_off, i) } else { 0 }; }
+        return 0;
+    }
+}
+kernel th.probe@1 {
+    requires { field.read; field.write; }
+    input st: Rows<StatusRow>;
+    input nd: Rows<NodeRow>;
+    input th: Image;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let s = at(st, 0);
+        let n = at(nd, 0);
+        let px = at(th, ivec2(32, 24));
+        if i == 0 { return if s.thumbs_enabled { 1.0 } else { 0.0 }; }
+        if i == 1 { return float(n.thumb_slot); }
+        if i == 2 { return px.x; }
+        return px.y;
+    }
+}
+kernel th.view@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+node z: Rows<Int> { domain = 1; value = 0; }
+node step: th.step@1 { prev <~ step.result from z.result; domain = 1; }
+node cmd: th.cmd@1 { step <- step.result; c_on <- cmd_on; c_off <- cmd_off; domain = 64; }
+node probe: th.probe@1 { st <- status; nd <- nodes; th <- thumbs; domain = 4; }
+node view: th.view@1 { world <- world; domain = vec2(8, 8); }
+output result <- view.result;
+output proto <- cmd.result to protocol;
+output probe_out <- probe.result;
+"#;
+
+        let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+        let target_store = make_memory_scene("/world/scene.esn", IMG_WORLD);
+        let mut target = Session::open_in(
+            target_store,
+            Path::new("/world/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        target.sync();
+
+        let shell_store = make_memory_scene("/shell/scene.esn", THUMB_SHELL);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open thumb shell");
+        // Snapshot the startup seed map — live steps must NEVER rewrite `Kept` JSON files!
+        let seed_snapshot = bridge.last_written.clone();
+
+        let ctx = Context::default();
+        let view = View {
+            window: [8.0, 8.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+
+        let run_step = |bridge: &mut ShellBridge, target: &mut Session| -> Vec<f32> {
+            let r = target.evaluate(&ctx).expect("target eval");
+            let p = target.picture_of(&r).expect("target pic");
+            let ShellStepOutcome::Rendered { report, .. } =
+                bridge.step(target, None, view, Some(p), &ctx, TargetMeta::default())
+            else {
+                panic!("expected Rendered");
+            };
+            let h = report
+                .outputs
+                .iter()
+                .find(|(n, _)| n == "probe_out")
+                .map(|(_, h)| *h)
+                .expect("probe_out");
+            let f = bridge.session_mut().field(h).expect("probe field");
+            f.storage()
+                .iter()
+                .take(4)
+                .copied()
+                .map(f32::from_bits)
+                .collect()
+        };
+
+        // Frame 1: thumbs start OFF (`thumb_slot == -1`), command turns them ON!
+        let f1 = run_step(&mut bridge, &mut target);
+        assert_eq!(f1[0], 0.0);
+        assert_eq!(f1[1], -1.0);
+        assert_eq!(
+            bridge.last_written, seed_snapshot,
+            "zero Kept JSON writes on live frames"
+        );
+
+        // Frame 2: thumbs are ON (`thumb_slot == 0`), slot 0 holds live golden pixels `(0.95, 0.72)`!
+        let f2 = run_step(&mut bridge, &mut target);
+        assert_eq!(f2[0], 1.0);
+        assert_eq!(f2[1], 0.0);
+        assert!(
+            (f2[2] - 0.95).abs() < 0.03,
+            "expected golden thumb R ~0.95, got {}",
+            f2[2]
+        );
+        assert!(
+            (f2[3] - 0.72).abs() < 0.03,
+            "expected golden thumb G ~0.72, got {}",
+            f2[3]
+        );
+        assert_eq!(
+            bridge.last_written, seed_snapshot,
+            "zero Kept JSON writes on live frames"
+        );
+
+        // Frame 3: thumbs toggled back OFF -> `thumb_slot == -1` and atlas cleared!
+        let f3 = run_step(&mut bridge, &mut target);
+        assert_eq!(f3[0], 0.0);
+        assert_eq!(f3[1], -1.0);
     }
 }

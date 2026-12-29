@@ -51,6 +51,21 @@ impl TableElement {
     pub fn takes(&self, schema: &Schema) -> bool {
         &self.kept == schema
     }
+
+    /// Scalar column names in layout order (e.g. `"loaded"`, `"scene.0"`).
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Widened scalar schema expected by the Kernel reading this input.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Storage schema kept by the port (may use narrow encodings).
+    pub fn kept(&self) -> &Schema {
+        &self.kept
+    }
 }
 
 /// What a scene declares of its inputs: its graph, the files and

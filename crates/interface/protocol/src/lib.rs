@@ -30,6 +30,7 @@ mod prove;
 mod request;
 mod run;
 pub mod shell;
+mod shell_fields;
 mod solve;
 mod transport;
 mod trial;
