@@ -3,9 +3,12 @@
 //! and standalone exported applications (`entelechy-runner`).
 
 mod audio_sync;
+mod boot;
 mod events;
 mod frame;
 mod overlays;
+
+pub use boot::{BootHooks, ReadyWindow};
 
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
@@ -452,6 +455,75 @@ impl<H: WindowHooks> WindowRunner<H> {
             window.set_ime_allowed(true);
         }
         self.cursor = at;
+    }
+
+    /// Attaches a freshly created (or boot-handed-off) native window, opening
+    /// a GPU swapchain presenter or software fallback surface on it. Returns
+    /// `false` with [`Self::fatal_error`] populated if presentation cannot start.
+    pub(super) fn attach_window(
+        &mut self,
+        window: Arc<Window>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        let size = window.inner_size();
+        let mut gpu_present_err: Option<String> = None;
+        if let Some(display) = &self.display {
+            match display.presenter(window.clone(), size.width, size.height) {
+                Ok(presenter) => {
+                    self.presenter = Some(presenter);
+                    eprintln!("presenting on the device");
+                }
+                Err(error) => {
+                    eprintln!("device presentation unavailable ({error}); blitting");
+                    gpu_present_err = Some(error.to_string());
+                }
+            }
+        }
+        if self.presenter.is_none() {
+            #[cfg(feature = "software-blit")]
+            {
+                let context = softbuffer::Context::new(window.clone());
+                let surface =
+                    context.and_then(|context| softbuffer::Surface::new(&context, window.clone()));
+                match surface {
+                    Ok(surface) => self.surface = Some(surface),
+                    Err(error) => {
+                        let msg = match gpu_present_err {
+                            Some(why) => {
+                                format!(
+                                    "cannot present to the window (GPU: {why}; software: {error})"
+                                )
+                            }
+                            None => format!("cannot present to the window: {error}"),
+                        };
+                        eprintln!("{msg}");
+                        self.fatal_error = Some(msg);
+                        event_loop.exit();
+                        return false;
+                    }
+                }
+            }
+            #[cfg(not(feature = "software-blit"))]
+            {
+                let msg = match gpu_present_err {
+                    Some(why) => format!(
+                        "GPU presenter unavailable ({why}) and software blitting is not included in this runtime"
+                    ),
+                    None => format!(
+                        "GPU presenter unavailable (active backend `{}` has no GPU display) and software blitting is not included in this runtime",
+                        self.session.runtime().backend_name()
+                    ),
+                };
+                eprintln!("{msg}");
+                self.fatal_error = Some(msg);
+                event_loop.exit();
+                return false;
+            }
+        }
+        window.set_ime_allowed(true);
+        self.window = Some(window);
+        self.update_title();
+        true
     }
 
     /// Runs the native `winit` event loop until the window closes, returning

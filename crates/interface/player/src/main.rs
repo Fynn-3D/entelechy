@@ -7,18 +7,211 @@ mod app;
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use entelechy_gpu::present::Display;
 use entelechy_player::gamepad::Gamepad;
-use entelechy_player::window::{WindowConfig, WindowRunner};
-use entelechy_session::Warm;
-use entelechy_stage::View;
-use entelechy_stage::hud::loading_card;
+use entelechy_player::window::{BootHooks, ReadyWindow, WindowConfig, WindowRunner};
+use entelechy_session::{Session, Warm};
+use entelechy_stage::hud::{StageCard, loading_card};
+use entelechy_stage::{Play, View};
 
 use app::agent::AgentSupervisor;
-use app::cli::{Target, USAGE, parse};
+use app::cli::{Options, Target, USAGE, parse};
 use app::dev_hooks::DevHooks;
 use app::stage::StageEnv;
+
+struct BootedPlayer {
+    session: Session,
+    play: Play,
+    display: Option<Display>,
+    stage: StageEnv,
+    empty_stage: bool,
+    loading: Option<app::stage::PendingLoad>,
+    folder: Vec<String>,
+    folder_allow: Vec<String>,
+    banner_shown: bool,
+}
+
+struct PlayerBootInput {
+    options: Options,
+    initial_target: Target,
+    stage_name: String,
+    listen_bound: Option<String>,
+}
+
+struct PlayerBoot {
+    initial_title: String,
+    card: StageCard,
+    input: Option<PlayerBootInput>,
+    requests: Option<Receiver<entelechy_protocol::Incoming>>,
+    agent_supervisor: Option<AgentSupervisor>,
+    receiver: Option<Receiver<Result<BootedPlayer, String>>>,
+}
+
+impl BootHooks<DevHooks> for PlayerBoot {
+    fn initial_title(&self) -> &str {
+        &self.initial_title
+    }
+
+    fn boot_card(&self) -> StageCard {
+        self.card.clone()
+    }
+
+    fn start_boot(&mut self, size: (u32, u32), scale: f32) -> Result<(), String> {
+        let Some(input) = self.input.take() else {
+            return Ok(());
+        };
+        let (boot_tx, boot_rx) = channel();
+        std::thread::Builder::new()
+            .name("entelechy-boot".into())
+            .spawn(move || {
+                let outcome = (|| -> Result<BootedPlayer, String> {
+                    let PlayerBootInput {
+                        options,
+                        initial_target,
+                        stage_name,
+                        listen_bound,
+                    } = input;
+                    let backend = options.session.backend.as_deref().unwrap_or("best");
+                    let (warm, display, passed_over) = Warm::open_for_window(
+                        backend,
+                        options.session.limits,
+                        entelechy_gpu::Wait::blocking(),
+                    )?;
+                    let backend_name = warm.runtime().backend_name();
+                    let listen_label = if options.serve {
+                        Some(listen_bound.as_deref().unwrap_or("stdin/stdout"))
+                    } else {
+                        None
+                    };
+                    let banner_shown = entelechy_session::banner::print_stderr(
+                        &entelechy_session::banner::BannerInfo {
+                            mode: if options.serve {
+                                "player · serve"
+                            } else {
+                                "player"
+                            },
+                            version: env!("CARGO_PKG_VERSION"),
+                            backend: Some(backend_name),
+                            listen: listen_label,
+                            stage: Some(&stage_name),
+                        },
+                    );
+                    for passed in &passed_over {
+                        eprintln!("backend passed over: {passed}");
+                    }
+                    if !banner_shown {
+                        eprintln!("backend: {backend_name}");
+                    }
+                    let stage = StageEnv {
+                        warm: Arc::new(warm),
+                        backend_name,
+                        base_options: options.session,
+                        organ_dirs: options.organs,
+                        serve: options.serve,
+                        listen_bound,
+                        show_while_building: options.show_while_building,
+                    };
+
+                    let mut empty_stage = true;
+                    let mut loading = None;
+                    if !matches!(initial_target, Target::EmptyStage) {
+                        let initial_view = View {
+                            window: [size.0.max(1) as f32, size.1.max(1) as f32],
+                            scale: scale.max(1.0),
+                            rate: 0.0,
+                            queued: 0,
+                        };
+                        let pending = stage.spawn_load(
+                            initial_target,
+                            options.extra_worlds,
+                            true,
+                            false,
+                            initial_view,
+                            None,
+                        )?;
+                        empty_stage = false;
+                        loading = Some(pending);
+                    }
+
+                    let (session, play) = if let Some(pending) = &loading {
+                        let (session, mut play) = stage.open_placeholder(false)?;
+                        let card = loading_card(&stage.badge(), &pending.title, &pending.progress);
+                        play.set_stage_card(Some(card));
+                        (session, play)
+                    } else {
+                        stage.open_empty(false)?
+                    };
+
+                    Ok(BootedPlayer {
+                        session,
+                        play,
+                        display,
+                        stage,
+                        empty_stage,
+                        loading,
+                        folder: options.folder,
+                        folder_allow: options.folder_allow,
+                        banner_shown,
+                    })
+                })();
+                let _ = boot_tx.send(outcome);
+            })
+            .map_err(|error| format!("cannot start boot thread: {error}"))?;
+        self.receiver = Some(boot_rx);
+        Ok(())
+    }
+
+    fn poll_ready(&mut self) -> Result<Option<ReadyWindow<DevHooks>>, String> {
+        let Some(receiver) = &self.receiver else {
+            return Ok(None);
+        };
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err("runtime boot worker exited unexpectedly".to_owned())
+            }
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(booted)) => {
+                let gamepad = Gamepad::open();
+                if !booted.banner_shown || gamepad.as_ref().is_some_and(|p| p.connected() > 0) {
+                    eprintln!(
+                        "gamepad: {}",
+                        match &gamepad {
+                            Some(pad) if pad.connected() > 0 =>
+                                "connected, mapped to arrows, Z, X, Enter",
+                            Some(_) =>
+                                "none connected; a pad plugged in later maps to arrows, Z, X, Enter",
+                            None => "unavailable",
+                        }
+                    );
+                }
+                let hooks = DevHooks {
+                    stage: booted.stage,
+                    empty_stage: booted.empty_stage,
+                    loading: booted.loading,
+                    pending_open: None,
+                    requests: self.requests.take(),
+                    pending_watches: Vec::new(),
+                    agent_supervisor: self.agent_supervisor.take(),
+                    deferred: VecDeque::new(),
+                    answers: entelechy_protocol::Answers::new(),
+                    folder: booted.folder,
+                    folder_allow: booted.folder_allow,
+                };
+                Ok(Some(ReadyWindow {
+                    session: booted.session,
+                    play: booted.play,
+                    display: booted.display,
+                    gamepad,
+                    hooks,
+                    initial_size: None,
+                }))
+            }
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -106,19 +299,6 @@ fn main() -> ExitCode {
         None
     };
 
-    let backend = options.session.backend.as_deref().unwrap_or("best");
-    let (warm, display, passed_over) = match Warm::open_for_window(
-        backend,
-        options.session.limits,
-        entelechy_gpu::Wait::blocking(),
-    ) {
-        Ok(opened) => opened,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let backend_name = warm.runtime().backend_name();
     let initial_target = match (
         &options.organ,
         &options.capsule,
@@ -147,118 +327,32 @@ fn main() -> ExitCode {
             Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
     };
-    let listen_label = if options.serve {
-        Some(listen_bound.as_deref().unwrap_or("stdin/stdout"))
+    let boot_title = if !options.extra_worlds.is_empty() {
+        Some(format!(
+            "Multiverse ({} worlds)",
+            options.extra_worlds.len() + 1
+        ))
     } else {
-        None
+        initial_target.display_title()
     };
-    let banner_shown =
-        entelechy_session::banner::print_stderr(&entelechy_session::banner::BannerInfo {
-            mode: if options.serve {
-                "player · serve"
-            } else {
-                "player"
-            },
-            version: env!("CARGO_PKG_VERSION"),
-            backend: Some(backend_name),
-            listen: listen_label,
-            stage: Some(&stage_name),
-        });
-    for passed in &passed_over {
-        eprintln!("backend passed over: {passed}");
-    }
-    if !banner_shown {
-        eprintln!("backend: {backend_name}");
-    }
-    let stage = StageEnv {
-        warm: Arc::new(warm),
-        backend_name,
-        base_options: options.session,
-        organ_dirs: options.organs,
-        serve: options.serve,
-        listen_bound,
-        show_while_building: options.show_while_building,
+    let initial_window_title = match (&boot_title, &listen_bound) {
+        (Some(title), Some(bound)) => format!("Entelechy Player: {title} — {bound}"),
+        (Some(title), None) => format!("Entelechy Player: {title}"),
+        (None, Some(bound)) => format!("Entelechy Player — {bound}"),
+        (None, None) => "Entelechy Player".to_owned(),
+    };
+    let boot_badge = match &listen_bound {
+        Some(bound) => format!("live · {bound}"),
+        None => "native · starting".to_owned(),
+    };
+    let boot_card = StageCard {
+        badge: boot_badge,
+        title: boot_title,
+        progress: Some(0.06),
+        failed: false,
+        detail: "waking graphics device...".to_owned(),
     };
 
-    // Start background scene/capsule compilation BEFORE opening gamepads,
-    // event loop, native window, and GPU swapchain presenter so Kernel sync
-    // overlaps window bring-up instead of sitting idle behind it.
-    let mut empty_stage = true;
-    let mut loading = None;
-    if !matches!(initial_target, Target::EmptyStage) {
-        let (w, h) = options
-            .window
-            .unwrap_or(entelechy_player::window::DEFAULT_WINDOW);
-        let initial_view = View {
-            window: [w as f32, h as f32],
-            scale: 1.0,
-            rate: 0.0,
-            queued: 0,
-        };
-        let pending = match stage.spawn_load(
-            initial_target,
-            options.extra_worlds.clone(),
-            true,
-            false,
-            initial_view,
-            None,
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        empty_stage = false;
-        loading = Some(pending);
-    }
-
-    let gamepad = Gamepad::open();
-    if !banner_shown || gamepad.as_ref().is_some_and(|p| p.connected() > 0) {
-        eprintln!(
-            "gamepad: {}",
-            match &gamepad {
-                Some(pad) if pad.connected() > 0 => "connected, mapped to arrows, Z, X, Enter",
-                Some(_) => "none connected; a pad plugged in later maps to arrows, Z, X, Enter",
-                None => "unavailable",
-            }
-        );
-    }
-
-    let (session, play) = if let Some(pending) = &loading {
-        let (session, mut play) = match stage.open_placeholder(false) {
-            Ok(opened) => opened,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let card = loading_card(&stage.badge(), &pending.title, &pending.progress);
-        play.set_stage_card(Some(card));
-        (session, play)
-    } else {
-        match stage.open_empty(false) {
-            Ok(opened) => opened,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-
-    let hooks = DevHooks {
-        stage,
-        empty_stage,
-        loading,
-        pending_open: None,
-        requests,
-        pending_watches: Vec::new(),
-        agent_supervisor,
-        deferred: VecDeque::new(),
-        answers: entelechy_protocol::Answers::new(),
-        folder: options.folder,
-        folder_allow: options.folder_allow,
-    };
     let config = WindowConfig {
         scale: options.scale,
         requested: options.window,
@@ -266,7 +360,21 @@ fn main() -> ExitCode {
         audio_allowed: !options.no_audio,
         fullscreen: options.fullscreen,
     };
-    let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
-    runner.say();
-    runner.run()
+    let boot = PlayerBoot {
+        initial_title: initial_window_title,
+        card: boot_card,
+        input: Some(PlayerBootInput {
+            options,
+            initial_target,
+            stage_name,
+            listen_bound,
+        }),
+        requests,
+        agent_supervisor,
+        receiver: None,
+    };
+    match WindowRunner::run_booting(config, boot) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }

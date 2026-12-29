@@ -14,17 +14,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use entelechy_gpu::present::Display;
 use entelechy_player::fatal;
 use entelechy_player::gamepad::Gamepad;
 use entelechy_player::window::{
-    PointerMode, SystemClipboard, WindowConfig, WindowHooks, WindowRunner, clock,
+    BootHooks, PointerMode, ReadyWindow, SystemClipboard, WindowConfig, WindowHooks, WindowRunner,
+    clock,
 };
 use entelechy_session::bundle::{Bundle, Standalone, read_trailer};
 use entelechy_session::capsule::{Capsule, SandboxPolicy, is_capsule_bytes};
 use entelechy_session::{Limits, Session, Wait};
-use entelechy_stage::hud::loading_card;
-use entelechy_stage::{Frame, Play};
+use entelechy_stage::hud::{StageCard, loading_card};
+use entelechy_stage::{Frame, Play, View};
 use winit::event_loop::ActiveEventLoop;
 
 const USAGE: &str = "\
@@ -310,6 +313,168 @@ impl WindowHooks for AppHooks {
     }
 }
 
+struct BootedRunner {
+    session: Session,
+    play: Play,
+    display: Option<Display>,
+    hooks: AppHooks,
+    initial_size: Option<(u32, u32)>,
+}
+
+struct RunnerBootInput {
+    decoded: DecodedApp,
+    backend: String,
+    title: String,
+    save_dir: Option<PathBuf>,
+}
+
+struct RunnerBoot {
+    title: String,
+    card: StageCard,
+    input: Option<RunnerBootInput>,
+    receiver: Option<Receiver<Result<BootedRunner, String>>>,
+}
+
+impl BootHooks<AppHooks> for RunnerBoot {
+    fn initial_title(&self) -> &str {
+        &self.title
+    }
+
+    fn boot_card(&self) -> StageCard {
+        self.card.clone()
+    }
+
+    fn start_boot(&mut self, size: (u32, u32), scale: f32) -> Result<(), String> {
+        let Some(input) = self.input.take() else {
+            return Ok(());
+        };
+        let (boot_tx, boot_rx) = channel();
+        std::thread::Builder::new()
+            .name("entelechy-runner-boot".into())
+            .spawn(move || {
+                let outcome = (|| -> Result<BootedRunner, String> {
+                    let RunnerBootInput {
+                        decoded,
+                        backend,
+                        title,
+                        save_dir,
+                    } = input;
+                    let loaded = open_decoded(decoded, &backend, true)?;
+                    let mut session = loaded.session;
+                    let warming = session.scene_waiting() || session.preparing_left() > 0;
+                    if !warming
+                        && !session.save_slots().is_empty()
+                        && let Some(dir) = &save_dir
+                        && let Err(why) = session.allow_bundle_saves(dir)
+                    {
+                        eprintln!(
+                            "warning: cannot configure saves in {}: {why}",
+                            dir.display()
+                        );
+                    }
+                    session.give_clipboard(Box::new(SystemClipboard));
+                    session.set_background(true);
+
+                    let mut play = Play::new(clock);
+                    play.set_standalone(true);
+                    let badge = format!("native · {}", session.runtime().backend_name());
+                    if warming {
+                        play.set_stage_card(Some(loading_card(
+                            &badge,
+                            &title,
+                            &session.progress(),
+                        )));
+                    }
+                    let mut initial_size = None;
+                    if !warming {
+                        let warm_view = View {
+                            window: [size.0.max(1) as f32, size.1.max(1) as f32],
+                            scale: scale.max(1.0),
+                            rate: 0.0,
+                            queued: 0,
+                        };
+                        let context = play.context(warm_view);
+                        if let Ok(report) = session.evaluate(&context)
+                            && let Ok(size) = session.runtime().host().image_size(report.output)
+                        {
+                            initial_size = Some(size);
+                        }
+                        session.reset_state();
+                    }
+                    Ok(BootedRunner {
+                        session,
+                        play,
+                        display: loaded.display,
+                        hooks: AppHooks {
+                            title,
+                            badge,
+                            save_dir,
+                            warming,
+                        },
+                        initial_size,
+                    })
+                })();
+                let _ = boot_tx.send(outcome);
+            })
+            .map_err(|error| format!("cannot start boot thread: {error}"))?;
+        self.receiver = Some(boot_rx);
+        Ok(())
+    }
+
+    fn poll_ready(&mut self) -> Result<Option<ReadyWindow<AppHooks>>, String> {
+        let Some(receiver) = &self.receiver else {
+            return Ok(None);
+        };
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err("application boot worker exited unexpectedly".to_owned())
+            }
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(booted)) => Ok(Some(ReadyWindow {
+                session: booted.session,
+                play: booted.play,
+                display: booted.display,
+                gamepad: Gamepad::open(),
+                hooks: booted.hooks,
+                initial_size: booted.initial_size,
+            })),
+        }
+    }
+}
+
+enum DecodedApp {
+    Capsule(Box<entelechy_session::capsule::VerifiedCapsule>),
+    Bundle(Box<Bundle>),
+}
+
+fn open_decoded(
+    decoded: DecodedApp,
+    backend: &str,
+    want_display: bool,
+) -> Result<entelechy_session::LoadedBundle, String> {
+    match decoded {
+        DecodedApp::Capsule(verified) => {
+            let policy = SandboxPolicy::zero_trust().with_saves(true);
+            Session::open_verified_capsule(
+                *verified,
+                backend,
+                Limits::default(),
+                Wait::blocking(),
+                want_display,
+                &policy,
+            )
+        }
+        DecodedApp::Bundle(bundle) => Session::open_bundle(
+            *bundle,
+            backend,
+            Limits::default(),
+            Wait::blocking(),
+            want_display,
+        ),
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--help" || a == "-h") {
@@ -352,7 +517,7 @@ fn main() -> ExitCode {
     } else {
         app.title.as_str()
     };
-    let (loaded, fallback_title) = if is_capsule_bytes(&app.bundle) {
+    let (decoded, fallback_title) = if is_capsule_bytes(&app.bundle) {
         let verified = match Capsule::verify(&app.bundle) {
             Ok(verified) => verified,
             Err(error) => {
@@ -369,22 +534,7 @@ fn main() -> ExitCode {
         } else {
             verified.trust.title.clone()
         };
-        let policy = SandboxPolicy::zero_trust().with_saves(true);
-        let loaded = match Session::open_verified_capsule(
-            verified,
-            chosen_backend,
-            Limits::default(),
-            Wait::blocking(),
-            !headless,
-            &policy,
-        ) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                let _ = fatal::report_fatal(app_title_hint, &error, headless);
-                return ExitCode::FAILURE;
-            }
-        };
-        (loaded, fallback_title)
+        (DecodedApp::Capsule(Box::new(verified)), fallback_title)
     } else {
         let bundle = match Bundle::decode(&app.bundle) {
             Ok(bundle) => bundle,
@@ -398,53 +548,41 @@ fn main() -> ExitCode {
             }
         };
         let fallback_title = bundle.graph.name.clone();
-        let loaded = match Session::open_bundle(
-            bundle,
-            chosen_backend,
-            Limits::default(),
-            Wait::blocking(),
-            !headless,
-        ) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                let _ = fatal::report_fatal(app_title_hint, &error, headless);
-                return ExitCode::FAILURE;
-            }
-        };
-        (loaded, fallback_title)
+        (DecodedApp::Bundle(Box::new(bundle)), fallback_title)
     };
     let title = if app.title.is_empty() {
         fallback_title
     } else {
         app.title.clone()
     };
-    let mut session = loaded.session;
     let save_dir = args.save_dir.clone().or_else(|| default_save_dir(&title));
-    let warming = !headless && (session.scene_waiting() || session.preparing_left() > 0);
-    if !warming
-        && !session.save_slots().is_empty()
-        && let Some(dir) = &save_dir
-        && let Err(why) = session.allow_bundle_saves(dir)
-    {
-        eprintln!(
-            "warning: cannot configure saves in {}: {why}",
-            dir.display()
-        );
-    }
-    session.give_clipboard(Box::new(SystemClipboard));
-    session.set_background(true);
-
-    let mut play = Play::new(clock);
-    play.set_standalone(true);
-    let badge = format!("native · {}", session.runtime().backend_name());
-    if warming {
-        play.set_stage_card(Some(loading_card(&badge, &title, &session.progress())));
-    }
-
     let window = args.window.or(app.window);
+
     if let Some(count) = args.frames {
+        let loaded = match open_decoded(decoded, chosen_backend, false) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let _ = fatal::report_fatal(&title, &error, true);
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut session = loaded.session;
+        if !session.save_slots().is_empty()
+            && let Some(dir) = &save_dir
+            && let Err(why) = session.allow_bundle_saves(dir)
+        {
+            eprintln!(
+                "warning: cannot configure saves in {}: {why}",
+                dir.display()
+            );
+        }
+        session.give_clipboard(Box::new(SystemClipboard));
+        session.set_background(true);
+        let mut play = Play::new(clock);
+        play.set_standalone(true);
+
         let (w, h) = window.unwrap_or((320, 180));
-        let view = entelechy_stage::View {
+        let view = View {
             window: [w as f32, h as f32],
             scale: 1.0,
             rate: 48_000.0,
@@ -480,7 +618,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let gamepad = Gamepad::open();
     let config = WindowConfig {
         scale: args.scale,
         requested: window,
@@ -488,28 +625,24 @@ fn main() -> ExitCode {
         audio_allowed: !args.no_audio,
         fullscreen: args.fullscreen,
     };
-    let mut runner = WindowRunner::new(
-        session,
-        play,
-        loaded.display,
-        gamepad,
-        config,
-        AppHooks {
-            title: title.clone(),
-            badge,
-            save_dir,
-            warming,
+    let boot = RunnerBoot {
+        title: title.clone(),
+        card: StageCard {
+            badge: "native · starting".to_owned(),
+            title: Some(title.clone()),
+            progress: Some(0.06),
+            failed: false,
+            detail: "waking graphics device...".to_owned(),
         },
-    );
-    if !runner.hooks.warming {
-        let context = runner.play.context(runner.view());
-        if let Ok(report) = runner.session.evaluate(&context)
-            && let Ok((width, height)) = runner.session.runtime().host().image_size(report.output)
-        {
-            runner.last_size = (width, height);
-        }
-    }
-    match runner.run_checked() {
+        input: Some(RunnerBootInput {
+            decoded,
+            backend: chosen_backend.to_owned(),
+            title: title.clone(),
+            save_dir,
+        }),
+        receiver: None,
+    };
+    match WindowRunner::run_booting(config, boot) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = fatal::report_fatal(&title, &error, false);

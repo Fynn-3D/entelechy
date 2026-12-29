@@ -13,7 +13,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Theme, Window, WindowId};
 
 use super::{DEFAULT_WINDOW, PointerMode, WindowHooks, WindowRunner};
 
@@ -29,7 +29,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
         };
         let mut attributes = Window::default_attributes()
             .with_title(self.hooks.initial_title())
-            .with_inner_size(LogicalSize::new(logical_width, logical_height));
+            .with_inner_size(LogicalSize::new(logical_width, logical_height))
+            .with_theme(Some(Theme::Dark));
         if self.fullscreen_requested {
             attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -43,64 +44,9 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 return;
             }
         };
-        let size = window.inner_size();
-        let mut gpu_present_err: Option<String> = None;
-        if let Some(display) = &self.display {
-            match display.presenter(window.clone(), size.width, size.height) {
-                Ok(presenter) => {
-                    self.presenter = Some(presenter);
-                    eprintln!("presenting on the device");
-                }
-                Err(error) => {
-                    eprintln!("device presentation unavailable ({error}); blitting");
-                    gpu_present_err = Some(error.to_string());
-                }
-            }
+        if !self.attach_window(window, event_loop) {
+            return;
         }
-        if self.presenter.is_none() {
-            #[cfg(feature = "software-blit")]
-            {
-                let context = softbuffer::Context::new(window.clone());
-                let surface =
-                    context.and_then(|context| softbuffer::Surface::new(&context, window.clone()));
-                match surface {
-                    Ok(surface) => self.surface = Some(surface),
-                    Err(error) => {
-                        let msg = match gpu_present_err {
-                            Some(why) => {
-                                format!(
-                                    "cannot present to the window (GPU: {why}; software: {error})"
-                                )
-                            }
-                            None => format!("cannot present to the window: {error}"),
-                        };
-                        eprintln!("{msg}");
-                        self.fatal_error = Some(msg);
-                        event_loop.exit();
-                        return;
-                    }
-                }
-            }
-            #[cfg(not(feature = "software-blit"))]
-            {
-                let msg = match gpu_present_err {
-                    Some(why) => format!(
-                        "GPU presenter unavailable ({why}) and software blitting is not included in this runtime"
-                    ),
-                    None => format!(
-                        "GPU presenter unavailable (active backend `{}` has no GPU display) and software blitting is not included in this runtime",
-                        self.session.runtime().backend_name()
-                    ),
-                };
-                eprintln!("{msg}");
-                self.fatal_error = Some(msg);
-                event_loop.exit();
-                return;
-            }
-        }
-        window.set_ime_allowed(true);
-        self.window = Some(window);
-        self.update_title();
         let _ = self.frame();
     }
 
@@ -393,6 +339,9 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         H::poll_pending(self, event_loop);
+        if event_loop.exiting() {
+            return;
+        }
         self.wear(event_loop);
         let has_pad = self
             .gamepad
