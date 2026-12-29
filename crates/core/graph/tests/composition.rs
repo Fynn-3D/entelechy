@@ -1745,3 +1745,68 @@ fn evict_outputs_releases_intermediates_and_preserves_committed_state() {
     ev.clear(&mut rt);
     assert_eq!(rt.host().live(), 0);
 }
+
+#[test]
+fn unreachable_unbound_draft_node_stays_dormant_during_live_frame() {
+    let mut rt = Runtime::with_backend(1 << 20, Box::new(Stub));
+    rt.load(kernel("test.src@1", 0.5, false, &[]), "").unwrap();
+    rt.load(kernel("test.flt@1", 0.9, true, &[]), "").unwrap();
+
+    // `draft` has a required input `source` left unbound, and is not wired into `output`.
+    let live = node("live", "test.src@1", None);
+    let draft = node("draft", "test.flt@1", None);
+    let scene = graph(vec![live, draft], "live");
+
+    let mut ev = Evaluator::new();
+    let report = ev
+        .evaluate(
+            &scene,
+            &mut rt,
+            &BTreeMap::new(),
+            &Context::default(),
+            &BTreeMap::new(),
+        )
+        .expect("live frame must ignore unreachable unwired draft node");
+    assert!(report.executed.contains(&id("live")));
+    assert!(!report.executed.contains(&id("draft")));
+
+    // Pinning the draft node makes it demanded, immediately surfacing its unbound input.
+    ev.pin(id("draft"));
+    let pinned_err = ev
+        .evaluate(
+            &scene,
+            &mut rt,
+            &BTreeMap::new(),
+            &Context::default(),
+            &BTreeMap::new(),
+        )
+        .expect_err("pinning an unwired draft node must report UnboundInput");
+    assert!(matches!(
+        pinned_err,
+        EvaluateError::UnboundInput { ref node, ref port }
+            if node == &id("draft") && port == "source"
+    ));
+
+    // Unpinning returns the live frame to healthy execution immediately.
+    ev.unpin(&id("draft"));
+    ev.evaluate(
+        &scene,
+        &mut rt,
+        &BTreeMap::new(),
+        &Context::default(),
+        &BTreeMap::new(),
+    )
+    .expect("unpinning must restore live evaluation");
+
+    // Strict whole-graph inspection (`plan_summary`) still refuses the unbound node.
+    let strict_err = ev
+        .plan_summary(
+            &scene,
+            &mut rt,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &Context::default(),
+        )
+        .expect_err("strict plan_summary must still report unbound draft nodes");
+    assert!(matches!(strict_err, EvaluateError::UnboundInput { .. }));
+}

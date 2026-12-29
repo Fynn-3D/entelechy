@@ -914,7 +914,7 @@ impl Evaluator {
             None => (graph.graph(), graph.shared()),
         };
         let order = self.order_of(graph, shared)?;
-        let groups = self.plan(graph, &order, runtime, externals, overrides, context)?;
+        let groups = self.plan(graph, &order, runtime, externals, overrides, context, None)?;
         Ok(groups
             .iter()
             .map(|group| PlanEntry {
@@ -1518,7 +1518,15 @@ impl Evaluator {
             BTreeSet::new()
         };
         let needed = self.needed(graph, demand, &asleep);
-        let groups = self.plan(graph, &order, runtime, externals, params, context)?;
+        let groups = self.plan(
+            graph,
+            &order,
+            runtime,
+            externals,
+            params,
+            context,
+            needed.as_deref(),
+        )?;
         let (migrated, reset) = self.reconcile_state(&groups, runtime, context)?;
         // From here to the commit, a failure leaves state as it was: a
         // migration's replaced state is put back.

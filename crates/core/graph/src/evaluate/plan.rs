@@ -339,8 +339,10 @@ impl Evaluator {
         };
         let graph = substituted.as_deref().unwrap_or(graph.graph());
         let order = self.order_of(graph, shared).ok()?;
-        let groups = self
-            .plan_with(graph, &order, runtime, externals, overrides, context, true)
+        let (groups, _) = self
+            .plan_with(
+                graph, &order, runtime, externals, overrides, context, None, true,
+            )
             .ok()?;
         Some(
             groups
@@ -358,6 +360,7 @@ impl Evaluator {
     /// Decides what executes: every node as its own group, then producers
     /// folded into their sole pointwise consumers when fusion is on.
     /// `order` is [`Evaluator::order_of`] this graph.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan(
         &mut self,
         graph: &Graph,
@@ -366,8 +369,12 @@ impl Evaluator {
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
+        needed: Option<&BTreeSet<NodeId>>,
     ) -> Result<Arc<Vec<Group>>, EvaluateError> {
-        self.plan_with(graph, order, runtime, externals, overrides, context, false)
+        self.plan_with(
+            graph, order, runtime, externals, overrides, context, needed, false,
+        )
+        .map(|(groups, _)| groups)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -379,8 +386,9 @@ impl Evaluator {
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
+        needed: Option<&BTreeSet<NodeId>>,
         inline_lazy: bool,
-    ) -> Result<Arc<Vec<Group>>, EvaluateError> {
+    ) -> Result<(Arc<Vec<Group>>, BTreeSet<NodeId>), EvaluateError> {
         // What a plan is made from besides the graph, each small: the last
         // plan stands while all of it is the same, checked in place before
         // anything is copied.
@@ -395,6 +403,8 @@ impl Evaluator {
             && last.has_device == has_device
             && last.host_native_mask == host_native_mask
             && last.pinned == self.pinned
+            && (last.dormant.is_empty()
+                || needed.is_some_and(|set| last.dormant.iter().all(|id| !set.contains(id))))
             && last.overrides == *overrides
             && last.externals == *externals
             && (last.kernels == rev
@@ -411,16 +421,17 @@ impl Evaluator {
             )
         {
             last.kernels = rev;
-            return Ok(Arc::clone(executing));
+            return Ok((Arc::clone(executing), last.dormant.clone()));
         }
         let states = self.state_extents(graph, runtime);
-        let made = self.plan_anew(
+        let (made, dormant) = self.plan_anew(
             graph,
             order,
             runtime,
             externals,
             overrides,
             context,
+            needed,
             inline_lazy,
         )?;
         // A fused version still preparing joins a later plan: until none
@@ -445,6 +456,7 @@ impl Evaluator {
                     scale: context.scale,
                     states,
                     pinned: self.pinned.clone(),
+                    dormant: dormant.clone(),
                     fusion: self.fusion,
                     has_device,
                     host_native_mask,
@@ -452,7 +464,7 @@ impl Evaluator {
                 Arc::clone(&made),
             )
         });
-        Ok(made)
+        Ok((made, dormant))
     }
 
     fn ensure_state_ports(&mut self, graph: &Graph) {
@@ -502,8 +514,9 @@ impl Evaluator {
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
+        needed: Option<&BTreeSet<NodeId>>,
         inline_lazy: bool,
-    ) -> Result<Arc<Vec<Group>>, EvaluateError> {
+    ) -> Result<(Arc<Vec<Group>>, BTreeSet<NodeId>), EvaluateError> {
         let has_device = runtime.has_device();
         let host_native_mask = native_host_mask(runtime);
         let scheduled = if has_device {
@@ -546,9 +559,23 @@ impl Evaluator {
             versions.push(version);
         }
         // Every node's binding its manifest decides, before any runs.
+        // During scoped live evaluation (`needed = Some(set)`), unreachable
+        // draft nodes that are still missing inputs stay dormant without
+        // blocking live outputs; strict whole-graph evaluation (`needed = None`)
+        // still checks every node.
+        let mut dormant: BTreeSet<NodeId> = BTreeSet::new();
         for (index, version) in order.iter().zip(&versions) {
+            let node = &graph.nodes[*index];
             let structs = version.module().map_or(&[][..], |module| &module.structs);
-            binding_fault(graph, &graph.nodes[*index], version.manifest(), structs)?;
+            if let Err(err) = binding_fault(graph, node, version.manifest(), structs) {
+                if matches!(err, EvaluateError::UnboundInput { .. })
+                    && needed.is_some_and(|set| !set.contains(&node.id))
+                {
+                    dormant.insert(node.id.clone());
+                    continue;
+                }
+                return Err(err);
+            }
         }
         let nodes = graph.index();
         // What each node runs over and the extent it gives, in order: a
@@ -557,6 +584,15 @@ impl Evaluator {
         let mut plans = Vec::with_capacity(order.len());
         for (index, version) in order.iter().zip(&versions) {
             let node = &graph.nodes[*index];
+            if dormant.contains(&node.id) {
+                plans.push(Planned {
+                    runs: None,
+                    extent: None,
+                    elements: None,
+                    carried: None,
+                });
+                continue;
+            }
             let planned = self.planned(
                 graph, &nodes, node, version, runtime, externals, &domains, overrides, context,
             );
@@ -580,12 +616,14 @@ impl Evaluator {
             && last.host_native_mask == host_native_mask
             && last.parts == parts
             && last.pinned == self.pinned
+            && last.dormant == dormant
         {
-            return Ok(Arc::clone(executing));
+            return Ok((Arc::clone(executing), dormant));
         }
         let key = PlanKey {
             parts,
             pinned: self.pinned.clone(),
+            dormant: dormant.clone(),
             fusion: self.fusion,
             has_device,
             host_native_mask,
@@ -620,7 +658,7 @@ impl Evaluator {
             self.forget_pending(runtime, |_| false);
             let executing = Arc::new(groups);
             self.last_plan = Some((key, Arc::clone(&executing)));
-            return Ok(executing);
+            return Ok((executing, dormant));
         }
         #[cfg(feature = "specialize")]
         self.specialize_groups(&mut groups, runtime);
@@ -632,6 +670,9 @@ impl Evaluator {
             }
         };
         for node in &graph.nodes {
+            if dormant.contains(&node.id) {
+                continue;
+            }
             for binding in node.inputs.values() {
                 match binding {
                     Binding::Now(source) => count(source),
@@ -690,6 +731,9 @@ impl Evaluator {
             .collect();
         let originals = groups.clone();
         for position in 0..groups.len() {
+            if dormant.contains(&groups[position].node.id) {
+                continue;
+            }
             // The elements this group runs over and the extent its
             // readers see, where known before execution.
             let Planned { runs, extent, .. } = plans[position].clone();
@@ -703,7 +747,7 @@ impl Evaluator {
                 else {
                     continue;
                 };
-                if absorbed_into.contains_key(&producer_id) {
+                if dormant.contains(&producer_id) || absorbed_into.contains_key(&producer_id) {
                     continue;
                 }
                 // What keeps the two apart whatever the producer is read
@@ -1378,7 +1422,7 @@ impl Evaluator {
         self.forget_pending(runtime, |node| kept.contains(node));
         let executing = Arc::new(executing);
         self.last_plan = settled.then(|| (key, Arc::clone(&executing)));
-        Ok(executing)
+        Ok((executing, dormant))
     }
 
     /// Specializes heavy Kernels whose literal or default `Int`/`Bool`
@@ -1864,6 +1908,7 @@ pub(super) struct PlanInputs {
     scale: f32,
     states: Vec<Option<Domain>>,
     pinned: BTreeSet<NodeId>,
+    dormant: BTreeSet<NodeId>,
     fusion: bool,
     has_device: bool,
     host_native_mask: u64,
@@ -1874,6 +1919,7 @@ pub(super) struct PlanInputs {
 pub(super) struct PlanKey {
     parts: Vec<(Generation, Planned)>,
     pinned: BTreeSet<NodeId>,
+    dormant: BTreeSet<NodeId>,
     fusion: bool,
     has_device: bool,
     host_native_mask: u64,
