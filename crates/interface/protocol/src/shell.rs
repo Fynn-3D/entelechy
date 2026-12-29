@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use entelechy_graph::{Binding, Report, Source};
+use entelechy_graph::{Binding, Compare, DomainExpr, NodeId, ParamValue, Report, Source};
 use entelechy_kernel::{Context, Handle, Value};
-use entelechy_session::{Kept, Session, ShellRoute, Store, Warm};
+use entelechy_session::{Kept, Laws, Session, ShellRoute, Snapshot, Store, Structure, Warm};
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
@@ -23,8 +23,11 @@ use serde_json::{Value as Json, json};
 /// refreshes live telemetry (`status.json` / `timings.json`).
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Maximum number of pre-`compose` world snapshots retained in the Shell Undo stack.
+const SHELL_UNDO_LIMIT: usize = 32;
+
 /// Standard virtual table filenames projected under `<shell_dir>/__world__/`.
-const VIRTUAL_TABLES: [&str; 7] = [
+const VIRTUAL_TABLES: [&str; 9] = [
     "status.json",
     "params.json",
     "nodes.json",
@@ -32,6 +35,8 @@ const VIRTUAL_TABLES: [&str; 7] = [
     "timings.json",
     "ports.json",
     "kernels.json",
+    "node_params.json",
+    "swatches.json",
 ];
 
 /// Host-side telemetry snapshot passed from the presentation loop into
@@ -84,8 +89,11 @@ pub struct ShellBridge {
     last_graph_ptr: usize,
     last_param_sig: u64,
     last_paused: Option<bool>,
+    last_preview_node: Option<String>,
     last_failing: Option<String>,
     last_proto_error: Option<String>,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
     last_status_tick: Option<Instant>,
     last_sync: Instant,
     last_error: Option<String>,
@@ -124,8 +132,11 @@ impl ShellBridge {
             last_graph_ptr: 0,
             last_param_sig: 0,
             last_paused: None,
+            last_preview_node: None,
             last_failing: None,
             last_proto_error: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             last_status_tick: None,
             last_sync: Instant::now(),
             last_error: None,
@@ -252,7 +263,10 @@ impl ShellBridge {
 
         // 1. Project target world metadata into virtual `__world__/*.json` tables
         //    inside the Shell's in-memory `Kept` overlay (no-op when unchanged).
-        self.project_target(target, &meta);
+        let preview_name = target_play
+            .as_deref()
+            .and_then(|p| p.preview_node().map(ToString::to_string));
+        self.project_target(target, preview_name.as_deref(), &meta);
 
         // 2. Sync Shell when virtual tables updated or periodic disk watch fires.
         let now = Instant::now();
@@ -306,12 +320,14 @@ impl ShellBridge {
                     if line.is_empty() {
                         continue;
                     }
-                    let reply = execute_protocol_line(
+                    let reply = execute_protocol_line_with_history(
                         target,
                         target_play.as_deref_mut(),
                         target_view,
                         target_picture,
                         line,
+                        &mut self.undo_stack,
+                        &mut self.redo_stack,
                     );
                     last_reply = reply;
                     mutated = true;
@@ -348,7 +364,7 @@ impl ShellBridge {
     }
 
     fn seed_initial_virtual_tables(&mut self) {
-        let initial: [(&str, Json); 7] = [
+        let initial: [(&str, Json); 9] = [
             ("status.json", json!([empty_status_row()])),
             ("params.json", json!([sentinel_param_row()])),
             ("nodes.json", json!([sentinel_node_row()])),
@@ -356,6 +372,8 @@ impl ShellBridge {
             ("timings.json", json!([sentinel_timing_row()])),
             ("ports.json", json!([sentinel_port_row()])),
             ("kernels.json", json!([sentinel_kernel_row()])),
+            ("node_params.json", json!([sentinel_node_param_row()])),
+            ("swatches.json", json!([sentinel_swatch_row()])),
         ];
         for (file, value) in initial {
             let path = self.virtual_dir.join(file);
@@ -375,7 +393,12 @@ impl ShellBridge {
         }
     }
 
-    fn project_target(&mut self, target: &Session, meta: &TargetMeta) {
+    fn project_target(
+        &mut self,
+        target: &mut Session,
+        preview_node: Option<&str>,
+        meta: &TargetMeta,
+    ) {
         let assets = self.session.virtual_world_assets();
         let targets: Vec<(String, PathBuf)> = if assets.is_empty() {
             VIRTUAL_TABLES
@@ -397,8 +420,10 @@ impl ShellBridge {
         let now = Instant::now();
         let graph_changed = graph_ptr != self.last_graph_ptr;
         let param_changed = graph_changed || param_sig != self.last_param_sig;
+        let preview_changed = self.last_preview_node.as_deref() != preview_node;
         let state_changed = graph_changed
             || param_changed
+            || preview_changed
             || self.last_paused != Some(meta.paused)
             || self.last_failing != failing;
         let tick_due = self
@@ -409,18 +434,32 @@ impl ShellBridge {
             return;
         }
 
+        let need_swatches = targets.iter().any(|(f, _)| f == "swatches.json");
+        let swatches_rows = if need_swatches && (state_changed || tick_due) {
+            Some(build_swatches_json(target))
+        } else {
+            None
+        };
+        let swatch_count = swatches_rows
+            .as_ref()
+            .map_or_else(|| count_swatches(target) as i32, count_valid_rows);
+
         for (file, path) in targets {
             match file.as_str() {
                 "status.json" if state_changed || tick_due => {
                     if let Ok(bytes) = serde_json::to_vec(&build_status_json(
                         target,
                         meta,
+                        preview_node,
+                        !self.undo_stack.is_empty(),
+                        !self.redo_stack.is_empty(),
+                        swatch_count,
                         self.last_proto_error.as_deref(),
                     )) {
                         self.write_virtual(&path, bytes);
                     }
                 }
-                "params.json" if param_changed => {
+                "params.json" if param_changed || tick_due => {
                     if let Ok(bytes) = serde_json::to_vec(&build_params_json(target)) {
                         self.write_virtual(&path, bytes);
                     }
@@ -450,6 +489,18 @@ impl ShellBridge {
                         self.write_virtual(&path, bytes);
                     }
                 }
+                "node_params.json" if param_changed => {
+                    if let Ok(bytes) = serde_json::to_vec(&build_node_params_json(target)) {
+                        self.write_virtual(&path, bytes);
+                    }
+                }
+                "swatches.json" if state_changed || tick_due => {
+                    if let Some(ref val) = swatches_rows
+                        && let Ok(bytes) = serde_json::to_vec(val)
+                    {
+                        self.write_virtual(&path, bytes);
+                    }
+                }
                 _ => {}
             }
         }
@@ -457,6 +508,7 @@ impl ShellBridge {
         self.last_graph_ptr = graph_ptr;
         self.last_param_sig = param_sig;
         self.last_paused = Some(meta.paused);
+        self.last_preview_node = preview_node.map(str::to_owned);
         self.last_failing = failing;
         if state_changed || tick_due {
             self.last_status_tick = Some(now);
@@ -464,8 +516,7 @@ impl ShellBridge {
     }
 }
 
-/// Executes one Creation Protocol JSON line emitted by a Shell against `target`,
-/// handling live window `pause` requests when `Play` is present.
+#[cfg(test)]
 fn execute_protocol_line(
     target: &mut Session,
     target_play: Option<&mut Play>,
@@ -473,9 +524,34 @@ fn execute_protocol_line(
     target_picture: Option<Handle>,
     line: &str,
 ) -> String {
-    if let Some(play) = target_play {
-        if let Ok((id, req)) = crate::parse_request(line)
-            && req.get("op").and_then(Json::as_str) == Some("pause")
+    let mut u = Vec::new();
+    let mut r = Vec::new();
+    execute_protocol_line_with_history(
+        target,
+        target_play,
+        target_view,
+        target_picture,
+        line,
+        &mut u,
+        &mut r,
+    )
+}
+
+/// Executes one Creation Protocol JSON line emitted by a Shell against `target`,
+/// handling live window `pause`, non-destructive `preview`, and atomic `undo`/`redo`.
+fn execute_protocol_line_with_history(
+    target: &mut Session,
+    mut target_play: Option<&mut Play>,
+    target_view: View,
+    target_picture: Option<Handle>,
+    line: &str,
+    undo_stack: &mut Vec<Snapshot>,
+    redo_stack: &mut Vec<Snapshot>,
+) -> String {
+    if let Ok((id, req)) = crate::parse_request(line) {
+        let op = req.get("op").and_then(Json::as_str);
+        if op == Some("pause")
+            && let Some(play) = target_play.as_deref_mut()
         {
             if let Err(err) = crate::ops::check(&req) {
                 return crate::envelope(&id, Err(err));
@@ -495,6 +571,113 @@ fn execute_protocol_line(
                 })),
             );
         }
+        if op == Some("preview") {
+            let req_node = req
+                .get("node")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(play) = target_play.as_deref_mut() {
+                let next = match req_node {
+                    None => None,
+                    Some(name) if play.preview_node().map(|n| n.0.as_str()) == Some(name) => None,
+                    Some(name) => Some(NodeId::from(name)),
+                };
+                play.set_preview_node(target, next);
+                play.wake();
+                return crate::envelope(
+                    &id,
+                    Ok(json!({
+                        "preview": play.preview_node().map(ToString::to_string),
+                    })),
+                );
+            }
+            return crate::envelope(
+                &id,
+                Ok(json!({
+                    "preview": Json::Null,
+                })),
+            );
+        }
+        if op == Some("undo") || op == Some("redo") {
+            let is_undo = op == Some("undo");
+            let stack_pop = if is_undo {
+                undo_stack.pop()
+            } else {
+                redo_stack.pop()
+            };
+            let Some(snap) = stack_pop else {
+                return crate::envelope(
+                    &id,
+                    Err(crate::wire::failure(if is_undo {
+                        "nothing to undo"
+                    } else {
+                        "nothing to redo"
+                    })),
+                );
+            };
+            let current_snap = target.snapshot().ok();
+            let ctx = target_play
+                .as_deref()
+                .map(|p| p.context(target_view))
+                .unwrap_or_default();
+            match target.restore(&snap, Laws::Current, Structure::Snapshot, &ctx) {
+                Ok(_) => {
+                    if let Some(cur) = current_snap {
+                        let dest: &mut Vec<Snapshot> = if is_undo {
+                            &mut *redo_stack
+                        } else {
+                            &mut *undo_stack
+                        };
+                        dest.push(cur);
+                        if dest.len() > SHELL_UNDO_LIMIT {
+                            dest.remove(0);
+                        }
+                    }
+                    if let Some(play) = target_play.as_deref_mut() {
+                        play.wake();
+                    }
+                    return crate::envelope(
+                        &id,
+                        Ok(json!({
+                            "undone": is_undo,
+                            "can_undo": !undo_stack.is_empty(),
+                            "can_redo": !redo_stack.is_empty(),
+                        })),
+                    );
+                }
+                Err(why) => {
+                    if is_undo {
+                        undo_stack.push(snap);
+                    } else {
+                        redo_stack.push(snap);
+                    }
+                    return crate::envelope(&id, Err(crate::wire::failure(why)));
+                }
+            }
+        }
+        if op == Some("compose") {
+            let pre_snap = target.snapshot().ok();
+            let reply = if let Some(play) = target_play.as_deref_mut() {
+                let (r, _) =
+                    crate::respond_line_with_play(target, play, target_view, target_picture, line);
+                play.wake();
+                r
+            } else {
+                crate::respond_line(target, line).0
+            };
+            if extract_reply_error(&reply).is_none()
+                && let Some(snap) = pre_snap
+            {
+                undo_stack.push(snap);
+                if undo_stack.len() > SHELL_UNDO_LIMIT {
+                    undo_stack.remove(0);
+                }
+                redo_stack.clear();
+            }
+            return reply;
+        }
+    }
+    if let Some(play) = target_play {
         let (reply, _) =
             crate::respond_line_with_play(target, play, target_view, target_picture, line);
         play.wake();
@@ -533,6 +716,9 @@ fn empty_status_row() -> Json {
         "loaded": false,
         "editable": false,
         "paused": false,
+        "can_undo": false,
+        "can_redo": false,
+        "preview_node": -1,
         "frame": 0,
         "fps": 0.0,
         "frame_ms": 0.0,
@@ -541,6 +727,8 @@ fn empty_status_row() -> Json {
         "param_count": 0,
         "port_count": 0,
         "kernel_count": 0,
+        "node_param_count": 0,
+        "swatch_count": 0,
         "world_w": 0,
         "world_h": 0,
         "scene": "",
@@ -549,13 +737,30 @@ fn empty_status_row() -> Json {
     })
 }
 
-fn build_status_json(target: &Session, meta: &TargetMeta, proto_error: Option<&str>) -> Json {
+fn build_status_json(
+    target: &Session,
+    meta: &TargetMeta,
+    preview_node: Option<&str>,
+    can_undo: bool,
+    can_redo: bool,
+    swatch_count: i32,
+    proto_error: Option<&str>,
+) -> Json {
     let graph = target.graph();
     let node_count = graph.map_or(0, |g| g.nodes.len()) as i32;
     let param_count = graph.map_or(0, |g| g.params.len()) as i32;
     let edge_count = graph.map_or(0, count_edges) as i32;
     let port_count = count_ports(target) as i32;
     let kernel_count = count_kernels(target) as i32;
+    let node_param_count = count_node_params(target) as i32;
+    let preview_idx = match (graph, preview_node) {
+        (Some(g), Some(name)) => g
+            .nodes
+            .iter()
+            .position(|n| n.id.0.as_str() == name)
+            .map_or(-1, |i| i as i32),
+        _ => -1,
+    };
     let scene_name = graph
         .map(|g| g.name.clone())
         .unwrap_or_else(|| target.scene_display_uri());
@@ -577,6 +782,9 @@ fn build_status_json(target: &Session, meta: &TargetMeta, proto_error: Option<&s
         "loaded": graph.is_some(),
         "editable": !target.is_bundled(),
         "paused": meta.paused,
+        "can_undo": can_undo,
+        "can_redo": can_redo,
+        "preview_node": preview_idx,
         "frame": (frame.min(i32::MAX as u64)) as i32,
         "fps": finite_f32(meta.fps),
         "frame_ms": finite_f32(meta.frame_ms),
@@ -585,6 +793,8 @@ fn build_status_json(target: &Session, meta: &TargetMeta, proto_error: Option<&s
         "param_count": param_count,
         "port_count": port_count,
         "kernel_count": kernel_count,
+        "node_param_count": node_param_count,
+        "swatch_count": swatch_count,
         "world_w": meta.world_size.0 as i32,
         "world_h": meta.world_size.1 as i32,
         "scene": scene_name,
@@ -599,6 +809,7 @@ fn sentinel_param_row() -> Json {
         "valid": false,
         "name": "",
         "kind": 0,
+        "widget": 0,
         "value": 0.0,
         "x": 0.0,
         "y": 0.0,
@@ -609,6 +820,104 @@ fn sentinel_param_row() -> Json {
         "step": 0.01,
         "overridden": false,
     })
+}
+
+fn domain_expr_number(expr: &DomainExpr) -> Option<f32> {
+    match expr {
+        DomainExpr::Int(v) => Some(*v as f32),
+        DomainExpr::Float(v) => Some(*v as f32),
+        DomainExpr::Neg(inner) => domain_expr_number(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+/// Extracts explicit numeric `(min, max)` bounds declared via `require` clauses for `param_name`.
+fn requirement_bounds(
+    graph: &entelechy_graph::Graph,
+    param_name: &str,
+) -> (Option<f32>, Option<f32>) {
+    let mut lo: Option<f32> = None;
+    let mut hi: Option<f32> = None;
+    for req in &graph.requirements {
+        if let (DomainExpr::Name(n), Some(v)) = (&req.left, domain_expr_number(&req.right))
+            && n == param_name
+        {
+            match req.compare {
+                Compare::AtLeast => lo = Some(lo.map_or(v, |c| c.max(v))),
+                Compare::Greater => lo = Some(lo.map_or(v + 1.0, |c| c.max(v + 1.0))),
+                Compare::AtMost => hi = Some(hi.map_or(v, |c| c.min(v))),
+                Compare::Less => hi = Some(hi.map_or(v - 1.0, |c| c.min(v - 1.0))),
+                _ => {}
+            }
+        } else if let (Some(v), DomainExpr::Name(n)) = (domain_expr_number(&req.left), &req.right)
+            && n == param_name
+        {
+            match req.compare {
+                Compare::AtMost => lo = Some(lo.map_or(v, |c| c.max(v))),
+                Compare::Less => lo = Some(lo.map_or(v + 1.0, |c| c.max(v + 1.0))),
+                Compare::AtLeast => hi = Some(hi.map_or(v, |c| c.min(v))),
+                Compare::Greater => hi = Some(hi.map_or(v - 1.0, |c| c.min(v - 1.0))),
+                _ => {}
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn bound_input_element_count(
+    target: &Session,
+    node: &entelechy_graph::Node,
+    port_name: &str,
+) -> Option<usize> {
+    let binding = node.inputs.get(port_name)?;
+    let (src_node, src_port) = match binding {
+        Binding::Now(Source::Node { node, port })
+        | Binding::Previous {
+            source: Source::Node { node, port },
+            ..
+        } => (node, port.as_str()),
+        _ => return None,
+    };
+    let handle = target.cached(src_node, src_port)?;
+    let domain = target.runtime().host().domain(handle).ok()?;
+    Some(domain.count())
+}
+
+fn apply_param_ui_meta(
+    kind: i32,
+    meta: &entelechy_session::ParamUiMeta,
+    min: &mut f32,
+    max: &mut f32,
+    step: &mut f32,
+    widget: &mut i32,
+) {
+    if let Some(lo) = meta.min {
+        *min = lo as f32;
+    }
+    if let Some(hi) = meta.max {
+        *max = hi as f32;
+    }
+    if let Some(st) = meta.step
+        && st > 0.0
+    {
+        *step = st as f32;
+    }
+    if meta.widget.as_deref() == Some("color") {
+        *widget = 3;
+        *min = 0.0;
+        *max = 1.0;
+        *step = 0.01;
+    } else if !meta.enum_variants.is_empty() {
+        *widget = 4;
+        *min = 0.0;
+        *max = (meta.enum_variants.len().saturating_sub(1)) as f32;
+        *step = 1.0;
+    } else if kind == 4 && *widget == 0 && meta.widget.is_none() {
+        // Default Vec3 parameters remain sliders unless annotated with `@color`.
+    }
+    if *max <= *min {
+        *max = *min + 1.0;
+    }
 }
 
 fn build_params_json(target: &Session) -> Json {
@@ -628,12 +937,68 @@ fn build_params_json(target: &Session) -> Json {
             let current = overrides.get(&decl.name).unwrap_or(&decl.default);
             let (kind, value, lanes) = unpack_value(current);
             let (_, def_val, def_lanes) = unpack_value(&decl.default);
-            let (min, max, step) = infer_range(kind, def_val, value, lanes, def_lanes);
+            let (mut min, mut max, mut step) = infer_range(kind, def_val, value, lanes, def_lanes);
+            let mut widget: i32 = 0;
+
+            let (req_lo, req_hi) = requirement_bounds(graph, &decl.name);
+            if let Some(lo) = req_lo {
+                min = lo;
+            }
+            if let Some(hi) = req_hi {
+                max = hi;
+            }
+
+            // Pull declarative `@param(...)`, `@palette`, `@toolbox`, and `enum` metadata
+            // from any node binding this scene parameter.
+            for node in &graph.nodes {
+                let ui = target.kernel_ui_meta(&node.kernel);
+                for (kp_name, pv) in &node.params {
+                    if let ParamValue::Graph(gname) = pv
+                        && gname == &decl.name
+                    {
+                        if let Some(pm) = ui.params.get(kp_name) {
+                            apply_param_ui_meta(
+                                kind,
+                                pm,
+                                &mut min,
+                                &mut max,
+                                &mut step,
+                                &mut widget,
+                            );
+                        }
+                        if let Some((in_port, p_name)) = &ui.palette_input
+                            && p_name == kp_name
+                        {
+                            widget = 1;
+                            min = 0.0;
+                            step = 1.0;
+                            if let Some(cnt) = bound_input_element_count(target, node, in_port) {
+                                max = cnt.saturating_sub(1).max(1) as f32;
+                            }
+                        }
+                        if let Some((in_port, p_name)) = &ui.toolbox_input
+                            && p_name == kp_name
+                        {
+                            widget = 2;
+                            min = 0.0;
+                            step = 1.0;
+                            if let Some(cnt) = bound_input_element_count(target, node, in_port) {
+                                max = cnt.saturating_sub(1).max(1) as f32;
+                            }
+                        }
+                    }
+                }
+            }
+            if max <= min {
+                max = min + 1.0;
+            }
+
             json!({
                 "index": index as i32,
                 "valid": true,
                 "name": decl.name,
                 "kind": kind,
+                "widget": widget,
                 "value": finite_f32(value),
                 "x": finite_f32(lanes[0]),
                 "y": finite_f32(lanes[1]),
@@ -1083,6 +1448,8 @@ fn sentinel_kernel_row() -> Json {
         "index": -1,
         "valid": false,
         "id": "",
+        "category": "",
+        "domain_expr": "",
         "inputs": 0,
         "outputs": 0,
         "out_is_image": false,
@@ -1092,16 +1459,34 @@ fn sentinel_kernel_row() -> Json {
         "in1_type": "",
         "in2": "",
         "in2_type": "",
+        "in3": "",
+        "in3_type": "",
+        "in4": "",
+        "in4_type": "",
+        "in5": "",
+        "in5_type": "",
         "out0": "",
         "out0_type": "",
     })
+}
+
+fn kernel_category(id_str: &str, ui: &entelechy_session::KernelUiMeta) -> String {
+    if let Some(cat) = &ui.tool_category
+        && !cat.is_empty()
+    {
+        return cat.clone();
+    }
+    id_str
+        .find('.')
+        .map_or("core", |pos| &id_str[..pos])
+        .to_owned()
 }
 
 fn count_kernels(target: &Session) -> usize {
     target
         .runtime()
         .kernels()
-        .filter(|v| v.native().is_none())
+        .filter(|v| v.native().is_none() && !target.kernel_ui_meta(&v.manifest().id).is_internal)
         .count()
 }
 
@@ -1109,7 +1494,7 @@ fn build_kernels_json(target: &Session) -> Json {
     let mut entries: Vec<_> = target
         .runtime()
         .kernels()
-        .filter(|v| v.native().is_none())
+        .filter(|v| v.native().is_none() && !target.kernel_ui_meta(&v.manifest().id).is_internal)
         .collect();
     entries.sort_by(|a, b| {
         a.manifest()
@@ -1126,6 +1511,10 @@ fn build_kernels_json(target: &Session) -> Json {
         .enumerate()
         .map(|(index, kv)| {
             let m = kv.manifest();
+            let ui = target.kernel_ui_meta(&m.id);
+            let id_str = m.id.to_string();
+            let category = kernel_category(&id_str, &ui);
+            let domain_expr = ui.default_domain.unwrap_or_default();
             let structs = kv.module().map(|md| md.structs.as_slice()).unwrap_or(&[]);
             let in_spec = |i: usize| -> (String, String) {
                 m.inputs.get(i).map_or_else(
@@ -1136,6 +1525,9 @@ fn build_kernels_json(target: &Session) -> Json {
             let (in0, in0_type) = in_spec(0);
             let (in1, in1_type) = in_spec(1);
             let (in2, in2_type) = in_spec(2);
+            let (in3, in3_type) = in_spec(3);
+            let (in4, in4_type) = in_spec(4);
+            let (in5, in5_type) = in_spec(5);
             let (out0, out0_type) = match m.outputs.as_slice() {
                 [p, ..] => (p.name.clone(), entelechy_ir::port_type_name(&p.ty, structs)),
                 [] => (String::new(), String::new()),
@@ -1144,7 +1536,9 @@ fn build_kernels_json(target: &Session) -> Json {
             json!({
                 "index": index as i32,
                 "valid": true,
-                "id": m.id.to_string(),
+                "id": id_str,
+                "category": category,
+                "domain_expr": domain_expr,
                 "inputs": m.inputs.len() as i32,
                 "outputs": m.outputs.len() as i32,
                 "out_is_image": out_is_image,
@@ -1154,11 +1548,266 @@ fn build_kernels_json(target: &Session) -> Json {
                 "in1_type": in1_type,
                 "in2": in2,
                 "in2_type": in2_type,
+                "in3": in3,
+                "in3_type": in3_type,
+                "in4": in4,
+                "in4_type": in4_type,
+                "in5": in5,
+                "in5_type": in5_type,
                 "out0": out0,
                 "out0_type": out0_type,
             })
         })
         .collect();
+    Json::Array(rows)
+}
+
+fn sentinel_node_param_row() -> Json {
+    json!({
+        "index": -1,
+        "valid": false,
+        "node": -1,
+        "scene_param": -1,
+        "name": "",
+        "kind": 0,
+        "widget": 0,
+        "value": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "w": 0.0,
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.01,
+    })
+}
+
+fn count_node_params(target: &Session) -> usize {
+    let Some(graph) = target.graph() else {
+        return 0;
+    };
+    graph
+        .nodes
+        .iter()
+        .map(|node| {
+            target
+                .runtime()
+                .kernel(&node.kernel)
+                .map_or(0, |kv| kv.manifest().params.len())
+        })
+        .sum()
+}
+
+fn build_node_params_json(target: &Session) -> Json {
+    let Some(graph) = target.graph() else {
+        return json!([sentinel_node_param_row()]);
+    };
+    let scene_param_idx: HashMap<&str, (i32, &Value)> = graph
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), (i as i32, &p.default)))
+        .collect();
+    let overrides = target.params();
+    let mut rows = Vec::new();
+    for (node_idx, node) in graph.nodes.iter().enumerate() {
+        let Some(kv) = target.runtime().kernel(&node.kernel) else {
+            continue;
+        };
+        let ui = target.kernel_ui_meta(&node.kernel);
+        for decl in &kv.manifest().params {
+            let (current, sp_idx) = match node.params.get(&decl.name) {
+                Some(ParamValue::Literal(v)) => (v.clone(), -1),
+                Some(ParamValue::Graph(gname)) => {
+                    let (idx, def) = scene_param_idx
+                        .get(gname.as_str())
+                        .copied()
+                        .unwrap_or((-1, &decl.default));
+                    let cur = overrides.get(gname).unwrap_or(def).clone();
+                    (cur, idx)
+                }
+                None => (decl.default.clone(), -1),
+            };
+            let (kind, value, lanes) = unpack_value(&current);
+            if kind > 5 {
+                continue;
+            }
+            let (_, def_val, def_lanes) = unpack_value(&decl.default);
+            let (mut min, mut max, mut step) = infer_range(kind, def_val, value, lanes, def_lanes);
+            let mut widget: i32 = 0;
+            if let Some(pm) = ui.params.get(&decl.name) {
+                apply_param_ui_meta(kind, pm, &mut min, &mut max, &mut step, &mut widget);
+            }
+            if kind == 4 && widget == 0 && decl.name.to_ascii_lowercase().contains("color") {
+                widget = 3;
+                min = 0.0;
+                max = 1.0;
+                step = 0.01;
+            }
+            let idx = rows.len() as i32;
+            rows.push(json!({
+                "index": idx,
+                "valid": true,
+                "node": node_idx as i32,
+                "scene_param": sp_idx,
+                "name": decl.name,
+                "kind": kind,
+                "widget": widget,
+                "value": finite_f32(value),
+                "x": finite_f32(lanes[0]),
+                "y": finite_f32(lanes[1]),
+                "z": finite_f32(lanes[2]),
+                "w": finite_f32(lanes[3]),
+                "min": finite_f32(min),
+                "max": finite_f32(max),
+                "step": finite_f32(step),
+            }));
+        }
+    }
+    if rows.is_empty() {
+        return json!([sentinel_node_param_row()]);
+    }
+    Json::Array(rows)
+}
+
+fn sentinel_swatch_row() -> Json {
+    json!({
+        "index": -1,
+        "valid": false,
+        "kind": 0,
+        "param_index": -1,
+        "slot": 0,
+        "r": 0.0,
+        "g": 0.0,
+        "b": 0.0,
+        "a": 1.0,
+        "icon": 0,
+    })
+}
+
+fn count_valid_rows(val: &Json) -> i32 {
+    val.as_array().map_or(0, |arr| {
+        arr.iter()
+            .filter(|r| r.get("valid").and_then(Json::as_bool) == Some(true))
+            .count() as i32
+    })
+}
+
+fn count_swatches(target: &Session) -> usize {
+    let Some(graph) = target.graph() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for node in &graph.nodes {
+        let ui = target.kernel_ui_meta(&node.kernel);
+        if let Some((in_port, _)) = &ui.palette_input
+            && let Some(cnt) = bound_input_element_count(target, node, in_port)
+        {
+            total += cnt.min(32);
+        }
+        if let Some((in_port, _)) = &ui.toolbox_input
+            && let Some(cnt) = bound_input_element_count(target, node, in_port)
+        {
+            total += cnt.min(16);
+        }
+    }
+    total
+}
+
+fn build_swatches_json(target: &mut Session) -> Json {
+    let Some(graph) = target.shared_graph() else {
+        return json!([sentinel_swatch_row()]);
+    };
+    let scene_param_idx: HashMap<String, i32> = graph
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), i as i32))
+        .collect();
+    let mut specs: Vec<(i32, i32, NodeId, String)> = Vec::new();
+    for node in &graph.nodes {
+        let ui = target.kernel_ui_meta(&node.kernel);
+        let resolve = |in_port: &str, kp_name: &str| -> Option<(i32, NodeId, String)> {
+            let sp_idx = match node.params.get(kp_name) {
+                Some(ParamValue::Graph(gname)) => *scene_param_idx.get(gname)?,
+                _ => -1,
+            };
+            let binding = node.inputs.get(in_port)?;
+            let (src_node, src_port) = match binding {
+                Binding::Now(Source::Node { node, port })
+                | Binding::Previous {
+                    source: Source::Node { node, port },
+                    ..
+                } => (node.clone(), port.clone()),
+                _ => return None,
+            };
+            Some((sp_idx, src_node, src_port))
+        };
+        if let Some((in_port, kp_name)) = &ui.palette_input
+            && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
+        {
+            specs.push((0, sp_idx, sn, sp));
+        }
+        if let Some((in_port, kp_name)) = &ui.toolbox_input
+            && let Some((sp_idx, sn, sp)) = resolve(in_port, kp_name)
+        {
+            specs.push((1, sp_idx, sn, sp));
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (kind, param_index, src_node, src_port) in specs {
+        let Some(handle) = target.cached(&src_node, &src_port) else {
+            continue;
+        };
+        let Ok(data) = target.field(handle) else {
+            continue;
+        };
+        let limit = if kind == 0 { 32u32 } else { 16u32 };
+        let count = data.count().min(limit);
+        for slot in 0..count {
+            let Ok(words) = data.element(slot) else {
+                continue;
+            };
+            let idx = rows.len() as i32;
+            if kind == 0 {
+                let r = words.first().copied().map(f32::from_bits).unwrap_or(0.0);
+                let g = words.get(1).copied().map(f32::from_bits).unwrap_or(0.0);
+                let b = words.get(2).copied().map(f32::from_bits).unwrap_or(0.0);
+                let a = words.get(3).copied().map(f32::from_bits).unwrap_or(1.0);
+                rows.push(json!({
+                    "index": idx,
+                    "valid": true,
+                    "kind": 0,
+                    "param_index": param_index,
+                    "slot": slot as i32,
+                    "r": finite_f32(r.clamp(0.0, 1.0)),
+                    "g": finite_f32(g.clamp(0.0, 1.0)),
+                    "b": finite_f32(b.clamp(0.0, 1.0)),
+                    "a": finite_f32(a.clamp(0.0, 1.0)),
+                    "icon": 0,
+                }));
+            } else {
+                let tool_kind = words.first().copied().unwrap_or(0) as i32;
+                let tool_icon = words.get(1).copied().unwrap_or(tool_kind as u32) as i32;
+                rows.push(json!({
+                    "index": idx,
+                    "valid": true,
+                    "kind": 1,
+                    "param_index": param_index,
+                    "slot": slot as i32,
+                    "r": 0.0,
+                    "g": 0.0,
+                    "b": 0.0,
+                    "a": 1.0,
+                    "icon": if tool_icon > 0 { tool_icon } else { tool_kind },
+                }));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return json!([sentinel_swatch_row()]);
+    }
     Json::Array(rows)
 }
 
@@ -1879,5 +2528,268 @@ kernel test.emit_add@1 {
         let probe_f = bridge.session_mut().field(probe_h).expect("probe field");
         assert_eq!(probe_f.storage()[0] as i32, 5); // a.result + b.(src,result) + c.(src,result)
         assert_eq!(probe_f.storage()[1] as i32, 2); // demo.gen@1, demo.tint@1
+    }
+
+    #[test]
+    fn shell_projects_annotations_node_params_swatches_preview_and_undo() {
+        const RICH_WORLD: &str = r#"
+param size_px: Int = 64;
+param color_idx: Int = 0;
+param brush_px: Int = 2;
+
+require min_sz: size_px >= 8;
+require max_sz: size_px <= 256;
+
+@domain(2)
+kernel rich.pal@1 {
+    requires { field.write; }
+    @color
+    param tint: Vec3 = vec3(0.25, 0.50, 0.75);
+    output result: Rows<Vec4>;
+    compute {
+        if element() == 0 { return vec4(tint, 1.0); }
+        return vec4(1.0, 0.8, 0.2, 1.0);
+    }
+}
+
+@tool(category = "paint")
+kernel rich.draw@1 {
+    requires { field.read; field.write; }
+    @palette(param = "color_idx")
+    input pal: Rows<Vec4>;
+    param color_idx: Int = 0;
+    @param(min = 1, max = 8, step = 1)
+    param brush_px: Int = 2;
+    output result: Image;
+    compute {
+        let c = at(pal, clamp(color_idx, 0, count(pal) - 1));
+        return c;
+    }
+}
+
+node pal: rich.pal@1 { domain = 2; tint = vec3(0.25, 0.50, 0.75); }
+node draw: rich.draw@1 {
+    domain = vec2(8, 8);
+    pal <- pal.result;
+    color_idx = color_idx;
+    brush_px = brush_px;
+}
+output picture <- draw.result;
+"#;
+
+        const WORKBENCH_SHELL: &str = r#"
+struct StatusRow {
+    loaded: Bool;
+    editable: Bool;
+    can_undo: Bool;
+    can_redo: Bool;
+    preview_node: Int;
+    node_count: Int;
+    node_param_count: Int;
+    swatch_count: Int;
+}
+struct ParamRow {
+    index: Int;
+    valid: Bool;
+    name: [Int; 16];
+    kind: Int;
+    widget: Int;
+    min: Float;
+    max: Float;
+}
+struct NodeParamRow {
+    index: Int;
+    valid: Bool;
+    node: Int;
+    scene_param: Int;
+    kind: Int;
+    widget: Int;
+    x: Float;
+    y: Float;
+    z: Float;
+}
+struct SwatchRow {
+    index: Int;
+    valid: Bool;
+    kind: Int;
+    param_index: Int;
+    slot: Int;
+    r: Float;
+    g: Float;
+    b: Float;
+}
+struct KernelRow {
+    index: Int;
+    valid: Bool;
+    category: [Int; 12];
+    domain_expr: [Int; 32];
+}
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+input params: Rows<ParamRow> = "__world__/params.json";
+input node_params: Rows<NodeParamRow> = "__world__/node_params.json";
+input swatches: Rows<SwatchRow> = "__world__/swatches.json";
+input kernels: Rows<KernelRow> = "__world__/kernels.json";
+input cmd_preview: Rows<Int> = text "{\"id\":1,\"op\":\"preview\",\"node\":\"pal\"}";
+input cmd_add: Rows<Int> = text "{\"id\":2,\"op\":\"compose\",\"edits\":[{\"text\":\"node extra: rich.pal@1 { domain = 2; }\"}]}";
+input cmd_undo: Rows<Int> = text "{\"id\":3,\"op\":\"undo\"}";
+input cmd_redo: Rows<Int> = text "{\"id\":4,\"op\":\"redo\"}";
+
+kernel wb.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return sample(prev) + 1; }
+}
+kernel wb.cmd@1 {
+    requires { field.read; field.write; }
+    input step: Rows<Int>;
+    input c1: Rows<Int>;
+    input c2: Rows<Int>;
+    input c3: Rows<Int>;
+    input c4: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let s = at(step, 0);
+        let i = element();
+        if s == 1 { return if i < size(c1) { at(c1, i) } else { 0 }; }
+        if s == 2 { return if i < size(c2) { at(c2, i) } else { 0 }; }
+        if s == 3 { return if i < size(c3) { at(c3, i) } else { 0 }; }
+        if s == 4 { return if i < size(c4) { at(c4, i) } else { 0 }; }
+        return 0;
+    }
+}
+kernel wb.probe@1 {
+    requires { field.read; field.write; }
+    input st: Rows<StatusRow>;
+    input ps: Rows<ParamRow>;
+    input nps: Rows<NodeParamRow>;
+    input sw: Rows<SwatchRow>;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let s = at(st, 0);
+        if i == 0 { return at(ps, 0).min; }             // size_px min = 8
+        if i == 1 { return at(ps, 0).max; }             // size_px max = 256
+        if i == 2 { return float(at(ps, 1).widget); }   // color_idx widget = 1 (palette)
+        if i == 3 { return at(ps, 2).max; }             // brush_px max = 8
+        if i == 4 { return float(at(nps, 0).widget); }  // pal.tint widget = 3 (color)
+        if i == 5 { return at(sw, 0).r; }               // live swatch[0].r = 0.25
+        if i == 6 { return float(s.preview_node); }     // preview_node idx
+        if i == 7 { return float(s.node_count); }       // node_count
+        if i == 8 { return if s.can_undo { 1.0 } else { 0.0 }; }
+        return if s.can_redo { 1.0 } else { 0.0 };
+    }
+}
+kernel wb.view@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+node z: Rows<Int> { domain = 1; value = 0; }
+node step: wb.step@1 { prev <~ step.result from z.result; domain = 1; }
+node cmd: wb.cmd@1 {
+    step <- step.result;
+    c1 <- cmd_preview;
+    c2 <- cmd_add;
+    c3 <- cmd_undo;
+    c4 <- cmd_redo;
+    domain = 128;
+}
+node probe: wb.probe@1 {
+    st <- status;
+    ps <- params;
+    nps <- node_params;
+    sw <- swatches;
+    domain = 10;
+}
+node view: wb.view@1 { world <- world; domain = vec2(8, 8); }
+output result <- view.result;
+output proto <- cmd.result to protocol;
+output probe_out <- probe.result;
+"#;
+
+        let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+        let target_store = make_memory_scene("/world/scene.esn", RICH_WORLD);
+        let mut target = Session::open_in(
+            target_store,
+            Path::new("/world/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        target.sync();
+        assert!(target.graph().is_some(), "rich world loaded");
+        let mut play = Play::new(|| 0.0);
+
+        let shell_store = make_memory_scene("/shell/scene.esn", WORKBENCH_SHELL);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open workbench shell");
+
+        let ctx = Context::default();
+        let view = View {
+            window: [8.0, 8.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+
+        let run_step =
+            |bridge: &mut ShellBridge, target: &mut Session, play: &mut Play| -> Vec<f32> {
+                let r = target.evaluate(&ctx).expect("target eval");
+                let p = target.picture_of(&r).expect("target pic");
+                let ShellStepOutcome::Rendered { report, .. } = bridge.step(
+                    target,
+                    Some(play),
+                    view,
+                    Some(p),
+                    &ctx,
+                    TargetMeta::default(),
+                ) else {
+                    panic!("expected Rendered");
+                };
+                let h = report
+                    .outputs
+                    .iter()
+                    .find(|(n, _)| n == "probe_out")
+                    .map(|(_, h)| *h)
+                    .expect("probe_out");
+                let f = bridge.session_mut().field(h).expect("probe field");
+                f.storage()
+                    .iter()
+                    .take(10)
+                    .copied()
+                    .map(f32::from_bits)
+                    .collect()
+            };
+
+        // Step 1: verifies annotations/bounds/node_params/swatches AND triggers non-destructive `preview`!
+        let p1 = run_step(&mut bridge, &mut target, &mut play);
+        assert_eq!(p1[0], 8.0); // require min_sz
+        assert_eq!(p1[1], 256.0); // require max_sz
+        assert_eq!(p1[2], 1.0); // @palette widget
+        assert_eq!(p1[3], 8.0); // @param(max = 8)
+        assert_eq!(p1[4], 3.0); // @color widget on pal.tint
+        assert!((p1[5] - 0.25).abs() < 1e-4); // live evaluated swatch[0].r
+        assert_eq!(play.preview_node().map(|n| n.0.as_str()), Some("pal"));
+
+        // Step 2: observes `preview_node == 0` AND emits `compose` adding node `extra` (3 nodes)!
+        let p2 = run_step(&mut bridge, &mut target, &mut play);
+        assert_eq!(p2[6], 0.0); // preview_node projected as index 0
+        assert_eq!(target.graph().expect("g").nodes.len(), 3);
+
+        // Step 3: observes `can_undo == 1` & `node_count == 3`, AND triggers `undo` -> back to 2 nodes!
+        let p3 = run_step(&mut bridge, &mut target, &mut play);
+        assert_eq!(p3[7], 3.0);
+        assert_eq!(p3[8], 1.0);
+        assert_eq!(target.graph().expect("g").nodes.len(), 2);
+
+        // Step 4: observes `can_redo == 1` & `node_count == 2`, AND triggers `redo` -> back to 3 nodes!
+        let p4 = run_step(&mut bridge, &mut target, &mut play);
+        assert_eq!(p4[7], 2.0);
+        assert_eq!(p4[9], 1.0);
+        assert_eq!(target.graph().expect("g").nodes.len(), 3);
     }
 }
