@@ -6,12 +6,15 @@
 //! schema by column name — preserving full Schema freedom with zero JSON round-trip.
 //!
 //! Also provides [`ThumbAtlasState`], a toggleable, handle-cached, wall-clock-budgeted
-//! native `Image` (`512x192`, 8x4 slots of `64x48`) sampling live `Image`-output nodes
-//! directly from the target world without PNG encoding or disk IO.
+//! native `Image` (`768x288`, 8x4 slots of `96x72`) sampling live `Image`-output nodes
+//! directly from the target world without PNG encoding or disk IO, using exact crisp
+//! nearest-neighbor sampling for low-res pixel-art sprites and 2x2 supersampled box
+//! downsampling for high-res renders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use entelechy_graph::Source;
 use entelechy_kernel::{Domain, FieldData, Handle, Image, Scalar};
 use entelechy_session::{Session, TableElement};
 
@@ -21,10 +24,10 @@ pub(crate) const THUMB_COLS: usize = 8;
 pub(crate) const THUMB_ROWS: usize = 4;
 /// Maximum number of live node thumbnail slots (`8 * 4 = 32`).
 pub(crate) const MAX_THUMB_SLOTS: usize = THUMB_COLS * THUMB_ROWS;
-/// Width of one live node thumbnail tile in pixels.
-pub(crate) const THUMB_W: usize = 64;
+/// Width of one live node thumbnail tile in pixels (`96x72` = exact 4:3, fits 64x64 pixel art 1:1!).
+pub(crate) const THUMB_W: usize = 96;
 /// Height of one live node thumbnail tile in pixels.
-pub(crate) const THUMB_H: usize = 48;
+pub(crate) const THUMB_H: usize = 72;
 
 /// Valid 1x1 black RGBA PNG bytes used only to seed memory-backed test Shells
 /// before live native `Image` injection takes over.
@@ -234,13 +237,15 @@ pub(crate) fn empty_thumbs_image() -> Image {
 #[derive(Default)]
 pub(crate) struct ThumbAtlasState {
     pixels: Vec<[f32; 4]>,
+    tile_nodes: [Option<usize>; MAX_THUMB_SLOTS],
     tile_handles: [Option<Handle>; MAX_THUMB_SLOTS],
+    tile_ready: [bool; MAX_THUMB_SLOTS],
     slots: HashMap<usize, i32>,
     cursor: usize,
 }
 
 impl ThumbAtlasState {
-    /// Current `node_index -> thumb_slot (0..31)` mapping.
+    /// Current `node_index -> thumb_slot (0..31)` mapping (only blitted, ready tiles!).
     pub(crate) fn slots(&self) -> &HashMap<usize, i32> {
         &self.slots
     }
@@ -251,17 +256,25 @@ impl ThumbAtlasState {
         let had = !self.slots.is_empty();
         self.pixels.clear();
         self.pixels.shrink_to_fit();
+        self.tile_nodes = [None; MAX_THUMB_SLOTS];
         self.tile_handles = [None; MAX_THUMB_SLOTS];
+        self.tile_ready = [false; MAX_THUMB_SLOTS];
         self.slots.clear();
         self.cursor = 0;
         had
     }
 
     /// Incrementally updates stale thumbnail tiles within `budget`.
-    /// Returns `(Some(atlas_image), slots_changed)` only when at least one tile updated.
+    /// - Prioritizes nodes that actually have a live cached `Image` (or already-blitted sticky tile),
+    ///   never wasting the 32 atlas slots on GPU-fused nodes with no standalone buffer.
+    /// - Keeps existing slot assignments stable (zero cross-node flickering) and keeps already-blitted
+    ///   tiles sticky even if a node later re-fuses and drops from `target.cached`.
+    /// - Exposes a slot in `self.slots()` ONLY after its pixels are actually blitted (`tile_ready`),
+    ///   eliminating dark empty-box flicker completely!
     pub(crate) fn refresh(
         &mut self,
         target: &mut Session,
+        group_leads: &[usize],
         budget: Duration,
     ) -> (Option<Image>, bool) {
         let Some(graph) = target.shared_graph() else {
@@ -269,12 +282,20 @@ impl ThumbAtlasState {
             return (had.then(empty_thumbs_image), had);
         };
 
-        // Collect up to 32 nodes whose manifest declares an `Image` output port.
-        let mut candidates: Vec<(usize, entelechy_graph::NodeId, String)> = Vec::new();
+        let output_nodes: HashSet<&str> = graph
+            .outputs
+            .iter()
+            .filter_map(|(_, src)| match src {
+                Source::Node { node, .. } => Some(node.0.as_str()),
+                Source::External(_) => None,
+            })
+            .collect();
+        let lead_set: HashSet<usize> = group_leads.iter().copied().collect();
+
+        // Collect all `Image`-output nodes, ranking live-cached & sticky-ready nodes ahead of
+        // GPU-fused/uncached nodes so all 32 live slots go to real viewable pictures first.
+        let mut ranked: Vec<(u8, usize, entelechy_graph::NodeId, String)> = Vec::new();
         for (node_idx, node) in graph.nodes.iter().enumerate() {
-            if candidates.len() >= MAX_THUMB_SLOTS {
-                break;
-            }
             let Some(kv) = target.runtime().kernel(&node.kernel) else {
                 continue;
             };
@@ -286,11 +307,23 @@ impl ThumbAtlasState {
                 .find(|p| entelechy_ir::port_type_name(&p.ty, structs) == "Image")
                 .map(|p| p.name.clone());
             if let Some(port_name) = img_port {
-                candidates.push((node_idx, node.id.clone(), port_name));
+                let has_live = target.cached(&node.id, &port_name).is_some()
+                    || self.slots.contains_key(&node_idx);
+                let base_tier: u8 = if output_nodes.contains(node.id.0.as_str()) {
+                    0
+                } else if lead_set.contains(&node_idx) {
+                    1
+                } else {
+                    2
+                };
+                let tier = if has_live { base_tier } else { base_tier + 4 };
+                ranked.push((tier, node_idx, node.id.clone(), port_name));
             }
         }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        ranked.truncate(MAX_THUMB_SLOTS);
 
-        if candidates.is_empty() {
+        if ranked.is_empty() {
             let had = self.clear();
             return (had.then(empty_thumbs_image), had);
         }
@@ -300,39 +333,75 @@ impl ThumbAtlasState {
         let first_alloc = self.pixels.len() != atlas_w * atlas_h;
         if first_alloc {
             self.pixels = vec![[0.045f32, 0.042, 0.062, 1.0]; atlas_w * atlas_h];
+            self.tile_nodes = [None; MAX_THUMB_SLOTS];
             self.tile_handles = [None; MAX_THUMB_SLOTS];
+            self.tile_ready = [false; MAX_THUMB_SLOTS];
             self.cursor = 0;
         }
 
-        let mut new_slots = HashMap::with_capacity(candidates.len());
-        for (slot, (node_idx, node_id, port_name)) in candidates.iter().enumerate() {
-            if target.cached(node_id, port_name).is_some() {
-                new_slots.insert(*node_idx, slot as i32);
-            }
-        }
-        let slots_changed = new_slots != self.slots;
-        if slots_changed {
-            // Invalidate any slot whose node assignment changed.
-            for (slot, (node_idx, _, _)) in candidates.iter().enumerate() {
-                if self.slots.get(node_idx) != Some(&(slot as i32)) {
+        // Map top-32 desired candidates while preserving every already-assigned node's exact slot
+        // so tiles never swap positions or flash when cache state fluctuates.
+        let desired_map: HashMap<usize, (&entelechy_graph::NodeId, &str)> = ranked
+            .iter()
+            .map(|(_, idx, id, port)| (*idx, (id, port.as_str())))
+            .collect();
+        let mut assigned_nodes: HashSet<usize> = HashSet::with_capacity(ranked.len());
+        for slot in 0..MAX_THUMB_SLOTS {
+            if let Some(existing_idx) = self.tile_nodes[slot] {
+                if desired_map.contains_key(&existing_idx) {
+                    assigned_nodes.insert(existing_idx);
+                } else {
+                    self.tile_nodes[slot] = None;
                     self.tile_handles[slot] = None;
+                    self.tile_ready[slot] = false;
                 }
             }
-            self.slots = new_slots;
+        }
+        for &(_, node_idx, _, _) in &ranked {
+            if assigned_nodes.contains(&node_idx) {
+                continue;
+            }
+            if let Some(free_slot) = self.tile_nodes.iter().position(Option::is_none) {
+                self.tile_nodes[free_slot] = Some(node_idx);
+                self.tile_handles[free_slot] = None;
+                self.tile_ready[free_slot] = false;
+                assigned_nodes.insert(node_idx);
+            }
         }
 
-        let total = candidates.len();
+        // Give a slightly warmer initial burst budget while unblitted slots remain so turning
+        // thumbnails ON populates crisply instead of trickling in slowly.
+        let has_unblitted = (0..MAX_THUMB_SLOTS).any(|s| {
+            self.tile_nodes[s].is_some_and(|ni| {
+                !self.tile_ready[s]
+                    && desired_map
+                        .get(&ni)
+                        .is_some_and(|(id, p)| target.cached(id, p).is_some())
+            })
+        });
+        let eff_budget = if has_unblitted {
+            budget.max(Duration::from_millis(12))
+        } else {
+            budget
+        };
+
         let start = Instant::now();
         let mut refreshed = 0usize;
         let mut dirty = first_alloc;
 
-        for step in 0..total {
-            let slot = (self.cursor + step) % total;
-            let (_, node_id, port_name) = &candidates[slot];
-            let Some(handle) = target.cached(node_id, port_name) else {
+        for step in 0..MAX_THUMB_SLOTS {
+            let slot = (self.cursor + step) % MAX_THUMB_SLOTS;
+            let Some(node_idx) = self.tile_nodes[slot] else {
                 continue;
             };
-            if self.tile_handles[slot] == Some(handle) {
+            let Some(&(node_id, port_name)) = desired_map.get(&node_idx) else {
+                continue;
+            };
+            let Some(handle) = target.cached(node_id, port_name) else {
+                // Keep any previously blitted tile sticky instead of wiping it!
+                continue;
+            };
+            if self.tile_ready[slot] && self.tile_handles[slot] == Some(handle) {
                 continue;
             }
             let Ok(src) = target.picture(handle) else {
@@ -340,12 +409,27 @@ impl ThumbAtlasState {
             };
             blit_thumb_tile(&src, slot, atlas_w, &mut self.pixels);
             self.tile_handles[slot] = Some(handle);
+            self.tile_ready[slot] = true;
             refreshed += 1;
             dirty = true;
-            self.cursor = (slot + 1) % total;
-            if refreshed >= 1 && start.elapsed() >= budget {
+            self.cursor = (slot + 1) % MAX_THUMB_SLOTS;
+            if refreshed >= 1 && start.elapsed() >= eff_budget {
                 break;
             }
+        }
+
+        // Expose ONLY blitted ready tiles in `self.slots` (sticky once blitted -> zero flicker!).
+        let mut new_slots = HashMap::with_capacity(MAX_THUMB_SLOTS);
+        for slot in 0..MAX_THUMB_SLOTS {
+            if self.tile_ready[slot]
+                && let Some(node_idx) = self.tile_nodes[slot]
+            {
+                new_slots.insert(node_idx, slot as i32);
+            }
+        }
+        let slots_changed = new_slots != self.slots;
+        if slots_changed {
+            self.slots = new_slots;
         }
 
         if !dirty {
@@ -367,10 +451,20 @@ fn blit_thumb_tile(src: &Image, slot: usize, atlas_w: usize, pixels: &mut [[f32;
     let tile_x = (slot % THUMB_COLS) * THUMB_W;
     let tile_y = (slot / THUMB_COLS) * THUMB_H;
 
-    // Aspect-preserving letterbox/pillarbox fit inside the 64x48 tile.
-    let scale = (THUMB_W as f32 / sw as f32).min(THUMB_H as f32 / sh as f32);
-    let fit_w = ((sw as f32 * scale).round() as usize).clamp(1, THUMB_W);
-    let fit_h = ((sh as f32 * scale).round() as usize).clamp(1, THUMB_H);
+    // Low-res pixel art (`sw <= THUMB_W && sh <= THUMB_H`) uses exact integer nearest-neighbor
+    // blitting so 64x64 / 32x32 sprites stay razor-sharp with zero bilinear/box blur; larger
+    // high-res renders use aspect-preserving 2x2 supersampled box downsampling.
+    let pixel_art = sw <= THUMB_W && sh <= THUMB_H;
+    let (fit_w, fit_h) = if pixel_art {
+        let int_scale = (THUMB_W / sw).min(THUMB_H / sh).max(1);
+        ((sw * int_scale).min(THUMB_W), (sh * int_scale).min(THUMB_H))
+    } else {
+        let scale = (THUMB_W as f32 / sw as f32).min(THUMB_H as f32 / sh as f32);
+        (
+            ((sw as f32 * scale).round() as usize).clamp(1, THUMB_W),
+            ((sh as f32 * scale).round() as usize).clamp(1, THUMB_H),
+        )
+    };
     let off_x = (THUMB_W - fit_w) / 2;
     let off_y = (THUMB_H - fit_h) / 2;
     let src_px = src.pixels();
@@ -382,28 +476,58 @@ fn blit_thumb_tile(src: &Image, slot: usize, atlas_w: usize, pixels: &mut [[f32;
                 pixels[dst_idx] = [0.032, 0.030, 0.045, 1.0];
                 continue;
             }
-            let u = (dx - off_x) as f32 + 0.5;
-            let v = (dy - off_y) as f32 + 0.5;
-            // 2x2 supersampled box average for crisp aliasing-free thumbnails.
-            let mut acc = [0.0f32; 4];
-            for sy_i in 0..2 {
-                for sx_i in 0..2 {
-                    let su = ((u + (sx_i as f32 - 0.5) * 0.5) / fit_w as f32 * sw as f32)
-                        .floor()
-                        .clamp(0.0, (sw - 1) as f32) as usize;
-                    let sv = ((v + (sy_i as f32 - 0.5) * 0.5) / fit_h as f32 * sh as f32)
-                        .floor()
-                        .clamp(0.0, (sh - 1) as f32) as usize;
-                    let p = src_px[sv * sw + su];
-                    for c in 0..4 {
-                        acc[c] += if p[c].is_finite() { p[c] } else { 0.0 };
+            let (r, g, b, a) = if pixel_art {
+                let su = ((dx - off_x) * sw / fit_w).min(sw - 1);
+                let sv = ((dy - off_y) * sh / fit_h).min(sh - 1);
+                let p = src_px[sv * sw + su];
+                (
+                    if p[0].is_finite() {
+                        p[0].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    if p[1].is_finite() {
+                        p[1].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    if p[2].is_finite() {
+                        p[2].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    if p[3].is_finite() {
+                        p[3].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                let u = (dx - off_x) as f32 + 0.5;
+                let v = (dy - off_y) as f32 + 0.5;
+                // 2x2 supersampled box average for crisp aliasing-free downscaled thumbnails.
+                let mut acc = [0.0f32; 4];
+                for sy_i in 0..2 {
+                    for sx_i in 0..2 {
+                        let su = ((u + (sx_i as f32 - 0.5) * 0.5) / fit_w as f32 * sw as f32)
+                            .floor()
+                            .clamp(0.0, (sw - 1) as f32) as usize;
+                        let sv = ((v + (sy_i as f32 - 0.5) * 0.5) / fit_h as f32 * sh as f32)
+                            .floor()
+                            .clamp(0.0, (sh - 1) as f32) as usize;
+                        let p = src_px[sv * sw + su];
+                        for c in 0..4 {
+                            acc[c] += if p[c].is_finite() { p[c] } else { 0.0 };
+                        }
                     }
                 }
-            }
-            let r = (acc[0] * 0.25).clamp(0.0, 1.0);
-            let g = (acc[1] * 0.25).clamp(0.0, 1.0);
-            let b = (acc[2] * 0.25).clamp(0.0, 1.0);
-            let a = (acc[3] * 0.25).clamp(0.0, 1.0);
+                (
+                    (acc[0] * 0.25).clamp(0.0, 1.0),
+                    (acc[1] * 0.25).clamp(0.0, 1.0),
+                    (acc[2] * 0.25).clamp(0.0, 1.0),
+                    (acc[3] * 0.25).clamp(0.0, 1.0),
+                )
+            };
             // Composite transparent sprites cleanly over a subtle dark checkerboard.
             let chk = if ((dx >> 2) ^ (dy >> 2)) & 1 == 0 {
                 0.075f32

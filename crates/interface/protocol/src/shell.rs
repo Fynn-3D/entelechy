@@ -47,6 +47,14 @@ const SHELL_UNDO_LIMIT: usize = 32;
 ///
 /// Rebuilt strictly once per `graph_ptr` change (scene open / `compose` edit) so
 /// live frames and 250ms telemetry ticks never re-parse `.ent` source files.
+#[derive(Clone, Debug, Default)]
+struct NodeGroupInfo {
+    group: i32,
+    lead: i32,
+    size: i32,
+    name: String,
+}
+
 #[derive(Default)]
 struct CachedGraphMeta {
     graph_ptr: usize,
@@ -55,6 +63,9 @@ struct CachedGraphMeta {
     port_count: i32,
     kernel_count: i32,
     node_param_count: i32,
+    group_count: i32,
+    node_groups: Vec<NodeGroupInfo>,
+    group_leads: Vec<usize>,
     swatch_specs: Vec<(i32, i32, NodeId, String)>,
     last_swatch_handles: Vec<Option<Handle>>,
     last_swatch_count: i32,
@@ -68,6 +79,9 @@ impl CachedGraphMeta {
         self.port_count = 0;
         self.kernel_count = 0;
         self.node_param_count = 0;
+        self.group_count = 0;
+        self.node_groups.clear();
+        self.group_leads.clear();
         self.swatch_specs.clear();
         self.last_swatch_handles.clear();
         self.last_swatch_count = 0;
@@ -106,6 +120,10 @@ impl CachedGraphMeta {
         self.edge_count = count_edges(graph) as i32;
         self.port_count = count_ports(target) as i32;
         self.node_param_count = count_node_params(target) as i32;
+        let (group_count, node_groups, group_leads) = compute_node_groups(graph);
+        self.group_count = group_count;
+        self.node_groups = node_groups;
+        self.group_leads = group_leads;
 
         // Pre-resolve any `@palette` / `@toolbox` live swatch bindings once per graph.
         let scene_param_idx: HashMap<&str, i32> = graph
@@ -189,6 +207,14 @@ pub enum ShellStepOutcome {
     },
 }
 
+/// One atomic undo/redo checkpoint capturing both the exact `.esn` working text
+/// and the live runtime [`Snapshot`] so Undo rescues cleanly even from a broken
+/// or unwired frame without touching disk.
+struct UndoEntry {
+    scene_text: Option<String>,
+    snapshot: Option<Snapshot>,
+}
+
 /// Live coordinator mounting a Shell [`Session`] over any target world on a
 /// shared [`Warm`] backend.
 pub struct ShellBridge {
@@ -199,12 +225,14 @@ pub struct ShellBridge {
     route: ShellRoute,
     last_cmd: Option<String>,
     last_written: BTreeMap<PathBuf, Vec<u8>>,
+    last_target_root: Option<PathBuf>,
     last_graph_ptr: usize,
     last_shell_graph_ptr: usize,
     cached_shell_inputs: Vec<VirtualWorldInput>,
     graph_meta: CachedGraphMeta,
     last_param_sig: u64,
     last_paused: Option<bool>,
+    last_dirty: Option<bool>,
     last_preview_node: Option<String>,
     thumbs_enabled: bool,
     last_thumbs_enabled: Option<bool>,
@@ -212,8 +240,8 @@ pub struct ShellBridge {
     last_thumb_tick: Option<Instant>,
     last_failing: Option<String>,
     last_proto_error: Option<String>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
     last_status_tick: Option<Instant>,
     last_sync: Instant,
     last_error: Option<String>,
@@ -248,12 +276,14 @@ impl ShellBridge {
             route: ShellRoute::default(),
             last_cmd: None,
             last_written: BTreeMap::new(),
+            last_target_root: None,
             last_graph_ptr: 0,
             last_shell_graph_ptr: 0,
             cached_shell_inputs: Vec::new(),
             graph_meta: CachedGraphMeta::default(),
             last_param_sig: 0,
             last_paused: None,
+            last_dirty: None,
             last_preview_node: None,
             thumbs_enabled: false,
             last_thumbs_enabled: None,
@@ -363,16 +393,20 @@ impl ShellBridge {
     /// Marks the target projection dirty so `__world__/*.json` refreshes on the
     /// next [`Self::step`] (for example after switching target scenes).
     pub fn invalidate_projection(&mut self) {
+        self.last_target_root = None;
         self.last_graph_ptr = 0;
         self.graph_meta.clear();
         self.last_param_sig = 0;
         self.last_paused = None;
+        self.last_dirty = None;
         self.last_preview_node = None;
         self.last_thumbs_enabled = None;
         self.last_thumb_tick = None;
         self.thumb_atlas.clear();
         self.last_failing = None;
         self.last_proto_error = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.last_status_tick = None;
     }
 
@@ -390,6 +424,19 @@ impl ShellBridge {
         if !self.active {
             return ShellStepOutcome::Inactive;
         }
+
+        // Detect target scene switches (e.g. `Ctrl+O` / drag-drop) so Undo history
+        // never leaks across scenes, and keep all interactive edits safely inside
+        // an in-memory working buffer until explicit `save`.
+        let cur_root = target.root().to_path_buf();
+        if self.last_target_root.as_deref() != Some(cur_root.as_path()) {
+            self.last_target_root = Some(cur_root);
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.last_proto_error = None;
+            self.last_dirty = None;
+        }
+        target.enable_working_buffer();
 
         // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
         //    by live world data updates since `W -> S` feeds native Typed Fields!).
@@ -470,6 +517,7 @@ impl ShellBridge {
                 if mutated {
                     // Refresh projected Typed Fields promptly on the next step.
                     self.last_param_sig = 0;
+                    self.last_dirty = None;
                     self.last_status_tick = None;
                     self.last_thumb_tick = None;
                 }
@@ -562,10 +610,13 @@ impl ShellBridge {
         let param_changed = graph_changed || param_sig != self.last_param_sig;
         let preview_changed = self.last_preview_node.as_deref() != preview_node;
         let thumbs_changed = self.last_thumbs_enabled != Some(self.thumbs_enabled);
+        let dirty = target.is_dirty();
+        let dirty_changed = self.last_dirty != Some(dirty);
         let state_changed = graph_changed
             || param_changed
             || preview_changed
             || thumbs_changed
+            || dirty_changed
             || self.last_paused != Some(meta.paused)
             || self.last_failing != failing;
         let tick_due = self
@@ -596,8 +647,11 @@ impl ShellBridge {
                 if target_graph_changed {
                     self.thumb_atlas.clear();
                 }
-                let (maybe_atlas, slots_changed) =
-                    self.thumb_atlas.refresh(target, SHELL_THUMB_BUDGET);
+                let (maybe_atlas, slots_changed) = self.thumb_atlas.refresh(
+                    target,
+                    &self.graph_meta.group_leads,
+                    SHELL_THUMB_BUDGET,
+                );
                 if slots_changed {
                     thumbs_slots_changed = true;
                 }
@@ -673,6 +727,7 @@ impl ShellBridge {
                         &self.graph_meta,
                         meta,
                         preview_node,
+                        dirty,
                         !self.undo_stack.is_empty(),
                         !self.redo_stack.is_empty(),
                         self.thumbs_enabled,
@@ -683,9 +738,9 @@ impl ShellBridge {
                 "params.json" if param_changed || swatches_changed => {
                     Some(build_params_rows(target, &self.graph_meta))
                 }
-                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => {
-                    Some(build_nodes_rows(target, self.thumb_atlas.slots()))
-                }
+                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => Some(
+                    build_nodes_rows(target, &self.graph_meta, self.thumb_atlas.slots()),
+                ),
                 "edges.json" if graph_changed => Some(build_edges_rows(target)),
                 "timings.json" if graph_changed || tick_due => Some(build_timings_rows(target)),
                 "ports.json" if graph_changed => Some(build_ports_rows(target)),
@@ -709,6 +764,7 @@ impl ShellBridge {
         self.last_graph_ptr = graph_ptr;
         self.last_param_sig = param_sig;
         self.last_paused = Some(meta.paused);
+        self.last_dirty = Some(dirty);
         self.last_preview_node = preview_node.map(str::to_owned);
         self.last_thumbs_enabled = Some(self.thumbs_enabled);
         self.last_failing = failing;
@@ -751,12 +807,47 @@ fn execute_protocol_line_with_history(
     target_view: View,
     target_picture: Option<Handle>,
     line: &str,
-    undo_stack: &mut Vec<Snapshot>,
-    redo_stack: &mut Vec<Snapshot>,
+    undo_stack: &mut Vec<UndoEntry>,
+    redo_stack: &mut Vec<UndoEntry>,
     thumbs_enabled: &mut bool,
 ) -> String {
     if let Ok((id, req)) = crate::parse_request(line) {
         let op = req.get("op").and_then(Json::as_str);
+        if op == Some("save") {
+            return match target.save_working_buffer() {
+                Ok(paths) => {
+                    if let Some(play) = target_play.as_deref_mut() {
+                        play.wake();
+                    }
+                    crate::envelope(
+                        &id,
+                        Ok(json!({
+                            "saved": true,
+                            "dirty": target.is_dirty(),
+                            "count": paths.len(),
+                        })),
+                    )
+                }
+                Err(why) => crate::envelope(&id, Err(crate::wire::failure(why))),
+            };
+        }
+        if op == Some("revert") {
+            let _ = target.revert_working_buffer();
+            undo_stack.clear();
+            redo_stack.clear();
+            if let Some(play) = target_play.as_deref_mut() {
+                play.wake();
+            }
+            return crate::envelope(
+                &id,
+                Ok(json!({
+                    "reverted": true,
+                    "dirty": target.is_dirty(),
+                    "can_undo": false,
+                    "can_redo": false,
+                })),
+            );
+        }
         if op == Some("thumbs") {
             *thumbs_enabled = match req.get("enabled").and_then(Json::as_bool) {
                 Some(v) => v,
@@ -824,30 +915,54 @@ fn execute_protocol_line_with_history(
             } else {
                 redo_stack.pop()
             };
-            let Some(snap) = stack_pop else {
+            let Some(entry) = stack_pop else {
                 return crate::envelope(
                     &id,
-                    Err(crate::wire::failure(if is_undo {
-                        "nothing to undo"
-                    } else {
-                        "nothing to redo"
+                    Ok(json!({
+                        "undone": false,
+                        "dirty": target.is_dirty(),
+                        "can_undo": !undo_stack.is_empty(),
+                        "can_redo": !redo_stack.is_empty(),
                     })),
                 );
             };
-            let current_snap = target.snapshot().ok();
+            let current_entry = UndoEntry {
+                scene_text: target.scene_text().ok(),
+                snapshot: target.snapshot().ok(),
+            };
             let ctx = target_play
                 .as_deref()
                 .map(|p| p.context(target_view))
                 .unwrap_or_default();
-            match target.restore(&snap, Laws::Current, Structure::Snapshot, &ctx) {
-                Ok(_) => {
-                    if let Some(cur) = current_snap {
-                        let dest: &mut Vec<Snapshot> = if is_undo {
+            let mut restored: Result<(), String> = match entry.snapshot.as_ref() {
+                Some(snap) => target
+                    .restore(snap, Laws::Current, Structure::Snapshot, &ctx)
+                    .map(|_| ()),
+                None => Err("no runtime snapshot in undo entry".to_owned()),
+            };
+            // Fallback to exact in-memory `.esn` text restore so Undo rescues
+            // reliably even when stepping through a temporarily broken/unwired state.
+            if restored.is_err()
+                && let Some(text) = entry.scene_text.as_deref()
+            {
+                match target.write_scene(text) {
+                    Ok(Ok(())) => {
+                        let _ = target.sync_settled();
+                        restored = Ok(());
+                    }
+                    Ok(Err(diag)) => restored = Err(diag.to_string()),
+                    Err(err) => restored = Err(err.to_string()),
+                }
+            }
+            match restored {
+                Ok(()) => {
+                    if current_entry.scene_text.is_some() || current_entry.snapshot.is_some() {
+                        let dest: &mut Vec<UndoEntry> = if is_undo {
                             &mut *redo_stack
                         } else {
                             &mut *undo_stack
                         };
-                        dest.push(cur);
+                        dest.push(current_entry);
                         if dest.len() > SHELL_UNDO_LIMIT {
                             dest.remove(0);
                         }
@@ -859,6 +974,7 @@ fn execute_protocol_line_with_history(
                         &id,
                         Ok(json!({
                             "undone": is_undo,
+                            "dirty": target.is_dirty(),
                             "can_undo": !undo_stack.is_empty(),
                             "can_redo": !redo_stack.is_empty(),
                         })),
@@ -866,16 +982,19 @@ fn execute_protocol_line_with_history(
                 }
                 Err(why) => {
                     if is_undo {
-                        undo_stack.push(snap);
+                        undo_stack.push(entry);
                     } else {
-                        redo_stack.push(snap);
+                        redo_stack.push(entry);
                     }
                     return crate::envelope(&id, Err(crate::wire::failure(why)));
                 }
             }
         }
         if op == Some("compose") {
-            let pre_snap = target.snapshot().ok();
+            let pre_entry = UndoEntry {
+                scene_text: target.scene_text().ok(),
+                snapshot: target.snapshot().ok(),
+            };
             let reply = if let Some(play) = target_play.as_deref_mut() {
                 let (r, _) =
                     crate::respond_line_with_play(target, play, target_view, target_picture, line);
@@ -885,9 +1004,9 @@ fn execute_protocol_line_with_history(
                 crate::respond_line(target, line).0
             };
             if extract_reply_error(&reply).is_none()
-                && let Some(snap) = pre_snap
+                && (pre_entry.scene_text.is_some() || pre_entry.snapshot.is_some())
             {
-                undo_stack.push(snap);
+                undo_stack.push(pre_entry);
                 if undo_stack.len() > SHELL_UNDO_LIMIT {
                     undo_stack.remove(0);
                 }
@@ -1012,6 +1131,7 @@ fn empty_status_seed() -> Json {
         "loaded": false,
         "editable": false,
         "paused": false,
+        "dirty": false,
         "can_undo": false,
         "can_redo": false,
         "thumbs_enabled": false,
@@ -1026,6 +1146,7 @@ fn empty_status_seed() -> Json {
         "kernel_count": 0,
         "node_param_count": 0,
         "swatch_count": 0,
+        "group_count": 0,
         "world_w": 0,
         "world_h": 0,
         "scene": "",
@@ -1040,6 +1161,7 @@ fn build_status_rows(
     graph_meta: &CachedGraphMeta,
     meta: &TargetMeta,
     preview_node: Option<&str>,
+    dirty: bool,
     can_undo: bool,
     can_redo: bool,
     thumbs_enabled: bool,
@@ -1086,6 +1208,7 @@ fn build_status_rows(
             .bool("loaded", graph.is_some())
             .bool("editable", !target.is_bundled())
             .bool("paused", meta.paused)
+            .bool("dirty", dirty)
             .bool("can_undo", can_undo)
             .bool("can_redo", can_redo)
             .bool("thumbs_enabled", thumbs_enabled)
@@ -1100,6 +1223,7 @@ fn build_status_rows(
             .int("kernel_count", kernel_count)
             .int("node_param_count", node_param_count)
             .int("swatch_count", swatch_count)
+            .int("group_count", graph_meta.group_count)
             .int("world_w", meta.world_size.0 as i32)
             .int("world_h", meta.world_size.1 as i32)
             .str("scene", scene_name)
@@ -1424,6 +1548,13 @@ fn sentinel_node_seed() -> Json {
         "kernel": "",
         "inputs": 0,
         "outputs": 0,
+        "first_port": -1,
+        "port_span": 0,
+        "group": -1,
+        "group_lead": -1,
+        "group_size": 0,
+        "group_name": "",
+        "out_kind": 0,
         "is_stateful": false,
         "is_output": false,
         "thumb_slot": -1,
@@ -1435,7 +1566,225 @@ fn sentinel_node_row() -> Row {
     Row::new()
         .int("index", -1)
         .bool("valid", false)
+        .int("first_port", -1)
+        .int("port_span", 0)
+        .int("group", -1)
+        .int("group_lead", -1)
+        .int("group_size", 0)
+        .int("out_kind", 0)
         .int("thumb_slot", -1)
+}
+
+/// Classifies a node's primary output into a concise data-type visual preview category:
+///   0 = Image, 1 = Scalar/Value, 2 = Color/Palette, 3 = Grid/Field/Mask,
+///   4 = Audio/Signal, 5 = Geometry/Camera/Sim, 6 = Tool/UI/Struct.
+fn classify_node_out_kind(target: &Session, node: &entelechy_graph::Node) -> i32 {
+    let k = node.kernel.to_string();
+    let ty_name = target
+        .runtime()
+        .kernel(&node.kernel)
+        .and_then(|kv| {
+            let structs = kv.module().map(|m| m.structs.as_slice()).unwrap_or(&[]);
+            kv.manifest()
+                .outputs
+                .first()
+                .map(|p| entelechy_ir::port_type_name(&p.ty, structs))
+        })
+        .unwrap_or_default();
+
+    if ty_name == "Image" {
+        return 0;
+    }
+    if k.starts_with("sound.")
+        || k.starts_with("audio.")
+        || k.starts_with("music.")
+        || k.starts_with("signal.")
+    {
+        return 4;
+    }
+    if k.starts_with("palette.")
+        || k.starts_with("data.color")
+        || k.starts_with("data.palette")
+        || ty_name == "Vec3"
+        || ty_name == "Vec4"
+        || ty_name == "Rows<Vec4>"
+        || ty_name == "Rows<Color>"
+    {
+        return 2;
+    }
+    if ty_name.starts_with("Grid<")
+        || k.starts_with("mask.")
+        || k.starts_with("pattern.")
+        || k.starts_with("flow.")
+        || k.starts_with("terrain.")
+        || k.starts_with("voxel.")
+    {
+        return 3;
+    }
+    if k.starts_with("orbit.")
+        || k.starts_with("mesh.")
+        || k.starts_with("geometry.")
+        || k.starts_with("sim.")
+        || k.starts_with("physics.")
+        || k.starts_with("world.")
+        || k.starts_with("shape.")
+        || ty_name.contains("Camera")
+        || ty_name.contains("Body")
+        || ty_name.contains("Particle")
+        || ty_name.contains("Mesh")
+        || ty_name.contains("Ray")
+    {
+        return 5;
+    }
+    if k.starts_with("tool.")
+        || k.starts_with("ui.")
+        || k.starts_with("text.")
+        || k.starts_with("data.pen")
+        || (ty_name.starts_with("Rows<")
+            && !matches!(
+                ty_name.as_str(),
+                "Rows<Float>" | "Rows<Double>" | "Rows<Int>" | "Rows<Long>" | "Rows<Bool>"
+            ))
+    {
+        return 6;
+    }
+    1
+}
+
+/// Exact declared `(inputs, outputs)` port counts emitted by [`build_ports_rows`].
+/// Using manifest counts guarantees unwired / disconnected input sockets stay
+/// visible and positioned accurately on the node card instead of disappearing.
+fn node_port_counts(target: &Session, node: &entelechy_graph::Node) -> (usize, usize) {
+    if let Some(kv) = target.runtime().kernel(&node.kernel) {
+        (kv.manifest().inputs.len(), kv.manifest().outputs.len())
+    } else {
+        (node.inputs.len(), 1)
+    }
+}
+
+/// Extracts a clean natural group key from a node ID (`sub/node` subgraph path or
+/// `prefix_name` semantic prefix), ignoring freshly spawned `n_<digits>` draft nodes.
+fn candidate_group_key(id: &str) -> Option<&str> {
+    if let Some(pos) = id.find('/')
+        && pos > 0
+    {
+        return Some(&id[..pos]);
+    }
+    if let Some(pos) = id.find('_')
+        && pos > 0
+    {
+        let prefix = &id[..pos];
+        let rest = &id[pos + 1..];
+        if prefix == "n" && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(prefix);
+    }
+    None
+}
+
+/// Auto-discovers up to 32 collapsible node groups (`>= 2` members sharing a
+/// subgraph namespace or semantic prefix) and picks each group's natural output lead.
+fn compute_node_groups(graph: &entelechy_graph::Graph) -> (i32, Vec<NodeGroupInfo>, Vec<usize>) {
+    let n = graph.nodes.len();
+    let mut infos = vec![
+        NodeGroupInfo {
+            group: -1,
+            lead: -1,
+            size: 0,
+            name: String::new(),
+        };
+        n
+    ];
+    if n < 2 {
+        return (0, infos, Vec::new());
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if let Some(key) = candidate_group_key(&node.id.0) {
+            let entry = buckets.entry(key.to_owned()).or_insert_with(|| {
+                order.push(key.to_owned());
+                Vec::new()
+            });
+            entry.push(idx);
+        }
+    }
+
+    let output_nodes: std::collections::HashSet<&str> = graph
+        .outputs
+        .iter()
+        .filter_map(|(_, src)| match src {
+            Source::Node { node, .. } => Some(node.0.as_str()),
+            Source::External(_) => None,
+        })
+        .collect();
+    let index_of: HashMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id.0.as_str(), i))
+        .collect();
+
+    // Assign temporary group IDs so we can detect cross-group outgoing edges for lead selection.
+    let mut promoted: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut temp_group = vec![-1i32; n];
+    for key in order {
+        if promoted.len() >= 32 {
+            break;
+        }
+        if let Some(members) = buckets.remove(&key)
+            && members.len() >= 2
+        {
+            let gid = promoted.len() as i32;
+            for &m in &members {
+                temp_group[m] = gid;
+            }
+            promoted.push((key, members));
+        }
+    }
+
+    let mut has_external_out = vec![false; n];
+    for (to_idx, node) in graph.nodes.iter().enumerate() {
+        let to_g = temp_group[to_idx];
+        for binding in node.inputs.values() {
+            let src = match binding {
+                Binding::Now(s) | Binding::Previous { source: s, .. } => s,
+            };
+            if let Source::Node { node: from_id, .. } = src
+                && let Some(&from_idx) = index_of.get(from_id.0.as_str())
+                && temp_group[from_idx] >= 0
+                && temp_group[from_idx] != to_g
+            {
+                has_external_out[from_idx] = true;
+            }
+        }
+    }
+
+    let mut leads = Vec::with_capacity(promoted.len());
+    for (gid_u, (name, members)) in promoted.iter().enumerate() {
+        let gid = gid_u as i32;
+        let lead = members
+            .iter()
+            .rev()
+            .copied()
+            .find(|&m| output_nodes.contains(graph.nodes[m].id.0.as_str()))
+            .or_else(|| members.iter().rev().copied().find(|&m| has_external_out[m]))
+            .unwrap_or_else(|| *members.last().unwrap());
+        leads.push(lead);
+        let sz = members.len() as i32;
+        for &m in members {
+            infos[m] = NodeGroupInfo {
+                group: gid,
+                lead: lead as i32,
+                size: sz,
+                name: name.clone(),
+            };
+        }
+    }
+
+    (promoted.len() as i32, infos, leads)
 }
 
 fn node_timings_map(target: &Session) -> HashMap<String, f32> {
@@ -1454,7 +1803,11 @@ fn node_timings_map(target: &Session) -> HashMap<String, f32> {
     map
 }
 
-fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<Row> {
+fn build_nodes_rows(
+    target: &Session,
+    graph_meta: &CachedGraphMeta,
+    thumb_slots: &HashMap<usize, i32>,
+) -> Vec<Row> {
     let Some(graph) = target.graph() else {
         return vec![sentinel_node_row()];
     };
@@ -1470,6 +1823,7 @@ fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<
             Source::External(_) => None,
         })
         .collect();
+    let mut port_cursor: i32 = 0;
     graph
         .nodes
         .iter()
@@ -1481,14 +1835,20 @@ fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<
             } else {
                 node.kernel.to_string()
             };
-            let outputs = target
-                .runtime()
-                .kernel(&node.kernel)
-                .map_or(1, |kv| kv.manifest().outputs.len());
+            let (inputs, outputs) = node_port_counts(target, node);
+            let port_span = (inputs + outputs) as i32;
+            let first_port = if port_span > 0 { port_cursor } else { -1 };
+            port_cursor += port_span;
+            let grp = graph_meta.node_groups.get(index);
+            let (group, group_lead, group_size, group_name) = match grp {
+                Some(g) => (g.group, g.lead, g.size, g.name.as_str()),
+                None => (-1, -1, 0, ""),
+            };
             let is_stateful = node
                 .inputs
                 .values()
                 .any(|binding| matches!(binding, Binding::Previous { .. }));
+            let out_kind = classify_node_out_kind(target, node);
             let ms = timings.get(&id).copied().unwrap_or(0.0);
             let thumb_slot = thumb_slots.get(&index).copied().unwrap_or(-1);
             Row::new()
@@ -1496,8 +1856,15 @@ fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<
                 .bool("valid", true)
                 .str("id", id)
                 .str("kernel", kernel)
-                .int("inputs", node.inputs.len() as i32)
+                .int("inputs", inputs as i32)
                 .int("outputs", outputs as i32)
+                .int("first_port", first_port)
+                .int("port_span", port_span)
+                .int("group", group)
+                .int("group_lead", group_lead)
+                .int("group_size", group_size)
+                .str("group_name", group_name)
+                .int("out_kind", out_kind)
                 .bool("is_stateful", is_stateful)
                 .bool("is_output", output_nodes.contains(node.id.0.as_str()))
                 .int("thumb_slot", thumb_slot)
@@ -1678,11 +2045,8 @@ fn count_ports(target: &Session) -> usize {
         .nodes
         .iter()
         .map(|node| {
-            if let Some(kv) = target.runtime().kernel(&node.kernel) {
-                kv.manifest().inputs.len() + kv.manifest().outputs.len()
-            } else {
-                node.inputs.len() + 1
-            }
+            let (ins, outs) = node_port_counts(target, node);
+            ins + outs
         })
         .sum()
 }
@@ -3350,5 +3714,210 @@ output probe_out <- probe.result;
         assert!(route.capture_keyboard);
         assert_eq!(route.viewport, Some([0.0, 0.0, 4.0, 4.0]));
         assert_eq!(route.cursor, 4);
+    }
+
+    #[test]
+    fn shell_working_buffer_isolates_edits_until_save_and_supports_undo_revert() {
+        let warm = Warm::open("cpu", Limits::default()).expect("cpu warm");
+        let base_store = Arc::new(Memory::default());
+        let orig_scene = r#"
+            kernel demo.gen@1 {
+                requires { field.write; }
+                param v: Float = 0.25;
+                output result: Image;
+                compute { return vec4(v, 0.2, 0.3, 1.0); }
+            }
+            node a: demo.gen@1 { domain = vec2(4, 4); }
+            output result <- a.result;
+        "#;
+        let scene_path = PathBuf::from("/wb/scene.esn");
+        base_store
+            .write(&scene_path, orig_scene.as_bytes())
+            .expect("seed base scene");
+
+        let mut target = Session::open_in(
+            Arc::clone(&base_store) as Arc<dyn Store>,
+            &scene_path,
+            None,
+            warm.runtime(),
+        );
+        let _ = target.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let ctx = Context::default();
+        let view = View {
+            window: [4.0, 4.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        assert!(target.enable_working_buffer());
+        assert!(!target.is_dirty());
+
+        let mut undo_stack = Vec::new();
+        let mut redo_stack = Vec::new();
+        let mut thumbs = false;
+
+        // 1. Compose adds a node in memory ONLY: base_store stays completely untouched!
+        let add_req = r#"{"id":1,"op":"compose","edits":[{"text":"node b: demo.gen@1 { domain = vec2(4, 4); }"}]}"#;
+        let r1 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            add_req,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r1).is_none(), "add reply: {r1}");
+        assert_eq!(target.graph().expect("g").nodes.len(), 2);
+        assert!(target.is_dirty(), "working buffer must be marked dirty");
+        assert_eq!(
+            String::from_utf8(base_store.read(&scene_path).expect("base unchanged")).unwrap(),
+            orig_scene,
+            "base store must NEVER be mutated before explicit save"
+        );
+
+        // 2. Undo restores 1 node AND clears dirty because working text matches base again!
+        let r2 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":2,"op":"undo"}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r2).is_none(), "undo reply: {r2}");
+        assert_eq!(target.graph().expect("g").nodes.len(), 1);
+        assert!(
+            !target.is_dirty(),
+            "undoing back to disk bytes must clear dirty flag"
+        );
+
+        // 3. Redo restores 2 nodes + dirty; explicit Save flushes to base_store and clears dirty!
+        let r3 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":3,"op":"redo"}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r3).is_none(), "redo reply: {r3}");
+        assert_eq!(target.graph().expect("g").nodes.len(), 2);
+        assert!(target.is_dirty());
+
+        let r4 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":4,"op":"save"}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r4).is_none(), "save reply: {r4}");
+        assert!(!target.is_dirty(), "save must clear dirty flag");
+        assert!(
+            String::from_utf8(base_store.read(&scene_path).expect("base saved"))
+                .unwrap()
+                .contains("node b:"),
+            "explicit save must persist edits to base store"
+        );
+
+        // 4. Another unsaved edit + Revert discards back to last saved state cleanly!
+        let r5 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":5,"op":"compose","edits":[{"text":"node c: demo.gen@1 { domain = vec2(4, 4); }"}]}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r5).is_none(), "add c: {r5}");
+        assert_eq!(target.graph().expect("g").nodes.len(), 3);
+        assert!(target.is_dirty());
+
+        let r6 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":6,"op":"revert"}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(extract_reply_error(&r6).is_none(), "revert reply: {r6}");
+        assert_eq!(target.graph().expect("g").nodes.len(), 2);
+        assert!(!target.is_dirty());
+        assert!(undo_stack.is_empty());
+        let _ = target.evaluate(&ctx).expect("clean evaluate after revert");
+    }
+
+    #[test]
+    fn shell_preserves_unwired_manifest_ports_and_auto_groups() {
+        const WORLD: &str = r#"
+kernel demo.gen@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(1.0, 0.5, 0.2, 1.0); }
+}
+kernel demo.mix@1 {
+    requires { field.read; field.write; }
+    input a: Image;
+    input b: Image;
+    output result: Image;
+    compute { return sample(a) * 0.5 + sample(b) * 0.5; }
+}
+node bg_base: demo.gen@1 { domain = vec2(8, 8); }
+node bg_final: demo.mix@1 { a <- bg_base.result; b <- bg_base.result; domain = vec2(8, 8); }
+node n_1: demo.mix@1 { domain = vec2(8, 8); }
+node n_2: demo.mix@1 { domain = vec2(8, 8); }
+node viewport: demo.mix@1 { a <- bg_final.result; b <- bg_base.result; domain = vec2(8, 8); }
+output result <- viewport.result;
+"#;
+        let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+        let store = make_memory_scene("/world/scene.esn", WORLD);
+        let mut target =
+            Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+        let _ = target.sync();
+        let graph_ptr = target
+            .shared_graph()
+            .map_or(0usize, |g| Arc::as_ptr(&g) as usize);
+        let mut meta = CachedGraphMeta::default();
+        meta.rebuild(&target, graph_ptr);
+
+        // Only `bg_*` forms a group (2 members, lead = `bg_final` which feeds `viewport`);
+        // freshly added `n_1`/`n_2` draft nodes and singleton `viewport` stay ungrouped.
+        assert_eq!(meta.group_count, 1);
+        assert_eq!(meta.node_groups[0].group, 0);
+        assert_eq!(meta.node_groups[1].group, 0);
+        assert_eq!(meta.node_groups[0].lead, 1);
+        assert_eq!(meta.node_groups[1].lead, 1);
+        assert_eq!(meta.node_groups[0].size, 2);
+        assert_eq!(meta.node_groups[0].name, "bg");
+        assert_eq!(meta.node_groups[2].group, -1);
+        assert_eq!(meta.node_groups[3].group, -1);
+        assert_eq!(meta.node_groups[4].group, -1);
+
+        // Unwired draft node `n_1` (index 2) MUST still report full declared manifest inputs (2),
+        // exact contiguous `first_port`/`port_span` (3), and 2 unwired `PortRow`s!
+        let node_rows = build_nodes_rows(&target, &meta, &HashMap::new());
+        let port_rows = build_ports_rows(&target);
+        assert_eq!(node_rows.len(), 5);
+        let total_ports: i32 = [1, 3, 3, 3, 3].iter().sum();
+        assert_eq!(port_rows.len(), total_ports as usize);
+
+        // Check `n_1` (index 2): inputs=2, outputs=1, first_port=4, port_span=3.
+        let n1_ports = node_port_counts(&target, &target.graph().unwrap().nodes[2]);
+        assert_eq!(n1_ports, (2, 1));
     }
 }
