@@ -1327,4 +1327,59 @@ output result <- inv.result;
             t0
         );
     }
+
+    #[test]
+    fn shell_mutates_bundled_capsule_params_without_panicking() {
+        let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+        let source_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+        let mut source = Session::open_in(
+            source_store,
+            Path::new("/target/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = source.sync();
+        let bundle = source.bundle_default_fonts().expect("compile bundle");
+        let (mut bundled, _) =
+            Session::open_bundle_on(warm.runtime(), bundle, false).expect("open bundle");
+
+        let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open shell");
+
+        let ctx = Context::default();
+        let view = View {
+            window: [640.0, 360.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+
+        // Frame 1: Shell reads bundled world's picture + params.json and sends `param` op.
+        let r1 = bundled.evaluate(&ctx).expect("bundled frame 1");
+        let p1 = bundled.picture_of(&r1).expect("bundled pic 1");
+        let step1 = bridge.step(
+            &mut bundled,
+            None,
+            view,
+            Some(p1),
+            &ctx,
+            TargetMeta::default(),
+        );
+        assert!(matches!(
+            step1,
+            ShellStepOutcome::Rendered { mutated: true, .. }
+        ));
+
+        // Frame 2: Bundled world must now reflect updated gain=0.75!
+        let r2 = bundled.evaluate(&ctx).expect("bundled frame 2");
+        let p2 = bundled.picture_of(&r2).expect("bundled pic 2");
+        let img = bundled.picture(p2).expect("bundled img 2");
+        assert!(
+            (img.pixels()[0][0] - 0.75).abs() < 1e-4,
+            "expected bundled gain=0.75, got {}",
+            img.pixels()[0][0]
+        );
+    }
 }

@@ -204,7 +204,10 @@ impl Session {
     pub fn param_type(&mut self, name: &str) -> Result<Option<String>, String> {
         self.settle_lowering();
         let Some(docs) = self.world.backing.try_docs() else {
-            return Ok(None);
+            return Ok(self
+                .graph()
+                .and_then(|g| g.params.iter().find(|p| p.name == name))
+                .map(|p| p.ty.to_string()));
         };
         docs.scene
             .declared_param(name)
@@ -215,8 +218,10 @@ impl Session {
     /// a param is judged by the newest scene read, whatever the thread's
     /// timing. What it says is said by the next sync.
     pub(crate) fn settle_lowering(&mut self) {
+        let Some(docs) = self.world.backing.try_docs_mut() else {
+            return;
+        };
         let mut events = Vec::new();
-        let docs = self.world.backing.docs_mut();
         docs.scene
             .land_lowering(&mut docs.kernels, &mut self.runtime, &mut events);
         docs.later.extend(events);
@@ -240,6 +245,10 @@ impl Session {
         }
         self.repin_at = None;
         self.reset_state();
+        if let Some(b) = self.world.backing.bundled_mut() {
+            b.params.clear();
+            return Vec::new();
+        }
         {
             let docs = self.world.backing.docs_mut();
             docs.inputs
