@@ -1066,14 +1066,17 @@ fn build_status_rows(
         .unwrap_or_else(|| target.scene_display_uri());
     let status_text = if let Some(err) = proto_error {
         err.to_owned()
-    } else if !meta.status_line.is_empty() {
-        meta.status_line.clone()
     } else if let Some(err) = target
         .failing()
         .map(str::to_owned)
         .or_else(|| target.why_no_scene())
     {
         err
+    } else if meta.status_line.starts_with("open failed")
+        || meta.status_line.starts_with("error")
+        || meta.status_line.starts_with("shell ")
+    {
+        meta.status_line.clone()
     } else {
         "ok".to_owned()
     };

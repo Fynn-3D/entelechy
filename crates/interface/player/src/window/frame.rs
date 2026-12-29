@@ -389,7 +389,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.session.on_device(output)
             };
             if let Some((device, width, height, encoding)) = resident {
-                let overlay = Self::build_overlay(&self.play);
+                let overlay = if use_shell {
+                    None
+                } else {
+                    Self::build_overlay(&self.play)
+                };
                 let result = {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
@@ -439,7 +443,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
                     let display = self.display.as_ref().expect("checked");
-                    let overlay = Self::build_overlay(&self.play);
+                    let overlay = if use_shell {
+                        None
+                    } else {
+                        Self::build_overlay(&self.play)
+                    };
                     window.pre_present_notify();
                     display.present_pixels(
                         presenter,
