@@ -181,13 +181,15 @@ impl ShellBridge {
 
     /// Computes the [`View`] that the target world should evaluate under given
     /// the full window view and the Shell's current `to stage` viewport route.
+    /// Dimensions are floored to positive whole pixels because target scenes
+    /// with `domain = window()` require whole-number domain extents.
     pub fn target_view(&self, full_view: View) -> View {
         if !self.active {
             return full_view;
         }
         if let Some([_, _, w, h]) = self.route.viewport {
             View {
-                window: [w.max(1.0), h.max(1.0)],
+                window: [w.floor().max(1.0), h.floor().max(1.0)],
                 ..full_view
             }
         } else {
@@ -202,7 +204,7 @@ impl ShellBridge {
             return (x, y);
         }
         if let Some([vx, vy, _, _]) = self.route.viewport {
-            (x - vx, y - vy)
+            (x - vx.floor(), y - vy.floor())
         } else {
             (x, y)
         }
@@ -1381,5 +1383,87 @@ output result <- inv.result;
             "expected bundled gain=0.75, got {}",
             img.pixels()[0][0]
         );
+    }
+
+    #[test]
+    fn target_view_floors_fractional_shell_viewport_for_window_domain() {
+        const FRACTIONAL_SHELL: &str = r#"
+input world: Image = stage;
+node route: test.frac_route@1 { domain = 6; }
+output result <- world;
+output stage_route <- route.result to stage;
+
+kernel test.frac_route@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        return match i {
+            0 => 0.0,
+            1 => 0.0,
+            2 => 10.7,
+            3 => 0.0,
+            4 => 793.6,
+            _ => 388.8
+        };
+    }
+}
+"#;
+        const WINDOW_TARGET: &str = r#"
+node view: test.win_view@1 { domain = window(); }
+output result <- view.result;
+
+kernel test.win_view@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.2, 0.4, 0.6, 1.0); }
+}
+"#;
+        let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+        let target_store = make_memory_scene("/target/scene.esn", WINDOW_TARGET);
+        let mut target = Session::open_in(
+            target_store,
+            Path::new("/target/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = target.sync();
+
+        let shell_store = make_memory_scene("/shell/scene.esn", FRACTIONAL_SHELL);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open shell");
+
+        let full_view = View {
+            window: [1280.0, 720.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let mut ctx = Context {
+            window: full_view.window,
+            ..Context::default()
+        };
+        let r0 = target.evaluate(&ctx).expect("target initial frame");
+        let p0 = target.picture_of(&r0).expect("target initial pic");
+        let _ = bridge.step(
+            &mut target,
+            None,
+            full_view,
+            Some(p0),
+            &ctx,
+            TargetMeta::default(),
+        );
+
+        let docked = bridge.target_view(full_view);
+        assert_eq!(docked.window, [793.0, 388.0]);
+        assert_eq!(bridge.map_target_pointer(20.0, 15.0), (10.0, 15.0));
+
+        // Target world with `domain = window()` must evaluate cleanly at the floored size.
+        ctx.window = docked.window;
+        let r1 = target
+            .evaluate(&ctx)
+            .expect("target evaluates with floored integer window");
+        assert!(target.picture_of(&r1).is_some());
     }
 }
