@@ -605,7 +605,7 @@ class EntelechyInPage {
     });
   }
 
-  /// Packs, certifies IR proofs, and signs the active Studio session into a
+  /// Packs, certifies IR proofs, and signs the active live session into a
   /// Post-Quantum `.entc` World Capsule using the keypair derived from `seedBytes`.
   packCapsule({ seedBytes, title = "", parentHash = "", includeSources = true, suite = "ml-dsa-65" }) {
     if (!this.session) throw new Error("no live session to pack");

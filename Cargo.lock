@@ -1046,7 +1046,6 @@ dependencies = [
  "entelechy-protocol",
  "entelechy-session",
  "entelechy-stage",
- "entelechy-studio",
  "js-sys",
  "wasm-bindgen",
  "web-sys",
@@ -1158,7 +1157,6 @@ dependencies = [
  "entelechy-protocol",
  "entelechy-session",
  "entelechy-stage",
- "entelechy-studio",
  "gilrs",
  "rfd",
  "serde_json",
@@ -1252,16 +1250,6 @@ dependencies = [
 [[package]]
 name = "entelechy-std-packages"
 version = "0.2.0"
-
-[[package]]
-name = "entelechy-studio"
-version = "0.2.0"
-dependencies = [
- "entelechy-graph",
- "entelechy-kernel",
- "entelechy-session",
- "entelechy-stage",
-]
 
 [[package]]
 name = "enumflags2"

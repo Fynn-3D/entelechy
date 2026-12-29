@@ -1,20 +1,13 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::channel;
 
 use entelechy_kernel::Progress;
-use entelechy_player::window::WindowHooks;
 use entelechy_session::Warm;
 use entelechy_stage::hud::loading_card;
 
 use super::cli::{
     ExtraWorld, Target, branch_name_for_extra, branch_name_for_scene, discover_packages, parse,
     resolve_path_target, resolve_spec_target,
-};
-use super::dev_hooks::DevHooks;
-use super::protocol_tap::{
-    extract_touched_kernels_from_envelope, summarize_protocol_envelope, summarize_protocol_request,
 };
 use super::stage::StageEnv;
 
@@ -162,193 +155,6 @@ fn parses_pq_capsule_uri_and_url_targets() {
 }
 
 #[test]
-fn summarizes_protocol_requests_and_hot_starts_serve() {
-    let (tx, _rx) = channel();
-    let incoming = entelechy_protocol::Incoming::new(
-        r#"{"id":1,"op":"param","name":"gain","value":2.5}"#,
-        entelechy_protocol::Reply::Connection(tx),
-        false,
-        "socket 1".into(),
-    );
-    let single = summarize_protocol_request(&incoming);
-    assert_eq!(single.op, "param");
-    assert_eq!(single.detail, "gain=2.5");
-    assert_eq!(single.touched_params, vec!["gain".to_owned()]);
-
-    let (tx_b, _rx_b) = channel();
-    let batch_in = entelechy_protocol::Incoming::new(
-        r#"{"id":2,"op":"param","values":{"iso":38,"radius":24}}"#,
-        entelechy_protocol::Reply::Connection(tx_b),
-        false,
-        "socket 1".into(),
-    );
-    let batch = summarize_protocol_request(&batch_in);
-    assert_eq!(batch.op, "param");
-    assert!(batch.detail.contains("iso=38") && batch.detail.contains("radius=24"));
-    assert_eq!(batch.touched_params.len(), 2);
-
-    // Publish extracts concrete kernel ID, line count, and code excerpt.
-    let (tx_p, _rx_p) = channel();
-    let pub_in = entelechy_protocol::Incoming::new(
-        r#"{"id":3,"op":"publish","source":"kernel surface.shade@1(uv: vec2) -> vec4 {\n  return vec4(1.0, 0.8, 0.2, 1.0);\n}"}"#,
-        entelechy_protocol::Reply::Connection(tx_p),
-        false,
-        "socket 1".into(),
-    );
-    let pub_req = summarize_protocol_request(&pub_in);
-    assert_eq!(pub_req.op, "publish");
-    assert_eq!(pub_req.detail, "surface.shade@1 (3L)");
-    assert!(pub_req.req_preview.contains("> kernel surface.shade@1"));
-    let (pub_ok, pub_sum) = summarize_protocol_envelope(
-        &pub_req.op,
-        r#"{"id":3,"ok":{"id":"surface.shade@1","generation":4}}"#,
-        &pub_req.req_preview,
-    );
-    assert!(pub_ok);
-    assert!(pub_sum.contains("published: surface.shade@1 g4"));
-    assert!(pub_sum.contains("> kernel surface.shade@1"));
-
-    // Compose extracts written files, published kernels/generations, and code preview.
-    let (tx_c, _rx_c) = channel();
-    let comp_in = entelechy_protocol::Incoming::new(
-        r#"{"id":4,"op":"compose","documents":[{"path":"kernels/game.ent","text":"kernel dodge.step@1() -> vec4 {\n  return vec4(0.0);\n}"},{"path":"scene.esn","text":"param speed: f32 = 1.5;\nnode sim = dodge.step@1();"}]}"#,
-        entelechy_protocol::Reply::Connection(tx_c),
-        false,
-        "socket 1".into(),
-    );
-    let comp_req = summarize_protocol_request(&comp_in);
-    assert_eq!(comp_req.detail, "kernels/game.ent, scene.esn");
-    assert!(comp_req.req_preview.contains("kernels/game.ent (3L)"));
-    let (comp_ok, comp_sum) = summarize_protocol_envelope(
-        &comp_req.op,
-        r#"{"id":4,"ok":{"written":true,"documents":[{"path":"/tmp/38452-ram_cosmos/kernels/game.ent"},{"path":"/tmp/38452-ram_cosmos/scene.esn"}],"events":[{"kind":"published","id":"dodge.step@1","generation":7}]}}"#,
-        &comp_req.req_preview,
-    );
-    assert!(comp_ok);
-    assert!(comp_sum.contains("written: kernels/game.ent, ram_cosmos/scene.esn"));
-    assert!(comp_sum.contains("published: dodge.step@1 g7"));
-    assert!(comp_sum.contains("> kernel dodge.step@1"));
-
-    // Universe spawn + attention produce concrete semantic summaries (no bare JSON keys).
-    let (tx_u, _rx_u) = channel();
-    let uni_in = entelechy_protocol::Incoming::new(
-        r#"{"id":5,"op":"universe","action":"spawn","name":"ram_cosmos","checkout":true,"text":"param glow: f32 = 1.0;"}"#,
-        entelechy_protocol::Reply::Connection(tx_u),
-        false,
-        "socket 1".into(),
-    );
-    let uni_req = summarize_protocol_request(&uni_in);
-    assert!(uni_req.detail.starts_with("spawn ram_cosmos"));
-    let (uni_ok, uni_sum) = summarize_protocol_envelope(
-        &uni_req.op,
-        r#"{"id":5,"ok":{"action":"spawn","branch":"ram_cosmos","checked_out":true,"universe":{"id":"u2","world_hash":"deadbeefcafebabe"}}}"#,
-        &uni_req.req_preview,
-    );
-    assert!(uni_ok);
-    assert!(uni_sum.contains("spawn · ram_cosmos · u2 · #deadbeef · active"));
-    assert!(uni_sum.contains("> param glow: f32 = 1.0;"));
-
-    let (att_ok, att_sum) = summarize_protocol_envelope(
-        "attention",
-        r##"{"id":6,"ok":{"mark":{"label":"core","uv":[0.5,0.5]},"probe":{"pixel":[640,360],"hex":"#E8B84B"},"frame":{"width":1280,"height":720,"png_base64":"AAAA"}}}"##,
-        "",
-    );
-    assert!(att_ok);
-    assert!(att_sum.contains("mark \"core\""));
-    assert!(att_sum.contains("probe (640,360) #E8B84B"));
-    assert!(att_sum.contains("frame 1280x720"));
-    assert!(!att_sum.contains("png_base64"));
-
-    let (ok_err, sum_err) = summarize_protocol_envelope(
-        "publish",
-        r#"{"id":7,"error":{"message":"bad param","path":"kernels/game.ent","line":14}}"#,
-        "",
-    );
-    assert!(!ok_err);
-    assert_eq!(sum_err, "kernels/game.ent:14: bad param");
-
-    // Trial commit + help produce rich details and touched-kernel extraction.
-    let (tx_t, _rx_t) = channel();
-    let trial_in = entelechy_protocol::Incoming::new(
-        r#"{"id":8,"op":"trial","commit":true,"documents":[{"path":"kernels/fire8.ent","text":"kernel fire.magic@1 {\n  requires { field.write; }\n}"}]}"#,
-        entelechy_protocol::Reply::Connection(tx_t),
-        false,
-        "socket 1".into(),
-    );
-    let trial_req = summarize_protocol_request(&trial_in);
-    assert_eq!(trial_req.detail, "commit kernels/fire8.ent");
-    let trial_env = r#"{"id":8,"ok":{"passed":true,"committed":true,"frame_ms":0.04,"documents":[{"path":"/tmp/fire/kernels/fire8.ent"}],"events":[{"kind":"published","id":"fire.magic@1","generation":3}]}}"#;
-    let (trial_ok, trial_sum) =
-        summarize_protocol_envelope(&trial_req.op, trial_env, &trial_req.req_preview);
-    assert!(trial_ok);
-    assert!(trial_sum.contains("promoted · 0.04ms · kernels/fire8.ent"));
-    assert!(trial_sum.contains("published: fire.magic@1 g3"));
-    assert_eq!(
-        extract_touched_kernels_from_envelope(trial_env),
-        vec!["fire.magic@1".to_owned()]
-    );
-
-    let (tx_h, _rx_h) = channel();
-    let help_in = entelechy_protocol::Incoming::new(
-        r#"{"id":9,"op":"help","name":"bit_and"}"#,
-        entelechy_protocol::Reply::Connection(tx_h),
-        false,
-        "socket 1".into(),
-    );
-    assert_eq!(summarize_protocol_request(&help_in).detail, "bit_and");
-
-    // Hot-starting `:serve 127.0.0.1:0` binds a live TCP/WS listener on the fly.
-    let (warm, _, _) = Warm::open_for_window(
-        "jit",
-        entelechy_session::Limits::default(),
-        entelechy_gpu::Wait::blocking(),
-    )
-    .unwrap();
-    let stage = StageEnv {
-        warm: Arc::new(warm),
-        backend_name: "jit",
-        base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
-        serve: false,
-        listen_bound: None,
-        show_while_building: false,
-    };
-    let (mut session, mut play) = stage.open_empty(false).unwrap();
-    let mut hooks = DevHooks {
-        stage,
-        empty_stage: true,
-        loading: None,
-        pending_open: None,
-        requests: None,
-        requests_tx: None,
-        #[cfg(feature = "studio")]
-        stdio_serving: false,
-        origins: Vec::new(),
-        #[cfg(feature = "studio")]
-        protocol_taps: Vec::new(),
-        pending_watches: Vec::new(),
-        client_agents: std::collections::HashMap::new(),
-        agent_supervisor: None,
-        deferred: VecDeque::new(),
-        answers: entelechy_protocol::Answers::new(),
-        folder: Vec::new(),
-        folder_allow: Vec::new(),
-    };
-    #[cfg(feature = "studio")]
-    assert!(!hooks.protocol_status().serving);
-    let started = hooks
-        .start_serve(Some("127.0.0.1:0".into()), &mut session, &mut play)
-        .expect("hot-start protocol listener");
-    assert!(started.contains("entelechy mcp --attach 127.0.0.1:"));
-    #[cfg(feature = "studio")]
-    {
-        let st = hooks.protocol_status();
-        assert!(st.serving);
-        assert!(st.attach_command().is_some());
-    }
-}
-
-#[test]
 fn parses_agent_flag_and_enables_serve() {
     let options = parse(&[
         "--agent".to_owned(),
@@ -363,86 +169,9 @@ fn parses_agent_flag_and_enables_serve() {
 }
 
 #[test]
-fn parses_minimal_and_studio_flags() {
-    let default_opts = parse(&[]).expect("default options");
-    assert!(!default_opts.minimal);
-    let min_opts = parse(&["--minimal".to_owned(), "--serve".to_owned()]).expect("--minimal");
-    assert!(min_opts.minimal);
-    assert!(min_opts.serve);
-    let studio_opts = parse(&["--minimal".to_owned(), "--studio".to_owned()]).expect("--studio");
-    assert!(!studio_opts.minimal);
-}
-
-#[test]
-fn desktop_capsule_auto_points_to_real_keygen_command() {
-    let (warm, _, _) = Warm::open_for_window(
-        "jit",
-        entelechy_session::Limits::default(),
-        entelechy_gpu::Wait::blocking(),
-    )
-    .unwrap();
-    let stage = StageEnv {
-        warm: Arc::new(warm),
-        backend_name: "jit",
-        base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
-        serve: false,
-        listen_bound: None,
-        show_while_building: false,
-    };
-    let (mut session, mut play) = stage.open_empty(false).unwrap();
-    let mut hooks = DevHooks {
-        stage,
-        empty_stage: true,
-        loading: None,
-        pending_open: None,
-        requests: None,
-        requests_tx: None,
-        #[cfg(feature = "studio")]
-        stdio_serving: false,
-        origins: Vec::new(),
-        #[cfg(feature = "studio")]
-        protocol_taps: Vec::new(),
-        pending_watches: Vec::new(),
-        client_agents: std::collections::HashMap::new(),
-        agent_supervisor: None,
-        deferred: VecDeque::new(),
-        answers: entelechy_protocol::Answers::new(),
-        folder: Vec::new(),
-        folder_allow: Vec::new(),
-    };
-    let err = hooks
-        .pack_capsule(
-            PathBuf::from("world.entc"),
-            PathBuf::from("auto"),
-            None,
-            &mut session,
-            &mut play,
-        )
-        .expect_err("desktop `:capsule ... auto` must ask for an explicit .pqkey file");
-    assert!(
-        err.contains("entelechy keygen --suite ml-dsa-65 --out creator.pqkey"),
-        "unexpected error: {err}"
-    );
-    assert!(
-        err.contains(":capsule world.entc creator.pqkey"),
-        "unexpected error: {err}"
-    );
-    assert!(
-        !err.contains("identity new"),
-        "must not point to nonexistent `identity new`: {err}"
-    );
-}
-
-#[test]
-fn player_usage_documents_four_tab_inspector_and_entc_capsules() {
+fn player_usage_documents_multiverse_stage_and_entc_capsules() {
     let usage = crate::USAGE;
-    assert!(usage.contains("4-tab Studio Inspector"));
-    assert!(!usage.contains("3-tab Studio Inspector"));
-    assert!(usage.contains("CAPSULE"));
-    assert!(usage.contains("GRAPH"));
-    assert!(usage.contains("DEBUG"));
-    assert!(usage.contains("SESSION"));
+    assert!(usage.contains("Multiverse Stage"));
     assert!(usage.contains("<scene.esn|world.entc>"));
     assert!(usage.contains("chooses a .esn scene, .entc capsule"));
     assert!(usage.contains("dropping a .esn, .entc, .replay"));
@@ -465,7 +194,6 @@ fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
         .display()
         .to_string();
 
-    // 1. Multiple local `.entc` capsules (matches `entelechy-player arcade30/capsules/*.entc`).
     let opts = parse(&[
         cap_a.display().to_string(),
         cap_b.display().to_string(),
@@ -482,7 +210,6 @@ fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
         ]
     );
 
-    // 2. Mixed `.esn` + `.entc` and `.entc` + `.esn`.
     let mixed_a = parse(&[logo.clone(), cap_b.display().to_string()]).expect("esn + entc parses");
     assert!(mixed_a.session.scene.is_some());
     assert!(mixed_a.capsule.is_none());
@@ -499,7 +226,6 @@ fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
         [ExtraWorld::Scene(p)] if p.ends_with("logo/scene.esn")
     ));
 
-    // 3. Remote `ent://` + `https://...entc` branch naming.
     let ent = format!("ent://{}", "ab".repeat(32));
     let url = "https://worlds.example.org/arcade/demo.entc?v=1".to_owned();
     let remote = parse(&[ent.clone(), url.clone()]).expect("remote multi-capsule parses");
@@ -520,7 +246,6 @@ fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
         "demo"
     );
 
-    // 4. Combining multiple worlds with `--organ` is still refused.
     let err = parse(&[
         "--organ".to_owned(),
         "dummy".to_owned(),

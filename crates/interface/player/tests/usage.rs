@@ -24,7 +24,7 @@ fn help_prints_the_usage_and_succeeds() {
             "--input",
             "--output",
             "--backend",
-            "4-tab Studio Inspector",
+            "Multiverse Stage",
             ".entc",
         ] {
             assert!(text.contains(named), "{flag} leaves out {named}: {text}");

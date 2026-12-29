@@ -486,7 +486,6 @@ fn main() -> ExitCode {
         requested: window,
         pointer_mode: args.pointer.unwrap_or(app.pointer),
         audio_allowed: !args.no_audio,
-        studio_mounted: false,
         fullscreen: args.fullscreen,
     };
     let mut runner = WindowRunner::new(

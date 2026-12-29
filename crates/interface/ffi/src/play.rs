@@ -4,6 +4,8 @@
 //! meanings, pad mapping, the frame data line and replays belong to the
 //! play.
 
+#[cfg(feature = "full")]
+use std::ffi::CStr;
 use std::ffi::{CString, c_char, c_int};
 #[cfg(feature = "full")]
 use std::path::Path;
@@ -13,6 +15,67 @@ use entelechy_stage::{Frame, PadAxis, PadButton, PointerLook, View, hud};
 use crate::{EntelechyField, EntelechySession, c_string, clock, enter, guarded, text};
 #[cfg(feature = "full")]
 use crate::{EntelechyFiles, OPEN_ERROR, Opening, opened};
+
+#[cfg(feature = "full")]
+const EMPTY_STAGE_CS: &CStr = match CStr::from_bytes_until_nul(
+    concat!(
+        "node void: kernel {\n",
+        "    requires { field.write; }\n",
+        "    output result: Image;\n",
+        "    domain = vec2(1, 1);\n",
+        "    compute { return vec4(0.0, 0.0, 0.0, 1.0); }\n",
+        "}\n",
+        "output result <- void.result;\n\0"
+    )
+    .as_bytes(),
+) {
+    Ok(s) => s,
+    Err(_) => unreachable!(),
+};
+
+#[cfg(feature = "full")]
+fn panel_sig(pixels: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (pixels.len() as u64);
+    let step = (pixels.len() / 64).max(1);
+    for &p in pixels.iter().step_by(step) {
+        h ^= u64::from(p);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(feature = "full")]
+pub(crate) fn stage_overlay_panel(
+    stage_frame: &entelechy_session::StageFrame,
+    win_w: u32,
+    win_h: u32,
+    scale_px: u32,
+) -> hud::Panel {
+    let labels: Vec<String> = stage_frame
+        .tiles
+        .iter()
+        .map(|tile| {
+            let n = tile.index + 1;
+            if tile.error.is_some() {
+                format!("[{n}] {} · err", tile.branch)
+            } else {
+                format!("[{n}] {} · {:.1}ms", tile.branch, tile.frame_ms)
+            }
+        })
+        .collect();
+    let badges: Vec<hud::MultiverseTileBadge<'_>> = stage_frame
+        .tiles
+        .iter()
+        .zip(labels.iter())
+        .map(|(tile, label)| hud::MultiverseTileBadge {
+            cell: tile.cell,
+            label,
+            focused: tile.focused,
+            failed: tile.error.is_some(),
+        })
+        .collect();
+    hud::multiverse_overlay(&badges, win_w, win_h, scale_px)
+}
 
 /// A pad button by its name in the header.
 fn pad_button(name: &str) -> Option<PadButton> {
@@ -111,10 +174,6 @@ pub unsafe extern "C" fn entelechy_play_typed(
     };
     let typed = typed.to_owned();
     guarded(&mut s, |s| {
-        #[cfg(feature = "full")]
-        if s.studio_handle_typed_ime(&typed) {
-            return 0;
-        }
         s.play.typed(&typed);
         0
     })
@@ -128,8 +187,8 @@ pub unsafe extern "C" fn entelechy_play_typed(
 pub unsafe extern "C" fn entelechy_play_pointer(session: *mut EntelechySession, x: f32, y: f32) {
     if let Some(mut s) = unsafe { enter(session) } {
         #[cfg(feature = "full")]
-        if s.studio_handle_pointer(x, y) {
-            return;
+        {
+            s.last_pointer = (x, y);
         }
         s.play.pointer(x, y);
     }
@@ -159,8 +218,6 @@ pub unsafe extern "C" fn entelechy_play_pointer_moved(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_release(session: *mut EntelechySession) {
     if let Some(mut s) = unsafe { enter(session) } {
-        #[cfg(feature = "full")]
-        s.studio_on_release();
         s.play.release_all();
     }
 }
@@ -177,8 +234,25 @@ pub unsafe extern "C" fn entelechy_play_button(
 ) {
     if let (Some(mut s), Ok(which)) = (unsafe { enter(session) }, u8::try_from(which)) {
         #[cfg(feature = "full")]
-        if s.studio_handle_button(which, down != 0) {
-            return;
+        if which == 0
+            && down != 0
+            && s.session.stage_is_active()
+            && let Some(stage_frame) = &s.stage_frame
+        {
+            let (cx, cy) = (s.last_pointer.0 as u32, s.last_pointer.1 as u32);
+            if let Some(idx) = stage_frame.tiles.iter().position(|t| {
+                let c = t.cell;
+                cx >= c.x
+                    && cy >= c.y
+                    && cx < c.x.saturating_add(c.width)
+                    && cy < c.y.saturating_add(c.height)
+            }) && idx != s.session.stage_focused_index()
+                && s.session.stage_focus_index(idx).is_ok()
+            {
+                s.blank_stage_sig = None;
+                s.play.wake();
+                return;
+            }
         }
         s.play.button(which, down != 0);
     }
@@ -191,10 +265,6 @@ pub unsafe extern "C" fn entelechy_play_button(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_wheel(session: *mut EntelechySession, x: f32, y: f32) {
     if let Some(mut s) = unsafe { enter(session) } {
-        #[cfg(feature = "full")]
-        if s.studio_handle_wheel(y) {
-            return;
-        }
         s.play.wheel(x, y);
     }
 }
@@ -240,6 +310,80 @@ pub unsafe extern "C" fn entelechy_play_axis(
     0
 }
 
+/// Returns the canonical empty-stage `.esn` source shared with Native Rust
+/// Player so browser hosts open the exact same live empty stage with zero
+/// duplicated scene source.
+#[cfg(feature = "full")]
+#[unsafe(no_mangle)]
+pub extern "C" fn entelechy_play_empty_stage_source() -> *const c_char {
+    EMPTY_STAGE_CS.as_ptr()
+}
+
+/// Sets or clears the centered native Rust [`hud::StageCard`] rendered inside
+/// the canvas (matching Native Rust Player's empty stage & boot card).
+///
+/// Passing `badge == NULL` clears the stage card. Passing `progress < 0.0`
+/// displays the resting empty-stage card.
+///
+/// # Safety
+/// `session` is a live session; `badge`, `title`, and `detail` are NULL or
+/// NUL-terminated UTF-8 strings.
+#[cfg(feature = "full")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_set_stage_card(
+    session: *mut EntelechySession,
+    badge: *const c_char,
+    title: *const c_char,
+    detail: *const c_char,
+    progress: f32,
+    failed: c_int,
+) -> c_int {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return -1;
+    };
+    let badge = unsafe { text(badge) }.map(str::to_owned);
+    let title = unsafe { text(title) }
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let detail = unsafe { text(detail) }.unwrap_or_default().to_owned();
+    guarded(&mut s, |s| {
+        match badge {
+            None => s.play.set_stage_card(None),
+            Some(badge) => {
+                let progress = (progress >= 0.0 && progress.is_finite()).then_some(progress);
+                s.play.set_stage_card(Some(hud::StageCard {
+                    badge,
+                    title,
+                    progress,
+                    failed: failed != 0,
+                    detail,
+                }));
+            }
+        }
+        s.blank_stage_sig = None;
+        s.play.wake();
+        0
+    })
+}
+
+/// Updates held modifier key flags (`shift`, `ctrl`, `alt`, `meta`).
+///
+/// # Safety
+/// `session` is a live session.
+#[cfg(feature = "full")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_modifiers(
+    session: *mut EntelechySession,
+    shift: c_int,
+    ctrl: c_int,
+    alt: c_int,
+    meta: c_int,
+) {
+    if let Some(mut s) = unsafe { enter(session) } {
+        s.play.modifiers(shift != 0, ctrl != 0, alt != 0, meta != 0);
+    }
+}
+
 /// How many pads are connected, what `pads()` reads; a negative count
 /// is none.
 ///
@@ -283,8 +427,19 @@ pub unsafe extern "C" fn entelechy_play_frame(
             if s.session.stage_is_active() {
                 let win_w = width.round().max(1.0) as u32;
                 let win_h = height.round().max(1.0) as u32;
-                let scale_px = view.scale.round().max(1.0) as u32;
-                let stage_frame = s.studio_evaluate_stage_frame(view, win_w, win_h, scale_px);
+                let (focused_ctx, base_ctx, sync_due) = s.play.take_stage_contexts(view);
+                if sync_due {
+                    for line in s.session.sync_lines() {
+                        s.play.say(line);
+                    }
+                }
+                let stage_frame = s.session.evaluate_stage_frame(
+                    &focused_ctx,
+                    &base_ctx,
+                    win_w,
+                    win_h,
+                    view.scale,
+                );
                 *s.report.borrow_mut() = CString::default();
                 s.last_report = stage_frame.focused_report.clone();
                 if let Some(focused_tile) = stage_frame.tiles.get(stage_frame.focused_index) {
@@ -301,74 +456,25 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     s.shown = None;
                     s.sound_fresh = false;
                 }
-                s.compare_frame = None;
                 s.stage_frame = Some(stage_frame);
                 return 0;
             }
             s.stage_frame = None;
-            s.studio.host.stage.clear();
-            let suppressed = s.play.replaying();
-            if let Some((branch_a, branch_b)) = s
-                .studio
-                .host
-                .compare
-                .branches()
-                .filter(|_| s.studio.host.is_active(suppressed))
-                .map(|(a, b)| (a.to_owned(), b.to_owned()))
-            {
-                let win_w = width.round().max(1.0) as u32;
-                let win_h = height.round().max(1.0) as u32;
-                let scale_px = view.scale.round().max(1.0) as u32;
-                if let Some(pair) = s.studio_evaluate_compare_frame(
-                    view, &branch_a, &branch_b, win_w, win_h, scale_px,
-                ) {
-                    *s.report.borrow_mut() = CString::default();
-                    s.last_report = pair.focused_report.clone();
-                    s.shown = pair.left.picture.map(|pic| (pic, pair.focused_sound));
-                    s.sound_fresh = pair.focused_sound.is_some();
-                    if let Some(report) = &pair.focused_report
-                        && let Some(look) = s.play.pointer_look(&mut s.session, report)
-                    {
-                        s.pointer_look = Some(look);
-                    }
-                    s.compare_frame = Some(pair);
-                    return 0;
-                }
-            }
-            s.compare_frame = None;
         }
         s.sound_fresh = false;
-        #[cfg(feature = "full")]
-        let (studio_changed, studio_ui_only) = s.studio_prepare_frame(view);
-        #[cfg(feature = "full")]
-        if studio_ui_only {
-            return 0;
-        }
-        #[cfg(feature = "full")]
-        let scene_view = s.studio_scene_view(view);
-        #[cfg(not(feature = "full"))]
-        let scene_view = view;
-        let eval_started = clock();
-        match s.play.frame(&mut s.session, scene_view) {
+        match s.play.frame(&mut s.session, view) {
             Frame::Wait => {
                 #[cfg(feature = "full")]
                 if let Some(panel) = s.play.panel() {
-                    let hud_sig = entelechy_studio::host::panel_sig(&panel.pixels);
-                    let _ = s.studio_prepare_frame(view);
+                    let hud_sig = panel_sig(&panel.pixels);
                     let win_w = view.window[0].round().max(1.0) as u32;
                     let win_h = view.window[1].round().max(1.0) as u32;
-                    let pen_rev = s.studio.host.pen_panel().map_or(0, |(_, r)| r);
-                    let insp_rev = s.studio.host.inspector_overlay_rev();
-                    let sig = (win_w, win_h, pen_rev, insp_rev, hud_sig);
-                    if s.blank_stage_sig != Some(sig) || s.studio_wants_ui_redraw() {
+                    let sig = (win_w, win_h, hud_sig);
+                    if s.blank_stage_sig != Some(sig) {
                         s.blank_stage_sig = Some(sig);
                         return 0;
                     }
                     return 1;
-                }
-                #[cfg(feature = "full")]
-                if s.shown.is_some() && (studio_changed || s.studio_wants_ui_redraw()) {
-                    return 0;
                 }
                 1
             }
@@ -381,31 +487,9 @@ pub unsafe extern "C" fn entelechy_play_frame(
                 #[cfg(feature = "full")]
                 {
                     s.blank_stage_sig = None;
-                    let now = clock();
-                    let elapsed_ms = ((now - eval_started) * 1000.0) as f32;
-                    s.studio.record_frame_ms(elapsed_ms);
-                    let suppressed = s.play.replaying();
-                    let probe_changed = s.studio.host.sample_probe_if_due(
-                        suppressed,
-                        &mut s.session,
-                        &s.play,
-                        display_handle,
-                        now,
-                    );
-                    let scope_changed = s.studio.host.sample_field_scope_if_due(
-                        suppressed,
-                        &mut s.session,
-                        &s.play,
-                        now,
-                    );
-                    if probe_changed || scope_changed {
-                        s.studio_refresh_overlays_post_eval(view, now);
-                    }
                     *s.report.borrow_mut() = CString::default();
                     s.last_report = Some(shown.report.clone());
                 }
-                #[cfg(not(feature = "full"))]
-                let _ = eval_started;
                 s.shown = Some((display_handle, shown.sound));
                 s.sound_fresh = shown.sound.is_some();
                 if let Some(look) = s.play.pointer_look(&mut s.session, &shown.report) {
@@ -441,81 +525,22 @@ pub unsafe extern "C" fn entelechy_play_present(
         if s.stage_frame.is_some() {
             match s.present_stage_on(&canvas) {
                 Ok(Some((placements, sizes))) => {
-                    s.studio.mark_inspector_uploaded();
                     if let Some(stage_frame) = &s.stage_frame {
-                        let _ = s.studio.host.stage.update_presented_placements(
-                            stage_frame,
-                            &placements,
-                            &sizes,
-                            &mut s.play,
-                        );
+                        let focused_size = sizes
+                            .get(stage_frame.focused_index)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        let placed = placements
+                            .get(stage_frame.focused_index)
+                            .copied()
+                            .map(entelechy_stage::PlacedRect::from);
+                        s.play.landed_rect(placed, focused_size);
                     }
                     return 0;
                 }
                 Ok(None) => return 1,
                 Err(message) => return s.fail(message),
             }
-        }
-        #[cfg(feature = "full")]
-        if s.compare_frame.is_some() {
-            let started = clock();
-            let win_w = s.last_view.0.round().max(1.0) as u32;
-            let win_h = s.last_view.1.round().max(1.0) as u32;
-            let scale_px = s.last_view.2.round().max(1.0) as u32;
-            let viewport = s.studio_scene_viewport(win_w, win_h, scale_px);
-            match s.present_compare_on(&canvas, viewport) {
-                Ok(Some((placed, size))) => {
-                    s.studio.mark_inspector_uploaded();
-                    let path = if placed.is_some() {
-                        "presented on the device"
-                    } else {
-                        "window not ready"
-                    };
-                    s.play
-                        .placed_in(placed, size, path, false, clock() - started);
-                    return 0;
-                }
-                Ok(None) => return 1,
-                Err(message) => return s.fail(message),
-            }
-        }
-        let Some((picture, _)) = s.shown else {
-            #[cfg(feature = "full")]
-            if s.play.panel().is_some() {
-                return match s.present_blank_with_studio_overlay(&canvas) {
-                    Ok(Some(())) => {
-                        s.studio.mark_inspector_uploaded();
-                        0
-                    }
-                    Ok(None) => 1,
-                    Err(message) => s.fail(message),
-                };
-            }
-            return 1;
-        };
-        let started = clock();
-        #[cfg(feature = "full")]
-        if s.studio_active() {
-            let win_w = s.last_view.0.round().max(1.0) as u32;
-            let win_h = s.last_view.1.round().max(1.0) as u32;
-            let scale_px = s.last_view.2.round().max(1.0) as u32;
-            let viewport = s.studio_scene_viewport(win_w, win_h, scale_px);
-            let presented = s.present_with_studio_overlay(&canvas, picture, viewport);
-            return match presented {
-                Ok(Some((placement, size))) => {
-                    s.studio.mark_inspector_uploaded();
-                    let path = if placement.is_some() {
-                        "presented on the device"
-                    } else {
-                        "window not ready"
-                    };
-                    s.play
-                        .placed_in(placement, size, path, false, clock() - started);
-                    0
-                }
-                Ok(None) => 1,
-                Err(message) => s.fail(message),
-            };
         }
         let panel = s.play.panel().cloned();
         let reticle = s
@@ -551,6 +576,18 @@ pub unsafe extern "C" fn entelechy_play_present(
                 dirty_rows: None,
             }),
         };
+        let Some((picture, _)) = s.shown else {
+            #[cfg(feature = "full")]
+            if overlay.is_some() {
+                return match s.present_blank_on(&canvas, overlay) {
+                    Ok(Some(())) => 0,
+                    Ok(None) => 1,
+                    Err(message) => s.fail(message),
+                };
+            }
+            return 1;
+        };
+        let started = clock();
         match s.present_on(&canvas, picture, overlay) {
             Ok(Some((placement, size))) => {
                 let path = if placement.is_some() {
@@ -632,87 +669,20 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                 if let Some(mark) = s.play.active_reticle() {
                     hud::stamp_reticle(mark, &mut s.pixels, width, height);
                 }
-                if let Some((panel, _)) = s.studio.host.stage.overlay_panel() {
-                    hud::stamp_keyed(panel, &mut s.pixels, width, height);
+                let scale_px = s.last_view.2.round().max(1.0) as u32;
+                let overlay_panel = stage_overlay_panel(&stage_frame, width, height, scale_px);
+                if !overlay_panel.pixels.is_empty() {
+                    hud::stamp_keyed(&overlay_panel, &mut s.pixels, width, height);
                 }
-                s.studio.mark_inspector_uploaded();
-                let _ = s.studio.host.stage.update_presented_placements(
-                    &stage_frame,
-                    &placements,
-                    &sizes,
-                    &mut s.play,
-                );
-            }
-            return 0;
-        }
-        #[cfg(feature = "full")]
-        if let Some(pair) = s.compare_frame.clone() {
-            s.pixels.clear();
-            s.pixels
-                .resize(width as usize * height as usize, 0x000A_0B0E);
-            let scale_px = s.last_view.2.round().max(1.0) as u32;
-            let vp = if is_live_size && s.studio_active() {
-                s.studio_scene_viewport(width, height, scale_px)
-            } else {
-                entelechy_stage::Placement {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                }
-            };
-            let backdrop = s.studio.host.backdrop_transform(s.play.replaying());
-            let (clip_a, clip_b) = s.studio.host.compare.split_clips(vp);
-            let img_a = pair.left.picture.and_then(|h| s.session.picture(h).ok());
-            let img_b = pair.right.picture.and_then(|h| s.session.picture(h).ok());
-            let mut placed_a = entelechy_stage::PlacedRect::default();
-            let mut size_a = (0u32, 0u32);
-            if let Some(img) = &img_a {
-                size_a = (img.width(), img.height());
-                placed_a = entelechy_stage::place_in_viewport(size_a.0, size_a.1, vp, backdrop);
-                let _ = entelechy_stage::present_into_transformed(
-                    img.pixels(),
-                    size_a.0,
-                    size_a.1,
-                    clip_a,
-                    placed_a,
-                    width,
-                    height,
-                    &mut s.pixels,
-                );
-            }
-            if let Some(img) = &img_b {
-                let (wb, hb) = (img.width(), img.height());
-                let placed_b = entelechy_stage::place_in_viewport(wb, hb, vp, backdrop);
-                let _ = entelechy_stage::present_into_transformed(
-                    img.pixels(),
-                    wb,
-                    hb,
-                    clip_b,
-                    placed_b,
-                    width,
-                    height,
-                    &mut s.pixels,
-                );
-                if size_a == (0, 0) {
-                    size_a = (wb, hb);
-                    placed_a = placed_b;
-                }
-            }
-            if is_live_size {
-                if s.studio_active() {
-                    let mut buf = std::mem::take(&mut s.pixels);
-                    s.studio_stamp_cpu_pixels(&mut buf, width, height);
-                    s.pixels = buf;
-                    s.studio.mark_inspector_uploaded();
-                }
-                s.play.placed_in(
-                    (placed_a.width > 0.0 && placed_a.height > 0.0).then_some(placed_a),
-                    size_a,
-                    "downloaded and blitted",
-                    img_a.is_some() || img_b.is_some(),
-                    clock() - started,
-                );
+                let focused_size = sizes
+                    .get(stage_frame.focused_index)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let placed = placements
+                    .get(stage_frame.focused_index)
+                    .copied()
+                    .map(entelechy_stage::PlacedRect::from);
+                s.play.landed_rect(placed, focused_size);
             }
             return 0;
         }
@@ -727,39 +697,6 @@ pub unsafe extern "C" fn entelechy_play_pixels(
         let (pixels, (shown_width, shown_height)) = &s.picture;
         s.pixels.clear();
         s.pixels.resize(width as usize * height as usize, 0);
-        #[cfg(feature = "full")]
-        let viewport = if is_live_size && s.studio_active() {
-            let scale_px = s.last_view.2.round().max(1.0) as u32;
-            s.studio_scene_viewport(width, height, scale_px)
-        } else {
-            entelechy_stage::Placement {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            }
-        };
-        #[cfg(feature = "full")]
-        let placed_rect = {
-            let backdrop = if is_live_size && s.studio_active() {
-                s.studio.host.backdrop_transform(s.play.replaying())
-            } else {
-                entelechy_stage::BackdropTransform::IDENTITY
-            };
-            let rect =
-                entelechy_stage::place_in_viewport(*shown_width, *shown_height, viewport, backdrop);
-            entelechy_stage::present_into_transformed(
-                pixels,
-                *shown_width,
-                *shown_height,
-                viewport,
-                rect,
-                width,
-                height,
-                &mut s.pixels,
-            )
-        };
-        #[cfg(not(feature = "full"))]
         let placement = entelechy_stage::present(
             pixels,
             *shown_width,
@@ -769,39 +706,13 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             &mut s.pixels,
         );
         if is_live_size {
-            #[cfg(feature = "full")]
-            if s.studio_active() {
-                let mut buf = std::mem::take(&mut s.pixels);
-                s.studio_stamp_cpu_pixels(&mut buf, width, height);
-                s.pixels = buf;
-                s.studio.mark_inspector_uploaded();
-            } else {
-                if let Some(mark) = s.play.active_reticle() {
-                    hud::stamp_reticle(mark, &mut s.pixels, width, height);
-                }
-                if let Some(panel) = s.play.panel() {
-                    hud::stamp(panel, &mut s.pixels, width, height);
-                }
+            if let Some(mark) = s.play.active_reticle() {
+                hud::stamp_reticle(mark, &mut s.pixels, width, height);
             }
-            #[cfg(not(feature = "full"))]
-            {
-                if let Some(mark) = s.play.active_reticle() {
-                    hud::stamp_reticle(mark, &mut s.pixels, width, height);
-                }
-                if let Some(panel) = s.play.panel() {
-                    hud::stamp(panel, &mut s.pixels, width, height);
-                }
+            if let Some(panel) = s.play.panel() {
+                hud::stamp(panel, &mut s.pixels, width, height);
             }
             let size = (*shown_width, *shown_height);
-            #[cfg(feature = "full")]
-            s.play.placed_in(
-                (placed_rect.width > 0.0 && placed_rect.height > 0.0).then_some(placed_rect),
-                size,
-                "downloaded and blitted",
-                downloaded,
-                clock() - started,
-            );
-            #[cfg(not(feature = "full"))]
             s.play.placed(
                 Some(placement),
                 size,
@@ -970,13 +881,7 @@ pub unsafe extern "C" fn entelechy_play_replaying(session: *const EntelechySessi
 /// `session` is NULL or a live session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_resting(session: *const EntelechySession) -> c_int {
-    unsafe { enter(session) }.is_some_and(|s| {
-        #[cfg(feature = "full")]
-        if s.studio_wants_ui_redraw() {
-            return false;
-        }
-        s.play.resting()
-    }) as c_int
+    unsafe { enter(session) }.is_some_and(|s| s.play.resting()) as c_int
 }
 
 /// Whether the loaded scene needs a compute GPU (`wgpu`) rather than WebGL2 or

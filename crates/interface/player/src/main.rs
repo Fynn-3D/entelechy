@@ -44,9 +44,6 @@ fn main() -> ExitCode {
     }
 
     let mut requests = None;
-    let mut requests_tx = None;
-    #[cfg(feature = "studio")]
-    let mut stdio_serving = false;
     let mut listen_bound = None;
     let interactive_banner = entelechy_session::banner::should_print();
     if options.serve {
@@ -81,14 +78,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        requests_tx = Some(sender.clone());
         if let Err(error) = entelechy_protocol::stdin_into(sender) {
             eprintln!("error: cannot read standard input: {error}");
             return ExitCode::FAILURE;
-        }
-        #[cfg(feature = "studio")]
-        {
-            stdio_serving = true;
         }
         requests = Some(receiver);
         if !interactive_banner {
@@ -152,7 +144,6 @@ fn main() -> ExitCode {
             }
             Target::Organ(spec) => format!("organ · {spec}"),
             Target::Capsule { spec, .. } => format!("pq capsule · {spec}"),
-            Target::ForkedCapsule { title, .. } => format!("fork · {title}"),
             Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
     };
@@ -261,14 +252,7 @@ fn main() -> ExitCode {
         loading,
         pending_open: None,
         requests,
-        requests_tx,
-        #[cfg(feature = "studio")]
-        stdio_serving,
-        origins: options.origins,
-        #[cfg(feature = "studio")]
-        protocol_taps: Vec::new(),
         pending_watches: Vec::new(),
-        client_agents: std::collections::HashMap::new(),
         agent_supervisor,
         deferred: VecDeque::new(),
         answers: entelechy_protocol::Answers::new(),
@@ -280,16 +264,9 @@ fn main() -> ExitCode {
         requested: options.window,
         pointer_mode: options.pointer_mode,
         audio_allowed: !options.no_audio,
-        studio_mounted: !options.minimal,
         fullscreen: options.fullscreen,
     };
     let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
-    #[cfg(feature = "studio")]
-    if options.serve && !options.minimal {
-        runner
-            .inspector_mut()
-            .open_tab(entelechy_player::inspector::InspectorTab::Session);
-    }
     runner.say();
     runner.run()
 }

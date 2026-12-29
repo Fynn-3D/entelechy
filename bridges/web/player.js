@@ -56,7 +56,7 @@ function written(event) {
   return event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.isComposing ? event.key : "";
 }
 
-const HELD = new Set(["Tab", "Escape", "F1", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F12", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Space"]);
+const HELD = new Set(["Tab", "Escape", "F5", "F6", "F7", "F8", "F9", "F10", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Space"]);
 const CODE_KEYS = {
   Space: "Space", Enter: "Enter", NumpadEnter: "Enter", Escape: "Escape",
   Backspace: "Backspace", Tab: "Tab",
@@ -203,13 +203,12 @@ class EntelechyPlayer {
   /// Plays `entelechy` (an EntelechyInPage with its scene open) on `canvas`, the
   /// page's window, with `shown` a canvas over it that takes no pointer,
   /// where the GPU presents.
-  constructor(entelechy, canvas, shown, pointer = "free", studio = false) {
+  constructor(entelechy, canvas, shown, pointer = "free") {
     this.entelechy = entelechy;
     this.x = entelechy.x;
     this.canvas = canvas;
     this.shown = shown;
     this.pointer = pointer || "free";
-    this.studio = Boolean(studio) && typeof this.x.entelechy_play_set_studio === "function";
     this.context = canvas.getContext("2d");
     const promising = (name) =>
       typeof this.x[name] !== "function"
@@ -255,26 +254,12 @@ class EntelechyPlayer {
     this.swallowedButton = null;
     this.lockFailedOnce = false;
     this.composing = false;
-    this.customPointerActive = false;
-    this.lastStudioCursor = "default";
-    this.lastTouchMode = false;
     this.touchPoints = new Map();
     this.touchGesture = null;
-    this.longPressTimer = 0;
-    this.longPressOrigin = null;
-    this.longPressFired = false;
-    this.imeInput = null;
-    this.imeComposing = false;
-    this.onStudioAction = null;
-    this.onStudioDownload = null;
-    this.lastStudioDownload = null;
     this.shownIdPtr = 0;
     this.shownIdLen = 0;
     this.soundFieldPtr = 0;
     this.cleanups = [];
-    if (this.studio) {
-      this.x.entelechy_play_set_studio(this.session, 1);
-    }
     this.listen();
   }
 
@@ -282,7 +267,7 @@ class EntelechyPlayer {
   /// pairs, or [path, length] for a file the page's server keeps, read
   /// from there when it is read), on `backend`, or as the Player does
   /// when none is named: the GPU, else the JIT, else the interpreter.
-  static async open({ glue, host, wasm, files, scene, replay, backend, pointer, canvas, shown, studio = false, onloading, onpreparing, enforceComputeGpu = false }) {
+  static async open({ glue, host, wasm, files, scene, replay, backend, pointer, canvas, shown, onloading, onpreparing, enforceComputeGpu = false }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     const entelechy = await EntelechyInPage.load(glue, host, wasm);
     if (onloading) entelechy.onloading = onloading;
@@ -297,29 +282,27 @@ class EntelechyPlayer {
     const on = backend || "best";
     if (replay) await entelechy.openReplay(replay, on);
     else await entelechy.open(scene, on, { enforceComputeGpu });
-    return new EntelechyPlayer(entelechy, canvas, shown, pointer, studio);
+    return new EntelechyPlayer(entelechy, canvas, shown, pointer);
   }
 
   /// Opens a signed `.entc` PQ World Capsule or compiled `.bundle` directly
-  /// into the Web Player (optionally mounting the native Rust Studio UI).
-  static async openBundle({ glue, host, wasm, bytes, backend, pointer, canvas, shown, studio = false, onloading, onpreparing, enforceComputeGpu = false }) {
+  /// into the Web Player.
+  static async openBundle({ glue, host, wasm, bytes, backend, pointer, canvas, shown, onloading, onpreparing, enforceComputeGpu = false }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     const entelechy = await EntelechyInPage.load(glue, host, wasm);
     if (onloading) entelechy.onloading = onloading;
     if (onpreparing) entelechy.onpreparing = onpreparing;
     const on = backend || "best";
     const trust = await entelechy.openBundle(bytes, on, { enforceComputeGpu });
-    const player = new EntelechyPlayer(entelechy, canvas, shown, pointer, studio);
+    const player = new EntelechyPlayer(entelechy, canvas, shown, pointer);
     player.capsuleTrust = trust;
     return player;
   }
 
   /// Opens the canonical native Rust `EMPTY_STAGE` (zero target file) with
-  /// the live Rust `hud::stage_card` and mounted Studio, matching launching
-  /// native `entelechy-player` with no arguments. Optional `files` (such as
-  /// `/packages/*.entpkg`) are mounted before opening so the Node Picker
-  /// Catalog is populated immediately on Web empty stages.
-  static async openEmptyStage({ glue, host, wasm, files = [], backend, pointer, canvas, shown, studio = true, onloading, onpreparing }) {
+  /// the live Rust `hud::stage_card`, matching launching native
+  /// `entelechy-player` with no arguments.
+  static async openEmptyStage({ glue, host, wasm, files = [], backend, pointer, canvas, shown, onloading, onpreparing }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     const entelechy = await EntelechyInPage.load(glue, host, wasm);
     if (onloading) entelechy.onloading = onloading;
@@ -335,7 +318,7 @@ class EntelechyPlayer {
     entelechy.put("__stage__/scene.esn", new TextEncoder().encode(src));
     const on = backend || "best";
     await entelechy.open("__stage__/scene.esn", on, { enforceComputeGpu: false });
-    const player = new EntelechyPlayer(entelechy, canvas, shown, pointer, studio);
+    const player = new EntelechyPlayer(entelechy, canvas, shown, pointer);
     const rawBackend = player.backendName();
     const badge = rawBackend === "gpu" ? "web · webgpu" : rawBackend ? `web · ${rawBackend}` : "web · ready";
     const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
@@ -376,206 +359,6 @@ class EntelechyPlayer {
     return this.entelechy.session;
   }
 
-  setStudio(mounted) {
-    if (typeof this.x.entelechy_play_set_studio !== "function") return;
-    this.studio = Boolean(mounted);
-    this.hands.push(() => {
-      if (this.session) this.x.entelechy_play_set_studio(this.session, mounted ? 1 : 0);
-    });
-  }
-
-  studioActive() {
-    if (!this.session || typeof this.x.entelechy_play_studio_active !== "function") return false;
-    return this.x.entelechy_play_studio_active(this.session) === 1;
-  }
-
-  studioWantsPointerFree() {
-    if (!this.session || typeof this.x.entelechy_play_studio_wants_pointer_free !== "function") return false;
-    return this.x.entelechy_play_studio_wants_pointer_free(this.session) === 1;
-  }
-
-  studioWantsTextInput() {
-    if (!this.session || typeof this.x.entelechy_play_studio_wants_text_input !== "function") return false;
-    return this.x.entelechy_play_studio_wants_text_input(this.session) === 1;
-  }
-
-  studioWantsGraphKeys() {
-    if (!this.session || typeof this.x.entelechy_play_studio_wants_graph_keys !== "function") return false;
-    return this.x.entelechy_play_studio_wants_graph_keys(this.session) === 1;
-  }
-
-  setStudioTouchMode(touch) {
-    const next = Boolean(touch);
-    this.lastTouchMode = next;
-    if (!this.session || typeof this.x.entelechy_play_studio_set_touch !== "function") return;
-    this.x.entelechy_play_studio_set_touch(this.session, next ? 1 : 0);
-  }
-
-  studioPan(dx, dy) {
-    if (!this.session || typeof this.x.entelechy_play_studio_pan !== "function") return false;
-    return this.x.entelechy_play_studio_pan(this.session, dx, dy) === 1;
-  }
-
-  studioZoom(x, y, factor) {
-    if (!this.session || typeof this.x.entelechy_play_studio_zoom !== "function") return false;
-    return this.x.entelechy_play_studio_zoom(this.session, x, y, factor) === 1;
-  }
-
-  syncVirtualKeyboard() {
-    if (!this.imeInput) return;
-    const want = this.lastTouchMode && this.studioWantsTextInput();
-    if (want) {
-      if (document.activeElement !== this.imeInput) {
-        try {
-          this.imeInput.focus({ preventScroll: true });
-        } catch {
-          try { this.imeInput.focus(); } catch {}
-        }
-      }
-    } else if (document.activeElement === this.imeInput) {
-      try { this.imeInput.blur(); } catch {}
-    }
-  }
-
-  /// Sets or clears the live MCP bridge listen address displayed in Studio's
-  /// `SESSION` tab (e.g. `"127.0.0.1:7788"` when bridged by `serve.mjs --mcp`).
-  setProtocolBridge(listenAddr) {
-    if (!this.session || typeof this.x.entelechy_play_studio_set_bridge !== "function") return;
-    if (!listenAddr) {
-      this.x.entelechy_play_studio_set_bridge(this.session, 0);
-      return;
-    }
-    this.entelechy.withText(listenAddr, (ptr) => this.x.entelechy_play_studio_set_bridge(this.session, ptr));
-  }
-
-  /// Exports the active Studio workspace layout (dock, dimensions, maximized,
-  /// skin theme, active tab, pane splits, graph mode) so switching worlds via
-  /// drag-and-drop preserves the human's layout identically to Native Player.
-  async saveStudioLayout() {
-    if (!this.session || typeof this.x.entelechy_play_studio_save_layout !== "function") return "";
-    return this.entelechy.inTurn(() => {
-      if (!this.session) return "";
-      this.handOver();
-      const ptr = this.x.entelechy_play_studio_save_layout(this.session);
-      if (!ptr || this.entelechy.memory()[ptr] === 0) return "";
-      return this.entelechy.text(ptr);
-    });
-  }
-
-  /// Restores a Studio workspace layout previously captured by `saveStudioLayout`.
-  loadStudioLayout(layout) {
-    if (!layout || !this.session || typeof this.x.entelechy_play_studio_load_layout !== "function") return;
-    this.entelechy.withText(layout, (ptr) => this.x.entelechy_play_studio_load_layout(this.session, ptr));
-    this.studio = this.studioActive();
-  }
-
-  syncStudioHostSideEffects() {
-    if (!this.session) return;
-    const mem = this.entelechy.memory();
-    if (typeof this.x.entelechy_play_studio_cursor === "function" && !this.customPointerActive) {
-      const ptr = this.x.entelechy_play_studio_cursor(this.session);
-      const cur = ptr && mem[ptr] !== 0 ? this.entelechy.text(ptr) : "default";
-      if (cur !== this.lastStudioCursor) {
-        this.lastStudioCursor = cur;
-        this.canvas.style.cursor = cur === "default" ? "" : cur;
-      }
-    }
-    this.syncVirtualKeyboard();
-    if (typeof this.x.entelechy_play_studio_take_copy === "function") {
-      const ptr = this.x.entelechy_play_studio_take_copy(this.session);
-      if (ptr && mem[ptr] !== 0 && navigator.clipboard?.writeText) {
-        const copied = this.entelechy.text(ptr);
-        if (copied) navigator.clipboard.writeText(copied).catch(() => {});
-      }
-    }
-    if (typeof this.x.entelechy_play_studio_take_action === "function") {
-      const ptr = this.x.entelechy_play_studio_take_action(this.session);
-      if (ptr && this.entelechy.memory()[ptr] !== 0) {
-        const action = this.entelechy.text(ptr);
-        if (action.startsWith("download:")) {
-          const filename = action.slice("download:".length) || "world.entc";
-          this.drainStudioDownload(filename);
-        } else if (action.startsWith("fullscreen:")) {
-          const mode = action.slice("fullscreen:".length);
-          if (this.onStudioAction?.(action) !== true && typeof document !== "undefined") {
-            const target = this.canvas?.parentElement || this.canvas;
-            const isFs = Boolean(document.fullscreenElement);
-            const wantFs = mode === "on" ? true : mode === "off" ? false : !isFs;
-            if (wantFs && !isFs) {
-              target?.requestFullscreen?.()?.catch?.(() => {});
-            } else if (!wantFs && isFs) {
-              document.exitFullscreen?.()?.catch?.(() => {});
-            }
-          }
-        } else if (action && this.onStudioAction) {
-          setTimeout(() => {
-            if (!this.disposed) this.onStudioAction?.(action);
-          }, 0);
-        }
-      }
-    }
-  }
-
-  /// Drains verified `.entc` capsule bytes queued by `:capsule` and triggers a
-  /// browser file download (or hands them to `onStudioDownload` when set).
-  drainStudioDownload(filename) {
-    if (!this.session || typeof this.x.entelechy_play_studio_take_download !== "function") return;
-    const lenPtr = this.x.entelechy_alloc(4);
-    if (!lenPtr) return;
-    let bytes = null;
-    try {
-      const ptr = this.x.entelechy_play_studio_take_download(this.session, lenPtr);
-      const len = new Uint32Array(this.x.memory.buffer, lenPtr, 1)[0];
-      if (ptr && len > 0) {
-        bytes = new Uint8Array(this.x.memory.buffer, ptr, len).slice();
-      }
-    } finally {
-      this.x.entelechy_free(lenPtr, 4);
-    }
-    if (!bytes) return;
-    this.lastStudioDownload = { filename, bytes };
-    if (this.onStudioDownload?.(filename, bytes) === true) return;
-    try {
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch {}
-  }
-
-  /// Forks an active signed PQ capsule in-place with an explicit package store
-  /// (invoked after `"fork-need-packages:<name>"` when a capsule imports std packages).
-  async forkCapsuleWithFiles(name, files) {
-    if (!this.session || typeof this.x.entelechy_play_studio_fork_with_files !== "function") return false;
-    return this.entelechy.inTurn(() => {
-      if (!this.session) return false;
-      const handle = this.x.entelechy_files();
-      if (!handle) return false;
-      try {
-        for (const [path, rawBytes] of files || []) {
-          const raw = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-          this.entelechy.withText(path, (pathPtr) => {
-            const bufPtr = this.x.entelechy_alloc(raw.length);
-            if (!bufPtr) return;
-            this.entelechy.memory().set(raw, bufPtr);
-            this.x.entelechy_files_put(handle, pathPtr, bufPtr, raw.length);
-            this.x.entelechy_free(bufPtr, raw.length);
-          });
-        }
-        return this.entelechy.withText(name || "", (namePtr) =>
-          this.x.entelechy_play_studio_fork_with_files(this.session, name ? namePtr : 0, handle) === 0,
-        );
-      } finally {
-        this.x.entelechy_files_free(handle);
-      }
-    });
-  }
-
   /// Hands characters typed to the play.
   typed(text) {
     this.entelechy.withText(text, (at) => this.x.entelechy_play_typed(this.session, at));
@@ -586,32 +369,17 @@ class EntelechyPlayer {
     this.entelechy.withText(name, (at) => this.x.entelechy_play_key(this.session, at, down ? 1 : 0));
   }
 
-  /// Hands a full keyboard event (with modifiers and optional paste text)
-  /// through the embedded Rust Studio before falling through to the scene.
-  keyExt(name, typedText, down, repeat, mods, pasteText = "") {
-    if (typeof this.x.entelechy_play_key_ext !== "function") {
-      if (typedText && down) this.typed(typedText);
-      if (!repeat) this.key(name, down);
-      return;
+  /// Hands modifier flags to the play.
+  modifiers(event) {
+    if (typeof this.x.entelechy_play_modifiers === "function") {
+      this.x.entelechy_play_modifiers(
+        this.session,
+        event.shiftKey ? 1 : 0,
+        event.ctrlKey ? 1 : 0,
+        event.altKey ? 1 : 0,
+        event.metaKey ? 1 : 0,
+      );
     }
-    this.entelechy.withText(name, (namePtr) =>
-      this.entelechy.withText(typedText || "", (typedPtr) =>
-        this.entelechy.withText(pasteText || "", (pastePtr) =>
-          this.x.entelechy_play_key_ext(
-            this.session,
-            namePtr,
-            typedText ? typedPtr : 0,
-            down ? 1 : 0,
-            repeat ? 1 : 0,
-            mods.shift ? 1 : 0,
-            mods.ctrl ? 1 : 0,
-            mods.alt ? 1 : 0,
-            mods.meta ? 1 : 0,
-            pasteText ? pastePtr : 0,
-          ),
-        ),
-      ),
-    );
   }
 
   dispose() {
@@ -621,16 +389,8 @@ class EntelechyPlayer {
       clearTimeout(this.answerTimer);
       this.answerTimer = 0;
     }
-    if (this.longPressTimer) {
-      clearTimeout(this.longPressTimer);
-      this.longPressTimer = 0;
-    }
     this.touchPoints.clear();
     this.touchGesture = null;
-    if (this.imeInput) {
-      try { this.imeInput.remove(); } catch {}
-      this.imeInput = null;
-    }
     for (const off of this.cleanups) {
       try { off(); } catch {}
     }
@@ -726,12 +486,6 @@ class EntelechyPlayer {
     this.activeTouchId = null;
     this.touchPoints.clear();
     this.touchGesture = null;
-    this.longPressFired = false;
-    this.longPressOrigin = null;
-    if (this.longPressTimer) {
-      clearTimeout(this.longPressTimer);
-      this.longPressTimer = 0;
-    }
     this.hands.push(() => {
       if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
     });
@@ -746,130 +500,9 @@ class EntelechyPlayer {
       target.addEventListener(type, fn, opts);
       this.cleanups.push(() => target.removeEventListener(type, fn, opts));
     };
-    const modsOf = (event) => ({
-      shift: Boolean(event.shiftKey),
-      ctrl: Boolean(event.ctrlKey),
-      alt: Boolean(event.altKey),
-      meta: Boolean(event.metaKey),
-    });
-    const studioShortcut = (event, key) => {
-      const sc = event.ctrlKey || event.metaKey;
-      if (key === "F1" || key === "F4" || key === "F10" || key === "F12") return true;
-      if (sc && (key === "\\" || key === "F" || key === "K" || key === "P")) return true;
-      if (sc && (this.studioWantsGraphKeys() || this.studioWantsTextInput())) {
-        if (
-          key === "A" ||
-          key === "C" ||
-          key === "D" ||
-          key === "V" ||
-          key === "Z" ||
-          key === "Y" ||
-          key === "U"
-        ) {
-          return true;
-        }
-      }
-      if ((key === "Backspace" || key === "Delete") && (this.studioWantsGraphKeys() || this.studioWantsTextInput())) {
-        return true;
-      }
-      return false;
-    };
-
-    // Off-screen 16px input proxy so iOS Safari and Android Chrome summon the
-    // OS soft virtual keyboard & CJK IME whenever a Studio text box is focused
-    // (16px font-size prevents iOS Safari from auto-zooming the viewport).
-    if (this.studio && typeof document !== "undefined" && document.body) {
-      const ime = document.createElement("input");
-      ime.type = "text";
-      ime.autocomplete = "off";
-      ime.autocapitalize = "off";
-      ime.spellcheck = false;
-      ime.setAttribute("autocorrect", "off");
-      ime.setAttribute("enterkeyhint", "done");
-      ime.setAttribute("aria-label", "Studio input");
-      Object.assign(ime.style, {
-        position: "fixed",
-        left: "0px",
-        top: "0px",
-        width: "2px",
-        height: "2px",
-        opacity: "0.001",
-        fontSize: "16px",
-        color: "transparent",
-        background: "transparent",
-        caretColor: "transparent",
-        border: "0",
-        padding: "0",
-        outline: "none",
-        userSelect: "text",
-        webkitUserSelect: "text",
-        pointerEvents: "none",
-        zIndex: "-1",
-      });
-      document.body.appendChild(ime);
-      this.imeInput = ime;
-      on(ime, "compositionstart", () => {
-        this.imeComposing = true;
-      });
-      on(ime, "compositionend", (event) => {
-        this.imeComposing = false;
-        const committed = event.data || ime.value || "";
-        ime.value = "";
-        if (committed) {
-          this.hands.push(() => this.typed(committed));
-          if (!this.running && !this.disposed) this.run();
-        }
-      });
-      on(ime, "input", () => {
-        if (this.imeComposing) return;
-        const val = ime.value;
-        ime.value = "";
-        if (val) {
-          this.hands.push(() => this.typed(val));
-          if (!this.running && !this.disposed) this.run();
-        }
-      });
-      on(ime, "keydown", (event) => {
-        const key = codeKey(event);
-        const mods = modsOf(event);
-        const special =
-          key === "Backspace" ||
-          key === "Delete" ||
-          key === "Enter" ||
-          key === "Escape" ||
-          key === "Tab" ||
-          key === "ArrowLeft" ||
-          key === "ArrowRight" ||
-          key === "ArrowUp" ||
-          key === "ArrowDown" ||
-          key === "Home" ||
-          key === "End";
-        if (special) {
-          event.preventDefault();
-          event.stopPropagation();
-          this.hands.push(() => this.keyExt(key, "", true, event.repeat, mods, ""));
-          if (key === "Enter" || key === "Escape") {
-            setTimeout(() => this.syncVirtualKeyboard(), 30);
-          }
-          if (!this.running && !this.disposed) this.run();
-        } else if (!event.ctrlKey && !event.metaKey) {
-          // Let `input` / `compositionend` deliver the text cleanly without double-firing `window` keydown.
-          event.stopPropagation();
-        }
-      });
-    }
 
     on(window, "compositionstart", () => { this.composing = true; });
-    if (typeof document !== "undefined") {
-      on(document, "fullscreenchange", () => {
-        if (!this.session || this.disposed) return;
-        const isFs = Boolean(document.fullscreenElement);
-        this.x.entelechy_play_studio_set_fullscreen?.(this.session, isFs ? 1 : 0);
-        if (!this.running && !this.disposed) this.run();
-      });
-    }
     on(window, "compositionend", (event) => {
-      if (event.target === this.imeInput) return;
       this.composing = false;
       if (event.data) {
         const committed = event.data;
@@ -877,59 +510,26 @@ class EntelechyPlayer {
       }
     });
     on(window, "keydown", (event) => {
-      if (event.target === this.imeInput) return;
       const key = codeKey(event);
-      const mods = modsOf(event);
-      const hasExt = typeof this.x.entelechy_play_key_ext === "function";
-      if (HELD.has(event.key) || HELD.has(key) || (hasExt && studioShortcut(event, key))) {
+      if (HELD.has(event.key) || HELD.has(key)) {
         event.preventDefault();
       }
       if (!key) return;
       if (event.code && !event.repeat) this.downByCode.set(event.code, key);
       this.startSound().catch(() => {});
       const text = this.composing ? "" : written(event);
-      const sc = event.ctrlKey || event.metaKey;
-      // Only touch system clipboard when a text box is focused; graph node paste
-      // (`Ctrl+V` on canvas) uses Studio's in-memory clipboard with zero permission prompt.
-      if (
-        hasExt &&
-        sc &&
-        key === "V" &&
-        !event.repeat &&
-        this.studioWantsTextInput() &&
-        navigator.clipboard?.readText
-      ) {
-        event.preventDefault();
-        navigator.clipboard.readText()
-          .then((clip) => {
-            if (!this.disposed) this.hands.push(() => this.keyExt(key, "", true, false, mods, clip || ""));
-          })
-          .catch(() => {
-            if (!this.disposed) this.hands.push(() => this.keyExt(key, "", true, false, mods, ""));
-          });
-        if (!this.running && !this.disposed) this.run();
-        return;
-      }
-      if (hasExt) {
-        this.hands.push(() => this.keyExt(key, text, true, event.repeat, mods, ""));
-      } else {
-        if (text) this.hands.push(() => this.typed(text));
-        if (!event.repeat) this.hands.push(() => this.key(key, true));
-      }
+      this.hands.push(() => this.modifiers(event));
+      if (text) this.hands.push(() => this.typed(text));
+      if (!event.repeat) this.hands.push(() => this.key(key, true));
       if (!this.running && !this.disposed) this.run();
     });
     on(window, "keyup", (event) => {
-      if (event.target === this.imeInput) return;
       const key = (event.code && this.downByCode.get(event.code)) || codeKey(event);
-      const mods = modsOf(event);
       if (event.code) this.downByCode.delete(event.code);
       if (HELD.has(event.key) || HELD.has(key)) event.preventDefault();
       if (!key) return;
-      if (typeof this.x.entelechy_play_key_ext === "function") {
-        this.hands.push(() => this.keyExt(key, "", false, false, mods, ""));
-      } else {
-        this.hands.push(() => this.key(key, false));
-      }
+      this.hands.push(() => this.modifiers(event));
+      this.hands.push(() => this.key(key, false));
     });
     on(window, "blur", () => this.releaseAll());
     on(document, "visibilitychange", () => {
@@ -962,35 +562,11 @@ class EntelechyPlayer {
       ];
       return this.heldAt;
     };
-    const clearLongPress = () => {
-      if (this.longPressTimer) {
-        clearTimeout(this.longPressTimer);
-        this.longPressTimer = 0;
-      }
-      this.longPressOrigin = null;
-    };
-    const syncTouchModeQueued = (isTouch) => {
-      if (this.lastTouchMode !== isTouch) {
-        this.lastTouchMode = isTouch;
-        this.hands.push(() => this.setStudioTouchMode(isTouch));
-      }
-    };
-    // On mobile touch tap release, flush queued hands synchronously ONLY when
-    // no async WASM frame is currently suspended (`!this.inStep`) so
-    // `studioWantsTextInput()` updates inside iOS Safari's user-gesture stack.
-    const flushTouchKeyboardHint = () => {
-      if (!this.lastTouchMode || !this.imeInput) return;
-      if (this.session && !this.inStep && this.hands.length > 0) {
-        try { this.handOver(); } catch {}
-      }
-      this.syncVirtualKeyboard();
-    };
     on(this.canvas, "touchmove", (event) => {
       event.preventDefault();
     }, { passive: false });
     on(this.canvas, "pointermove", (event) => {
       const isTouch = event.pointerType === "touch";
-      syncTouchModeQueued(isTouch);
       if (isTouch) {
         if (!this.touchPoints.has(event.pointerId)) return;
         const pt = canvasPoint(event);
@@ -1000,28 +576,14 @@ class EntelechyPlayer {
           const midX = (pts[0][0] + pts[1][0]) * 0.5;
           const midY = (pts[0][1] + pts[1][1]) * 0.5;
           const dist = Math.max(1, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
-          const dx = midX - this.touchGesture.midX;
-          const dy = midY - this.touchGesture.midY;
           const factor = dist / this.touchGesture.dist;
           this.touchGesture.midX = midX;
           this.touchGesture.midY = midY;
           this.touchGesture.dist = dist;
-          const wantsStudio = this.studioWantsPointerFree();
-          const pinchFn = () => {
-            if (wantsStudio) {
-              if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) this.studioPan(dx, dy);
-              if (Math.abs(factor - 1.0) > 0.002) this.studioZoom(midX, midY, factor);
-            } else if (Math.abs(factor - 1.0) > 0.004) {
-              this.x.entelechy_play_wheel(this.session, 0, Math.log(factor) * 8.0);
-            }
-          };
-          this.hands.push(pinchFn);
+          if (Math.abs(factor - 1.0) > 0.004) {
+            this.hands.push(() => this.x.entelechy_play_wheel(this.session, 0, Math.log(factor) * 8.0));
+          }
           return;
-        }
-        if (this.longPressFired) return;
-        if (this.longPressOrigin) {
-          const moved = Math.hypot(pt[0] - this.longPressOrigin[0], pt[1] - this.longPressOrigin[1]);
-          if (moved > 10 * scale()) clearLongPress();
         }
         if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
           return;
@@ -1038,7 +600,7 @@ class EntelechyPlayer {
         }
         return;
       }
-      if (this.pointer === "lock" && !this.studioWantsPointerFree()) {
+      if (this.pointer === "lock") {
         if (event.buttons !== 0 && this.x.entelechy_play_pointer_moved) {
           const [dx, dy] = [event.movementX * s, event.movementY * s];
           this.hands.push(() => this.x.entelechy_play_pointer_moved(this.session, dx, dy));
@@ -1058,7 +620,6 @@ class EntelechyPlayer {
     });
     on(this.canvas, "pointerdown", (event) => {
       const isTouch = event.pointerType === "touch";
-      syncTouchModeQueued(isTouch);
       this.canvas.focus({ preventScroll: true });
       event.preventDefault();
       this.startSound().catch(() => {});
@@ -1073,8 +634,6 @@ class EntelechyPlayer {
           try { this.canvas.setPointerCapture(event.pointerId); } catch {}
         }
         if (this.touchPoints.size === 2) {
-          // Second finger landed: promote cleanly into two-finger pan + pinch-zoom.
-          clearLongPress();
           if (this.activeTouchId !== null) {
             this.activeTouchId = null;
             this.hands.push(() => {
@@ -1091,36 +650,14 @@ class EntelechyPlayer {
         }
         this.activeTouchId = event.pointerId;
         this.touchGesture = null;
-        this.longPressFired = false;
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
         this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 1));
-        clearLongPress();
-        if (this.studioActive() && this.studioWantsPointerFree()) {
-          this.longPressOrigin = [x, y];
-          this.longPressTimer = setTimeout(() => {
-            this.longPressTimer = 0;
-            if (this.disposed || this.touchPoints.size !== 1 || this.activeTouchId !== event.pointerId) return;
-            this.longPressFired = true;
-            this.longPressOrigin = null;
-            if (navigator.vibrate) {
-              try { navigator.vibrate(12); } catch {}
-            }
-            this.hands.push(() => {
-              if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
-              this.x.entelechy_play_pointer(this.session, x, y);
-              this.x.entelechy_play_button(this.session, 1, 1);
-              this.x.entelechy_play_button(this.session, 1, 0);
-            });
-            if (!this.running && !this.disposed) this.run();
-          }, 450);
-        }
         if (!this.running && !this.disposed) this.run();
         return;
       }
 
       const button = BUTTON[event.button] ?? 0;
-      const wantsFree = this.studioWantsPointerFree();
-      if (!wantsFree && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
+      if ((this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
           this.lockFailedOnce = true;
@@ -1136,7 +673,7 @@ class EntelechyPlayer {
           this.canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
-      if (this.pointer !== "lock" || wantsFree) {
+      if (this.pointer !== "lock") {
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
       }
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 1));
@@ -1145,20 +682,11 @@ class EntelechyPlayer {
     const releasePointer = (event) => {
       const isTouch = event.pointerType === "touch" || this.touchPoints.has(event.pointerId);
       if (isTouch) {
-        clearLongPress();
         this.touchPoints.delete(event.pointerId);
         if (this.touchGesture?.mode === "pinch") {
           if (this.touchPoints.size === 0) {
             this.touchGesture = null;
           }
-          return;
-        }
-        if (this.longPressFired) {
-          if (this.touchPoints.size === 0) {
-            this.longPressFired = false;
-            this.activeTouchId = null;
-          }
-          flushTouchKeyboardHint();
           return;
         }
         if (this.activeTouchId !== event.pointerId) {
@@ -1171,7 +699,6 @@ class EntelechyPlayer {
           this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
         }
         this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 0));
-        flushTouchKeyboardHint();
         return;
       }
       const button = BUTTON[event.button] ?? 0;
@@ -1179,7 +706,7 @@ class EntelechyPlayer {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && (this.pointer !== "lock" || this.studioWantsPointerFree())) {
+      if (event.type === "pointerup" && this.pointer !== "lock") {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
@@ -1200,18 +727,6 @@ class EntelechyPlayer {
     on(this.canvas, "contextmenu", (event) => event.preventDefault());
     on(this.canvas, "wheel", (event) => {
       event.preventDefault();
-      // Trackpad pinch-to-zoom arrives as `wheel` with `ctrlKey === true` in modern browsers.
-      if (event.ctrlKey && this.studioActive() && typeof this.x.entelechy_play_studio_zoom === "function") {
-        const [x, y] = canvasPoint(event);
-        const factor = Math.exp(-event.deltaY * 0.01);
-        this.hands.push(() => {
-          if (!this.studioZoom(x, y, factor)) {
-            const unit = event.deltaMode === 1 ? 1 : 1 / 40;
-            this.x.entelechy_play_wheel(this.session, event.deltaX * unit, -event.deltaY * unit);
-          }
-        });
-        return;
-      }
       const unit = event.deltaMode === 1 ? 1 : 1 / 40;
       // Lines, y positive away from the person.
       const [x, y] = [event.deltaX * unit, -event.deltaY * unit];
@@ -1382,8 +897,6 @@ class EntelechyPlayer {
         await this.play();
         await this.show();
         const look = this.entelechy.pointerLook();
-        if (look === "system") this.customPointerActive = false;
-        else if (look !== null) this.customPointerActive = true;
         wear(this.canvas, look);
       } else if (framed < 0) {
         // The title holds what the page has room for; the console the whole.
@@ -1397,7 +910,6 @@ class EntelechyPlayer {
           }
         }
       }
-      this.syncStudioHostSideEffects();
     } finally {
       this.inStep = false;
     }

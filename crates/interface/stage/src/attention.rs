@@ -486,7 +486,7 @@ pub struct MentionRecord {
     pub progress: Option<String>,
     /// Atom Pen stroke ids attached to this mention.
     pub stroke_ids: Vec<u64>,
-    /// Graph node selected in the Studio Inspector when this mention was sent.
+    /// Active graph node selected by an inspector when this mention was sent.
     pub selected_node: Option<String>,
     /// Active F6 preview node when this mention was sent, if any.
     pub preview_node: Option<String>,
@@ -1298,7 +1298,7 @@ impl Attention {
         self.selected_node.as_deref()
     }
 
-    /// Mirrors the Studio Inspector `GRAPH` tab's selected node into shared attention.
+    /// Mirrors an inspector's selected graph node into shared attention.
     pub fn set_selected_node(&mut self, node: Option<String>) {
         if self.selected_node != node {
             self.selected_node = node;

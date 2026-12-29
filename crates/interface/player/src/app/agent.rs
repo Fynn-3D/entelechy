@@ -1,7 +1,5 @@
 //! Optional local resident AI worker supervisor (`--agent` / `ENTELECHY_AGENT_CMD`).
 
-use super::protocol_tap::truncate_chars;
-
 /// Optional local resident AI worker hosted by `entelechy-player --agent <cmd>`.
 /// Strictly opt-in via explicit CLI flag or `ENTELECHY_AGENT_CMD` — never
 /// triggered by `.esn` scenes or `.entc` capsules.
@@ -75,24 +73,6 @@ impl AgentSupervisor {
             }
         }
         false
-    }
-
-    pub(crate) fn status_line(&mut self) -> String {
-        if self.poll()
-            && let Some(child) = &self.child
-        {
-            return format!(
-                "agent running (pid {}) · {} · {}",
-                child.id(),
-                self.listen_addr,
-                truncate_chars(&self.cmd, 48)
-            );
-        }
-        let why = self.last_exit.as_deref().unwrap_or("stopped");
-        format!(
-            "agent {why} · {} · run `:agent restart`",
-            truncate_chars(&self.cmd, 48)
-        )
     }
 
     pub(crate) fn stop(&mut self) {

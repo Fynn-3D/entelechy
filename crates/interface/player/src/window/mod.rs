@@ -2,13 +2,10 @@
 //! fallback + `cpal` audio + `gilrs` gamepads) for both `entelechy-player`
 //! and standalone exported applications (`entelechy-runner`).
 
-#[cfg(feature = "studio")]
-mod actions;
 mod audio_sync;
 mod events;
 mod frame;
 mod overlays;
-mod studio;
 
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
@@ -31,7 +28,6 @@ use crate::gamepad::Gamepad;
 use crate::sound_worker::SoundWorker;
 
 use audio_sync::PendingAudioStart;
-use studio::StudioSlot;
 
 /// The window `window()` reads before one opens, when none was asked for.
 pub const DEFAULT_WINDOW: (u32, u32) = (960, 540);
@@ -82,15 +78,12 @@ pub struct WindowConfig {
     pub pointer_mode: PointerMode,
     /// Whether opening the system audio output is permitted.
     pub audio_allowed: bool,
-    /// Whether the optional built-in Studio UI starts mounted (`false` in
-    /// standalone `entelechy-runner` and `--minimal` Player launches).
-    pub studio_mounted: bool,
     /// Whether the window launches directly into borderless fullscreen (`--fullscreen`).
     pub fullscreen: bool,
 }
 
-/// Host callbacks differentiating the developer `entelechy-player` from a
-/// standalone `entelechy-runner` application.
+/// Host callbacks differentiating the live `entelechy-player` from a standalone
+/// `entelechy-runner` application.
 pub trait WindowHooks: Sized {
     /// Initial window title before the session names one.
     fn initial_title(&self) -> &str;
@@ -137,8 +130,8 @@ pub trait WindowHooks: Sized {
         false
     }
 
-    /// Opens a dropped `.esn`, `.replay`, or project folder in place; returns
-    /// true if switched.
+    /// Opens a dropped `.esn`, `.entc`, `.replay`, or project folder in place;
+    /// returns true if switched.
     fn drop_path(
         &mut self,
         _path: std::path::PathBuf,
@@ -147,93 +140,6 @@ pub trait WindowHooks: Sized {
         _view: View,
     ) -> bool {
         false
-    }
-
-    /// Opens a `.esn`, `.replay`, `.entc`, URI, or project folder requested via the
-    /// interactive command bar (`:open <path>`); returns true if switched.
-    fn open_path(
-        &mut self,
-        path: std::path::PathBuf,
-        session: &mut Session,
-        play: &mut Play,
-        view: View,
-    ) -> bool {
-        if path.as_os_str().is_empty() {
-            return self.open_shortcut(session, play, view);
-        }
-        self.drop_path(path, session, play, view)
-    }
-
-    /// Forks the currently loaded PQ capsule's signed source documents into a
-    /// live editable session overlay (`:fork [name]`); returns true if switched.
-    fn fork_capsule(
-        &mut self,
-        _name: Option<String>,
-        _session: &mut Session,
-        _play: &mut Play,
-        _view: View,
-    ) -> bool {
-        false
-    }
-
-    /// Compiles and Post-Quantum signs the active live scene into a `.entc`
-    /// World Capsule (`:capsule <out.entc> <key.pqkey> [title]`), inheriting
-    /// any `forked_from` parent world hash and embedding IR proof certificates.
-    fn pack_capsule(
-        &mut self,
-        _out: std::path::PathBuf,
-        _key: std::path::PathBuf,
-        _title: Option<String>,
-        _session: &mut Session,
-        _play: &mut Play,
-    ) -> Result<String, String> {
-        Err("signing PQ capsules is unavailable in standalone runner mode".into())
-    }
-
-    /// Current live Creation Protocol / MCP server status for the Inspector.
-    #[cfg(feature = "studio")]
-    fn protocol_status(&self) -> crate::inspector::ProtocolStatus {
-        crate::inspector::ProtocolStatus::default()
-    }
-
-    /// Hot-starts the local Creation Protocol / MCP listener on `addr`
-    /// (defaulting to `127.0.0.1:7788` when `None`).
-    fn start_serve(
-        &mut self,
-        _addr: Option<String>,
-        _session: &mut Session,
-        _play: &mut Play,
-    ) -> Result<String, String> {
-        Err("protocol serving is unavailable in standalone runner mode".into())
-    }
-
-    /// Executes a single raw JSON Creation Protocol request line from the
-    /// Inspector `CMD` console, returning `(op_name, ok, summary_text)`.
-    fn run_protocol_json(
-        &mut self,
-        _line: &str,
-        _session: &mut Session,
-        _play: &mut Play,
-        _view: View,
-        _displayed: Option<entelechy_kernel::Handle>,
-    ) -> Result<(String, bool, String), String> {
-        Err("creation protocol is unavailable in standalone runner mode".into())
-    }
-
-    /// Inspects, restarts, or stops the optional resident `--agent` worker
-    /// process configured by the user (`status`, `restart`, or `stop`).
-    fn agent_control(
-        &mut self,
-        _action: &str,
-        _session: &mut Session,
-        _play: &mut Play,
-    ) -> Result<String, String> {
-        Err("resident --agent supervisor is unavailable in standalone runner mode".into())
-    }
-
-    /// Short active backend name (`gpu`, `jit`, `cpu`) for the Inspector header.
-    fn backend_name(&self) -> &str {
-        "native"
     }
 }
 
@@ -257,6 +163,8 @@ pub struct WindowRunner<H> {
     last_frame: Option<entelechy_kernel::Image>,
     /// Last output picture dimensions in pixels.
     pub last_size: (u32, u32),
+    /// Last presented Multiverse Stage tile cells for click-to-focus.
+    stage_cells: Vec<Placement>,
     audio: Option<Audio>,
     sound_worker: Option<SoundWorker>,
     starting_audio: Option<PendingAudioStart>,
@@ -268,26 +176,13 @@ pub struct WindowRunner<H> {
     pointer_look: Option<play::PointerLook>,
     pointer_mode: PointerMode,
     cursor: (f64, f64),
-    cursor_in_window: bool,
     held: Option<(f64, f64)>,
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
     composing: bool,
-    /// Optional pluggable Studio + Multiverse Stage slot (ZST when built without `studio`).
-    studio: StudioSlot,
-    /// Last OS cursor icon applied by Studio / Atom Pen (single source of truth
-    /// so OS cursor always reflects live state even when `StudioHost` already
-    /// refreshed its logical cursor internally).
-    #[cfg(feature = "studio")]
-    applied_cursor: Option<CursorIcon>,
-    /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
-    #[cfg(not(feature = "studio"))]
     pen_cursor_applied: bool,
-    /// Smoothed wall-clock total frame cost including GPU `show()` present wait
-    /// (captures Metal swapchain backpressure missed by CPU submit time alone).
-    last_full_frame_ms: Option<f32>,
     /// Next scheduled periodic redraw deadline while the scene is resting so
-    /// `about_to_wait` never spin-loops `window.request_redraw()` at 1,000+ FPS.
+    /// `about_to_wait` never spin-loops `window.request_redraw()` on Windows.
     next_resting_redraw: Option<Instant>,
     /// Most recent GPU presentation error already printed to stderr, used to
     /// deduplicate repeated swapchain/device-lost notices while keeping Player alive.
@@ -296,6 +191,7 @@ pub struct WindowRunner<H> {
     /// cleanly to callers of [`Self::run_checked`] instead of exiting silently.
     fatal_error: Option<String>,
 }
+
 impl<H: WindowHooks> WindowRunner<H> {
     /// Creates a new window runner around `session`, `play`, and `hooks`.
     pub fn new(
@@ -311,8 +207,6 @@ impl<H: WindowHooks> WindowRunner<H> {
             PointerMode::Hold => "hold",
             PointerMode::Lock => "lock",
         });
-        let mut studio = StudioSlot::new(config.studio_mounted);
-        studio.set_fullscreen(config.fullscreen);
         Self {
             session,
             play,
@@ -328,6 +222,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             last_output: None,
             last_frame: None,
             last_size: (0, 0),
+            stage_cells: Vec::new(),
             audio: None,
             sound_worker: None,
             starting_audio: None,
@@ -339,17 +234,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             pointer_look: None,
             pointer_mode: config.pointer_mode,
             cursor: (0.0, 0.0),
-            cursor_in_window: true,
             held: None,
             swallowed_button: None,
             modifiers: ModifiersState::empty(),
             composing: false,
-            studio,
-            #[cfg(feature = "studio")]
-            applied_cursor: None,
-            #[cfg(not(feature = "studio"))]
             pen_cursor_applied: false,
-            last_full_frame_ms: None,
             next_resting_redraw: None,
             last_present_error: None,
             fatal_error: None,
@@ -368,23 +257,13 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_output
     }
 
-    /// Physical 2-pane split viewport reserved for the live 3D scene (full
-    /// window when Inspector is collapsed or floating, side/top pane when
-    /// docked, empty `0x0` when Inspector is maximized).
-    fn scene_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
-        self.studio
-            .scene_viewport(self.play.is_standalone(), win_w, win_h, scale_px)
-    }
-
     /// Current physical scene viewport dimensions, scale factor, and audio queue state.
     pub fn view(&self) -> View {
         let (window, scale) = match &self.window {
             Some(window) => {
                 let size = window.inner_size();
                 let scale = window.scale_factor() as f32;
-                let dims = if let Some(frozen) = self.studio.frozen_resize_dims() {
-                    frozen
-                } else if size.width == 0 || size.height == 0 {
+                let dims = if size.width == 0 || size.height == 0 {
                     // Minimized window on Windows reports `0x0`: keep the last valid
                     // non-zero viewport so scenes reading `window()` never fail.
                     let (fw, fh) = if self.last_size.0 > 0 && self.last_size.1 > 0 {
@@ -394,33 +273,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     };
                     [fw as f32, fh as f32]
                 } else {
-                    #[cfg(feature = "studio")]
-                    let dims = {
-                        let raw = View {
-                            window: [size.width as f32, size.height as f32],
-                            scale,
-                            rate: 0.0,
-                            queued: 0,
-                        };
-                        self.studio
-                            .effective_scene_view(
-                                raw,
-                                self.play.is_standalone(),
-                                self.play.replaying(),
-                            )
-                            .window
-                    };
-                    #[cfg(not(feature = "studio"))]
-                    let dims = {
-                        let scale_px = scale.round().max(1.0) as u32;
-                        let vp = self.scene_viewport(size.width, size.height, scale_px);
-                        if vp.width > 0 && vp.height > 0 {
-                            [vp.width as f32, vp.height as f32]
-                        } else {
-                            [size.width as f32, size.height as f32]
-                        }
-                    };
-                    dims
+                    [size.width as f32, size.height as f32]
                 };
                 (dims, scale)
             }
@@ -434,6 +287,19 @@ impl<H: WindowHooks> WindowRunner<H> {
             scale,
             rate: self.audio.as_ref().map_or(0.0, |audio| audio.rate() as f32),
             queued: self.audio.as_ref().map_or(0, Audio::queued),
+        }
+    }
+
+    fn window_pixel_size(&self, view: View) -> (u32, u32) {
+        match &self.window {
+            Some(window) => {
+                let s = window.inner_size();
+                (s.width.max(1), s.height.max(1))
+            }
+            None => (
+                view.window[0].round().max(1.0) as u32,
+                view.window[1].round().max(1.0) as u32,
+            ),
         }
     }
 
@@ -455,7 +321,6 @@ impl<H: WindowHooks> WindowRunner<H> {
         confirmed
     }
 
-    /// Evaluates and presents one window frame.
     /// Refreshes the window's title from [`WindowHooks::title`].
     pub fn update_title(&self) {
         if let Some(window) = &self.window {
@@ -470,9 +335,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_output = None;
         self.last_frame = None;
         self.last_size = (0, 0);
-        self.last_full_frame_ms = None;
-        self.studio.on_scene_switch();
-        self.sync_inspector_cursor();
+        self.stage_cells.clear();
         self.audio = None;
         self.audio_failed = false;
         self.pointer_look = Some(play::PointerLook::System);
@@ -509,14 +372,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             .map_or(self.fullscreen_requested, |w| w.fullscreen().is_some())
     }
 
-    /// Enters or exits native borderless fullscreen mode and synchronizes Studio chrome.
+    /// Enters or exits native borderless fullscreen mode.
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
         self.fullscreen_requested = fullscreen;
         if let Some(window) = &self.window {
             let mode = fullscreen.then(|| Fullscreen::Borderless(window.current_monitor()));
             window.set_fullscreen(mode);
         }
-        self.studio.set_fullscreen(fullscreen);
         self.next_resting_redraw = None;
         self.play.wake();
         if let Some(window) = &self.window {
@@ -530,81 +392,30 @@ impl<H: WindowHooks> WindowRunner<H> {
         let next = !self.is_fullscreen();
         self.set_fullscreen(next)
     }
-    #[cfg(feature = "studio")]
-    fn sync_inspector_cursor(&mut self) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        if !self.play.is_standalone() && self.play.pen_active() {
-            if self.applied_cursor != Some(CursorIcon::Crosshair) {
-                window.set_cursor(CursorIcon::Crosshair);
-                self.applied_cursor = Some(CursorIcon::Crosshair);
-            }
-            return;
-        }
-        let want = if self.studio_active() {
-            let _ = self.studio.sync_cursor_hint();
-            match self.studio.cursor() {
-                crate::inspector::InspectorCursor::Default => CursorIcon::Default,
-                crate::inspector::InspectorCursor::Grab => CursorIcon::Grab,
-                crate::inspector::InspectorCursor::Grabbing => CursorIcon::Grabbing,
-                crate::inspector::InspectorCursor::ResizeEW => CursorIcon::EwResize,
-                crate::inspector::InspectorCursor::ResizeNS => CursorIcon::NsResize,
-                crate::inspector::InspectorCursor::ResizeNWSE => CursorIcon::NwseResize,
-                crate::inspector::InspectorCursor::Crosshair => CursorIcon::Crosshair,
-                crate::inspector::InspectorCursor::Text => CursorIcon::Text,
-            }
-        } else {
-            CursorIcon::Default
-        };
-        if self.applied_cursor != Some(want) {
-            window.set_cursor(want);
-            self.applied_cursor = Some(want);
-        }
-    }
-
-    #[cfg(not(feature = "studio"))]
-    fn sync_inspector_cursor(&mut self) {}
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(not(feature = "studio"))]
-        {
-            if !self.play.is_standalone() && self.play.pen_active() {
-                if !self.pen_cursor_applied
-                    && let Some(window) = &self.window
-                {
-                    window.set_cursor(CursorIcon::Crosshair);
-                    self.pen_cursor_applied = true;
-                }
-                return;
+        if !self.play.is_standalone() && self.play.pen_active() {
+            if !self.pen_cursor_applied
+                && let Some(window) = &self.window
+            {
+                window.set_cursor(CursorIcon::Crosshair);
+                self.pen_cursor_applied = true;
             }
-            if self.pen_cursor_applied {
-                self.pen_cursor_applied = false;
-                if self.pointer_look.is_none()
-                    && let Some(window) = &self.window
-                {
-                    window.set_cursor(CursorIcon::Default);
-                }
-            }
-        }
-        self.sync_inspector_cursor();
-        #[cfg(feature = "studio")]
-        if (!self.play.is_standalone() && self.play.pen_active())
-            || self.studio.cursor_is_custom(self.play.is_standalone())
-        {
             return;
+        }
+        if self.pen_cursor_applied {
+            self.pen_cursor_applied = false;
+            if self.pointer_look.is_none()
+                && let Some(window) = &self.window
+            {
+                window.set_cursor(CursorIcon::Default);
+            }
         }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {
             return;
         };
         match look {
-            play::PointerLook::System => {
-                window.set_cursor(CursorIcon::Default);
-                #[cfg(feature = "studio")]
-                {
-                    self.applied_cursor = Some(CursorIcon::Default);
-                }
-            }
+            play::PointerLook::System => window.set_cursor(CursorIcon::Default),
             play::PointerLook::Picture {
                 width,
                 height,
@@ -619,13 +430,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     side(hotspot.0),
                     side(hotspot.1),
                 ) {
-                    Ok(source) => {
-                        window.set_cursor(event_loop.create_custom_cursor(source));
-                        #[cfg(feature = "studio")]
-                        {
-                            self.applied_cursor = Some(CursorIcon::Default);
-                        }
-                    }
+                    Ok(source) => window.set_cursor(event_loop.create_custom_cursor(source)),
                     Err(error) => eprintln!("pointer refused by the system: {error}"),
                 }
             }
@@ -644,12 +449,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.composing = false;
             }
             self.held = Some(self.cursor);
-            self.studio.clear_pointer_capture();
         }
     }
 
     fn let_go(&mut self) {
-        self.studio.clear_pointer_capture();
         let (Some(at), Some(window)) = (self.held.take(), &self.window) else {
             return;
         };
@@ -685,15 +488,6 @@ impl<H: WindowHooks> WindowRunner<H> {
                 eprintln!("error: {error}");
                 ExitCode::FAILURE
             }
-        }
-    }
-
-    #[cfg(feature = "studio")]
-    fn request_ui_redraw(&mut self) {
-        self.next_resting_redraw = None;
-        self.play.wake();
-        if let Some(window) = &self.window {
-            window.request_redraw();
         }
     }
 

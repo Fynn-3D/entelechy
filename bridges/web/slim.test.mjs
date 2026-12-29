@@ -242,13 +242,9 @@ Object.assign(stubPlayer, {
   heldAt: [0, 0],
   running: true,
   disposed: false,
-  lastTouchMode: false,
   touchPoints: new Map(),
   touchGesture: null,
   activeTouchId: null,
-  longPressTimer: 0,
-  longPressOrigin: null,
-  longPressFired: false,
   entelechy: { session: 1 },
   x: {
     entelechy_play_pointer: (_s, x, y) => events.push(["move", x, y]),
@@ -257,10 +253,6 @@ Object.assign(stubPlayer, {
     entelechy_play_wheel: (_s, dx, dy) => events.push(["wheel", dx, Math.sign(dy)]),
   },
   startSound: () => Promise.resolve(),
-  studioActive: () => false,
-  studioWantsPointerFree: () => false,
-  setStudioTouchMode: () => {},
-  syncVirtualKeyboard: () => {},
   run: () => {},
 });
 stubPlayer.listen();

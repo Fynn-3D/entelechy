@@ -62,14 +62,14 @@
 </head>
 <body data-pointer="free">
 <!--
-Unified Entelechy Player in a page:
-Runs the exact same Rust `entelechy_studio::host::StudioHost`, `EMPTY_STAGE`,
-and `hud::stage_card` as native Rust `entelechy-player`.
+Minimal Entelechy Player in a page:
+Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
+`entelechy-player`.
 
-  play.html                                      -> Native Rust EMPTY_STAGE + Studio (Ctrl/Cmd+O or drop)
-  play.html?capsule=/capsules/megacity.entc      -> Verified PQ .entc capsule + Rust Studio
-  play.html?scene=examples/voxel/scene.esn       -> Live .esn scene + Rust Studio + hot-reload
-  play.html?replay=examples/ant/tests/ant.replay -> Visual replay (Studio off unless studio=1)
+  play.html                                      -> Native Rust EMPTY_STAGE (Ctrl/Cmd+O or drop)
+  play.html?capsule=/capsules/megacity.entc      -> Verified PQ .entc capsule
+  play.html?scene=examples/voxel/scene.esn       -> Live .esn scene + hot-reload
+  play.html?replay=examples/ant/tests/ant.replay -> Visual replay
 -->
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
@@ -115,7 +115,6 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   const backend = query.get("on");
   const pointer = query.get("pointer") || "free";
   const glue = query.get("glue") || "../../target/page/entelechy_ffi.js";
-  const studioDefault = query.has("studio") ? query.get("studio") !== "0" : !replay && !inWorker;
   document.body.dataset.pointer = pointer;
 
   const canvas = document.getElementById("view");
@@ -130,9 +129,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   const prefix = inWorker ? "worker" : "web";
 
   let activePlayer = null;
-  let savedStudioLayout = "";
   let cachedPackages = null;
-  let mcpBridgeAddr = "";
   let high = 0.08;
   let lastBadge = `${prefix} · loading`;
 
@@ -196,10 +193,6 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       const prev = activePlayer;
       prev.disposed = true;
       prev.running = false;
-      try {
-        const layout = await prev.saveStudioLayout?.();
-        if (layout) savedStudioLayout = layout;
-      } catch {}
       prev.dispose?.();
       activePlayer = null;
       globalThis.player = null;
@@ -245,12 +238,10 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         pointer,
         canvas,
         shown,
-        studio: studioDefault,
         onloading,
         enforceComputeGpu,
       });
-      if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
-      attachStudioActions(player);
+      attachPlayerHandlers(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -260,7 +251,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       player.say();
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
-      if (player.failed && !player.studio) return;
+      if (player.failed) return;
       finishLoading();
       canvas.focus();
       player.run();
@@ -303,12 +294,10 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         pointer,
         canvas,
         shown,
-        studio: studioDefault,
         onloading,
         enforceComputeGpu: Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu"),
       });
-      if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
-      attachStudioActions(player);
+      attachPlayerHandlers(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -316,7 +305,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       player.say();
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
-      if (player.failed && !player.studio) return;
+      if (player.failed) return;
       finishLoading();
       canvas.focus();
       player.run();
@@ -387,12 +376,10 @@ and `hud::stage_card` as native Rust `entelechy-player`.
           pointer,
           canvas,
           shown,
-          studio: studioDefault,
           onloading,
           enforceComputeGpu: Boolean(!isRep && !webgl && !force && backend !== "jit" && backend !== "cpu"),
         });
-        if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
-        attachStudioActions(player);
+        attachPlayerHandlers(player);
         activePlayer = player;
         globalThis.player = player;
         const b = player.backendName();
@@ -401,7 +388,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         if (!isRep) {
           await told(0.95, "building first frame...", lastBadge);
           await player.step();
-          if (player.failed && !player.studio) return;
+          if (player.failed) return;
         }
         finishLoading();
         canvas.focus();
@@ -412,21 +399,10 @@ and `hud::stage_card` as native Rust `entelechy-player`.
     picker.click();
   };
 
-  const attachStudioActions = (player) => {
-    if (mcpBridgeAddr) player.setProtocolBridge?.(mcpBridgeAddr);
+  const attachPlayerHandlers = (player) => {
     player.onframeerror = (message) => {
-      if (player.studio) return;
       player.running = false;
       handleError(new Error(message));
-    };
-    player.onStudioAction = async (action) => {
-      if (action.startsWith("open:")) {
-        await openTargetFromCommand(action.slice("open:".length));
-      } else if (action.startsWith("fork-need-packages:")) {
-        const forkName = action.slice("fork-need-packages:".length);
-        const pkgs = await loadCachedPackages();
-        await player.forkCapsuleWithFiles(forkName, pkgs);
-      }
     };
   };
 
@@ -466,8 +442,6 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         return;
       }
       if (msg.__entelechy_bridge__ === "ready" && typeof msg.listen === "string") {
-        mcpBridgeAddr = msg.listen;
-        activePlayer?.setProtocolBridge?.(mcpBridgeAddr);
         return;
       }
       if (typeof msg.__req__ !== "number" || typeof msg.line !== "string") return;
@@ -503,10 +477,6 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       }
     });
     ws.addEventListener("close", () => {
-      if (mcpBridgeAddr) {
-        mcpBridgeAddr = "";
-        activePlayer?.setProtocolBridge?.("");
-      }
       if (everOpened) setTimeout(connectMcpBridge, 1500);
     });
     ws.addEventListener("error", () => {});
@@ -607,7 +577,6 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         pointer,
         canvas,
         shown,
-        studio: studioDefault,
         webgl,
         trace,
         onloading,
@@ -630,7 +599,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         return;
       }
       const player = await EntelechyPlayer.open(options);
-      attachStudioActions(player);
+      attachPlayerHandlers(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -640,7 +609,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       if (!replay) {
         await told(0.95, "building first frame...", lastBadge);
         await player.step();
-        if (player.failed && !player.studio) return;
+        if (player.failed) return;
       }
       finishLoading();
       canvas.focus();
@@ -651,10 +620,9 @@ and `hud::stage_card` as native Rust `entelechy-player`.
     return;
   }
 
-  // 3. No target URL: boot the EXACT native Rust EMPTY_STAGE + Rust `hud::stage_card`
-  //    + live Studio (`F12`, `:`, `Ctrl/Cmd+O`, drag-and-drop), identical to launching
-  //    native `entelechy-player` with no arguments! Also mount served `packages/`
-  //    when available so the Node Picker Catalog is populated immediately.
+  // 3. No target URL: boot the canonical native Rust EMPTY_STAGE + Rust
+  //    `hud::stage_card` (`Ctrl/Cmd+O`, drag-and-drop), matching launching
+  //    native `entelechy-player` with no arguments.
   try {
     if (webgl) globalThis.entelechy_webgl_only = true;
     if (force) globalThis.entelechy_force_fallback = true;
@@ -667,15 +635,14 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       pointer,
       canvas,
       shown,
-      studio: studioDefault,
       onloading,
     });
-    attachStudioActions(player);
+    attachPlayerHandlers(player);
     activePlayer = player;
     globalThis.player = player;
     document.title = "Entelechy Player";
     await player.step();
-    if (player.failed && !player.studio) return;
+    if (player.failed) return;
     finishLoading();
     canvas.focus();
     player.run();

@@ -149,7 +149,7 @@ pub struct FrameTelemetry {
     pub sound_desc: Option<String>,
 }
 
-/// Structured snapshot of [`Stats`] for the native Studio Inspector `DEBUG` tab.
+/// Structured snapshot of [`Stats`] for inspectors and telemetry tools.
 #[derive(Clone, Debug, Default)]
 pub struct StatsSnapshot {
     /// Smoothed frame-to-frame interval in milliseconds.

@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 
 use entelechy_player::window::PointerMode;
 
-#[cfg(feature = "studio")]
-pub(crate) const EMPTY_STAGE: &str = entelechy_studio::host::EMPTY_STAGE;
-
-#[cfg(not(feature = "studio"))]
+/// Minimal 1x1 black scene opened when launched with no target file so the
+/// centered Living Seed empty-stage card (`hud::stage_card`) and live
+/// Creation Protocol (`--serve`) run immediately on the real runtime.
 pub(crate) const EMPTY_STAGE: &str = "\
 node void: kernel {
     requires { field.write; }
@@ -34,21 +33,10 @@ usage:
       Multiverse Stage sharing one GPU device and pipeline cache (click a tile
       or press Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus,
       Cmd/Ctrl+[/] or PageUp/PageDown to flip stage pages across 32+ worlds,
-      double-click or press F2 to toggle grid vs fullscreen, F3 to toggle live
-      vs frozen background tiles, F11 or Alt+Enter to toggle native borderless
-      fullscreen Player, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
-      draggable/dockable 4-tab Studio Inspector (default bottom-docked in
-      integrated overlay mode so Player stays 100% full-viewport underneath,
-      toggleable to 2-pane split via Ctrl/Cmd+Shift+\\, header icon, or
-      `:dock split`; 4 skins soul/void/anime/blender via header swatch or
-      `:theme`; CAPSULE with live/signed file tree, PQ provenance, & code
-      viewer; GRAPH with nebula/ring/flow/seed layouts, middle-mouse pan &
-      Houdini contextual node & scene params; DEBUG with FPS, clickable GPU
-      hotspots, VRAM & Preview picker; and SESSION with Human x AI live stream,
-      MCP door & command/JSON console), F10 to jump to DEBUG,
-      and F1 or Cmd/Ctrl+K/P to jump to SESSION). Without a target or
-      --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
-      --folder is not set) chooses a .esn scene, .entc capsule, .replay, or
+      F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen background
+      tiles, F11 or Alt+Enter to toggle native borderless fullscreen). Without a
+      target or --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere,
+      when --folder is not set) chooses a .esn scene, .entc capsule, .replay, or
       .ent file, and dropping a .esn, .entc, .replay, .ent or project folder
       onto the window switches to it in place over the same warm backend.
       Kernel files are republished as they change, the disk looked at four
@@ -110,16 +98,11 @@ usage:
       its evaluate observes that person's input. A browser's page connects
       from this machine; a page elsewhere only from an origin
       --allow-origin <origin> names (`null` for a page opened from a file).
-      --minimal starts as a pure minimal Player with the built-in Studio UI
-      unmounted (zero pill, zero drawer chrome, zero Studio key capture; press
-      Shift+F12 to mount or unmount Studio at any time, and --serve still
-      accepts external Studio / AI protocol clients). --studio explicitly mounts
-      Studio on startup (default). --fullscreen launches the window directly in
-      borderless fullscreen (toggle anytime with F11, Alt+Enter, or `:fullscreen`).
+      --fullscreen launches the window directly in borderless fullscreen
+      (toggle anytime with F11 or Alt+Enter).
       --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
-      connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`)
-      so `@agent <message>` prompts in `SESSION` receive live replies while
-      sharing Atom Pen strokes and Graph selection. Terminated cleanly on exit.";
+      connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`).
+      Terminated cleanly on exit.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExtraWorld {
@@ -138,7 +121,6 @@ pub(crate) struct Options {
     pub(crate) agent: Option<String>,
     pub(crate) origins: Vec<String>,
     pub(crate) no_audio: bool,
-    pub(crate) minimal: bool,
     pub(crate) show_while_building: bool,
     pub(crate) replay: Option<entelechy_session::replay::Replay>,
     pub(crate) organ: Option<String>,
@@ -157,12 +139,6 @@ pub(crate) enum Target {
     Capsule {
         spec: String,
         fork_mode: Option<entelechy_session::capsule::CapsuleForkMode>,
-    },
-    ForkedCapsule {
-        sources: Vec<(String, String)>,
-        parent_world_hash: [u8; 32],
-        title: String,
-        fork_name: Option<String>,
     },
     Replay(entelechy_session::replay::Replay),
 }
@@ -202,14 +178,6 @@ impl Target {
                     .unwrap_or(spec);
                 Some(label.to_owned())
             }
-            Self::ForkedCapsule {
-                title, fork_name, ..
-            } => Some(
-                fork_name
-                    .as_deref()
-                    .map(|n| format!("fork:{n}"))
-                    .unwrap_or_else(|| format!("fork:{title}")),
-            ),
             Self::Replay(replay) => replay
                 .scene
                 .parent()
@@ -475,7 +443,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         agent: None,
         origins: Vec::new(),
         no_audio: false,
-        minimal: false,
         show_while_building: false,
         replay: None,
         organ: None,
@@ -509,8 +476,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
             "--fullscreen" => options.fullscreen = true,
-            "--minimal" => options.minimal = true,
-            "--studio" => options.minimal = false,
             "--show-while-building" => options.show_while_building = true,
             "--hold-pointer" => options.pointer_mode = PointerMode::Hold,
             "--lock-pointer" => options.pointer_mode = PointerMode::Lock,
@@ -583,7 +548,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
                 options.session.scene = None;
                 options.replay = Some(replay);
             }
-            Target::EmptyStage | Target::ForkedCapsule { .. } => {}
+            Target::EmptyStage => {}
         }
     }
     if !raw_extras.is_empty() {
@@ -637,16 +602,9 @@ fn listed(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn empty_stage_prompt() -> &'static str {
-    #[cfg(feature = "studio")]
-    {
-        entelechy_studio::host::empty_stage_prompt(cfg!(target_os = "macos"))
-    }
-    #[cfg(not(feature = "studio"))]
-    {
-        if cfg!(target_os = "macos") {
-            "cmd+o or drop a .esn / .entc / .replay"
-        } else {
-            "ctrl+o or drop a .esn / .entc / .replay"
-        }
+    if cfg!(target_os = "macos") {
+        "cmd+o or drop a .esn / .entc / .replay"
+    } else {
+        "ctrl+o or drop a .esn / .entc / .replay"
     }
 }

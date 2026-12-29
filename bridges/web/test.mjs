@@ -148,8 +148,8 @@ try {
     if (log.includes("RESULT:")) break;
   }
   process.stdout.write(log.endsWith("\n") ? log : `${log}\n`);
-  // The Player in a page (with embedded native Rust Studio): a replay played
-  // to its end on GPU/WebGL2/JIT, F5/F6/Studio keys (F12 + Shift+F12), and worker mode.
+  // The Player in a page: a replay played to its end on GPU/WebGL2/JIT,
+  // F5/F6 keys, empty-stage drop, and worker mode.
   if (log.includes("RESULT: ok") && inPage) {
     const glued = encodeURIComponent(`/${gluePath}`);
     const play = async (query, act) => {
@@ -196,19 +196,11 @@ try {
     const keys = await play("scene=examples/ant/scene.esn&on=jit", async ({ said, key, run }) => {
       await until(said, /scene loaded/, 30);
       await sleep(500);
-      // Native Rust Studio starts mounted on interactive scenes; F12 opens drawer.
-      const studioOn = await run("player.studioActive()");
-      await key("F12");
-      await sleep(250);
-      const studioOpen = await run("player.studioWantsPointerFree()");
-      await key("F12");
-      await sleep(250);
       await key("F5");
       await key("F6");
       const pressed = await until(said, /state reset[\s\S]*previewing/, 10);
       // An agent in the page, answered between frames as `--serve` is.
       const backend = await run("player.call('status').then((s) => s.backend)");
-      if (!studioOn || !studioOpen) return `studio did not open on F12 (on=${studioOn}, open=${studioOpen})`;
       return backend === "jit" ? pressed : `the protocol in the page answered ${backend}`;
     });
     const ok = /previewing/.test(keys);
@@ -281,16 +273,16 @@ try {
       if (!aotOk) log = log.replace("RESULT: ok", "RESULT: failed: entelechy_bundle_wasm");
 
       // Bare play.html keeps the Rust empty-stage card visible past ResizeObserver's
-      // initial fire, and dropping a bundle preserves the active Studio layout.
+      // initial fire, and dropping a bundle switches cleanly in place.
       const dropCheck = await play("on=jit", async ({ said, run }) => {
         const readyDeadline = Date.now() + 30_000;
         while (Date.now() < readyDeadline) {
-          if (await run("Boolean(globalThis.player && player.studioActive() && player.shownFrames > 0)")) break;
+          if (await run("Boolean(globalThis.player && player.shownFrames > 0)")) break;
           await sleep(150);
         }
         await sleep(400);
         const before = await run(`(async () => {
-          if (!globalThis.player || !player.studioActive()) return { err: "empty stage studio not ready" };
+          if (!globalThis.player) return { err: "empty stage player not ready" };
           const c = document.getElementById("view");
           const ctx = c.getContext("2d");
           const cx = Math.max(0, Math.floor(c.width / 2) - 100);
@@ -301,7 +293,6 @@ try {
             if (data[i] > 180 || data[i + 1] > 150 || data[i + 2] > 180) lit++;
           }
           if (lit < 50) return { err: "empty stage card disappeared after initial ResizeObserver (lit=" + lit + ")" };
-          player.loadStudioLayout("mounted=1\\nopen=1\\ndock=right\\ntheme=blender\\ntab=capsule\\nside_w=420.00\\ncapsule_split=0.4100\\ngraph_mode=ring\\n");
           const prevSession = player.session;
           const raw = Uint8Array.from(atob(${JSON.stringify(bundleB64)}), (c) => c.charCodeAt(0));
           const dt = new DataTransfer();
@@ -319,156 +310,14 @@ try {
           await sleep(150);
         }
         await until(said, /scene loaded/, 15);
-        const after = await run(`(async () => ({
-          active: player.studioActive(),
-          pointerFree: player.studioWantsPointerFree(),
-          layout: await player.saveStudioLayout(),
-        }))()`);
-        const preserved =
-          after?.active &&
-          after?.pointerFree &&
-          /open=1/.test(after.layout) &&
-          /dock=right/.test(after.layout) &&
-          /theme=blender/.test(after.layout) &&
-          /tab=capsule/.test(after.layout) &&
-          /side_w=420/.test(after.layout) &&
-          /graph_mode=ring/.test(after.layout);
-        return preserved ? "preserved" : `layout lost after drop: ${JSON.stringify(after)}`;
+        const switchedOk = await run(
+          `Boolean(globalThis.player && player.session && player.session !== ${before.prevSession} && player.shownFrames > 0)`,
+        );
+        return switchedOk ? "switched" : "bundle drop did not switch session";
       });
-      const dropOk = dropCheck === "preserved";
-      console.log(`play.html drop layout: ${dropOk ? "Studio layout preserved across bundle drop" : dropCheck}`);
-      if (!dropOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html drop layout");
-
-      // Web SESSION commands closed loop: `:capsule` ML-DSA-65 signs & downloads
-      // a verified `.entc` in-browser, dropping it back verifies it, and `:fork`
-      // unlocks it in-place into a writable RAM overlay.
-      const cmdLoop = await play("scene=examples/ant/scene.esn&on=jit", async ({ said, run }) => {
-        await until(said, /scene loaded/, 30);
-        const packed = await run(`(async () => {
-          player.onStudioDownload = () => true;
-          const sendCmd = (cmd) => {
-            player.hands.push(() => player.keyExt(":", ":", true, false, {}));
-            player.hands.push(() => player.keyExt("A", cmd, true, false, {}));
-            player.hands.push(() => player.keyExt("Enter", "", true, false, {}));
-          };
-          sendCmd("capsule ant_web.entc auto Ant Web");
-          for (let i = 0; i < 60 && !player.lastStudioDownload; i++) {
-            await new Promise((r) => setTimeout(r, 50));
-          }
-          const dl = player.lastStudioDownload;
-          if (!dl || dl.filename !== "ant_web.entc" || !dl.bytes?.length) {
-            return { err: "capsule download did not trigger" };
-          }
-          const prevSession = player.session;
-          const dt = new DataTransfer();
-          dt.items.add(new File([dl.bytes], dl.filename));
-          window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
-          return { prevSession, len: dl.bytes.length };
-        })()`);
-        if (packed?.err) return packed.err;
-        const capDeadline = Date.now() + 30_000;
-        while (Date.now() < capDeadline) {
-          const okCap = await run(
-            `Boolean(globalThis.player && player.session && player.session !== ${packed.prevSession} && player.capsuleTrust?.title === "Ant Web" && player.shownFrames > 0)`,
-          );
-          if (okCap) break;
-          await sleep(150);
-        }
-        const forked = await run(`(async () => {
-          if (player.capsuleTrust?.title !== "Ant Web") {
-            return { err: "dropped capsule did not verify as Ant Web: " + JSON.stringify(player.capsuleTrust) };
-          }
-          player.hands.push(() => player.keyExt(":", ":", true, false, {}));
-          player.hands.push(() => player.keyExt("A", "fork ant-remix", true, false, {}));
-          player.hands.push(() => player.keyExt("Enter", "", true, false, {}));
-          for (let i = 0; i < 80; i++) {
-            await new Promise((r) => setTimeout(r, 50));
-            const st = await player.call("status");
-            if (st && st.frame >= 0 && !player.x.entelechy_capsule_trust_json(player.session)) {
-              return { ok: true, frame: st.frame, len: ${packed.len} };
-            }
-          }
-          return { err: "fork did not unlock sealed capsule into writable RAM overlay" };
-        })()`);
-        return forked?.ok ? `ok:${forked.len}` : (forked?.err || "fork failed");
-      });
-      const cmdLoopOk = typeof cmdLoop === "string" && cmdLoop.startsWith("ok:");
-      console.log(`play.html SESSION cmd loop: ${cmdLoopOk ? `:capsule (${cmdLoop.slice(3)} B) -> drop verify -> :fork RAM overlay closed` : cmdLoop}`);
-      if (!cmdLoopOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html SESSION cmd loop");
-
-      // Web & Mobile/Touch Studio Graph authoring E2E:
-      // verifies Web shortcuts (`F12`, `Ctrl+A`, `Ctrl+D`, `Ctrl+Z`), empty-stage
-      // served packages in Node Picker (`Tab`), touch mode pan/pinch-zoom, and
-      // automatic mobile virtual keyboard (`imeInput`) focus/blur synchronization.
-      const graphWebCheck = await play("on=jit", async ({ run }) => {
-        const readyDeadline = Date.now() + 30_000;
-        while (Date.now() < readyDeadline) {
-          if (await run("Boolean(globalThis.player && player.studioActive() && player.shownFrames > 0)")) break;
-          await sleep(150);
-        }
-        return run(`(async () => {
-          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-          // 1. Open Studio drawer (F12) -> GRAPH tab active, graph keys claimed.
-          window.dispatchEvent(new KeyboardEvent("keydown", { key: "F12", code: "F12", bubbles: true, cancelable: true }));
-          window.dispatchEvent(new KeyboardEvent("keyup", { key: "F12", code: "F12", bubbles: true, cancelable: true }));
-          await wait(250);
-          if (!player.studioWantsGraphKeys()) return "F12 did not activate GRAPH keys";
-
-          // 2. Ctrl+A + Ctrl+D duplicates inline void node cleanly (and prevents browser bookmark!).
-          const dEv = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, bubbles: true, cancelable: true });
-          const aEv = new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true });
-          window.dispatchEvent(aEv);
-          if (!aEv.defaultPrevented) return "Ctrl+A was not preventDefault-ed in Web GRAPH";
-          await wait(120);
-          window.dispatchEvent(dEv);
-          if (!dEv.defaultPrevented) return "Ctrl+D was not preventDefault-ed in Web GRAPH";
-          await wait(300);
-          const g1 = await player.call("graph");
-          if (!g1?.nodes?.some((n) => n.id === "void_2")) {
-            return "Ctrl+D did not duplicate inline node on Web empty stage: " + JSON.stringify(g1?.nodes?.map((n) => n.id));
-          }
-
-          // 3. Ctrl+Z undoes duplication cleanly.
-          const zEv = new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true, cancelable: true });
-          window.dispatchEvent(zEv);
-          if (!zEv.defaultPrevented) return "Ctrl+Z was not preventDefault-ed in Web GRAPH";
-          await wait(300);
-          const g2 = await player.call("graph");
-          if (g2?.nodes?.some((n) => n.id === "void_2")) {
-            return "Ctrl+Z did not undo Web graph duplication";
-          }
-
-          // 4. Touch mode: pan/pinch C ABI + Node Picker (Tab) auto-focuses 16px mobile IME input and blurs on Escape.
-          player.setStudioTouchMode(true);
-          const panned = player.studioPan(24, -12);
-          const zoomed = player.studioZoom(Math.floor(player.canvas.width / 2), Math.floor(player.canvas.height * 0.78), 1.2);
-          if (!panned || !zoomed) return "touch pan/zoom failed (pan=" + panned + ", zoom=" + zoomed + ")";
-          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }));
-          await wait(250);
-          if (!player.studioWantsTextInput()) return "Tab picker did not request text input";
-          if (!player.imeInput || document.activeElement !== player.imeInput) {
-            return (
-              "mobile virtual keyboard proxy did not auto-focus on touch text input (hasIme=" +
-              Boolean(player.imeInput) +
-              ", touch=" +
-              player.lastTouchMode +
-              ", active=" +
-              (document.activeElement?.tagName || "none") +
-              ", hasFocus=" +
-              document.hasFocus() +
-              ")"
-            );
-          }
-          player.imeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
-          await wait(250);
-          if (player.studioWantsTextInput()) return "Escape on imeInput did not close picker";
-          if (document.activeElement === player.imeInput) return "imeInput did not blur after closing picker";
-          return "ok";
-        })()`);
-      });
-      const graphWebOk = graphWebCheck === "ok";
-      console.log(`play.html Web/Touch GRAPH authoring: ${graphWebOk ? "Ctrl+A/D/Z, touch pan/pinch, and mobile IME proxy verified end-to-end" : graphWebCheck}`);
-      if (!graphWebOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html Web/Touch GRAPH authoring");
+      const dropOk = dropCheck === "switched";
+      console.log(`play.html empty-stage drop: ${dropOk ? "Living Seed card rendered and bundle drop switched cleanly" : dropCheck}`);
+      if (!dropOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html empty-stage drop");
 
       // Native `entelechy mcp --attach` driving a live Chrome Web Player tab via
       // `serve.mjs --mcp` TCP <-> WebSocket relay (status + PNG frame + attention).

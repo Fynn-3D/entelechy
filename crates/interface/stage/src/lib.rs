@@ -598,8 +598,7 @@ pub struct Play {
     /// (for example in `--serve` sessions attached by an AI agent).
     keep_clocked: bool,
     /// Collects full per-node GPU/wait telemetry into [`Self::stats`] without
-    /// rendering the legacy top-left F10 text panel (used by the unified
-    /// Studio Inspector `DEBUG` tab).
+    /// rendering the top-left F10 text panel (for external inspectors).
     telemetry_active: bool,
     /// Latest per-frame execution, resolution, clock/tick, offload, and budget
     /// telemetry captured when `hud || telemetry_active`.
@@ -797,8 +796,8 @@ impl Play {
         );
     }
 
-    /// Structured timing and per-node GPU/wait telemetry snapshot for the
-    /// unified Studio Inspector `DEBUG` tab.
+    /// Structured timing and per-node GPU/wait telemetry snapshot for
+    /// external inspectors and telemetry consumers.
     pub fn stats_snapshot(&self) -> hud::StatsSnapshot {
         let mut snap = self.stats.snapshot();
         let mut frame = self.last_telemetry.clone();
@@ -1090,7 +1089,7 @@ impl Play {
         &mut self.attention
     }
 
-    /// Mirrors the active Graph node selected in the Studio Inspector.
+    /// Mirrors an inspector's selected graph node into shared attention.
     pub fn set_selected_node(&mut self, node: Option<String>) {
         self.attention.set_selected_node(node);
     }

@@ -60,7 +60,6 @@ const RULES: &[Rule] = &[
             "crates/interface/ffi/src",
             "crates/interface/player/src",
             "crates/interface/stage/src",
-            "crates/interface/studio/src",
             "crates/interface/formats/src",
         ],
         owners: &["crates/interface/documents/src/store.rs"],

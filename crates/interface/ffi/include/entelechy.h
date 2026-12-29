@@ -248,70 +248,14 @@ int entelechy_play_pad(EntelechySession *session, const char *name, int down);
  * stick's up positive, -1 to 1), "left_trigger", "right_trigger" (0 to
  * 1). -1 for another. */
 int entelechy_play_axis(EntelechySession *session, const char *name, float value);
-/* Mounts (mounted != 0) or unmounts (mounted == 0) the built-in Rust Studio UI
- * (CAPSULE | GRAPH | DEBUG | SESSION + command palette + Atom Pen). */
-int entelechy_play_set_studio(EntelechySession *session, int mounted);
-/* Whether the built-in Studio UI is mounted and active, 1 or 0. */
-int entelechy_play_studio_active(const EntelechySession *session);
-/* Whether Studio (drawer, command palette, or Atom Pen) needs an unlocked
- * cursor so the host skips pointer-lock capture, 1 or 0. */
-int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
-/* Whether a Studio text box (Command Palette, Node Picker search, Find bar,
- * inline param edit, or SESSION input) holds keyboard focus so mobile hosts
- * can summon the OS virtual keyboard / IME, 1 or 0. */
-int entelechy_play_studio_wants_text_input(const EntelechySession *session);
-/* Whether the GRAPH canvas is active without a text box focused so browser
- * hosts can claim graph shortcuts (Ctrl+D/A/Z/Y/C/V) cleanly, 1 or 0. */
-int entelechy_play_studio_wants_graph_keys(const EntelechySession *session);
-/* Enables (touch != 0) or disables (touch == 0) touch-ergonomic Studio hit
- * radii and gestures dynamically as touch vs mouse pointers arrive. */
-void entelechy_play_studio_set_touch(EntelechySession *session, int touch);
-/* Pans the active Studio GRAPH canvas by (dx, dy) physical canvas pixels
- * (for two-finger touch panning); returns 1 if consumed, 0 otherwise. */
-int entelechy_play_studio_pan(EntelechySession *session, float dx, float dy);
-/* Smoothly zooms the active Studio GRAPH canvas around (x, y) physical canvas
- * pixels by multiplicative `factor` (pinch-to-zoom); returns 1 if consumed. */
-int entelechy_play_studio_zoom(EntelechySession *session, float x, float y, float factor);
-/* CSS cursor name requested by Studio ("default", "grab", "grabbing",
- * "ew-resize", "ns-resize", "nwse-resize", "crosshair"). */
-const char *entelechy_play_studio_cursor(const EntelechySession *session);
-/* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
-const char *entelechy_play_studio_take_copy(EntelechySession *session);
-/* Returns and clears a pending host action queued by Studio SESSION commands
- * ("open:<target>", "download:<filename>", "fork-need-packages:<name>",
- * "fullscreen:<toggle|on|off>", or ""). */
-const char *entelechy_play_studio_take_action(EntelechySession *session);
-/* Returns and clears verified `.entc` capsule bytes queued by `:capsule` for
- * browser download, writing the byte length into `*out_len` (NULL when empty). */
-const uint8_t *entelechy_play_studio_take_download(EntelechySession *session, size_t *out_len);
-/* Forks an active signed PQ capsule in-place into a writable RAM overlay backed
- * by `files` (NULL for an empty memory store). Returns 0 on success, -1 on failure. */
-int entelechy_play_studio_fork_with_files(EntelechySession *session, const char *name,
-                                           const EntelechyFiles *files);
-/* Sets or clears the live MCP bridge listen address shown in Studio SESSION
- * (e.g. "127.0.0.1:7788" when bridged by serve.mjs --mcp, or NULL when offline). */
-void entelechy_play_studio_set_bridge(EntelechySession *session, const char *listen_addr);
-/* Synchronizes the host fullscreen state (1 fullscreen, 0 windowed) into Studio chrome. */
-void entelechy_play_studio_set_fullscreen(EntelechySession *session, int fullscreen);
-/* Serializes the active Studio workspace layout so hosts recreating sessions on
- * drag-and-drop preserve dock/size/theme/tab/splits identically to Native Player. */
-const char *entelechy_play_studio_save_layout(EntelechySession *session);
-/* Restores a Studio workspace layout previously saved with
- * entelechy_play_studio_save_layout. Returns 0 on success, -1 on error. */
-int entelechy_play_studio_load_layout(EntelechySession *session, const char *layout);
 /* Canonical empty-stage `.esn` source shared with Native Rust Player. */
 const char *entelechy_play_empty_stage_source(void);
 /* Sets or clears the centered native Rust StageCard (badge == NULL clears;
  * progress < 0.0 renders the resting empty-stage card). */
 int entelechy_play_set_stage_card(EntelechySession *session, const char *badge, const char *title,
                                   const char *detail, float progress, int failed);
-/* Updates held modifier flags (shift, ctrl, alt, meta) for Studio & scene input. */
+/* Updates held modifier flags (shift, ctrl, alt, meta) for scene input. */
 void entelechy_play_modifiers(EntelechySession *session, int shift, int ctrl, int alt, int meta);
-/* Full keyboard event with modifiers and optional paste text for Studio hosts:
- * returns 1 if consumed by Studio, 0 if forwarded to the scene, -1 on error. */
-int entelechy_play_key_ext(EntelechySession *session, const char *name, const char *typed,
-                           int down, int repeat, int shift, int ctrl, int alt, int meta,
-                           const char *paste);
 /* How many pads are connected, what pads() reads. */
 void entelechy_play_pads(EntelechySession *session, int count);
 /* One frame on a window of `width` by `height` pixels at `scale`, the

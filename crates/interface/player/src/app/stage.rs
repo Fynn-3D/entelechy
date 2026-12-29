@@ -153,7 +153,6 @@ impl StageEnv {
         }
         let mut replay_to_run = None;
         let mut organ_info = None;
-        let mut forked_from = None;
         let store: Arc<dyn Store> = match target {
             Target::EmptyStage => unreachable!("empty stage uses open_empty"),
             Target::Capsule { .. } => unreachable!("capsule uses spawn_capsule_load"),
@@ -185,23 +184,6 @@ impl StageEnv {
                 organ_info = Some(prepared.info);
                 prepared.store
             }
-            Target::ForkedCapsule {
-                sources,
-                parent_world_hash,
-                fork_name,
-                ..
-            } => {
-                session_options.packages = discover_packages(&session_options.packages, None);
-                let (kept, root_scene) = entelechy_session::capsule::materialize_fork_overlay(
-                    &sources,
-                    parent_world_hash,
-                    fork_name.as_deref(),
-                    session_options.store(),
-                )?;
-                session_options.scene = Some(root_scene);
-                forked_from = Some(parent_world_hash);
-                kept
-            }
             Target::Replay(replay) => {
                 if !from_cli || session_options.scene.is_none() {
                     session_options.scene = Some(replay.scene.clone());
@@ -219,9 +201,6 @@ impl StageEnv {
         let mut session = session_options.open_over_in(self.warm.runtime(), store)?;
         if let Some(info) = organ_info {
             session.set_organ_info(Some(info));
-        }
-        if let Some(parent) = forked_from {
-            session.set_forked_from(Some(parent));
         }
         if let Some(replay) = &replay_to_run {
             entelechy_session::replay::allow_on(replay, &mut session)?;

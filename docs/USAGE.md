@@ -234,40 +234,8 @@ gives `to sound` the sound card plays, and what it gives `to pointer` is
 the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
-Start Enter, Select Escape. F11 (or Alt+Enter or `:fullscreen`) toggles
-native borderless fullscreen Player while keeping integrated Studio
-docking available. F12 (or Cmd/Ctrl+`\` or the edge pill)
-toggles the unified, draggable, resizable, dockable (`bottom` by default,
-plus `left`, `right`, `float`, and full-window Maximize via the header
-icon, header double-click, or `:dock max`) 4-tab Studio Inspector — by
-default in **integrated Overlay mode** so the Player stays 100%
-full-viewport beneath the translucent docked glass drawer with zero
-letterboxing or viewport resets, and optionally switchable to 2-pane
-**Split mode** via the header blend button, `Ctrl/Cmd+Shift+\`, or
-`:dock split` (with live adjustable glass opacity from `0%` to `100%`,
-defaulting to `20%`, via the header slider or `:opacity <0..100>`, 4 theme
-skins — `soul`, `dark`, `anime`, `blender` — switched via the header swatch
-button or `:theme <name>`, plus draggable scrollbars):
-`CAPSULE` (virtual project & signed `.entc` capsule file tree with
-syntax-highlighted code viewer, folding, search, copy, and PQ trust/provenance
-inspection), `GRAPH` (Houdini-style interactive
-4-mode visual Node Graph — `nebula` spiral constellation, `ring` concentric
-orbits, `flow` left-to-right DAG, and `seed` bottom-to-top Living Seed
-vertical DAG — with left-drag or anywhere middle-mouse pan, cursor zoom into
-pure celestial Star-LOD with
-on-hover tooltip pills, living dataflow pulse comets & star breathing,
-single-node drag, subgraph folding, AI live publish pulse, and double-click
-GPU preview flag, fused via a draggable splitter with a contextual Parameter
-Pane that shows a selected node's bound live parameters, kernel defaults,
-ports, generation and `[pv]` toggle or all scene-level parameters when the
-canvas background is clicked; auto-splits side-by-side when bottom-docked or
-maximized), `DEBUG` (F10 — upgraded FPS, CPU/GPU/Wait telemetry, clickable
-GPU node hotspot bars, VRAM map, and direct F6 Preview node picker with
-`all`/`img` filter), and `SESSION` (F1 or Cmd/Ctrl+K — unified Human × AI
-co-creation stream combining the Creation Protocol / MCP door, clickable AI op
-timeline with concrete payloads, published kernel generations, code previews
-and copy, and clean command / raw JSON input with on-typing autocomplete,
-`Tab` catalog & inline ghost completion). Hotkeys F2/F3 (Multiverse stage),
+Start Enter, Select Escape. F11 (or Alt+Enter) toggles native borderless
+fullscreen. Hotkeys F2/F3 (Multiverse stage),
 F4 (Atom Pen), F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
 available directly on the keyboard and in `SESSION`. Every other key is the
 scene's.

@@ -227,7 +227,7 @@ and stripped runtimes untouched.
 
 **Where.** `Annotation` in [`language`](../crates/frontend/language/src/lib.rs),
 `Parser::annotations` in [`parser.rs`](../crates/frontend/language/src/parser.rs),
-and Studio's `TOOL` workbench in [`tool_tab.rs`](../crates/interface/studio/src/inspector/tool_tab.rs).
+and session metadata queries in [`session`](../crates/interface/session/src/lib.rs).
 
 ## A Kernel that walks an input names it
 

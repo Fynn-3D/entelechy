@@ -678,7 +678,7 @@ impl Display {
                 let _ = (window_width, window_height);
                 // WebGL2 does not composite blank-stage HUD overlays on GPU;
                 // returning Ok(false) lets the host fall back to CPU pixel
-                // presentation so the empty-stage card & Studio still render.
+                // presentation so the empty-stage card and overlays still render.
                 Ok(overlay.is_none())
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
