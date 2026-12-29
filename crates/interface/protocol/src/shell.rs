@@ -2347,6 +2347,7 @@ output protocol_cmd <- cmd.result to protocol;
             capture_pointer: true,
             capture_keyboard: true,
             viewport: Some([0.0, 0.0, 320.0, 240.0]),
+            cursor: 4,
         };
 
         let ctx = Context::default();
@@ -3257,5 +3258,94 @@ output probe_out <- probe.result;
         let f3 = run_step(&mut bridge, &mut target);
         assert_eq!(f3[0], 0.0);
         assert_eq!(f3[1], -1.0);
+    }
+
+    #[test]
+    fn shell_route_reads_optional_seventh_cursor_hint_slot() {
+        let warm = Warm::open("cpu", Limits::default()).expect("cpu warm");
+        let target_store = Arc::new(Memory::default());
+        target_store.put(
+            Path::new("/w/scene.esn"),
+            br#"
+                kernel w.pic@1 {
+                    requires { field.write; }
+                    output result: Image;
+                    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+                }
+                node p: w.pic@1 { domain = vec2(4, 4); }
+                output result <- p.result;
+            "#
+            .to_vec(),
+        );
+        let mut target = Session::open_in(
+            Arc::clone(&target_store) as Arc<dyn Store>,
+            Path::new("/w/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = target.sync();
+
+        let shell_store = Arc::new(Memory::default());
+        shell_store.put(
+            Path::new("/s/scene.esn"),
+            br#"
+                input world: Image = stage;
+                kernel s.view@1 {
+                    requires { field.read; field.write; }
+                    input world: Image;
+                    output result: Image;
+                    compute { return at(world, ivec2(0, 0)); }
+                }
+                kernel s.route@1 {
+                    requires { field.write; }
+                    output result: Rows<Float>;
+                    compute {
+                        return match element() {
+                            0 => 1.0,
+                            1 => 1.0,
+                            2 => 0.0,
+                            3 => 0.0,
+                            4 => 4.0,
+                            5 => 4.0,
+                            _ => 4.0
+                        };
+                    }
+                }
+                node v: s.view@1 { world <- world; domain = vec2(4, 4); }
+                node r: s.route@1 { domain = 7; }
+                output result <- v.result;
+                output stage_route <- r.result to stage;
+            "#
+            .to_vec(),
+        );
+        let mut bridge = ShellBridge::open_on_warm(
+            &warm,
+            Arc::clone(&shell_store) as Arc<dyn Store>,
+            Path::new("/s/scene.esn"),
+            None,
+        )
+        .expect("shell");
+        let ctx = Context::default();
+        let view = View {
+            window: [4.0, 4.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let tr = target.evaluate(&ctx).expect("target");
+        let tp = target.picture_of(&tr).expect("pic");
+        let _ = bridge.step(
+            &mut target,
+            None,
+            view,
+            Some(tp),
+            &ctx,
+            TargetMeta::default(),
+        );
+        let route = bridge.route();
+        assert!(route.capture_pointer);
+        assert!(route.capture_keyboard);
+        assert_eq!(route.viewport, Some([0.0, 0.0, 4.0, 4.0]));
+        assert_eq!(route.cursor, 4);
     }
 }

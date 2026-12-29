@@ -267,6 +267,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         self.buttons_down = 0;
                         self.play.release_all();
                         self.hooks.shell_release_all();
+                        self.sync_shell_cursor();
                         self.play.wake();
                         self.update_title();
                         return;

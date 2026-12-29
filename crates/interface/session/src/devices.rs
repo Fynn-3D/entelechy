@@ -33,6 +33,10 @@ pub struct ShellRoute {
     /// Optional target world viewport `[x, y, w, h]` in physical window pixels.
     /// When `None`, the target world renders at full window size.
     pub viewport: Option<[f32; 4]>,
+    /// Optional system cursor hint emitted by a Shell as slot 6 of `to stage`:
+    /// `0 = Default, 1 = Pointer, 2 = Grab, 3 = Grabbing, 4 = EwResize,
+    /// 5 = NsResize, 6 = Text, 7 = Crosshair`.
+    pub cursor: u8,
 }
 
 /// Whether `device` presents its output every frame alongside the picture.

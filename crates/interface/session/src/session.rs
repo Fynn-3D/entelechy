@@ -2424,10 +2424,21 @@ impl Session {
         } else {
             None
         };
+        let cursor = if values.len() >= 7 {
+            let raw = at(6);
+            if raw.is_finite() {
+                raw.round().clamp(0.0, 7.0) as u8
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         Some(crate::ShellRoute {
             capture_pointer,
             capture_keyboard,
             viewport,
+            cursor,
         })
     }
 

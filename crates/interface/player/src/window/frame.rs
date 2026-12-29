@@ -63,8 +63,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.last_output,
                         self.last_size,
                     ) {
+                    self.sync_shell_cursor();
                     self.present_handle(true, shell_pic).0
                 } else {
+                    self.sync_shell_cursor();
                     self.show_failed()
                 };
                 self.play.landed(placement, self.last_size);
@@ -99,6 +101,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                         world_size,
                     ) {
                     let (shell_placement, path, downloaded) = self.present_handle(true, shell_pic);
+                    self.sync_shell_cursor();
                     let target_placement = self
                         .hooks
                         .shell_route()
@@ -118,6 +121,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                         .or(shell_placement);
                     (target_placement, path, downloaded)
                 } else {
+                    self.sync_shell_cursor();
                     self.present_handle(false, display_handle)
                 };
                 self.play.placed(
@@ -127,7 +131,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                     downloaded,
                     clock() - presenting,
                 );
-                if let Some(look) = self.play.pointer_look(&mut self.session, &shown.report) {
+                if self.shell_cursor == 0
+                    && let Some(look) = self.play.pointer_look(&mut self.session, &shown.report)
+                {
                     self.pointer_look = Some(look);
                 }
                 Some(shown.report)

@@ -256,6 +256,7 @@ pub struct WindowRunner<H> {
     audio_allowed: bool,
     audio_failed: bool,
     pointer_look: Option<play::PointerLook>,
+    shell_cursor: u8,
     pointer_mode: PointerMode,
     cursor: (f64, f64),
     held: Option<(f64, f64)>,
@@ -315,6 +316,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             audio_allowed: config.audio_allowed,
             audio_failed: false,
             pointer_look: None,
+            shell_cursor: 0,
             pointer_mode: config.pointer_mode,
             cursor: (0.0, 0.0),
             held: None,
@@ -433,6 +435,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.pointer_owner = None;
         self.buttons_down = 0;
         self.pointer_look = Some(play::PointerLook::System);
+        self.shell_cursor = 0;
         self.hooks.shell_on_scene_switch();
         self.say();
         self.update_title();
@@ -486,6 +489,32 @@ impl<H: WindowHooks> WindowRunner<H> {
     pub fn toggle_fullscreen(&mut self) -> bool {
         let next = !self.is_fullscreen();
         self.set_fullscreen(next)
+    }
+
+    pub(super) fn sync_shell_cursor(&mut self) {
+        let desired = if self.hooks.shell_active() {
+            self.hooks.shell_route().cursor
+        } else {
+            0
+        };
+        if desired == self.shell_cursor {
+            return;
+        }
+        self.shell_cursor = desired;
+        let Some(window) = &self.window else {
+            return;
+        };
+        let icon = match desired {
+            1 => CursorIcon::Pointer,
+            2 => CursorIcon::Grab,
+            3 => CursorIcon::Grabbing,
+            4 => CursorIcon::EwResize,
+            5 => CursorIcon::NsResize,
+            6 => CursorIcon::Text,
+            7 => CursorIcon::Crosshair,
+            _ => CursorIcon::Default,
+        };
+        window.set_cursor(icon);
     }
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
