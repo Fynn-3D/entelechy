@@ -804,14 +804,22 @@ fn folds_constant_subscript_to_extract_and_cancels_construct() {
                 inst(0, Type::Float, Op::Sample(0)),
                 inst(1, Type::Float, Op::Const(Value::Float(10.0))),
                 inst(2, Type::Float, Op::Const(Value::Float(20.0))),
-                inst(3, arr_ty, Op::Construct(vec![ValueId(0), ValueId(1), ValueId(2)])),
+                inst(
+                    3,
+                    arr_ty,
+                    Op::Construct(vec![ValueId(0), ValueId(1), ValueId(2)]),
+                ),
                 // Negative index clamps to 0 -> Sample(0).
                 inst(4, Type::Int, Op::Const(Value::Int(-5))),
                 inst(5, Type::Float, Op::Subscript(ValueId(3), ValueId(4))),
                 // Out-of-bounds positive index clamps to 2 -> 20.0.
                 inst(6, Type::Int, Op::Const(Value::Int(99))),
                 inst(7, Type::Float, Op::Subscript(ValueId(3), ValueId(6))),
-                inst(8, Type::Float, Op::Binary(BinaryOp::Add, ValueId(5), ValueId(7))),
+                inst(
+                    8,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Add, ValueId(5), ValueId(7)),
+                ),
             ],
             results: vec![ValueId(8)],
             bindings: vec![],
@@ -837,4 +845,3 @@ fn folds_constant_subscript_to_extract_and_cancels_construct() {
         opt.entry.body
     );
 }
-

@@ -2439,7 +2439,10 @@ fn ssa_var_assignment_tuples_and_multi_carry_loops_compile_and_diagnose() {
         "kernel t.imm@1 { requires { field.write; } output out: Rows<Int>;
             compute { let x = 1; x = 2; return x; } }",
     );
-    assert!(msg.contains("cannot assign to immutable binding `x`"), "{msg}");
+    assert!(
+        msg.contains("cannot assign to immutable binding `x`"),
+        "{msg}"
+    );
 
     // Assigning to function parameter:
     let (_, msg) = semantic(
@@ -2447,7 +2450,10 @@ fn ssa_var_assignment_tuples_and_multi_carry_loops_compile_and_diagnose() {
             fn f(a: Int) -> Int { a = 2; return a; }
             compute { return f(1); } }",
     );
-    assert!(msg.contains("cannot assign to function parameter `a`"), "{msg}");
+    assert!(
+        msg.contains("cannot assign to function parameter `a`"),
+        "{msg}"
+    );
 
     // Assigning to outer `var` inside a pure expression `if`:
     let (_, msg) = semantic(
@@ -2589,7 +2595,10 @@ fn payloaded_enums_and_exhaustive_match_destructuring_compile_and_diagnose() {
         "#,
     )
     .expect("unit enum stays Type::Int");
-    assert_eq!(unit_mod.manifest.outputs[0].element(), entelechy_ir::Type::Int);
+    assert_eq!(
+        unit_mod.manifest.outputs[0].element(),
+        entelechy_ir::Type::Int
+    );
 
     // 3. Negative diagnostics:
     // Missing variant in exhaustive match:
@@ -2636,7 +2645,10 @@ fn payloaded_enums_and_exhaustive_match_destructuring_compile_and_diagnose() {
             output out: Rows<Int>;
             compute { let p = Pair.Empty; return match p { Pair.Empty => 0, Pair.Two(a) => a }; } }",
     );
-    assert!(msg.contains("carries 2 value(s), but pattern binds 1"), "{msg}");
+    assert!(
+        msg.contains("carries 2 value(s), but pattern binds 1"),
+        "{msg}"
+    );
 
     // Matching payloaded variant without bindings:
     let (_, msg) = semantic(
@@ -2825,7 +2837,10 @@ fn generic_types_const_n_higher_order_lambdas_and_contracts_compile_and_diagnose
         }
         "#,
     );
-    assert!(msg.contains("postcondition `ensures result >= 0.0` failed"), "{msg}");
+    assert!(
+        msg.contains("postcondition `ensures result >= 0.0` failed"),
+        "{msg}"
+    );
 
     // Direct recursive generic struct rejected:
     let (_, msg) = semantic(
@@ -2891,6 +2906,3 @@ fn generic_types_const_n_higher_order_lambdas_and_contracts_compile_and_diagnose
     );
     assert!(msg.contains("not a port type"), "{msg}");
 }
-
-
-

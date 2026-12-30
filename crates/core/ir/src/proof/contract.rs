@@ -10,6 +10,7 @@ use crate::egraph::{
 };
 use crate::{BinaryOp, Function, Intrinsic, Module, Type, UnaryOp, Validated, ValueId};
 
+use super::ProofAssumptions;
 use super::interp::{CallRelContext, FnScope, IntervalInterp};
 use super::interval::{AbsScalar, AbsVal, Interval};
 use super::invariant::{
@@ -17,7 +18,6 @@ use super::invariant::{
     project_egraph,
 };
 use super::octagon::{OctVar, Octagon};
-use super::ProofAssumptions;
 
 /// One function's compile-time `requires` / `ensures` contract clauses,
 /// attached by IR function index (`module.functions[fn_index]`).
@@ -97,12 +97,8 @@ pub fn verify_fn_contracts(
         };
         let mut interp = IntervalInterp::new(module, assumptions).with_record_calls();
         let (arg_vals, rel) = seed_fn_args(&interp, func, spec);
-        let (results, arg_ids, oct) = interp.eval_function_detailed(
-            FnScope::Helper(spec.fn_index),
-            func,
-            &arg_vals,
-            &rel,
-        );
+        let (results, arg_ids, oct) =
+            interp.eval_function_detailed(FnScope::Helper(spec.fn_index), func, &arg_vals, &rel);
         // Calls inside contracted functions are verified under the caller's own
         // `requires` assumptions.
         all_calls.extend(interp.take_observed_calls());
@@ -146,12 +142,7 @@ pub fn verify_fn_contracts(
         &CallRelContext::default(),
     );
     if let Some(init) = &module.init {
-        let _ = entry_interp.eval_function_in(
-            FnScope::Init,
-            init,
-            &[],
-            &CallRelContext::default(),
-        );
+        let _ = entry_interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
     }
     if let Some(merge) = &module.merge {
         let merge_args: Vec<_> = merge
@@ -325,7 +316,8 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
     let step = if is_int { 1.0 } else { 1.0e-12 };
     let next = match rel {
         RelOp::Ge => {
-            let mut s = AbsScalar::from_interval(prev.iv.intersect(Interval::range(c, f64::INFINITY)));
+            let mut s =
+                AbsScalar::from_interval(prev.iv.intersect(Interval::range(c, f64::INFINITY)));
             if prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
@@ -334,7 +326,8 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
         }
         RelOp::Gt => {
             let lo = if is_int { c.floor() + step } else { c + step };
-            let mut s = AbsScalar::from_interval(prev.iv.intersect(Interval::range(lo, f64::INFINITY)));
+            let mut s =
+                AbsScalar::from_interval(prev.iv.intersect(Interval::range(lo, f64::INFINITY)));
             if c >= 0.0 || prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
@@ -342,7 +335,8 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
             s
         }
         RelOp::Le => {
-            let mut s = AbsScalar::from_interval(prev.iv.intersect(Interval::range(f64::NEG_INFINITY, c)));
+            let mut s =
+                AbsScalar::from_interval(prev.iv.intersect(Interval::range(f64::NEG_INFINITY, c)));
             if prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
@@ -351,7 +345,8 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
         }
         RelOp::Lt => {
             let hi = if is_int { c.ceil() - step } else { c - step };
-            let mut s = AbsScalar::from_interval(prev.iv.intersect(Interval::range(f64::NEG_INFINITY, hi)));
+            let mut s =
+                AbsScalar::from_interval(prev.iv.intersect(Interval::range(f64::NEG_INFINITY, hi)));
             if c <= 0.0 || prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
@@ -576,7 +571,9 @@ fn eval_fn_clause_scalar(
 ) -> Result<AbsScalar, String> {
     match expr {
         InvExpr::Num(v) => Ok(AbsScalar::from_interval(Interval::point(*v))),
-        InvExpr::Ref(parts) => resolve_fn_ref_scalar(module, func, spec, interp, arg_vals, ret_abs, parts),
+        InvExpr::Ref(parts) => {
+            resolve_fn_ref_scalar(module, func, spec, interp, arg_vals, ret_abs, parts)
+        }
         InvExpr::Neg(inner) => {
             Ok(eval_fn_clause_scalar(module, func, spec, interp, arg_vals, ret_abs, inner)?.neg())
         }

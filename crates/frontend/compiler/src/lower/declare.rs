@@ -990,10 +990,7 @@ pub(super) fn aliases(
     let mut aliases: Vec<(String, PortType)> = Vec::new();
     for decl in &kernel.types {
         // An enum or generic type is resolved through `Structs`.
-        if decl.variants().is_some()
-            || decl.payload_enum.is_some()
-            || !decl.generics.is_empty()
-        {
+        if decl.variants().is_some() || decl.payload_enum.is_some() || !decl.generics.is_empty() {
             continue;
         }
         let ty = alias_entry(decl, structs, &aliases)
@@ -1688,10 +1685,7 @@ fn expand_adt_literals(expr: &Expr, structs: &Structs) -> Result<Expr, CompileEr
                     .ok_or_else(|| {
                         semantic(
                             fname.span,
-                            format!(
-                                "`{}.{}` has no field `{}`",
-                                adt.name, v.name, fname.value
-                            ),
+                            format!("`{}.{}` has no field `{}`", adt.name, v.name, fname.value),
                         )
                     })?;
                 if given[pos].is_some() {
@@ -1754,23 +1748,158 @@ fn zero_expr(ty: Type, structs: &[StructDef], span: Span) -> Expr {
         Type::Float => ExprKind::Float(0.0),
         Type::Double => ExprKind::Double(0.0),
         Type::Bool => ExprKind::Bool(false),
-        Type::Vec2 => ExprKind::Call("vec2".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 2]),
-        Type::Vec3 => ExprKind::Call("vec3".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 3]),
-        Type::Vec4 => ExprKind::Call("vec4".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 4]),
-        Type::IVec2 => ExprKind::Call("ivec2".into(), vec![Expr { kind: ExprKind::Int(0), span }; 2]),
-        Type::IVec3 => ExprKind::Call("ivec3".into(), vec![Expr { kind: ExprKind::Int(0), span }; 3]),
-        Type::IVec4 => ExprKind::Call("ivec4".into(), vec![Expr { kind: ExprKind::Int(0), span }; 4]),
-        Type::DVec2 => ExprKind::Call("dvec2".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 2]),
-        Type::DVec3 => ExprKind::Call("dvec3".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 3]),
-        Type::DVec4 => ExprKind::Call("dvec4".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 4]),
-        Type::LVec2 => ExprKind::Call("lvec2".into(), vec![Expr { kind: ExprKind::Long(0), span }; 2]),
-        Type::LVec3 => ExprKind::Call("lvec3".into(), vec![Expr { kind: ExprKind::Long(0), span }; 3]),
-        Type::Mat2 => ExprKind::Call("mat2".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
-        Type::Mat3 => ExprKind::Call("mat3".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
-        Type::Mat4 => ExprKind::Call("mat4".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
-        Type::DMat2 => ExprKind::Call("dmat2".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
-        Type::DMat3 => ExprKind::Call("dmat3".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
-        Type::DMat4 => ExprKind::Call("dmat4".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
+        Type::Vec2 => ExprKind::Call(
+            "vec2".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Float(0.0),
+                    span
+                };
+                2
+            ],
+        ),
+        Type::Vec3 => ExprKind::Call(
+            "vec3".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Float(0.0),
+                    span
+                };
+                3
+            ],
+        ),
+        Type::Vec4 => ExprKind::Call(
+            "vec4".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Float(0.0),
+                    span
+                };
+                4
+            ],
+        ),
+        Type::IVec2 => ExprKind::Call(
+            "ivec2".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Int(0),
+                    span
+                };
+                2
+            ],
+        ),
+        Type::IVec3 => ExprKind::Call(
+            "ivec3".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Int(0),
+                    span
+                };
+                3
+            ],
+        ),
+        Type::IVec4 => ExprKind::Call(
+            "ivec4".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Int(0),
+                    span
+                };
+                4
+            ],
+        ),
+        Type::DVec2 => ExprKind::Call(
+            "dvec2".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Double(0.0),
+                    span
+                };
+                2
+            ],
+        ),
+        Type::DVec3 => ExprKind::Call(
+            "dvec3".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Double(0.0),
+                    span
+                };
+                3
+            ],
+        ),
+        Type::DVec4 => ExprKind::Call(
+            "dvec4".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Double(0.0),
+                    span
+                };
+                4
+            ],
+        ),
+        Type::LVec2 => ExprKind::Call(
+            "lvec2".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Long(0),
+                    span
+                };
+                2
+            ],
+        ),
+        Type::LVec3 => ExprKind::Call(
+            "lvec3".into(),
+            vec![
+                Expr {
+                    kind: ExprKind::Long(0),
+                    span
+                };
+                3
+            ],
+        ),
+        Type::Mat2 => ExprKind::Call(
+            "mat2".into(),
+            vec![Expr {
+                kind: ExprKind::Float(0.0),
+                span,
+            }],
+        ),
+        Type::Mat3 => ExprKind::Call(
+            "mat3".into(),
+            vec![Expr {
+                kind: ExprKind::Float(0.0),
+                span,
+            }],
+        ),
+        Type::Mat4 => ExprKind::Call(
+            "mat4".into(),
+            vec![Expr {
+                kind: ExprKind::Float(0.0),
+                span,
+            }],
+        ),
+        Type::DMat2 => ExprKind::Call(
+            "dmat2".into(),
+            vec![Expr {
+                kind: ExprKind::Double(0.0),
+                span,
+            }],
+        ),
+        Type::DMat3 => ExprKind::Call(
+            "dmat3".into(),
+            vec![Expr {
+                kind: ExprKind::Double(0.0),
+                span,
+            }],
+        ),
+        Type::DMat4 => ExprKind::Call(
+            "dmat4".into(),
+            vec![Expr {
+                kind: ExprKind::Double(0.0),
+                span,
+            }],
+        ),
         Type::Struct(idx) => {
             let def = &structs[idx as usize];
             ExprKind::Tuple(

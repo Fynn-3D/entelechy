@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use entelechy_ir::egraph::{ProofVerdict, SaturateLimits};
 use entelechy_ir::proof::{
     ContractViolationKind, FnContractSpec, ProofAssumptions, prove_module, verify_fn_contracts,
 };
-use entelechy_ir::egraph::{ProofVerdict, SaturateLimits};
 use entelechy_ir::{Type, Validated};
 use entelechy_language::{
     BinaryOp, Block, Expr, ExprKind, FnDecl, Kernel, Span, Spanned, const_generic_name,
@@ -55,10 +55,7 @@ pub(super) fn split_generic_type(ty: &str) -> Option<(&str, &str)> {
     }
     let open = ty.find('<')?;
     let base = ty[..open].trim();
-    if base.is_empty()
-        || base.contains([' ', '[', '(', ','])
-        || base.starts_with("fn(")
-    {
+    if base.is_empty() || base.contains([' ', '[', '(', ',']) || base.starts_with("fn(") {
         return None;
     }
     let mut depth = 0i32;
@@ -338,9 +335,7 @@ pub(super) fn unify_type_pattern(
         {
             return Err(semantic(
                 span,
-                format!(
-                    "`{fn_name}` expects an array of {expected_len} element(s), found {len}"
-                ),
+                format!("`{fn_name}` expects an array of {expected_len} element(s), found {len}"),
             ));
         }
         return Ok(());
@@ -468,9 +463,7 @@ fn scan_free_block(
     for (name, expr) in &block.lets {
         if name.value == "_" {
             if let ExprKind::VarDecl {
-                name: vname,
-                value,
-                ..
+                name: vname, value, ..
             } = &expr.kind
             {
                 scan_free_expr(value, &local_bound, seen, out);

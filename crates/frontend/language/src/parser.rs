@@ -951,10 +951,7 @@ impl Parser<'_> {
 
     /// Whether a generic type argument list closes next (`>`, `>>`, `>>>`, or pending).
     fn is_type_close(&self) -> bool {
-        self.pending_gt > 0
-            || self.is_punct(">")
-            || self.is_punct(">>")
-            || self.is_punct(">>>")
+        self.pending_gt > 0 || self.is_punct(">") || self.is_punct(">>") || self.is_punct(">>>")
     }
 
     /// Consumes one closing `>` of a generic type list, splitting `>>` or `>>>`
@@ -1140,7 +1137,10 @@ impl Parser<'_> {
                 let mut fields: Vec<(Spanned<String>, Spanned<String>)> = Vec::new();
                 while !self.is_punct("}") {
                     let field = self.ident("a field name")?;
-                    if fields.iter().any(|(existing, _)| existing.value == field.value) {
+                    if fields
+                        .iter()
+                        .any(|(existing, _)| existing.value == field.value)
+                    {
                         return Err(ParseError {
                             span: field.span,
                             message: format!(
@@ -1216,7 +1216,13 @@ impl Parser<'_> {
             .any(|v| !matches!(v.payload, crate::EnumPayload::Unit));
         if has_payload {
             let summary = TypeAlias::format_payload_enum(&variants);
-            Ok((Spanned { value: summary, span }, Some(variants)))
+            Ok((
+                Spanned {
+                    value: summary,
+                    span,
+                },
+                Some(variants),
+            ))
         } else {
             let written: Vec<String> = variants
                 .iter()
@@ -2014,7 +2020,8 @@ impl Parser<'_> {
             return true;
         }
         let mut cursor = pos + 1;
-        if !matches!(token(cursor), Some(Token::Ident(name)) if !RESERVED.contains(&name.as_str())) {
+        if !matches!(token(cursor), Some(Token::Ident(name)) if !RESERVED.contains(&name.as_str()))
+        {
             return false;
         }
         cursor += 1;
@@ -2731,9 +2738,9 @@ impl Parser<'_> {
                     && (arm_kinds
                         .iter()
                         .any(|(k, _)| matches!(k, ArmKind::Fall | ArmKind::Partial))
-                        || otherwise_arm
-                            .as_ref()
-                            .is_some_and(|(_, k, _)| matches!(k, ArmKind::Fall | ArmKind::Partial)));
+                        || otherwise_arm.as_ref().is_some_and(|(_, k, _)| {
+                            matches!(k, ArmKind::Fall | ArmKind::Partial)
+                        }));
                 if !has_fall {
                     self.position = saved;
                 } else {
@@ -3084,170 +3091,68 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
-        self.or()
+        self.expr_bp(1)
     }
 
-    fn or(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::or_level)
-    }
-
-    fn or_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.and()?;
-        while self.is_punct("||") {
-            self.next();
-            let right = self.and()?;
-            left = self.binary(BinaryOp::Or, left, right)?;
-        }
-        Ok(left)
-    }
-
-    fn and(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::and_level)
-    }
-
-    fn and_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.comparison()?;
-        while self.is_punct("&&") {
-            self.next();
-            let right = self.comparison()?;
-            left = self.binary(BinaryOp::And, left, right)?;
-        }
-        Ok(left)
-    }
-
-    fn comparison(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::comparison_level)
-    }
-
-    fn comparison_level(&mut self) -> Result<Expr, ParseError> {
-        let left = self.bit_or()?;
-        let op = match self.peek() {
-            Token::Punct("<") => BinaryOp::Less,
-            Token::Punct("<=") => BinaryOp::LessEqual,
-            Token::Punct(">") => BinaryOp::Greater,
-            Token::Punct(">=") => BinaryOp::GreaterEqual,
-            Token::Punct("==") => BinaryOp::Equal,
-            Token::Punct("!=") => BinaryOp::NotEqual,
-            _ => return Ok(left),
-        };
-        self.next();
-        let right = self.bit_or()?;
-        let result = self.binary(op, left, right)?;
-        if matches!(
-            self.peek(),
-            Token::Punct("<" | "<=" | ">" | ">=" | "==" | "!=")
-        ) {
-            return Err(self.error("comparisons do not chain; parenthesize or use `&&`"));
-        }
-        Ok(result)
-    }
-
-    /// The integer bit operators bind between comparison and arithmetic,
-    /// loosest first: `|`, then `^`, then `&`, then the shifts.
-    fn bit_or(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::bit_or_level)
-    }
-
-    fn bit_or_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.bit_xor()?;
-        while self.is_punct("|") {
-            self.next();
-            let right = self.bit_xor()?;
-            left = self.binary(BinaryOp::BitOr, left, right)?;
-        }
-        Ok(left)
-    }
-
-    fn bit_xor(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::bit_xor_level)
-    }
-
-    fn bit_xor_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.bit_and()?;
-        while self.is_punct("^") {
-            self.next();
-            let right = self.bit_and()?;
-            left = self.binary(BinaryOp::BitXor, left, right)?;
-        }
-        Ok(left)
-    }
-
-    fn bit_and(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::bit_and_level)
-    }
-
-    fn bit_and_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.shift()?;
-        while self.is_punct("&") {
-            self.next();
-            let right = self.shift()?;
-            left = self.binary(BinaryOp::BitAnd, left, right)?;
-        }
-        Ok(left)
-    }
-
-    fn shift(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::shift_level)
-    }
-
-    fn shift_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.additive()?;
-        loop {
-            let op = if self.is_punct("<<") {
-                BinaryOp::Shl
-            } else if self.is_punct(">>>") {
-                BinaryOp::Ushr
-            } else if self.is_punct(">>") {
-                BinaryOp::Shr
-            } else {
-                return Ok(left);
-            };
-            self.next();
-            let right = self.additive()?;
-            left = self.binary(op, left, right)?;
-        }
-    }
-
-    fn additive(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::additive_level)
-    }
-
-    fn additive_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.multiplicative()?;
-        loop {
-            let op = if self.is_punct("+") {
-                BinaryOp::Add
-            } else if self.is_punct("-") {
-                BinaryOp::Sub
-            } else {
-                return Ok(left);
-            };
-            self.next();
-            let right = self.multiplicative()?;
-            left = self.binary(op, left, right)?;
-        }
-    }
-
-    fn multiplicative(&mut self) -> Result<Expr, ParseError> {
-        self.nested(Self::multiplicative_level)
-    }
-
-    fn multiplicative_level(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.unary()?;
-        loop {
-            let op = if self.is_punct("*") {
-                BinaryOp::Mul
-            } else if self.is_punct("/") {
-                BinaryOp::Div
-            } else if self.is_punct("%") {
-                BinaryOp::Rem
-            } else {
-                return Ok(left);
-            };
-            self.next();
-            let right = self.unary()?;
-            left = self.binary(op, left, right)?;
-        }
+    /// Precedence-climbing binary expression parser replacing nine nested
+    /// recursive-descent levels so `MAX_NESTING` deep expressions stay well
+    /// within WebAssembly's 1 MiB shadow stack.
+    ///
+    /// Precedence (loosest to tightest, matching the language spec):
+    /// 1: `||`
+    /// 2: `&&`
+    /// 3: `<` `<=` `>` `>=` `==` `!=` (non-chaining)
+    /// 4: `|`
+    /// 5: `^`
+    /// 6: `&`
+    /// 7: `<<` `>>` `>>>`
+    /// 8: `+` `-`
+    /// 9: `*` `/` `%`
+    fn expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        let saved_depth = self.depth;
+        let result = (|| -> Result<Expr, ParseError> {
+            let mut left = self.unary()?;
+            while let Some((bp, op)) = match self.peek() {
+                Token::Punct("||") => Some((1, BinaryOp::Or)),
+                Token::Punct("&&") => Some((2, BinaryOp::And)),
+                Token::Punct("<") => Some((3, BinaryOp::Less)),
+                Token::Punct("<=") => Some((3, BinaryOp::LessEqual)),
+                Token::Punct(">") => Some((3, BinaryOp::Greater)),
+                Token::Punct(">=") => Some((3, BinaryOp::GreaterEqual)),
+                Token::Punct("==") => Some((3, BinaryOp::Equal)),
+                Token::Punct("!=") => Some((3, BinaryOp::NotEqual)),
+                Token::Punct("|") => Some((4, BinaryOp::BitOr)),
+                Token::Punct("^") => Some((5, BinaryOp::BitXor)),
+                Token::Punct("&") => Some((6, BinaryOp::BitAnd)),
+                Token::Punct("<<") => Some((7, BinaryOp::Shl)),
+                Token::Punct(">>>") => Some((7, BinaryOp::Ushr)),
+                Token::Punct(">>") => Some((7, BinaryOp::Shr)),
+                Token::Punct("+") => Some((8, BinaryOp::Add)),
+                Token::Punct("-") => Some((8, BinaryOp::Sub)),
+                Token::Punct("*") => Some((9, BinaryOp::Mul)),
+                Token::Punct("/") => Some((9, BinaryOp::Div)),
+                Token::Punct("%") => Some((9, BinaryOp::Rem)),
+                _ => None,
+            } {
+                if bp < min_bp {
+                    break;
+                }
+                self.next();
+                let right = self.expr_bp(bp + 1)?;
+                left = self.binary(op, left, right)?;
+                if bp == 3
+                    && matches!(
+                        self.peek(),
+                        Token::Punct("<" | "<=" | ">" | ">=" | "==" | "!=")
+                    )
+                {
+                    return Err(self.error("comparisons do not chain; parenthesize or use `&&`"));
+                }
+            }
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn unary(&mut self) -> Result<Expr, ParseError> {
@@ -3410,137 +3315,9 @@ impl Parser<'_> {
                     span,
                 })
             }
-            Token::Ident(name) if name == "if" => {
-                let (condition, then) = match self.read_ifs.remove(&self.position) {
-                    Some((condition, then, at_else)) => {
-                        self.position = at_else;
-                        (condition, then)
-                    }
-                    None => {
-                        self.next();
-                        let condition = self.expr()?;
-                        let then = self.block()?;
-                        (condition, then)
-                    }
-                };
-                self.keyword("else")?;
-                let otherwise = if self.is_keyword("if") {
-                    let nested = self.primary()?;
-                    Block {
-                        lets: Vec::new(),
-                        result: nested,
-                    }
-                } else {
-                    self.block()?
-                };
-                Ok(Expr {
-                    kind: ExprKind::If {
-                        condition: Box::new(condition),
-                        then: Box::new(then),
-                        otherwise: Box::new(otherwise),
-                    },
-                    span,
-                })
-            }
-            Token::Ident(name) if name == "match" => {
-                self.next();
-                let scrutinee = self.expr()?;
-                self.expect_punct("{")?;
-                let mut arms = Vec::new();
-                let otherwise = loop {
-                    if self.is_keyword("_") {
-                        self.next();
-                        self.expect_punct("=>")?;
-                        let body = self.arm_body()?;
-                        self.eat_punct(",");
-                        self.expect_punct("}")?;
-                        break Some(Box::new(body));
-                    }
-                    let (values, variants, bindings) = self.match_arm_pattern()?;
-                    self.expect_punct("=>")?;
-                    let body = self.arm_body()?;
-                    arms.push(MatchArm {
-                        values,
-                        variants,
-                        bindings,
-                        body,
-                    });
-                    if !self.eat_punct(",") && !self.is_punct("}") {
-                        return Err(self.unexpected("`,` between `match` arms"));
-                    }
-                    if self.is_punct("}") {
-                        // Arms naming only variants may name them all.
-                        if arms.iter().all(|arm| arm.values.is_empty()) {
-                            self.next();
-                            break None;
-                        }
-                        return Err(self.error(
-                            "a `match` ends with a `_ => ...` arm, unless its arms name an enum's variants",
-                        ));
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::Match {
-                        scrutinee: Box::new(scrutinee),
-                        arms,
-                        otherwise,
-                    },
-                    span,
-                })
-            }
-            Token::Ident(name) if name == "loop" => {
-                self.next();
-                let count = self.expr()?;
-                if let ExprKind::Int(literal) = &count.kind
-                    && *literal <= 0
-                {
-                    return Err(ParseError {
-                        span: count.span,
-                        message: format!("`loop` needs a positive integer bound, found {literal}"),
-                    });
-                }
-                self.keyword("with")?;
-                let (name, init, more) = if self.eat_punct("(") {
-                    let first_name = self.ident("a carried value name")?;
-                    self.expect_punct("=")?;
-                    let first_init = self.expr()?;
-                    let mut more = Vec::new();
-                    while self.eat_punct(",") {
-                        if self.is_punct(")") {
-                            break;
-                        }
-                        let next_name = self.ident("a carried value name")?;
-                        self.expect_punct("=")?;
-                        let next_init = self.expr()?;
-                        more.push((next_name, next_init));
-                    }
-                    self.expect_punct(")")?;
-                    (first_name, first_init, more)
-                } else {
-                    let name = self.ident("a carried value name")?;
-                    self.expect_punct("=")?;
-                    let init = self.expr()?;
-                    (name, init, Vec::new())
-                };
-                let until = if self.is_keyword("until") {
-                    self.next();
-                    Some(Box::new(self.expr()?))
-                } else {
-                    None
-                };
-                let body = self.block()?;
-                Ok(Expr {
-                    kind: ExprKind::Loop {
-                        count: Box::new(count),
-                        name,
-                        init: Box::new(init),
-                        more,
-                        until,
-                        body: Box::new(body),
-                    },
-                    span,
-                })
-            }
+            Token::Ident(name) if name == "if" => self.primary_if(span),
+            Token::Ident(name) if name == "match" => self.primary_match(span),
+            Token::Ident(name) if name == "loop" => self.primary_loop(span),
             Token::Ident(name) if RESERVED.contains(&name.as_str()) => {
                 Err(self.unexpected("an expression"))
             }
@@ -3557,70 +3334,10 @@ impl Parser<'_> {
                             Some(Token::Punct("<"))
                         )) =>
             {
-                let saved_pos = self.position;
-                let saved_gt = self.pending_gt;
-                let (_, span) = self.next();
-                if self.eat_punct("<") {
-                    if let Ok(args) = self.generic_type_args()
-                        && (self.at_struct_literal_at(self.position) || self.is_punct("."))
-                    {
-                        let full = format!("{name}<{}>", args.join(", "));
-                        if self.at_struct_literal_at(self.position) {
-                            return self.struct_literal(Spanned { value: full, span });
-                        }
-                        return Ok(Expr {
-                            kind: ExprKind::Name(full),
-                            span,
-                        });
-                    }
-                    // Not a generic struct or enum prefix (e.g. `MAX < x`): backtrack cleanly.
-                    self.position = saved_pos;
-                    self.pending_gt = saved_gt;
-                    let (_, span) = self.next();
-                    Ok(Expr {
-                        kind: ExprKind::Name(name),
-                        span,
-                    })
-                } else {
-                    self.struct_literal(Spanned { value: name, span })
-                }
+                self.primary_type_prefix(name)
             }
             // Non-escaping compile-time lambda: `|x| expr`, `|x: Float, y| { ... }`, `|| expr`.
-            Token::Punct("|") | Token::Punct("||") => {
-                let empty = self.is_punct("||");
-                self.next();
-                let mut params = Vec::new();
-                if !empty {
-                    while !self.is_punct("|") {
-                        let pname = self.ident("a lambda parameter name")?;
-                        let pty = if self.eat_punct(":") {
-                            Some(self.type_name()?)
-                        } else {
-                            None
-                        };
-                        params.push((pname, pty));
-                        if !self.eat_punct(",") {
-                            break;
-                        }
-                    }
-                    self.expect_punct("|")?;
-                }
-                let body = if self.is_punct("{") && !self.at_record() {
-                    self.block()?
-                } else {
-                    Block {
-                        lets: Vec::new(),
-                        result: self.expr()?,
-                    }
-                };
-                Ok(Expr {
-                    kind: ExprKind::Lambda {
-                        params,
-                        body: Box::new(body),
-                    },
-                    span,
-                })
-            }
+            Token::Punct("|") | Token::Punct("||") => self.primary_lambda(span),
             Token::Ident(name) => {
                 self.next();
                 if self.eat_punct("(") {
@@ -3671,96 +3388,298 @@ impl Parser<'_> {
                     Ok(first)
                 }
             }
-            Token::Punct("[") => {
-                self.next();
-                if self.is_punct("]") {
-                    return Err(self.error("an array literal has at least one element"));
-                }
-                let is_each = self.is_keyword("each")
-                    && (matches!(
-                        self.tokens.get(self.position + 1).map(|l| &l.token),
-                        Some(Token::Int(_))
-                    ) || (matches!(
-                        self.tokens.get(self.position + 1).map(|l| &l.token),
-                        Some(Token::Ident(w)) if !RESERVED.contains(&w.as_str())
-                    ) && matches!(
-                        self.tokens.get(self.position + 2).map(|l| &l.token),
-                        Some(Token::Punct("{"))
-                    )));
-                if is_each {
-                    self.next();
-                    let count = match self.next() {
-                        (Token::Int(count), count_span) if count > 0 => Spanned {
-                            value: crate::ArrayCount::Literal(count as u32),
-                            span: count_span,
-                        },
-                        (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => {
-                            Spanned {
-                                value: crate::ArrayCount::Const(name),
-                                span: count_span,
-                            }
-                        }
-                        (token, count_span) => {
-                            return Err(ParseError {
-                                span: count_span,
-                                message: format!(
-                                    "`[each count {{ ... }}]` needs a positive integer count or `const` parameter, found {}",
-                                    token.describe()
-                                ),
-                            });
-                        }
-                    };
-                    let body = self.block()?;
-                    self.expect_punct("]")?;
-                    return Ok(Expr {
-                        kind: ExprKind::Each(count, Box::new(body)),
-                        span,
-                    });
-                }
-                let first = self.expr()?;
-                if self.eat_punct(";") {
-                    let count = match self.next() {
-                        (Token::Int(count), count_span) if count > 0 => Spanned {
-                            value: crate::ArrayCount::Literal(count as u32),
-                            span: count_span,
-                        },
-                        (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => {
-                            Spanned {
-                                value: crate::ArrayCount::Const(name),
-                                span: count_span,
-                            }
-                        }
-                        (token, count_span) => {
-                            return Err(ParseError {
-                                span: count_span,
-                                message: format!(
-                                    "`[value; count]` needs a positive integer count or `const` parameter, found {}",
-                                    token.describe()
-                                ),
-                            });
-                        }
-                    };
-                    self.expect_punct("]")?;
-                    return Ok(Expr {
-                        kind: ExprKind::Repeat(Box::new(first), count),
-                        span,
-                    });
-                }
-                let mut elements = vec![first];
-                while self.eat_punct(",") {
-                    if self.is_punct("]") {
-                        break;
-                    }
-                    elements.push(self.expr()?);
-                }
-                self.expect_punct("]")?;
-                Ok(Expr {
-                    kind: ExprKind::Array(elements),
-                    span,
-                })
-            }
+            Token::Punct("[") => self.primary_array(span),
             _ => Err(self.unexpected("an expression")),
         }
+    }
+
+    #[inline(never)]
+    fn primary_if(&mut self, span: Span) -> Result<Expr, ParseError> {
+        let (condition, then) = match self.read_ifs.remove(&self.position) {
+            Some((condition, then, at_else)) => {
+                self.position = at_else;
+                (condition, then)
+            }
+            None => {
+                self.next();
+                let condition = self.expr()?;
+                let then = self.block()?;
+                (condition, then)
+            }
+        };
+        self.keyword("else")?;
+        let otherwise = if self.is_keyword("if") {
+            let nested = self.primary()?;
+            Block {
+                lets: Vec::new(),
+                result: nested,
+            }
+        } else {
+            self.block()?
+        };
+        Ok(Expr {
+            kind: ExprKind::If {
+                condition: Box::new(condition),
+                then: Box::new(then),
+                otherwise: Box::new(otherwise),
+            },
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn primary_match(&mut self, span: Span) -> Result<Expr, ParseError> {
+        self.next();
+        let scrutinee = self.expr()?;
+        self.expect_punct("{")?;
+        let mut arms = Vec::new();
+        let otherwise = loop {
+            if self.is_keyword("_") {
+                self.next();
+                self.expect_punct("=>")?;
+                let body = self.arm_body()?;
+                self.eat_punct(",");
+                self.expect_punct("}")?;
+                break Some(Box::new(body));
+            }
+            let (values, variants, bindings) = self.match_arm_pattern()?;
+            self.expect_punct("=>")?;
+            let body = self.arm_body()?;
+            arms.push(MatchArm {
+                values,
+                variants,
+                bindings,
+                body,
+            });
+            if !self.eat_punct(",") && !self.is_punct("}") {
+                return Err(self.unexpected("`,` between `match` arms"));
+            }
+            if self.is_punct("}") {
+                if arms.iter().all(|arm| arm.values.is_empty()) {
+                    self.next();
+                    break None;
+                }
+                return Err(self.error(
+                    "a `match` ends with a `_ => ...` arm, unless its arms name an enum's variants",
+                ));
+            }
+        };
+        Ok(Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+                otherwise,
+            },
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn primary_loop(&mut self, span: Span) -> Result<Expr, ParseError> {
+        self.next();
+        let count = self.expr()?;
+        if let ExprKind::Int(literal) = &count.kind
+            && *literal <= 0
+        {
+            return Err(ParseError {
+                span: count.span,
+                message: format!("`loop` needs a positive integer bound, found {literal}"),
+            });
+        }
+        self.keyword("with")?;
+        let (name, init, more) = if self.eat_punct("(") {
+            let first_name = self.ident("a carried value name")?;
+            self.expect_punct("=")?;
+            let first_init = self.expr()?;
+            let mut more = Vec::new();
+            while self.eat_punct(",") {
+                if self.is_punct(")") {
+                    break;
+                }
+                let next_name = self.ident("a carried value name")?;
+                self.expect_punct("=")?;
+                let next_init = self.expr()?;
+                more.push((next_name, next_init));
+            }
+            self.expect_punct(")")?;
+            (first_name, first_init, more)
+        } else {
+            let name = self.ident("a carried value name")?;
+            self.expect_punct("=")?;
+            let init = self.expr()?;
+            (name, init, Vec::new())
+        };
+        let until = if self.is_keyword("until") {
+            self.next();
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        let body = self.block()?;
+        Ok(Expr {
+            kind: ExprKind::Loop {
+                count: Box::new(count),
+                name,
+                init: Box::new(init),
+                more,
+                until,
+                body: Box::new(body),
+            },
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn primary_type_prefix(&mut self, name: String) -> Result<Expr, ParseError> {
+        let saved_pos = self.position;
+        let saved_gt = self.pending_gt;
+        let (_, span) = self.next();
+        if self.eat_punct("<") {
+            if let Ok(args) = self.generic_type_args()
+                && (self.at_struct_literal_at(self.position) || self.is_punct("."))
+            {
+                let full = format!("{name}<{}>", args.join(", "));
+                if self.at_struct_literal_at(self.position) {
+                    return self.struct_literal(Spanned { value: full, span });
+                }
+                return Ok(Expr {
+                    kind: ExprKind::Name(full),
+                    span,
+                });
+            }
+            self.position = saved_pos;
+            self.pending_gt = saved_gt;
+            let (_, span) = self.next();
+            Ok(Expr {
+                kind: ExprKind::Name(name),
+                span,
+            })
+        } else {
+            self.struct_literal(Spanned { value: name, span })
+        }
+    }
+
+    #[inline(never)]
+    fn primary_lambda(&mut self, span: Span) -> Result<Expr, ParseError> {
+        let empty = self.is_punct("||");
+        self.next();
+        let mut params = Vec::new();
+        if !empty {
+            while !self.is_punct("|") {
+                let pname = self.ident("a lambda parameter name")?;
+                let pty = if self.eat_punct(":") {
+                    Some(self.type_name()?)
+                } else {
+                    None
+                };
+                params.push((pname, pty));
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("|")?;
+        }
+        let body = if self.is_punct("{") && !self.at_record() {
+            self.block()?
+        } else {
+            Block {
+                lets: Vec::new(),
+                result: self.expr()?,
+            }
+        };
+        Ok(Expr {
+            kind: ExprKind::Lambda {
+                params,
+                body: Box::new(body),
+            },
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn primary_array(&mut self, span: Span) -> Result<Expr, ParseError> {
+        self.next();
+        if self.is_punct("]") {
+            return Err(self.error("an array literal has at least one element"));
+        }
+        let is_each = self.is_keyword("each")
+            && (matches!(
+                self.tokens.get(self.position + 1).map(|l| &l.token),
+                Some(Token::Int(_))
+            ) || (matches!(
+                self.tokens.get(self.position + 1).map(|l| &l.token),
+                Some(Token::Ident(w)) if !RESERVED.contains(&w.as_str())
+            ) && matches!(
+                self.tokens.get(self.position + 2).map(|l| &l.token),
+                Some(Token::Punct("{"))
+            )));
+        if is_each {
+            self.next();
+            let count = match self.next() {
+                (Token::Int(count), count_span) if count > 0 => Spanned {
+                    value: crate::ArrayCount::Literal(count as u32),
+                    span: count_span,
+                },
+                (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => Spanned {
+                    value: crate::ArrayCount::Const(name),
+                    span: count_span,
+                },
+                (token, count_span) => {
+                    return Err(ParseError {
+                        span: count_span,
+                        message: format!(
+                            "`[each count {{ ... }}]` needs a positive integer count or `const` parameter, found {}",
+                            token.describe()
+                        ),
+                    });
+                }
+            };
+            let body = self.block()?;
+            self.expect_punct("]")?;
+            return Ok(Expr {
+                kind: ExprKind::Each(count, Box::new(body)),
+                span,
+            });
+        }
+        let first = self.expr()?;
+        if self.eat_punct(";") {
+            let count = match self.next() {
+                (Token::Int(count), count_span) if count > 0 => Spanned {
+                    value: crate::ArrayCount::Literal(count as u32),
+                    span: count_span,
+                },
+                (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => Spanned {
+                    value: crate::ArrayCount::Const(name),
+                    span: count_span,
+                },
+                (token, count_span) => {
+                    return Err(ParseError {
+                        span: count_span,
+                        message: format!(
+                            "`[value; count]` needs a positive integer count or `const` parameter, found {}",
+                            token.describe()
+                        ),
+                    });
+                }
+            };
+            self.expect_punct("]")?;
+            return Ok(Expr {
+                kind: ExprKind::Repeat(Box::new(first), count),
+                span,
+            });
+        }
+        let mut elements = vec![first];
+        while self.eat_punct(",") {
+            if self.is_punct("]") {
+                break;
+            }
+            elements.push(self.expr()?);
+        }
+        self.expect_punct("]")?;
+        Ok(Expr {
+            kind: ExprKind::Array(elements),
+            span,
+        })
     }
 }
 

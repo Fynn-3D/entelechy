@@ -264,29 +264,30 @@ impl Builder<'_> {
                     && !self.binds(name)
                 {
                     if self.shared.structs.is_enum(name) {
-                        let value = super::variant_of(self.shared.structs, name, member, expr.span)?;
+                        let value =
+                            super::variant_of(self.shared.structs, name, member, expr.span)?;
                         return Ok(self.emit(Type::Int, Op::Const(Value::Int(value))));
                     }
                     if let Some(adt) = self.resolve_adt(&entelechy_language::Spanned {
                         value: name.clone(),
                         span: inner.span,
                     })? {
-                        let variant = adt
-                            .variants
-                            .iter()
-                            .find(|v| v.name == *member)
-                            .ok_or_else(|| {
-                                semantic(
-                                    expr.span,
-                                    format!(
-                                        "`{name}` has no variant `{member}`{}",
-                                        entelechy_language::did_you_mean(
-                                            member,
-                                            adt.variants.iter().map(|v| v.name.as_str())
-                                        )
-                                    ),
-                                )
-                            })?;
+                        let variant =
+                            adt.variants
+                                .iter()
+                                .find(|v| v.name == *member)
+                                .ok_or_else(|| {
+                                    semantic(
+                                        expr.span,
+                                        format!(
+                                            "`{name}` has no variant `{member}`{}",
+                                            entelechy_language::did_you_mean(
+                                                member,
+                                                adt.variants.iter().map(|v| v.name.as_str())
+                                            )
+                                        ),
+                                    )
+                                })?;
                         match &variant.payload {
                             super::AdtPayload::Unit => {
                                 return Ok(self.build_adt_variant(&adt, variant.tag, &[]));
@@ -976,7 +977,8 @@ impl Builder<'_> {
                             ids.push(val_id);
                             names.push(binding.value.clone());
                         }
-                        let carried = super::ssa::tuple_type(self.shared.structs, &types, name.span)?;
+                        let carried =
+                            super::ssa::tuple_type(self.shared.structs, &types, name.span)?;
                         let init_tuple = self.emit(carried, Op::Construct(ids));
                         let bindings = names
                             .into_iter()
@@ -1357,11 +1359,9 @@ impl Builder<'_> {
         let mut blocks = Vec::with_capacity(plan.arms.len());
         for (_, bindings, body) in &plan.arms {
             self.restore_vars(&saved);
-            blocks.push(
-                self.with_match_bindings(plan.scrutinee_id, bindings, |b| {
-                    b.block_with(body, target)
-                })?,
-            );
+            blocks.push(self.with_match_bindings(plan.scrutinee_id, bindings, |b| {
+                b.block_with(body, target)
+            })?);
         }
         self.restore_vars(&saved);
         let (other_bindings, other_body) = plan.otherwise;
@@ -1437,9 +1437,14 @@ impl Builder<'_> {
     ) -> Result<ValueId, CompileError> {
         let (value_ty, adapt, kind, break_ctx, stmt_loop, after_target) = match target {
             ExitTarget::Known { ty, adapt, kind } => (ty, adapt, kind, None, false, target),
-            ExitTarget::Break { carried, pair } => {
-                (pair, false, ExitKind::Loop, Some((carried, pair)), false, target)
-            }
+            ExitTarget::Break { carried, pair } => (
+                pair,
+                false,
+                ExitKind::Loop,
+                Some((carried, pair)),
+                false,
+                target,
+            ),
             ExitTarget::StmtLoop => {
                 let sctx = self
                     .stmt_loop
@@ -1555,12 +1560,7 @@ impl Builder<'_> {
         })
     }
 
-    fn emit_partial_state(
-        &mut self,
-        val: ValueId,
-        exited: bool,
-        ctx: PartialCtx<'_>,
-    ) -> ValueId {
+    fn emit_partial_state(&mut self, val: ValueId, exited: bool, ctx: PartialCtx<'_>) -> ValueId {
         let flag = self.emit(Type::Bool, Op::Const(Value::Bool(exited)));
         let mut parts = Vec::with_capacity(2 + ctx.mutated.len());
         parts.push(val);
@@ -1919,7 +1919,9 @@ impl Builder<'_> {
         let super::AdtPayload::Tuple(slots) = &v.payload else {
             let hint = match &v.payload {
                 super::AdtPayload::Unit => format!("write `{}.{}`", adt.name, v.name),
-                super::AdtPayload::Struct(_) => format!("write `{}.{} {{ ... }}`", adt.name, v.name),
+                super::AdtPayload::Struct(_) => {
+                    format!("write `{}.{} {{ ... }}`", adt.name, v.name)
+                }
                 super::AdtPayload::Tuple(_) => unreachable!(),
             };
             return Err(semantic(
@@ -2201,10 +2203,7 @@ impl Builder<'_> {
                             ),
                         ));
                     }
-                    (
-                        entelechy_language::VariantBindings::Unit,
-                        super::AdtPayload::Struct(_),
-                    ) => {
+                    (entelechy_language::VariantBindings::Unit, super::AdtPayload::Struct(_)) => {
                         return Err(semantic(
                             variant_name.span,
                             format!(

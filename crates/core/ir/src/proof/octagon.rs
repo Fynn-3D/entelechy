@@ -509,7 +509,12 @@ impl Octagon {
     }
 
     /// Whether the octagon proves $lo \le idx \le hi$.
-    pub(super) fn proves_in_const_range(&mut self, idx: OctVar, lo: i64, hi_inclusive: i64) -> bool {
+    pub(super) fn proves_in_const_range(
+        &mut self,
+        idx: OctVar,
+        lo: i64,
+        hi_inclusive: i64,
+    ) -> bool {
         self.close();
         if self.bottom {
             return true;
@@ -566,7 +571,10 @@ mod tests {
         a.add_diff_le(x, y, -1); // x < y
         a.add_diff_le(y, z, -1); // y < z
         a.forget(y);
-        assert!(a.proves_diff_le(x, z, -2), "transitive x <= z - 2 survives forget(y)");
+        assert!(
+            a.proves_diff_le(x, z, -2),
+            "transitive x <= z - 2 survives forget(y)"
+        );
 
         let mut dead = a.clone();
         dead.add_le(x, -1);
@@ -645,7 +653,9 @@ mod tests {
     fn incremental_close_matches_full_floyd_warshall() {
         let mut seed: u64 = 0x517cc1b727220a95;
         let mut next = || -> u64 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             seed >> 16
         };
 

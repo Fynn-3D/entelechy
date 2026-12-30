@@ -1895,8 +1895,12 @@ fn ssa_var_tuples_and_multi_carry_loops_match_cpu_and_differentiate() {
     let module = compile(source).expect("Step 4 kernel compiles");
     let jit = JitBackend::new().unwrap();
     let prep = jit.prepare(&module).unwrap();
-    let xs: Vec<u32> = [0.5f32, 1.5, 2.5, 3.5].into_iter().map(f32::to_bits).collect();
-    let xs_data = FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
+    let xs: Vec<u32> = [0.5f32, 1.5, 2.5, 3.5]
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let xs_data =
+        FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
     let run = |on_jit: bool| {
         let mut host = Host::new(1 << 20);
         let inp = host.adopt(xs_data.clone()).unwrap();
@@ -1908,7 +1912,8 @@ fn ssa_var_tuples_and_multi_carry_loops_match_cpu_and_differentiate() {
         };
         let mut scope = Scope::new(&mut host, all());
         let out = if on_jit {
-            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap()[0]
         } else {
             CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
         };
@@ -1970,8 +1975,12 @@ fn payloaded_enums_in_rows_match_cpu_jit_and_differentiate() {
     let module = compile(source).expect("ADT kernel compiles");
     let jit = JitBackend::new().unwrap();
     let prep = jit.prepare(&module).unwrap();
-    let xs: Vec<u32> = [-1.0f32, 1.0, 2.0, 3.0].into_iter().map(f32::to_bits).collect();
-    let xs_data = FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
+    let xs: Vec<u32> = [-1.0f32, 1.0, 2.0, 3.0]
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    let xs_data =
+        FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
     let run = |on_jit: bool| {
         let mut host = Host::new(1 << 20);
         let inp = host.adopt(xs_data.clone()).unwrap();
@@ -1983,7 +1992,8 @@ fn payloaded_enums_in_rows_match_cpu_jit_and_differentiate() {
         };
         let mut scope = Scope::new(&mut host, all());
         let out = if on_jit {
-            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap()[0]
         } else {
             CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
         };
@@ -2081,7 +2091,8 @@ fn generic_types_const_n_higher_order_lambdas_and_contracts_match_cpu_jit_and_di
         };
         let mut scope = Scope::new(&mut host, all());
         let out = if on_jit {
-            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap()[0]
         } else {
             CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
         };
@@ -2105,6 +2116,3 @@ fn generic_types_const_n_higher_order_lambdas_and_contracts_match_cpu_jit_and_di
     let adj = adjoint(&module, AdjointTarget::Input(0)).expect("Step 6 kernel differentiates");
     assert!(!adj.vjp.entry.body.is_empty());
 }
-
-
-

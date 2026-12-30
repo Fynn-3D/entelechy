@@ -1144,7 +1144,10 @@ fn lower_function_body(
     builder.const_env = consts.into_iter().collect();
     builder.fn_args = fn_args.into_iter().collect();
     for (param_name, ty) in &declaration.args {
-        if builder.fields.iter().any(|(field, _)| field == &param_name.value)
+        if builder
+            .fields
+            .iter()
+            .any(|(field, _)| field == &param_name.value)
             || builder.fn_args.contains_key(&param_name.value)
         {
             continue;
@@ -1271,7 +1274,11 @@ fn lower_function_body(
             fn_index: 0,
             name: name.to_owned(),
             arg_names: declared_arg_names,
-            requires: declaration.requires.iter().map(|(s, _)| s.clone()).collect(),
+            requires: declaration
+                .requires
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect(),
             ensures: declaration.ensures.iter().map(|(s, _)| s.clone()).collect(),
         }));
     } else {
@@ -1495,9 +1502,7 @@ impl<'a> Builder<'a> {
                 self.const_env.get(name).copied().ok_or_else(|| {
                     semantic(
                         count.span,
-                        format!(
-                            "`{name}` is not a `const` generic parameter in scope"
-                        ),
+                        format!("`{name}` is not a `const` generic parameter in scope"),
                     )
                 })
             }
@@ -2228,18 +2233,13 @@ impl<'a> Builder<'a> {
                                     let val = self.emit(cty, Op::Arg(old_idx));
                                     let new_idx = values.len() as u32;
                                     values.push(val);
-                                    extra_args
-                                        .push((format!("$cap_{}", extra_args.len()), cty));
+                                    extra_args.push((format!("$cap_{}", extra_args.len()), cty));
                                     remapped.push((cname.clone(), new_idx, cty));
                                     probe_caps.push((cname, val));
                                     cap_sig.push(format!("{cty:?}"));
                                 }
-                                let ret_ty = self.probe_lambda(
-                                    &params,
-                                    &fn_param_tys,
-                                    &probe_caps,
-                                    &body,
-                                )?;
+                                let ret_ty =
+                                    self.probe_lambda(&params, &fn_param_tys, &probe_caps, &body)?;
                                 let key = format!(
                                     "fwd:{}:{}:[{}]",
                                     arg.span.line,
@@ -2294,8 +2294,7 @@ impl<'a> Builder<'a> {
                             cap_sig.push(format!("{cap_ty:?}"));
                         }
                     }
-                    let ret_ty =
-                        self.probe_lambda(params, &fn_param_tys, &probe_caps, body)?;
+                    let ret_ty = self.probe_lambda(params, &fn_param_tys, &probe_caps, body)?;
                     let key = format!(
                         "lam:{}:{}:[{}]",
                         arg.span.line,
@@ -2397,33 +2396,35 @@ impl<'a> Builder<'a> {
                     extra_args,
                     &format!("{name}<{bound}>"),
                 )
-                .map_err(|error| match (error, generics_vec.is_empty() && consts_vec.is_empty()) {
-                    // An error in a generic body names the instance.
-                    (
-                        CompileError::Semantic {
-                            span,
-                            message,
-                            declaration,
-                        },
-                        false,
-                    ) => {
-                        let bound = generics_vec
-                            .iter()
-                            .map(|(parameter, ty)| {
-                                format!("`{parameter}` as {}", self.describe(*ty))
-                            })
-                            .chain(consts_vec.iter().map(|(parameter, val)| {
-                                format!("`const {parameter}` as {val}")
-                            }))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        CompileError::Semantic {
-                            span,
-                            message: format!("{message} (in `{name}` with {bound})"),
-                            declaration,
+                .map_err(|error| {
+                    match (error, generics_vec.is_empty() && consts_vec.is_empty()) {
+                        // An error in a generic body names the instance.
+                        (
+                            CompileError::Semantic {
+                                span,
+                                message,
+                                declaration,
+                            },
+                            false,
+                        ) => {
+                            let bound = generics_vec
+                                .iter()
+                                .map(|(parameter, ty)| {
+                                    format!("`{parameter}` as {}", self.describe(*ty))
+                                })
+                                .chain(consts_vec.iter().map(|(parameter, val)| {
+                                    format!("`const {parameter}` as {val}")
+                                }))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            CompileError::Semantic {
+                                span,
+                                message: format!("{message} (in `{name}` with {bound})"),
+                                declaration,
+                            }
                         }
+                        (error, _) => error,
                     }
-                    (error, _) => error,
                 });
                 let (instance, needs) = instance?;
                 let index = {

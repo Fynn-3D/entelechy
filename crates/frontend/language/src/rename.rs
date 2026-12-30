@@ -425,12 +425,9 @@ pub(crate) fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(
         } => {
             visit_until(scrutinee, predicate)
                 || arms.iter().any(|arm| {
-                    arm.variants
-                        .iter()
-                        .any(|(enum_name, _)| {
-                            visit_type_words_until(&enum_name.value, |w| predicate(w, false))
-                        })
-                        || visit_block_until(&arm.body, predicate)
+                    arm.variants.iter().any(|(enum_name, _)| {
+                        visit_type_words_until(&enum_name.value, |w| predicate(w, false))
+                    }) || visit_block_until(&arm.body, predicate)
                 })
                 || otherwise
                     .as_ref()

@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::{
-    BinaryOp, Block, Encoding, Function, Instruction, Intrinsic, Module, Op, Shape, StructDef, Type,
-    UnaryOp, Value, ValueId,
+    BinaryOp, Block, Encoding, Function, Instruction, Intrinsic, Module, Op, Shape, StructDef,
+    Type, UnaryOp, Value, ValueId,
 };
 
 use super::additive::{apply_additive_bounds, extract_additive_loop_bounds, intervals_equal};
@@ -66,8 +66,14 @@ struct FnSummaryEntry {
     results: Vec<AbsVal>,
 }
 
+struct WidenedSummaryEntry {
+    args: Vec<AbsVal>,
+    results: Vec<AbsVal>,
+    steps: u8,
+}
+
 const MAX_SUMMARIES_PER_FN: usize = 16;
-const MAX_TOTAL_CALL_EVALS: usize = 256;
+const MAX_TOTAL_CALL_EVALS: usize = 1024;
 
 /// One observed `Op::Call` site with path-sensitive argument intervals and
 /// caller-proved relational constraints, used by compile-time contract checks.
@@ -96,12 +102,13 @@ pub(super) struct IntervalInterp<'a> {
     record_calls: bool,
     observed_calls: Vec<ObservedCall>,
     unroll_budget: usize,
+    loop_fixpoint_budget: usize,
     total_call_evals: usize,
     scope: FnScope,
     loop_depth: usize,
     safety: HashMap<FnScope, ScopeSafety>,
     summaries: HashMap<usize, Vec<FnSummaryEntry>>,
-    widened_summaries: HashMap<usize, Vec<AbsVal>>,
+    widened_summaries: HashMap<usize, WidenedSummaryEntry>,
 }
 
 impl<'a> IntervalInterp<'a> {
@@ -117,6 +124,7 @@ impl<'a> IntervalInterp<'a> {
             record_calls: false,
             observed_calls: Vec::new(),
             unroll_budget: 2048,
+            loop_fixpoint_budget: 512,
             total_call_evals: 0,
             scope: FnScope::Entry,
             loop_depth: 0,
@@ -443,14 +451,7 @@ impl<'a> IntervalInterp<'a> {
         }
 
         self.eval_slice(
-            &func.body,
-            args,
-            None,
-            None,
-            &mut env,
-            &mut ops,
-            &mut types,
-            &mut oct,
+            &func.body, args, None, None, &mut env, &mut ops, &mut types, &mut oct,
         );
         let out = func
             .results
@@ -479,16 +480,7 @@ impl<'a> IntervalInterp<'a> {
         types: &mut HashMap<ValueId, Type>,
         oct: &mut Octagon,
     ) -> AbsVal {
-        self.eval_slice(
-            &block.body,
-            args,
-            carried,
-            index,
-            env,
-            ops,
-            types,
-            oct,
-        );
+        self.eval_slice(&block.body, args, carried, index, env, ops, types, oct);
         env.get(&block.result)
             .cloned()
             .unwrap_or_else(|| AbsVal::scalar(Interval::top()))
@@ -545,11 +537,7 @@ impl<'a> IntervalInterp<'a> {
                     {
                         val = intersect_abs(&val, prev_val);
                         if inst.ty == Type::Int && oct.contains(OctVar::Value(prev_id)) {
-                            oct.set_eq_offset(
-                                OctVar::Value(inst.id),
-                                OctVar::Value(prev_id),
-                                0,
-                            );
+                            oct.set_eq_offset(OctVar::Value(inst.id), OctVar::Value(prev_id), 0);
                         }
                     }
                 }
@@ -567,11 +555,7 @@ impl<'a> IntervalInterp<'a> {
                     {
                         val = intersect_abs(&val, prev_val);
                         if inst.ty == Type::Int && oct.contains(OctVar::Value(prev_id)) {
-                            oct.set_eq_offset(
-                                OctVar::Value(inst.id),
-                                OctVar::Value(prev_id),
-                                0,
-                            );
+                            oct.set_eq_offset(OctVar::Value(inst.id), OctVar::Value(prev_id), 0);
                         }
                     }
                 }
@@ -760,9 +744,11 @@ impl<'a> IntervalInterp<'a> {
                                 && b_const.is_none()
                             {
                                 let (blo, bhi) = oct_and_iv_bounds(oct, OctVar::Value(*b), bi);
-                                let ok = blo.is_some_and(|l| k.saturating_sub(l) <= i64::from(i32::MAX))
-                                    && bhi
-                                        .is_some_and(|h| k.saturating_sub(h) >= i64::from(i32::MIN));
+                                let ok = blo
+                                    .is_some_and(|l| k.saturating_sub(l) <= i64::from(i32::MAX))
+                                    && bhi.is_some_and(|h| {
+                                        k.saturating_sub(h) >= i64::from(i32::MIN)
+                                    });
                                 if !self.strict_wrapping || ok {
                                     seed_oct_from_interval(oct, OctVar::Value(*b), bi);
                                     oct.set_neg_offset(
@@ -859,95 +845,7 @@ impl<'a> IntervalInterp<'a> {
                 }
                 self.abstract_of_type(inst.ty, Interval::any_finite())
             }
-            Op::Call(callee, cargs) => {
-                let callee_idx = *callee as usize;
-                let cv: Vec<AbsVal> = cargs
-                    .iter()
-                    .map(|&a| {
-                        let mut v = get(env, a);
-                        if types.get(&a) == Some(&Type::Int) && oct.contains(OctVar::Value(a)) {
-                            sync_int_with_octagon(a, &mut v, oct);
-                        }
-                        v
-                    })
-                    .collect();
-                let rel = extract_call_rel(
-                    cargs,
-                    types,
-                    self.module.manifest.inputs.len(),
-                    oct,
-                );
-                if self.record_calls {
-                    self.observed_calls.push(ObservedCall {
-                        caller: self.scope,
-                        call_site: inst.id,
-                        callee: callee_idx,
-                        args: cv.clone(),
-                        rel: rel.clone(),
-                    });
-                }
-                if !self.record_calls
-                    && let Some(cached) = self.summaries.get(&callee_idx).and_then(|list| {
-                        list.iter()
-                            .find(|e| e.rel == rel && abs_slice_exact_eq(&e.args, &cv))
-                            .map(|e| e.results.clone())
-                    })
-                {
-                    self.fn_summary_hits += 1;
-                    return cached
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
-                }
-                if let Some(func) = self.module.functions.get(callee_idx) {
-                    let per_fn_saturated = self
-                        .summaries
-                        .get(&callee_idx)
-                        .is_some_and(|list| list.len() >= MAX_SUMMARIES_PER_FN);
-                    if !self.record_calls
-                        && (per_fn_saturated || self.total_call_evals >= MAX_TOTAL_CALL_EVALS)
-                    {
-                        if let Some(wide) = self.widened_summaries.get(&callee_idx) {
-                            self.fn_summary_hits += 1;
-                            return wide
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
-                        }
-                        let top_args: Vec<AbsVal> = func
-                            .args
-                            .iter()
-                            .map(|&pty| self.abstract_of_type(pty, Interval::top()))
-                            .collect();
-                        let res = self.eval_function_in(
-                            FnScope::Helper(callee_idx),
-                            func,
-                            &top_args,
-                            &CallRelContext::default(),
-                        );
-                        self.widened_summaries.insert(callee_idx, res.clone());
-                        return res
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
-                    }
-                    self.total_call_evals += 1;
-                    let res = self.eval_function_in(FnScope::Helper(callee_idx), func, &cv, &rel);
-                    let list = self.summaries.entry(callee_idx).or_default();
-                    if list.len() < MAX_SUMMARIES_PER_FN {
-                        list.push(FnSummaryEntry {
-                            args: cv,
-                            rel,
-                            results: res.clone(),
-                        });
-                    }
-                    res.into_iter()
-                        .next()
-                        .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
-                } else {
-                    self.abstract_of_type(inst.ty, Interval::top())
-                }
-            }
+            Op::Call(callee, cargs) => self.eval_call(inst, *callee, cargs, env, ops, types, oct),
             Op::Intrinsic(intr, iargs) => {
                 let ivs: Vec<AbsVal> = iargs.iter().map(|&a| get(env, a)).collect();
                 let res = self.eval_intrinsic(inst.id, inst.ty, *intr, &ivs);
@@ -1000,361 +898,35 @@ impl<'a> IntervalInterp<'a> {
                 condition,
                 then,
                 otherwise,
-            } => {
-                let cval = get(env, *condition).as_bool();
-                match cval {
-                    AbsBool::AlwaysTrue => {
-                        let mut then_env = env.clone();
-                        let mut then_oct = oct.clone();
-                        refine_for_condition(
-                            *condition,
-                            true,
-                            ops,
-                            types,
-                            &mut then_env,
-                            &mut then_oct,
-                        );
-                        self.eval_block(
-                            then,
-                            args,
-                            carried,
-                            index,
-                            &mut then_env,
-                            ops,
-                            types,
-                            &mut then_oct,
-                        )
-                    }
-                    AbsBool::AlwaysFalse => {
-                        let mut else_env = env.clone();
-                        let mut else_oct = oct.clone();
-                        refine_for_condition(
-                            *condition,
-                            false,
-                            ops,
-                            types,
-                            &mut else_env,
-                            &mut else_oct,
-                        );
-                        self.eval_block(
-                            otherwise,
-                            args,
-                            carried,
-                            index,
-                            &mut else_env,
-                            ops,
-                            types,
-                            &mut else_oct,
-                        )
-                    }
-                    AbsBool::Unknown => {
-                        let mut then_env = env.clone();
-                        let mut then_oct = oct.clone();
-                        refine_for_condition(
-                            *condition,
-                            true,
-                            ops,
-                            types,
-                            &mut then_env,
-                            &mut then_oct,
-                        );
-                        let then_dead = then_oct.is_bottom();
-
-                        let mut else_env = env.clone();
-                        let mut else_oct = oct.clone();
-                        refine_for_condition(
-                            *condition,
-                            false,
-                            ops,
-                            types,
-                            &mut else_env,
-                            &mut else_oct,
-                        );
-                        let else_dead = else_oct.is_bottom();
-
-                        match (then_dead, else_dead) {
-                            (true, false) => self.eval_block(
-                                otherwise,
-                                args,
-                                carried,
-                                index,
-                                &mut else_env,
-                                ops,
-                                types,
-                                &mut else_oct,
-                            ),
-                            (false, true) => self.eval_block(
-                                then,
-                                args,
-                                carried,
-                                index,
-                                &mut then_env,
-                                ops,
-                                types,
-                                &mut then_oct,
-                            ),
-                            _ => {
-                                let t_res = self.eval_block(
-                                    then,
-                                    args,
-                                    carried,
-                                    index,
-                                    &mut then_env,
-                                    ops,
-                                    types,
-                                    &mut then_oct,
-                                );
-                                let e_res = self.eval_block(
-                                    otherwise,
-                                    args,
-                                    carried,
-                                    index,
-                                    &mut else_env,
-                                    ops,
-                                    types,
-                                    &mut else_oct,
-                                );
-                                t_res.join(&e_res)
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.eval_if(
+                *condition, then, otherwise, args, carried, index, env, ops, types, oct,
+            ),
             Op::Match {
                 scrutinee,
                 arms,
                 otherwise,
-            } => {
-                let mut acc = {
-                    let mut e = env.clone();
-                    let mut o = oct.clone();
-                    self.eval_block(otherwise, args, carried, index, &mut e, ops, types, &mut o)
-                };
-                for (vals, block) in arms {
-                    let mut e = env.clone();
-                    let mut o = oct.clone();
-                    if let (Some(&lo), Some(&hi)) = (vals.iter().min(), vals.iter().max()) {
-                        o.add_ge(OctVar::Value(*scrutinee), i64::from(lo));
-                        o.add_le(OctVar::Value(*scrutinee), i64::from(hi));
-                        if let Some(prev) = e.get(scrutinee).cloned() {
-                            let refined = prev
-                                .as_interval()
-                                .intersect(Interval::range(f64::from(lo), f64::from(hi)));
-                            e.insert(*scrutinee, AbsVal::scalar(refined));
-                        }
-                    }
-                    let arm_val =
-                        self.eval_block(block, args, carried, index, &mut e, ops, types, &mut o);
-                    acc = acc.join(&arm_val);
-                }
-                acc
-            }
+            } => self.eval_match(
+                *scrutinee, arms, otherwise, args, carried, index, env, ops, types, oct,
+            ),
             Op::Loop {
                 count,
                 bound,
                 init,
                 until,
                 body,
-            } => {
-                let mut state = get(env, *init);
-                let eff_count = match bound {
-                    Some(b_id) => {
-                        let biv = get(env, *b_id).as_interval();
-                        if biv.is_finite() {
-                            let b_hi = biv.hi.max(0.0).floor();
-                            if b_hi < f64::from(*count) {
-                                b_hi as u32
-                            } else {
-                                *count
-                            }
-                        } else {
-                            *count
-                        }
-                    }
-                    None => *count,
-                };
-                if eff_count == 0 {
-                    return state;
-                }
-                let loop_var = OctVar::LoopIndex(self.loop_depth);
-                self.loop_depth += 1;
-                let count_usize = eff_count as usize;
-                let result = if count_usize <= 256 && count_usize <= self.unroll_budget {
-                    self.unroll_budget -= count_usize;
-                    let mut exited: Option<AbsVal> = if bound.is_some() {
-                        Some(state.clone())
-                    } else {
-                        None
-                    };
-                    let mut reachable = true;
-                    for iter in 0..eff_count {
-                        let idx = Interval::point(f64::from(iter));
-                        let mut iter_oct = oct.clone();
-                        iter_oct.set_const(loop_var, i64::from(iter));
-                        if let Some(b_id) = bound {
-                            iter_oct.add_diff_le(loop_var, OctVar::Value(*b_id), -1);
-                            if iter_oct.is_bottom() {
-                                break;
-                            }
-                        }
-                        if let Some(until_block) = until {
-                            let mut ue = env.clone();
-                            let mut uo = iter_oct.clone();
-                            let uval = self.eval_block(
-                                until_block,
-                                args,
-                                Some(&state),
-                                Some(idx),
-                                &mut ue,
-                                ops,
-                                types,
-                                &mut uo,
-                            );
-                            match uval.as_bool() {
-                                AbsBool::AlwaysTrue => {
-                                    exited = Some(match exited {
-                                        Some(prev) => prev.join(&state),
-                                        None => state.clone(),
-                                    });
-                                    reachable = false;
-                                    break;
-                                }
-                                AbsBool::AlwaysFalse => {}
-                                AbsBool::Unknown => {
-                                    exited = Some(match exited {
-                                        Some(prev) => prev.join(&state),
-                                        None => state.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        let mut e = env.clone();
-                        let mut bo = iter_oct;
-                        state = self.eval_block(
-                            body,
-                            args,
-                            Some(&state),
-                            Some(idx),
-                            &mut e,
-                            ops,
-                            types,
-                            &mut bo,
-                        );
-                        if bound.is_some() {
-                            exited = Some(match exited {
-                                Some(prev) => prev.join(&state),
-                                None => state.clone(),
-                            });
-                        }
-                    }
-                    match (exited, reachable) {
-                        (Some(ex), true) => ex.join(&state),
-                        (Some(ex), false) => ex,
-                        (None, _) => state,
-                    }
-                } else {
-                    let max_idx = Interval::range(0.0, f64::from(eff_count.saturating_sub(1)));
-                    let mut wide_oct = oct.clone();
-                    wide_oct.add_ge(loop_var, 0);
-                    wide_oct.add_le(loop_var, i64::from(eff_count.saturating_sub(1)));
-                    if let Some(b_id) = bound {
-                        wide_oct.add_diff_le(loop_var, OctVar::Value(*b_id), -1);
-                    }
-                    let mut widened = state.clone();
-                    let mut converged = false;
-                    let mut additive_bounds: Option<AbsVal> = None;
-                    for step in 0..10 {
-                        if let Some(until_block) = until {
-                            let mut ue = env.clone();
-                            let mut uo = wide_oct.clone();
-                            let _ = self.eval_block(
-                                until_block,
-                                args,
-                                Some(&widened),
-                                Some(max_idx),
-                                &mut ue,
-                                ops,
-                                types,
-                                &mut uo,
-                            );
-                        }
-                        let mut e = env.clone();
-                        let mut bo = wide_oct.clone();
-                        let next = self.eval_block(
-                            body,
-                            args,
-                            Some(&widened),
-                            Some(max_idx),
-                            &mut e,
-                            ops,
-                            types,
-                            &mut bo,
-                        );
-                        if step == 0 {
-                            additive_bounds = extract_additive_loop_bounds(
-                                body,
-                                inst.ty,
-                                eff_count,
-                                &state,
-                                &e,
-                                &self.module.structs,
-                            );
-                        }
-                        let mut joined = widened.join(&next);
-                        if let Some(add_b) = &additive_bounds {
-                            joined = apply_additive_bounds(&joined, add_b);
-                        }
-                        if intervals_equal(&widened, &joined) {
-                            widened = joined;
-                            converged = true;
-                            break;
-                        }
-                        widened = if step < 3 {
-                            joined
-                        } else {
-                            let w =
-                                widen_for_type(inst.ty, &widened, &joined, &self.module.structs);
-                            if let Some(add_b) = &additive_bounds {
-                                apply_additive_bounds(&w, add_b)
-                            } else {
-                                w
-                            }
-                        };
-                    }
-                    if !converged {
-                        widened = fallback_top_for_type(inst.ty, &self.module.structs);
-                        if let Some(until_block) = until {
-                            let mut ue = env.clone();
-                            let mut uo = wide_oct.clone();
-                            let _ = self.eval_block(
-                                until_block,
-                                args,
-                                Some(&widened),
-                                Some(max_idx),
-                                &mut ue,
-                                ops,
-                                types,
-                                &mut uo,
-                            );
-                        }
-                        let mut e = env.clone();
-                        let mut bo = wide_oct;
-                        let _ = self.eval_block(
-                            body,
-                            args,
-                            Some(&widened),
-                            Some(max_idx),
-                            &mut e,
-                            ops,
-                            types,
-                            &mut bo,
-                        );
-                    }
-                    widened
-                };
-                self.loop_depth -= 1;
-                result
-            }
+            } => self.eval_loop(
+                inst.ty,
+                *count,
+                *bound,
+                *init,
+                until.as_ref(),
+                body,
+                args,
+                env,
+                ops,
+                types,
+                oct,
+            ),
             Op::Each { count, body } => {
                 let idx_iv = Interval::range(0.0, f64::from((*count).saturating_sub(1)));
                 let loop_var = OctVar::LoopIndex(self.loop_depth);
@@ -1385,6 +957,508 @@ impl<'a> IntervalInterp<'a> {
                 self.eval_block(body, args, carried, index, &mut e, ops, types, &mut lo)
             }
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_call(
+        &mut self,
+        inst: &Instruction,
+        callee: u32,
+        cargs: &[ValueId],
+        env: &HashMap<ValueId, AbsVal>,
+        _ops: &HashMap<ValueId, Op>,
+        types: &HashMap<ValueId, Type>,
+        oct: &mut Octagon,
+    ) -> AbsVal {
+        let callee_idx = callee as usize;
+        let cv: Vec<AbsVal> = cargs
+            .iter()
+            .map(|&a| {
+                let mut v = env
+                    .get(&a)
+                    .cloned()
+                    .unwrap_or_else(|| AbsVal::scalar(Interval::top()));
+                if types.get(&a) == Some(&Type::Int) && oct.contains(OctVar::Value(a)) {
+                    sync_int_with_octagon(a, &mut v, oct);
+                }
+                v
+            })
+            .collect();
+        let rel = extract_call_rel(cargs, types, self.module.manifest.inputs.len(), oct);
+        if self.record_calls {
+            self.observed_calls.push(ObservedCall {
+                caller: self.scope,
+                call_site: inst.id,
+                callee: callee_idx,
+                args: cv.clone(),
+                rel: rel.clone(),
+            });
+        }
+        if !self.record_calls
+            && let Some(cached) = self.summaries.get(&callee_idx).and_then(|list| {
+                list.iter()
+                    .find(|e| e.rel == rel && abs_slice_exact_eq(&e.args, &cv))
+                    .map(|e| e.results.clone())
+            })
+        {
+            self.fn_summary_hits += 1;
+            return cached
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
+        }
+        if !self.record_calls
+            && let Some(wide) = self.widened_summaries.get(&callee_idx)
+            && abs_slice_subsumes(&wide.args, &cv)
+        {
+            self.fn_summary_hits += 1;
+            return wide
+                .results
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
+        }
+        if let Some(func) = self.module.functions.get(callee_idx) {
+            let per_fn_saturated = self
+                .summaries
+                .get(&callee_idx)
+                .is_some_and(|list| list.len() >= MAX_SUMMARIES_PER_FN);
+            if !self.record_calls
+                && (per_fn_saturated || self.total_call_evals >= MAX_TOTAL_CALL_EVALS)
+            {
+                let (wide_args, next_steps) =
+                    if let Some(prev) = self.widened_summaries.get(&callee_idx) {
+                        let joined: Vec<AbsVal> =
+                            prev.args.iter().zip(&cv).map(|(a, b)| a.join(b)).collect();
+                        let widened: Vec<AbsVal> = func
+                            .args
+                            .iter()
+                            .zip(prev.args.iter().zip(&joined))
+                            .map(|(&pty, (p, j))| {
+                                widen_call_arg(pty, p, j, prev.steps, &self.module.structs)
+                            })
+                            .collect();
+                        (widened, prev.steps.saturating_add(1))
+                    } else {
+                        let mut joined = cv.clone();
+                        if let Some(list) = self.summaries.get(&callee_idx) {
+                            for entry in list {
+                                for (acc, a) in joined.iter_mut().zip(&entry.args) {
+                                    *acc = acc.join(a);
+                                }
+                            }
+                        }
+                        (joined, 0)
+                    };
+                let res = self.eval_function_in(
+                    FnScope::Helper(callee_idx),
+                    func,
+                    &wide_args,
+                    &CallRelContext::default(),
+                );
+                self.widened_summaries.insert(
+                    callee_idx,
+                    WidenedSummaryEntry {
+                        args: wide_args,
+                        results: res.clone(),
+                        steps: next_steps,
+                    },
+                );
+                return res
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
+            }
+            self.total_call_evals += 1;
+            let res = self.eval_function_in(FnScope::Helper(callee_idx), func, &cv, &rel);
+            let list = self.summaries.entry(callee_idx).or_default();
+            if list.len() < MAX_SUMMARIES_PER_FN {
+                list.push(FnSummaryEntry {
+                    args: cv,
+                    rel,
+                    results: res.clone(),
+                });
+            }
+            res.into_iter()
+                .next()
+                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
+        } else {
+            self.abstract_of_type(inst.ty, Interval::top())
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_if(
+        &mut self,
+        condition: ValueId,
+        then: &Block,
+        otherwise: &Block,
+        args: &[AbsVal],
+        carried: Option<&AbsVal>,
+        index: Option<Interval>,
+        env: &HashMap<ValueId, AbsVal>,
+        ops: &mut HashMap<ValueId, Op>,
+        types: &mut HashMap<ValueId, Type>,
+        oct: &Octagon,
+    ) -> AbsVal {
+        let cval = env
+            .get(&condition)
+            .cloned()
+            .unwrap_or_else(|| AbsVal::scalar(Interval::top()))
+            .as_bool();
+        let eval_arm = |this: &mut Self,
+                        block: &Block,
+                        taken: bool,
+                        ops: &mut HashMap<ValueId, Op>,
+                        types: &mut HashMap<ValueId, Type>|
+         -> Option<AbsVal> {
+            let mut branch_env = env.clone();
+            let mut branch_oct = oct.clone();
+            refine_for_condition(
+                condition,
+                taken,
+                ops,
+                types,
+                &mut branch_env,
+                &mut branch_oct,
+            );
+            if branch_oct.is_bottom() {
+                return None;
+            }
+            Some(this.eval_block(
+                block,
+                args,
+                carried,
+                index,
+                &mut branch_env,
+                ops,
+                types,
+                &mut branch_oct,
+            ))
+        };
+        match cval {
+            AbsBool::AlwaysTrue => {
+                let mut then_env = env.clone();
+                let mut then_oct = oct.clone();
+                refine_for_condition(condition, true, ops, types, &mut then_env, &mut then_oct);
+                self.eval_block(
+                    then,
+                    args,
+                    carried,
+                    index,
+                    &mut then_env,
+                    ops,
+                    types,
+                    &mut then_oct,
+                )
+            }
+            AbsBool::AlwaysFalse => {
+                let mut else_env = env.clone();
+                let mut else_oct = oct.clone();
+                refine_for_condition(condition, false, ops, types, &mut else_env, &mut else_oct);
+                self.eval_block(
+                    otherwise,
+                    args,
+                    carried,
+                    index,
+                    &mut else_env,
+                    ops,
+                    types,
+                    &mut else_oct,
+                )
+            }
+            AbsBool::Unknown => {
+                let t_res = eval_arm(self, then, true, ops, types);
+                let e_res = eval_arm(self, otherwise, false, ops, types);
+                match (t_res, e_res) {
+                    (Some(t), Some(e)) => t.join(&e),
+                    (Some(t), None) => t,
+                    (None, Some(e)) => e,
+                    (None, None) => {
+                        let mut te = env.clone();
+                        let mut to = oct.clone();
+                        let t = self
+                            .eval_block(then, args, carried, index, &mut te, ops, types, &mut to);
+                        drop(te);
+                        drop(to);
+                        let mut ee = env.clone();
+                        let mut eo = oct.clone();
+                        let e = self.eval_block(
+                            otherwise, args, carried, index, &mut ee, ops, types, &mut eo,
+                        );
+                        t.join(&e)
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_match(
+        &mut self,
+        scrutinee: ValueId,
+        arms: &[(Vec<i32>, Block)],
+        otherwise: &Block,
+        args: &[AbsVal],
+        carried: Option<&AbsVal>,
+        index: Option<Interval>,
+        env: &HashMap<ValueId, AbsVal>,
+        ops: &mut HashMap<ValueId, Op>,
+        types: &mut HashMap<ValueId, Type>,
+        oct: &Octagon,
+    ) -> AbsVal {
+        let mut acc = {
+            let mut e = env.clone();
+            let mut o = oct.clone();
+            self.eval_block(otherwise, args, carried, index, &mut e, ops, types, &mut o)
+        };
+        for (vals, block) in arms {
+            let mut e = env.clone();
+            let mut o = oct.clone();
+            if let (Some(&lo), Some(&hi)) = (vals.iter().min(), vals.iter().max()) {
+                o.add_ge(OctVar::Value(scrutinee), i64::from(lo));
+                o.add_le(OctVar::Value(scrutinee), i64::from(hi));
+                if let Some(prev) = e.get(&scrutinee).cloned() {
+                    let refined = prev
+                        .as_interval()
+                        .intersect(Interval::range(f64::from(lo), f64::from(hi)));
+                    e.insert(scrutinee, AbsVal::scalar(refined));
+                }
+            }
+            let arm_val = self.eval_block(block, args, carried, index, &mut e, ops, types, &mut o);
+            acc = acc.join(&arm_val);
+        }
+        acc
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_loop(
+        &mut self,
+        ty: Type,
+        count: u32,
+        bound: Option<ValueId>,
+        init: ValueId,
+        until: Option<&Block>,
+        body: &Block,
+        args: &[AbsVal],
+        env: &HashMap<ValueId, AbsVal>,
+        ops: &mut HashMap<ValueId, Op>,
+        types: &mut HashMap<ValueId, Type>,
+        oct: &Octagon,
+    ) -> AbsVal {
+        let mut state = env
+            .get(&init)
+            .cloned()
+            .unwrap_or_else(|| AbsVal::scalar(Interval::top()));
+        let eff_count = match bound {
+            Some(b_id) => {
+                let biv = env
+                    .get(&b_id)
+                    .cloned()
+                    .unwrap_or_else(|| AbsVal::scalar(Interval::top()))
+                    .as_interval();
+                if biv.is_finite() {
+                    let b_hi = biv.hi.max(0.0).floor();
+                    if b_hi < f64::from(count) {
+                        b_hi as u32
+                    } else {
+                        count
+                    }
+                } else {
+                    count
+                }
+            }
+            None => count,
+        };
+        if eff_count == 0 {
+            return state;
+        }
+        let loop_var = OctVar::LoopIndex(self.loop_depth);
+        self.loop_depth += 1;
+        let count_usize = eff_count as usize;
+        let result =
+            if self.loop_depth <= 6 && count_usize <= 256 && count_usize <= self.unroll_budget {
+                self.unroll_budget -= count_usize;
+                let mut exited: Option<AbsVal> = if bound.is_some() {
+                    Some(state.clone())
+                } else {
+                    None
+                };
+                let mut reachable = true;
+                for iter in 0..eff_count {
+                    let idx = Interval::point(f64::from(iter));
+                    let mut iter_oct = oct.clone();
+                    iter_oct.set_const(loop_var, i64::from(iter));
+                    if let Some(b_id) = bound {
+                        iter_oct.add_diff_le(loop_var, OctVar::Value(b_id), -1);
+                        if iter_oct.is_bottom() {
+                            break;
+                        }
+                    }
+                    if let Some(until_block) = until {
+                        let mut ue = env.clone();
+                        let mut uo = iter_oct.clone();
+                        let uval = self.eval_block(
+                            until_block,
+                            args,
+                            Some(&state),
+                            Some(idx),
+                            &mut ue,
+                            ops,
+                            types,
+                            &mut uo,
+                        );
+                        match uval.as_bool() {
+                            AbsBool::AlwaysTrue => {
+                                exited = Some(match exited {
+                                    Some(prev) => prev.join(&state),
+                                    None => state.clone(),
+                                });
+                                reachable = false;
+                                break;
+                            }
+                            AbsBool::AlwaysFalse => {}
+                            AbsBool::Unknown => {
+                                exited = Some(match exited {
+                                    Some(prev) => prev.join(&state),
+                                    None => state.clone(),
+                                });
+                            }
+                        }
+                    }
+                    let mut e = env.clone();
+                    let mut bo = iter_oct;
+                    state = self.eval_block(
+                        body,
+                        args,
+                        Some(&state),
+                        Some(idx),
+                        &mut e,
+                        ops,
+                        types,
+                        &mut bo,
+                    );
+                    if bound.is_some() {
+                        exited = Some(match exited {
+                            Some(prev) => prev.join(&state),
+                            None => state.clone(),
+                        });
+                    }
+                }
+                match (exited, reachable) {
+                    (Some(ex), true) => ex.join(&state),
+                    (Some(ex), false) => ex,
+                    (None, _) => state,
+                }
+            } else {
+                let max_idx = Interval::range(0.0, f64::from(eff_count.saturating_sub(1)));
+                let mut wide_oct = oct.clone();
+                wide_oct.add_ge(loop_var, 0);
+                wide_oct.add_le(loop_var, i64::from(eff_count.saturating_sub(1)));
+                if let Some(b_id) = bound {
+                    wide_oct.add_diff_le(loop_var, OctVar::Value(b_id), -1);
+                }
+                let mut widened = state.clone();
+                let mut converged = false;
+                let mut additive_bounds: Option<AbsVal> = None;
+                for step in 0..10 {
+                    if self.loop_fixpoint_budget == 0 {
+                        break;
+                    }
+                    self.loop_fixpoint_budget -= 1;
+                    if let Some(until_block) = until {
+                        let mut ue = env.clone();
+                        let mut uo = wide_oct.clone();
+                        let _ = self.eval_block(
+                            until_block,
+                            args,
+                            Some(&widened),
+                            Some(max_idx),
+                            &mut ue,
+                            ops,
+                            types,
+                            &mut uo,
+                        );
+                    }
+                    let mut e = env.clone();
+                    let mut bo = wide_oct.clone();
+                    let next = self.eval_block(
+                        body,
+                        args,
+                        Some(&widened),
+                        Some(max_idx),
+                        &mut e,
+                        ops,
+                        types,
+                        &mut bo,
+                    );
+                    if step == 0 {
+                        additive_bounds = extract_additive_loop_bounds(
+                            body,
+                            ty,
+                            eff_count,
+                            &state,
+                            &e,
+                            &self.module.structs,
+                        );
+                    }
+                    let mut joined = widened.join(&next);
+                    if let Some(add_b) = &additive_bounds {
+                        joined = apply_additive_bounds(&joined, add_b);
+                    }
+                    if intervals_equal(&widened, &joined) {
+                        widened = joined;
+                        converged = true;
+                        break;
+                    }
+                    widened = if step < 3 {
+                        joined
+                    } else {
+                        let w = widen_for_type(ty, &widened, &joined, &self.module.structs);
+                        if let Some(add_b) = &additive_bounds {
+                            apply_additive_bounds(&w, add_b)
+                        } else {
+                            w
+                        }
+                    };
+                }
+                if !converged {
+                    widened = fallback_top_for_type(ty, &self.module.structs);
+                    if let Some(until_block) = until {
+                        let mut ue = env.clone();
+                        let mut uo = wide_oct.clone();
+                        let _ = self.eval_block(
+                            until_block,
+                            args,
+                            Some(&widened),
+                            Some(max_idx),
+                            &mut ue,
+                            ops,
+                            types,
+                            &mut uo,
+                        );
+                    }
+                    let mut e = env.clone();
+                    let mut bo = wide_oct;
+                    let _ = self.eval_block(
+                        body,
+                        args,
+                        Some(&widened),
+                        Some(max_idx),
+                        &mut e,
+                        ops,
+                        types,
+                        &mut bo,
+                    );
+                }
+                widened
+            };
+        self.loop_depth -= 1;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,10 +1510,7 @@ impl<'a> IntervalInterp<'a> {
                 let mut m = x.mul(y);
                 let orig = m.iv;
                 m.iv = bound_int(orig);
-                if strict
-                    && ty.is_int_kind()
-                    && (m.iv.lo != orig.lo || m.iv.hi != orig.hi)
-                {
+                if strict && ty.is_int_kind() && (m.iv.lo != orig.lo || m.iv.hi != orig.hi) {
                     m.nonzero = false;
                     m.min_abs = 0.0;
                 } else if m.iv.contains_zero() && !m.nonzero {
@@ -1457,11 +1528,7 @@ impl<'a> IntervalInterp<'a> {
                 let is_64 = ty.is_64bit();
                 let res = a.zip_abs(b, &mut |x, y| {
                     lanes_checked += 1;
-                    let y_eff = if oct_nonzero {
-                        y.with_nonzero(true)
-                    } else {
-                        y
-                    };
+                    let y_eff = if oct_nonzero { y.with_nonzero(true) } else { y };
                     let (q, safe) = x.div(y_eff);
                     if !safe {
                         any_zero = true;
@@ -2094,9 +2161,7 @@ fn extract_call_rel(
     let int_args: Vec<(usize, ValueId)> = cargs
         .iter()
         .enumerate()
-        .filter(|(_, id)| {
-            types.get(id) == Some(&Type::Int) && oct.contains(OctVar::Value(**id))
-        })
+        .filter(|(_, id)| types.get(id) == Some(&Type::Int) && oct.contains(OctVar::Value(**id)))
         .map(|(i, &id)| (i, id))
         .collect();
     for &(ia, va) in &int_args {
@@ -2137,6 +2202,206 @@ fn abs_val_exact_eq(a: &AbsVal, b: &AbsVal) -> bool {
 
 fn abs_slice_exact_eq(xs: &[AbsVal], ys: &[AbsVal]) -> bool {
     xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| abs_val_exact_eq(a, b))
+}
+
+/// Returns `true` iff every concrete value in `narrow` is also enclosed by `wide`
+/// (sound abstract subsumption `γ(narrow) ⊆ γ(wide)` for widened call summaries).
+fn abs_val_subsumes(wide: &AbsVal, narrow: &AbsVal) -> bool {
+    match (wide, narrow) {
+        (AbsVal::Scalar(w), AbsVal::Scalar(n)) => {
+            if w.iv.may_be_nan
+                && w.iv.may_be_inf
+                && w.iv.lo == f64::NEG_INFINITY
+                && w.iv.hi == f64::INFINITY
+                && !w.nonzero
+                && w.min_abs == 0.0
+            {
+                return true;
+            }
+            if n.iv.may_be_nan && !w.iv.may_be_nan {
+                return false;
+            }
+            if n.iv.may_be_inf && !w.iv.may_be_inf {
+                return false;
+            }
+            if !(w.iv.lo <= n.iv.lo && n.iv.hi <= w.iv.hi) {
+                return false;
+            }
+            if w.nonzero && !n.nonzero {
+                return false;
+            }
+            w.min_abs <= n.min_abs
+        }
+        (AbsVal::Bool(w), AbsVal::Bool(n)) => *w == AbsBool::Unknown || w == n,
+        (AbsVal::Aggregate(ws), AbsVal::Aggregate(ns)) => abs_slice_subsumes(ws, ns),
+        _ => false,
+    }
+}
+
+fn abs_slice_subsumes(wide: &[AbsVal], narrow: &[AbsVal]) -> bool {
+    wide.len() == narrow.len() && wide.iter().zip(narrow).all(|(w, n)| abs_val_subsumes(w, n))
+}
+
+/// Sound finite-height monotone widening for saturated interprocedural call
+/// summaries: widens only lanes where `joined` escapes `prev`, preserving
+/// finiteness and non-zero/sign invariants across the first two steps before
+/// escalating to `widen_for_type` (`±Inf`) so every callee converges in <= 4
+/// evaluations without spuriously injecting `NaN`/`Inf`/`0` into finite callers.
+fn widen_call_arg(
+    ty: Type,
+    prev: &AbsVal,
+    joined: &AbsVal,
+    step: u8,
+    structs: &[StructDef],
+) -> AbsVal {
+    if abs_val_subsumes(prev, joined) {
+        return prev.clone();
+    }
+    const FINITE_CAP: f64 = 1.0e18;
+    let align_scalar = |iv: Interval, b: AbsScalar| -> AbsVal {
+        let mut s = AbsScalar::from_interval(iv);
+        if s.nonzero && (!b.nonzero || s.min_abs > b.min_abs) {
+            if b.nonzero {
+                s.min_abs = b.min_abs;
+            } else {
+                s.nonzero = false;
+                s.min_abs = 0.0;
+            }
+        }
+        AbsVal::Scalar(s)
+    };
+    match (ty, prev, joined) {
+        (Type::Int, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+            let lo = if b.iv.lo < a.iv.lo || !b.iv.is_finite() {
+                if b.iv.is_finite() && b.iv.lo >= 1.0 && step == 0 {
+                    1.0
+                } else if b.iv.is_finite() && b.iv.lo >= 0.0 && step <= 1 {
+                    0.0
+                } else {
+                    f64::from(i32::MIN)
+                }
+            } else {
+                a.iv.lo
+            };
+            let hi = if b.iv.hi > a.iv.hi || !b.iv.is_finite() {
+                if b.iv.is_finite() && b.iv.hi <= -1.0 && step == 0 {
+                    -1.0
+                } else if b.iv.is_finite() && b.iv.hi <= 0.0 && step <= 1 {
+                    0.0
+                } else {
+                    f64::from(i32::MAX)
+                }
+            } else {
+                a.iv.hi
+            };
+            align_scalar(Interval::range(lo, hi).clamp_i32(), *b)
+        }
+        (Type::Long, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+            let lo = if b.iv.lo < a.iv.lo || !b.iv.is_finite() {
+                if b.iv.is_finite() && b.iv.lo >= 1.0 && step == 0 {
+                    1.0
+                } else if b.iv.is_finite() && b.iv.lo >= 0.0 && step <= 1 {
+                    0.0
+                } else {
+                    i64::MIN as f64
+                }
+            } else {
+                a.iv.lo
+            };
+            let hi = if b.iv.hi > a.iv.hi || !b.iv.is_finite() {
+                if b.iv.is_finite() && b.iv.hi <= -1.0 && step == 0 {
+                    -1.0
+                } else if b.iv.is_finite() && b.iv.hi <= 0.0 && step <= 1 {
+                    0.0
+                } else {
+                    i64::MAX as f64
+                }
+            } else {
+                a.iv.hi
+            };
+            align_scalar(Interval::range(lo, hi).clamp_i64(), *b)
+        }
+        (Type::Float | Type::Double, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+            if b.iv.may_be_nan {
+                return AbsVal::scalar(Interval::top());
+            }
+            if step >= 2 || !b.iv.is_finite() {
+                return widen_for_type(ty, prev, joined, structs);
+            }
+            let lo = if b.iv.lo < a.iv.lo {
+                if b.iv.lo > 0.0 && step == 0 {
+                    b.iv.lo
+                } else if b.iv.lo >= 0.0 {
+                    0.0
+                } else if b.iv.lo >= -FINITE_CAP {
+                    -FINITE_CAP
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                a.iv.lo
+            };
+            let hi = if b.iv.hi > a.iv.hi {
+                if b.iv.hi < 0.0 && step == 0 {
+                    b.iv.hi
+                } else if b.iv.hi <= 0.0 {
+                    0.0
+                } else if b.iv.hi <= FINITE_CAP {
+                    FINITE_CAP
+                } else {
+                    f64::INFINITY
+                }
+            } else {
+                a.iv.hi
+            };
+            align_scalar(Interval::range(lo, hi), *b)
+        }
+        (_, AbsVal::Bool(a), AbsVal::Bool(b)) => {
+            if a == b {
+                AbsVal::Bool(*a)
+            } else {
+                AbsVal::Bool(AbsBool::Unknown)
+            }
+        }
+        (Type::Vector(s, _), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            let elem_ty = Type::Scalar(s);
+            AbsVal::Aggregate(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| widen_call_arg(elem_ty, x, y, step, structs))
+                    .collect(),
+            )
+        }
+        (Type::Matrix(s, n), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            let col_ty = Type::Vector(s, n);
+            AbsVal::Aggregate(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| widen_call_arg(col_ty, x, y, step, structs))
+                    .collect(),
+            )
+        }
+        (Type::Struct(idx), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            if let Some(def) = structs.get(idx as usize) {
+                AbsVal::Aggregate(
+                    def.fields
+                        .iter()
+                        .zip(xs.iter().zip(ys))
+                        .map(|(f, (x, y))| widen_call_arg(f.ty, x, y, step, structs))
+                        .collect(),
+                )
+            } else {
+                widen_for_type(ty, prev, joined, structs)
+            }
+        }
+        _ => widen_for_type(ty, prev, joined, structs),
+    }
 }
 
 /// Path-sensitive branch refinement: narrows operand intervals in `env` and
@@ -2252,7 +2517,8 @@ fn refine_for_condition(
             match eff {
                 BinaryOp::Greater => {
                     let new_l = li.intersect(Interval::range(ri.eff_lo() + step, f64::INFINITY));
-                    let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi() - step));
+                    let new_r =
+                        ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi() - step));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));
                     refine_abs_operand(lhs, BinaryOp::Greater, ri, ops, env);
@@ -2267,7 +2533,8 @@ fn refine_for_condition(
                     refine_abs_operand(rhs, BinaryOp::LessEqual, li, ops, env);
                 }
                 BinaryOp::Less => {
-                    let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi() - step));
+                    let new_l =
+                        li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi() - step));
                     let new_r = ri.intersect(Interval::range(li.eff_lo() + step, f64::INFINITY));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));

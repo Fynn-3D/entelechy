@@ -33,9 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::egraph::{ProofVerdict, ReduceLawsProof, SaturateLimits, prove_reduce_laws};
 use crate::{IrHash, KernelId, Module, Validated, ValueId, number_names};
 
-pub use contract::{
-    ContractViolation, ContractViolationKind, FnContractSpec, verify_fn_contracts,
-};
+pub use contract::{ContractViolation, ContractViolationKind, FnContractSpec, verify_fn_contracts};
 pub use interval::Interval;
 
 use interp::{CallRelContext, FnScope, IntervalInterp};
@@ -85,7 +83,11 @@ impl SafetyFacts {
         self.entry.total()
             + self.merge.total()
             + self.init.total()
-            + self.functions.iter().map(FunctionSafety::total).sum::<usize>()
+            + self
+                .functions
+                .iter()
+                .map(FunctionSafety::total)
+                .sum::<usize>()
     }
 }
 
@@ -95,7 +97,12 @@ impl SafetyFacts {
 pub fn derive_safety_facts(module: &Module) -> SafetyFacts {
     let assumptions = ProofAssumptions::default();
     let mut interp = IntervalInterp::new(module, &assumptions).with_strict_wrapping();
-    let _ = interp.eval_function_in(FnScope::Entry, &module.entry, &[], &CallRelContext::default());
+    let _ = interp.eval_function_in(
+        FnScope::Entry,
+        &module.entry,
+        &[],
+        &CallRelContext::default(),
+    );
     if let Some(init) = &module.init {
         let _ = interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
     }

@@ -668,19 +668,20 @@ impl Builder<'_> {
                 {
                     product
                 } else {
-                    let res_ty = ir_op
-                        .result_type(self.ty(lhs), self.ty(rhs))
-                        .ok_or_else(|| {
-                            semantic(
-                                span,
-                                format!(
-                                    "cannot apply `{}=` to {} and {}",
-                                    ir_op.symbol(),
-                                    self.describe(self.ty(lhs)),
-                                    self.describe(self.ty(rhs))
-                                ),
-                            )
-                        })?;
+                    let res_ty =
+                        ir_op
+                            .result_type(self.ty(lhs), self.ty(rhs))
+                            .ok_or_else(|| {
+                                semantic(
+                                    span,
+                                    format!(
+                                        "cannot apply `{}=` to {} and {}",
+                                        ir_op.symbol(),
+                                        self.describe(self.ty(lhs)),
+                                        self.describe(self.ty(rhs))
+                                    ),
+                                )
+                            })?;
                     self.emit(res_ty, Op::Binary(ir_op, lhs, rhs))
                 };
                 if self.ty(computed) != leaf_ty {
@@ -808,12 +809,13 @@ impl Builder<'_> {
                                     ));
                                 }
                             }
-                            let swiz_ty = Type::vector(lane, lanes.len() as u8).ok_or_else(|| {
-                                semantic(
-                                    field.span,
-                                    format!("`.{}` is not a valid vector type", field.value),
-                                )
-                            })?;
+                            let swiz_ty =
+                                Type::vector(lane, lanes.len() as u8).ok_or_else(|| {
+                                    semantic(
+                                        field.span,
+                                        format!("`.{}` is not a valid vector type", field.value),
+                                    )
+                                })?;
                             resolved.push(ResolvedStep::VecSwizzle {
                                 lanes,
                                 vec_ty: cur_ty,
@@ -904,9 +906,7 @@ impl Builder<'_> {
             ResolvedStep::ConstIndex { idx, elem_ty, .. } => {
                 self.emit(*elem_ty, Op::Extract(current, *idx))
             }
-            ResolvedStep::VecSwizzle {
-                lanes, lane_ty, ..
-            } => {
+            ResolvedStep::VecSwizzle { lanes, lane_ty, .. } => {
                 let swiz_ty = Type::vector(*lane_ty, lanes.len() as u8).expect("valid swizzle");
                 let parts = lanes
                     .iter()
@@ -1179,7 +1179,9 @@ impl Builder<'_> {
         let (other_bindings, other_body) = plan.otherwise;
         let otherwise_block =
             self.with_match_bindings(plan.scrutinee_id, &other_bindings, |b| {
-                b.scoped(other_body, |b, res| b.lower_fall_tail(res, mutated, state_ty))
+                b.scoped(other_body, |b, res| {
+                    b.lower_fall_tail(res, mutated, state_ty)
+                })
             })?;
         self.restore_vars(&saved);
         Ok(self.place(
@@ -1227,7 +1229,14 @@ impl Builder<'_> {
                 scrutinee,
                 arms,
                 otherwise,
-            } => self.lower_fall_match(scrutinee, arms, otherwise.as_deref(), expr.span, mutated, state_ty),
+            } => self.lower_fall_match(
+                scrutinee,
+                arms,
+                otherwise.as_deref(),
+                expr.span,
+                mutated,
+                state_ty,
+            ),
             _ => {
                 self.value(expr)?;
                 Ok(self.pack_vars(mutated, state_ty))

@@ -2785,13 +2785,12 @@ impl<'a, 'b> Fx<'a, 'b> {
                     return self.part_words(*input, index, within, ty, &tys);
                 };
                 let within = self.part_offset(*input, path, byte_size(&tys) as usize / 4, unit);
-                let index = if self.ty(at) == Type::Int
-                    && self.safety.in_bounds_rows_at.contains(&id)
-                {
-                    self.words(at)[0]
-                } else {
-                    self.address_index(*input, at)
-                };
+                let index =
+                    if self.ty(at) == Type::Int && self.safety.in_bounds_rows_at.contains(&id) {
+                        self.words(at)[0]
+                    } else {
+                        self.address_index(*input, at)
+                    };
                 self.part_words(*input, index, within, ty, &tys)
             }
             Op::AtLinear(input, position) => {

@@ -2940,9 +2940,21 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
         name: "clamp_span".into(),
         args: vec![Type::Int, Type::Int, Type::Int],
         body: vec![
-            Instruction { id: ValueId(0), ty: Type::Int, op: Op::Arg(0) },
-            Instruction { id: ValueId(1), ty: Type::Int, op: Op::Arg(1) },
-            Instruction { id: ValueId(2), ty: Type::Int, op: Op::Arg(2) },
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::Arg(1),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Int,
+                op: Op::Arg(2),
+            },
             Instruction {
                 id: ValueId(3),
                 ty: Type::Int,
@@ -2960,11 +2972,31 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
         name: "double_sum".into(),
         args: vec![Type::Float, Type::Float],
         body: vec![
-            Instruction { id: ValueId(0), ty: Type::Float, op: Op::Arg(0) },
-            Instruction { id: ValueId(1), ty: Type::Float, op: Op::Arg(1) },
-            Instruction { id: ValueId(2), ty: Type::Float, op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)) },
-            Instruction { id: ValueId(3), ty: Type::Float, op: Op::Const(Value::Float(2.0)) },
-            Instruction { id: ValueId(4), ty: Type::Float, op: Op::Binary(BinaryOp::Mul, ValueId(2), ValueId(3)) },
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Float,
+                op: Op::Arg(1),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Float,
+                op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+            },
+            Instruction {
+                id: ValueId(3),
+                ty: Type::Float,
+                op: Op::Const(Value::Float(2.0)),
+            },
+            Instruction {
+                id: ValueId(4),
+                ty: Type::Float,
+                op: Op::Binary(BinaryOp::Mul, ValueId(2), ValueId(3)),
+            },
         ],
         results: vec![ValueId(4)],
         bindings: vec![],
@@ -2978,10 +3010,26 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
                 requires: req,
                 inputs: vec![],
                 params: vec![
-                    Param { name: "x".into(), ty: Type::Int, default: Value::Int(5) },
-                    Param { name: "lo".into(), ty: Type::Int, default: Value::Int(0) },
-                    Param { name: "hi".into(), ty: Type::Int, default: Value::Int(10) },
-                    Param { name: "b".into(), ty: Type::Float, default: Value::Float(1.0) },
+                    Param {
+                        name: "x".into(),
+                        ty: Type::Int,
+                        default: Value::Int(5),
+                    },
+                    Param {
+                        name: "lo".into(),
+                        ty: Type::Int,
+                        default: Value::Int(0),
+                    },
+                    Param {
+                        name: "hi".into(),
+                        ty: Type::Int,
+                        default: Value::Int(10),
+                    },
+                    Param {
+                        name: "b".into(),
+                        ty: Type::Float,
+                        default: Value::Float(1.0),
+                    },
                 ],
                 outputs: vec![Port {
                     name: "out".into(),
@@ -3025,11 +3073,31 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
         name: "entry".into(),
         args: vec![],
         body: vec![
-            Instruction { id: ValueId(0), ty: Type::Int, op: Op::Param(0) },
-            Instruction { id: ValueId(1), ty: Type::Int, op: Op::Param(1) },
-            Instruction { id: ValueId(2), ty: Type::Int, op: Op::Param(2) },
-            Instruction { id: ValueId(3), ty: Type::Float, op: Op::Param(3) },
-            Instruction { id: ValueId(4), ty: Type::Bool, op: Op::Binary(BinaryOp::LessEqual, ValueId(1), ValueId(2)) },
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Param(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::Param(1),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Int,
+                op: Op::Param(2),
+            },
+            Instruction {
+                id: ValueId(3),
+                ty: Type::Float,
+                op: Op::Param(3),
+            },
+            Instruction {
+                id: ValueId(4),
+                ty: Type::Bool,
+                op: Op::Binary(BinaryOp::LessEqual, ValueId(1), ValueId(2)),
+            },
             Instruction {
                 id: ValueId(5),
                 ty: Type::Int,
@@ -3049,9 +3117,21 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
                     },
                 },
             },
-            Instruction { id: ValueId(7), ty: Type::Float, op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(5)]) },
-            Instruction { id: ValueId(8), ty: Type::Float, op: Op::Const(Value::Float(0.0)) },
-            Instruction { id: ValueId(9), ty: Type::Bool, op: Op::Binary(BinaryOp::Greater, ValueId(3), ValueId(8)) },
+            Instruction {
+                id: ValueId(7),
+                ty: Type::Float,
+                op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(5)]),
+            },
+            Instruction {
+                id: ValueId(8),
+                ty: Type::Float,
+                op: Op::Const(Value::Float(0.0)),
+            },
+            Instruction {
+                id: ValueId(9),
+                ty: Type::Bool,
+                op: Op::Binary(BinaryOp::Greater, ValueId(3), ValueId(8)),
+            },
             Instruction {
                 id: ValueId(10),
                 ty: Type::Float,
@@ -3082,16 +3162,31 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
         &specs,
         SaturateLimits::default(),
     );
-    assert!(violations.is_empty(), "expected all contracts proved: {violations:?}");
+    assert!(
+        violations.is_empty(),
+        "expected all contracts proved: {violations:?}"
+    );
 
     // 2. Invalid entry: calls `double_sum(1.0, 0.0)` violating `b > 0.0`!
     let bad_entry = Function {
         name: "entry".into(),
         args: vec![],
         body: vec![
-            Instruction { id: ValueId(0), ty: Type::Float, op: Op::Const(Value::Float(1.0)) },
-            Instruction { id: ValueId(1), ty: Type::Float, op: Op::Const(Value::Float(0.0)) },
-            Instruction { id: ValueId(2), ty: Type::Float, op: Op::Call(1, vec![ValueId(0), ValueId(1)]) },
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Const(Value::Float(1.0)),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Float,
+                op: Op::Const(Value::Float(0.0)),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Float,
+                op: Op::Call(1, vec![ValueId(0), ValueId(1)]),
+            },
         ],
         results: vec![ValueId(2)],
         bindings: vec![],
@@ -3134,4 +3229,269 @@ fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() 
     );
 }
 
+#[test]
+fn saturated_helper_call_summaries_preserve_positive_finite_proofs_and_reject_zero() {
+    let mut req = Capabilities::none();
+    req.insert(Capability::FieldWrite);
 
+    // Helper 0: `safe_ratio(x: Float, denom: Float) -> Float = x / denom`
+    let helper = Function {
+        name: "safe_ratio".into(),
+        args: vec![Type::Float, Type::Float],
+        body: vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Float,
+                op: Op::Arg(1),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Float,
+                op: Op::Binary(BinaryOp::Div, ValueId(0), ValueId(1)),
+            },
+        ],
+        results: vec![ValueId(2)],
+        bindings: vec![],
+    };
+
+    // Call `safe_ratio` 24 times (> MAX_SUMMARIES_PER_FN = 16) with a runtime
+    // `Param(0)` numerator and distinct strictly positive finite denominators
+    // 1.0..=24.0: monotone widening must preserve finiteness & div-zero safety
+    // instead of widening to `Interval::top()`.
+    let build = |include_zero_call: bool| {
+        let mut body = Vec::new();
+        let mut next = 0u32;
+        let num = ValueId(next);
+        next += 1;
+        body.push(Instruction {
+            id: num,
+            ty: Type::Float,
+            op: Op::Param(0),
+        });
+        let zero = ValueId(next);
+        next += 1;
+        body.push(Instruction {
+            id: zero,
+            ty: Type::Float,
+            op: Op::Const(Value::Float(0.0)),
+        });
+        let mut acc = zero;
+        let count = if include_zero_call { 25 } else { 24 };
+        for i in 0..count {
+            let den = ValueId(next);
+            next += 1;
+            let den_val = if include_zero_call && i == 24 {
+                0.0
+            } else {
+                (i + 1) as f32
+            };
+            body.push(Instruction {
+                id: den,
+                ty: Type::Float,
+                op: Op::Const(Value::Float(den_val)),
+            });
+            let call = ValueId(next);
+            next += 1;
+            body.push(Instruction {
+                id: call,
+                ty: Type::Float,
+                op: Op::Call(0, vec![num, den]),
+            });
+            let sum = ValueId(next);
+            next += 1;
+            body.push(Instruction {
+                id: sum,
+                ty: Type::Float,
+                op: Op::Binary(BinaryOp::Add, acc, call),
+            });
+            acc = sum;
+        }
+        validate(Module {
+            manifest: Manifest {
+                id: "test.sat_helper@1".parse().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![crate::Param {
+                    name: "x".into(),
+                    ty: Type::Float,
+                    default: Value::Float(1.0),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![helper.clone()],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body,
+                results: vec![acc],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap()
+    };
+
+    let safe_mod = build(false);
+    let safe_cert = prove_module(
+        &safe_mod,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(safe_cert.div_sites_checked > 0);
+    assert!(
+        safe_cert.no_div_zero.is_proved(),
+        "24 positive finite calls must still prove no_div_zero: {safe_cert:?}"
+    );
+    assert!(
+        safe_cert.finite_output.is_proved(),
+        "24 positive finite calls must still prove finite_output: {safe_cert:?}"
+    );
+
+    // Soundness check: if call #25 passes 0.0 AFTER saturation, widening MUST
+    // detect the zero divisor and refuse to prove no_div_zero.
+    let bad_mod = build(true);
+    let bad_cert = prove_module(
+        &bad_mod,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(bad_cert.div_sites_checked > 0);
+    assert!(
+        !bad_cert.no_div_zero.is_proved(),
+        "zero call after summary saturation must NOT prove no_div_zero: {bad_cert:?}"
+    );
+    assert!(
+        !bad_cert.finite_output.is_proved(),
+        "zero call after summary saturation must NOT prove finite_output: {bad_cert:?}"
+    );
+}
+
+#[test]
+fn deeply_nested_loops_terminate_linearly_and_soundly() {
+    let mut req = Capabilities::none();
+    req.insert(Capability::FieldWrite);
+
+    // Build 40 nested `loop 2 with acc = 0 { acc + inner }` blocks (2^40 dynamic
+    // iterations). Abstract interpretation must cap nesting/fixpoint work so both
+    // `prove_module` and `derive_safety_facts` finish in milliseconds without
+    // exponential blowup.
+    fn build_nested(depth: usize, elem: ValueId, next_id: &mut u32) -> (Vec<Instruction>, ValueId) {
+        if depth == 0 {
+            return (Vec::new(), elem);
+        }
+        let zero = ValueId(*next_id);
+        *next_id += 1;
+        let lp = ValueId(*next_id);
+        *next_id += 1;
+        let carried = ValueId(*next_id);
+        *next_id += 1;
+        let (inner_insts, inner_res) = build_nested(depth - 1, elem, next_id);
+        let add = ValueId(*next_id);
+        *next_id += 1;
+        let mut lp_body = Vec::with_capacity(inner_insts.len() + 2);
+        lp_body.push(Instruction {
+            id: carried,
+            ty: Type::Int,
+            op: Op::Carried,
+        });
+        lp_body.extend(inner_insts);
+        lp_body.push(Instruction {
+            id: add,
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Add, carried, inner_res),
+        });
+        (
+            vec![
+                Instruction {
+                    id: zero,
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(0)),
+                },
+                Instruction {
+                    id: lp,
+                    ty: Type::Int,
+                    op: Op::Loop {
+                        count: 2,
+                        init: zero,
+                        bound: None,
+                        until: None,
+                        body: Block {
+                            body: lp_body,
+                            result: add,
+                        },
+                    },
+                },
+            ],
+            lp,
+        )
+    }
+    let elem = ValueId(0);
+    let mut next_id = 1u32;
+    let (nested_insts, nested_res) = build_nested(40, elem, &mut next_id);
+    let mut entry_body = vec![Instruction {
+        id: elem,
+        ty: Type::Int,
+        op: Op::Element,
+    }];
+    entry_body.extend(nested_insts);
+
+    let module = validate(Module {
+        manifest: Manifest {
+            id: "test.deep_loops@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Int,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: entry_body,
+            results: vec![nested_res],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    let cert = prove_module(
+        &module,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(cert.no_div_zero.is_proved());
+    let _facts = derive_safety_facts(&module);
+}

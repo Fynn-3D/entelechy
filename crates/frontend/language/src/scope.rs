@@ -416,11 +416,9 @@ fn fn_retype_names_until<'a>(decl: &'a FnDecl, mut predicate: impl FnMut(&'a str
         .any(|(_, ty)| visit_type_words_until(&ty.value, &mut predicate))
         || visit_type_words_until(&decl.ret.value, &mut predicate)
         || visit_block_until(&decl.body, &mut |name, call| !call && predicate(name))
-        || decl
-            .requires
-            .iter()
-            .chain(&decl.ensures)
-            .any(|(_, cond)| crate::rename::visit_until(cond, &mut |name, call| !call && predicate(name)))
+        || decl.requires.iter().chain(&decl.ensures).any(|(_, cond)| {
+            crate::rename::visit_until(cond, &mut |name, call| !call && predicate(name))
+        })
 }
 
 /// The declarations among `candidates` (those of one name) the document `file`

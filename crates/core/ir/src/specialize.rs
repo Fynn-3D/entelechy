@@ -1496,9 +1496,7 @@ fn is_hoistable_pure(inst: &Instruction) -> bool {
 
 fn inst_has_barrier(inst: &Instruction) -> bool {
     matches!(inst.op, Op::Exchange(..) | Op::Spend(_) | Op::Look)
-        || inst
-            .op
-            .any_block(|b| b.body.iter().any(inst_has_barrier))
+        || inst.op.any_block(|b| b.body.iter().any(inst_has_barrier))
 }
 
 /// Resolves the constant integer tag `(tag_value, tag_value_id)` at `tag_field`
@@ -1546,11 +1544,7 @@ fn select_match_arm<'a>(
     otherwise
 }
 
-fn clone_block_fresh(
-    block: &Block,
-    map: &mut HashMap<u32, ValueId>,
-    next_id: &mut u32,
-) -> Block {
+fn clone_block_fresh(block: &Block, map: &mut HashMap<u32, ValueId>, next_id: &mut u32) -> Block {
     let mut body = Vec::with_capacity(block.body.len());
     for inst in &block.body {
         let fresh = ValueId(*next_id);
@@ -1600,9 +1594,7 @@ fn clone_op_fresh(op: &Op, map: &mut HashMap<u32, ValueId>, next_id: &mut u32) -
             count: *count,
             bound: bound.map(|b| remap_id(b, map)),
             init: remap_id(*init, map),
-            until: until
-                .as_ref()
-                .map(|b| clone_block_fresh(b, map, next_id)),
+            until: until.as_ref().map(|b| clone_block_fresh(b, map, next_id)),
             body: clone_block_fresh(body, map, next_id),
         },
         Op::Each { count, body } => Op::Each {
@@ -1920,8 +1912,8 @@ fn fuse_tagged_body(
             else {
                 break;
             };
-            let c_size: usize = c_arms.iter().map(|(_, b)| size(&b.body)).sum::<usize>()
-                + size(&c_else.body);
+            let c_size: usize =
+                c_arms.iter().map(|(_, b)| size(&b.body)).sum::<usize>() + size(&c_else.body);
             let cloned_size: usize = arm_tags
                 .iter()
                 .map(|&(tv, _)| size(&select_match_arm(tv, c_arms, c_else).body))
@@ -2996,11 +2988,7 @@ mod tests {
                             Block {
                                 body: vec![
                                     inst(4, Type::Int, Op::Const(Value::Int(0))),
-                                    inst(
-                                        5,
-                                        hit_ty,
-                                        Op::Construct(vec![ValueId(4), ValueId(2)]),
-                                    ),
+                                    inst(5, hit_ty, Op::Construct(vec![ValueId(4), ValueId(2)])),
                                 ],
                                 result: ValueId(5),
                             },
@@ -3008,11 +2996,7 @@ mod tests {
                         otherwise: Block {
                             body: vec![
                                 inst(6, Type::Int, Op::Const(Value::Int(1))),
-                                inst(
-                                    7,
-                                    hit_ty,
-                                    Op::Construct(vec![ValueId(6), ValueId(1)]),
-                                ),
+                                inst(7, hit_ty, Op::Construct(vec![ValueId(6), ValueId(1)])),
                             ],
                             result: ValueId(7),
                         },
