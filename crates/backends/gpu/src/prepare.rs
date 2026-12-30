@@ -576,6 +576,10 @@ pub(crate) struct Lazy {
     /// Lazily built variant omitting per-frame dynamic plain-2D-linear Grid
     /// mirrors while keeping all static/mipmapped/volume hardware textures.
     dynamic: OnceLock<Result<(Vec<usize>, BuiltPipeline), String>>,
+    /// First `spare.current_eval()` on which this kernel ran, so a shell or
+    /// late-attached graph mounted after eval 0 does not misclassify its own
+    /// ONCE-baked atlases (`created_eval == first_eval`) as per-frame dynamic.
+    first_eval: std::sync::atomic::AtomicU64,
     /// Lazily computed page-pacing unit work (never touched on native devices).
     page_work: OnceLock<PageWork>,
 }
@@ -816,12 +820,24 @@ impl WgpuBackend {
                 }
                 return lazy.built_untextured(self);
             }
-            // After Frame 0, detect plain non-mipmapped, non-loop 2D Grids that
-            // are freshly generated on the GPU every frame (`created_eval == now`),
-            // and keep them as zero-copy L2-cached storage buffers instead of
-            // paying `RowPad + copy_buffer_to_texture` mirror copies each frame.
+            // After this kernel's own first eval, detect plain non-mipmapped,
+            // non-loop 2D Grids that are freshly generated on the GPU every frame
+            // (`created_eval == now`), and keep them as zero-copy L2-cached storage
+            // buffers instead of paying `RowPad + copy_buffer_to_texture` mirrors.
+            // On browser WebGPU pages (`wait.parks_with_host()`), skip synchronous
+            // mid-frame dynamic recompilation so asynchronously pre-warmed pipelines
+            // never stall the page with serial DXC rebuilds.
             let now = self.spare.current_eval();
-            if now >= 1 && !lazy.plain_2d_linear.is_empty() {
+            let first = match lazy.first_eval.compare_exchange(
+                u64::MAX,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => now,
+                Err(existing) => existing,
+            };
+            if !self.wait.parks_with_host() && now > first && !lazy.plain_2d_linear.is_empty() {
                 let is_dynamic_plain = |index: usize| -> bool {
                     let handle = invocation.inputs[index];
                     scope.resident(handle).ok().flatten().is_some_and(|dev| {
@@ -1209,6 +1225,7 @@ impl WgpuBackend {
             built: OnceLock::new(),
             untextured: OnceLock::new(),
             dynamic: OnceLock::new(),
+            first_eval: std::sync::atomic::AtomicU64::new(u64::MAX),
             page_work: OnceLock::new(),
         })
     }

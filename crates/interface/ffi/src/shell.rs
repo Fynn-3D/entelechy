@@ -43,7 +43,7 @@ impl ShellHost {
     /// received fresh OS/resize/protocol input).
     pub(crate) fn needs_frame(&self) -> bool {
         self.bridge.is_active()
-            && self.bridge.preparing_left() == 0
+            && self.bridge.session().graph().is_some()
             && (self.shown.is_none() || !self.play.resting())
     }
 
@@ -73,9 +73,15 @@ impl Held {
             return None;
         }
         // In WebAssembly turn-based loading, wait quietly until `entelechy_play_turn`
-        // finishes preparing the Shell's Kernels instead of triggering fallback.
-        if shell.bridge.preparing_left() > 0 {
+        // finishes loading the Shell's initial graph instead of triggering fallback.
+        // Once the graph is live, newly queued background prepares (e.g. when a large
+        // target world pushes a previously `few` kernel onto the GPU) must never
+        // freeze Shell rendering: pump one turn gently and continue stepping live.
+        if shell.bridge.session().graph().is_none() && shell.bridge.preparing_left() > 0 {
             return None;
+        }
+        if shell.bridge.preparing_left() > 0 {
+            let _ = shell.bridge.sync_turn();
         }
         let win_w = full_view.window[0].round().max(1.0) as u32;
         let win_h = full_view.window[1].round().max(1.0) as u32;

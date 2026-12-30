@@ -9,8 +9,8 @@ use super::*;
 pub(super) const MAX_FUSED: usize = 64;
 /// The most IR instructions a fused group may hold before further fusion
 /// leaves the remaining producer separate, keeping device shader compilation
-/// bounded.
-const MAX_FUSED_INSTRUCTIONS: usize = 16_000;
+/// (including browser WebGPU Dawn/DXC) fast and parallel.
+const MAX_FUSED_INSTRUCTIONS: usize = 5_000;
 /// The most struct words carried across branches a fused group may grow past,
 /// matching the compiler's large-shader comfort bound (`5_000`).
 const MAX_FUSED_CARRIED: u64 = 5_000;

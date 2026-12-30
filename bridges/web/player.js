@@ -516,10 +516,14 @@ class EntelechyPlayer {
       !event.altKey &&
       !event.shiftKey &&
       Boolean(this.entelechy?.hasShell?.());
+    const shellActive = () => Boolean(this.entelechy?.shellActive?.());
     on(window, "keydown", (event) => {
       const key = codeKey(event);
       if (HELD.has(event.key) || HELD.has(key) || isShellToggle(event, key)) {
         event.preventDefault();
+      }
+      if (isShellToggle(event, key) && !event.repeat && document.pointerLockElement === this.canvas) {
+        try { document.exitPointerLock?.(); } catch {}
       }
       if (!key) return;
       if (event.code && !event.repeat) this.downByCode.set(event.code, key);
@@ -607,7 +611,7 @@ class EntelechyPlayer {
         }
         return;
       }
-      if (this.pointer === "lock") {
+      if (this.pointer === "lock" && !shellActive()) {
         if (event.buttons !== 0 && this.x.entelechy_play_pointer_moved) {
           const [dx, dy] = [event.movementX * s, event.movementY * s];
           this.hands.push(() => this.x.entelechy_play_pointer_moved(this.session, dx, dy));
@@ -664,7 +668,8 @@ class EntelechyPlayer {
       }
 
       const button = BUTTON[event.button] ?? 0;
-      if ((this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
+      const hasShell = shellActive();
+      if (!hasShell && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
           this.lockFailedOnce = true;
@@ -680,7 +685,7 @@ class EntelechyPlayer {
           this.canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
-      if (this.pointer !== "lock") {
+      if (this.pointer !== "lock" || hasShell) {
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
       }
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 1));
@@ -713,7 +718,7 @@ class EntelechyPlayer {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && this.pointer !== "lock") {
+      if (event.type === "pointerup" && (this.pointer !== "lock" || shellActive())) {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));

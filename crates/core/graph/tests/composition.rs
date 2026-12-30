@@ -792,7 +792,7 @@ fn fusion_stops_past_instruction_bound() {
         cons_entry
             .apart
             .iter()
-            .any(|(who, why)| *who == id("prod") && why.contains("past 16000")),
+            .any(|(who, why)| *who == id("prod") && why.contains("past 5000")),
         "expected instruction-bound apart reason, got: {:?}",
         cons_entry.apart
     );

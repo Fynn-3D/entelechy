@@ -74,7 +74,8 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
 <input id="picker" type="file" accept=".entc,.bundle,.esn">
-<div id="drop-veil">drop a .esn / .entc / .bundle to open</div>
+<input id="dir-picker" type="file" webkitdirectory multiple style="display:none">
+<div id="drop-veil">drop a .entc capsule, .bundle, or scene folder to open</div>
 <div id="prompt">Click to capture mouse · Esc to release</div>
 <div id="loading" data-stage="0">
   <div class="card">
@@ -108,6 +109,8 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   const scene = query.get("scene");
   const capsuleUrl = query.get("capsule");
   const replay = query.get("replay");
+  const shellParam = query.get("shell");
+  const disableShell = shellParam === "0" || shellParam === "false" || query.get("noshell") === "1";
   const inWorker = !!query.get("worker");
   const webgl = !!query.get("webgl");
   const force = !!query.get("force");
@@ -120,6 +123,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   const canvas = document.getElementById("view");
   const shown = document.getElementById("shown");
   const picker = document.getElementById("picker");
+  const dirPicker = document.getElementById("dir-picker");
   const loading = document.getElementById("loading");
   const badgeEl = loading.querySelector(".badge");
   const nameEl = loading.querySelector(".name");
@@ -129,7 +133,11 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   const prefix = inWorker ? "worker" : "web";
 
   let activePlayer = null;
+  let loadToken = 0;
   let cachedPackages = null;
+  let cachedShellSpec = undefined;
+  let attachingShell = false;
+  let shellTotalLeft = 0;
   let high = 0.08;
   let lastBadge = `${prefix} · loading`;
 
@@ -179,6 +187,14 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   };
   const onloading = ({ part, detail, backend: rawBackend, left }) => {
     if (rawBackend) lastBadge = formatBadge(rawBackend);
+    if (attachingShell) {
+      if (left > shellTotalLeft) shellTotalLeft = left;
+      const doneFrac = shellTotalLeft > 0 ? (shellTotalLeft - left) / shellTotalLeft : 1;
+      high = Math.max(high, 0.84 + doneFrac * 0.12);
+      const label = left > 0 ? `compiling shell shaders (${left} left)...` : "shell ready";
+      paint(high, label, lastBadge);
+      return;
+    }
     if (typeof part === "number" && Number.isFinite(part)) {
       const normalized = Math.max(0, Math.min(1, (part - 0.08) / 0.91));
       high = Math.max(high, 0.2 + normalized * 0.74);
@@ -186,6 +202,18 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       high = Math.max(high, 0.92);
     }
     paint(high, detail || "preparing scene...", lastBadge);
+  };
+
+  const isStaleLoad = (token) => token !== loadToken;
+  const makeLoading = (token) => (info) => {
+    if (!isStaleLoad(token)) onloading(info);
+  };
+  const discardIfStale = (token, player) => {
+    if (!isStaleLoad(token)) return false;
+    player.disposed = true;
+    player.running = false;
+    player.dispose?.();
+    return true;
   };
 
   const resetActivePlayer = async () => {
@@ -216,12 +244,15 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       console.warn(error.message);
     } else {
       badgeEl.textContent = `${prefix} · error`;
+      addAction("open .entc / scene", false, () => { picker.click(); });
+      addAction("open scene folder", Boolean(error && error.needFolder), () => { dirPicker.click(); });
       addAction("return to empty stage", false, () => { location.href = location.pathname; });
       console.error(error);
     }
   };
 
   const openCapsuleBytes = async (bytes, titleLabel) => {
+    const token = ++loadToken;
     await resetActivePlayer();
     showLoading();
     nameEl.textContent = titleLabel || "world.entc";
@@ -231,6 +262,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     const enforceComputeGpu = Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu");
     try {
       await told(0.18, "verifying post-quantum capsule...", `${prefix} · loading`);
+      if (isStaleLoad(token)) return;
       const player = await EntelechyPlayer.openBundle({
         glue,
         bytes,
@@ -238,9 +270,10 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
         pointer,
         canvas,
         shown,
-        onloading,
+        onloading: makeLoading(token),
         enforceComputeGpu,
       });
+      if (discardIfStale(token, player)) return;
       attachPlayerHandlers(player);
       activePlayer = player;
       globalThis.player = player;
@@ -249,43 +282,59 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       const trustTitle = player.capsuleTrust?.title || titleLabel || "Entelechy Player";
       document.title = trustTitle;
       player.say();
+      await maybeAttachShell(player);
+      if (discardIfStale(token, player)) return;
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
-      if (player.failed) return;
+      if (discardIfStale(token, player) || player.failed) return;
       finishLoading();
       canvas.focus();
       player.run();
     } catch (error) {
-      handleError(error);
+      if (!isStaleLoad(token)) handleError(error);
     }
   };
 
-  const openFolderFiles = async (fileList) => {
+  const openFolderFiles = async (inputEntries) => {
+    const token = ++loadToken;
+    const entries = inputEntries.map((item) =>
+      item && item.file
+        ? { rel: String(item.rel || item.file.name).replace(/^\/+/, "").replace(/\\/g, "/"), file: item.file }
+        : { rel: String(item.webkitRelativePath || item.name).replace(/^\/+/, "").replace(/\\/g, "/"), file: item },
+    );
     const files = [];
     const scenes = [];
-    for (const f of fileList) {
-      const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
-      const bytes = new Uint8Array(await f.arrayBuffer());
+    let firstCapsule = null;
+    for (const { rel, file } of entries) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!firstCapsule && /\.(entc|bundle)$/i.test(rel)) {
+        firstCapsule = { bytes, label: rel.split("/").pop() || rel };
+      }
       files.push([rel, bytes]);
       if (/\.esn$/i.test(rel)) scenes.push(rel);
     }
-    const chosen = scenes.find((s) => /(^|\/)scene\.esn$/i.test(s)) || scenes[0];
+    if (isStaleLoad(token)) return;
+    scenes.sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+    const chosen =
+      scenes.find((s) => /(^|\/)(scene|main)\.esn$/i.test(s)) ||
+      scenes[0];
     if (!chosen) {
-      handleError(new Error("no .esn scene found in the selected files"));
+      if (firstCapsule) {
+        await openCapsuleBytes(firstCapsule.bytes, firstCapsule.label);
+        return;
+      }
+      handleError(new Error("no .esn scene or .entc capsule found in the dropped files"));
       return;
     }
-    try {
-      const pkgList = await (await fetch("/list?roots=packages")).json();
-      const pkgs = await Promise.all(
-        pkgList.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
-      );
-      files.push(...pkgs);
-    } catch {}
+    const pkgs = await loadCachedPackages();
+    if (isStaleLoad(token)) return;
+    files.push(...pkgs);
     await resetActivePlayer();
     showLoading();
     nameEl.textContent = chosen;
     try {
       await told(0.18, "starting entelechy...", `${prefix} · loading`);
+      if (isStaleLoad(token)) return;
       const player = await EntelechyPlayer.open({
         glue,
         files,
@@ -294,37 +343,117 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
         pointer,
         canvas,
         shown,
-        onloading,
+        onloading: makeLoading(token),
         enforceComputeGpu: Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu"),
       });
+      if (discardIfStale(token, player)) return;
       attachPlayerHandlers(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
       if (b) lastBadge = formatBadge(b);
       player.say();
+      await maybeAttachShell(player);
+      if (discardIfStale(token, player)) return;
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
-      if (player.failed) return;
+      if (discardIfStale(token, player) || player.failed) return;
       finishLoading();
       canvas.focus();
       player.run();
     } catch (error) {
-      handleError(error);
+      if (isStaleLoad(token)) return;
+      if (entries.length === 1 && /\.esn$/i.test(chosen)) {
+        const wrapped = new Error(`${error?.message || error} — drop the full scene folder (or a .entc capsule) when a .esn uses sibling kernels`);
+        wrapped.needFolder = true;
+        handleError(wrapped);
+      } else {
+        handleError(error);
+      }
     }
   };
 
+  let packagesPromise = null;
   const loadCachedPackages = async () => {
     if (cachedPackages) return cachedPackages;
+    if (packagesPromise) return packagesPromise;
+    packagesPromise = (async () => {
+      try {
+        const pkgList = await (await fetch("/list?roots=packages")).json();
+        cachedPackages = await Promise.all(
+          pkgList.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
+        );
+      } catch {
+        cachedPackages = [];
+      }
+      return cachedPackages;
+    })();
+    return packagesPromise;
+  };
+
+  let shellSpecPromise = null;
+  const loadShellSpec = async () => {
+    if (disableShell || replay || inWorker) return null;
+    if (cachedShellSpec !== undefined) return cachedShellSpec;
+    if (shellSpecPromise) return shellSpecPromise;
+    shellSpecPromise = (async () => {
     try {
-      const pkgList = await (await fetch("/list?roots=packages")).json();
-      cachedPackages = await Promise.all(
-        pkgList.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
-      );
+      let shellScene = null;
+      let shellFilePaths = [];
+      if (shellParam && !shellParam.startsWith("__shell__/")) {
+        const normalized = shellParam.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        shellScene = /\.esn$/i.test(normalized) ? normalized : `${normalized}/scene.esn`;
+        const top = shellScene.split("/").slice(0, 2).join("/");
+        shellFilePaths = await (await fetch(`/list?roots=${top}`)).json();
+      } else {
+        const res = await fetch("/shell-manifest", { cache: "no-store" });
+        if (res.ok) {
+          const manifest = await res.json();
+          if (manifest?.scene && Array.isArray(manifest.files) && manifest.files.length) {
+            shellScene = shellParam || manifest.scene;
+            shellFilePaths = manifest.files;
+          }
+        }
+      }
+      if (!shellScene || !shellFilePaths.length) {
+        cachedShellSpec = null;
+        return null;
+      }
+      const [shellEntries, pkgEntries] = await Promise.all([
+        Promise.all(
+          shellFilePaths.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
+        ),
+        loadCachedPackages(),
+      ]);
+      const files = new Map();
+      for (const [p, bytes] of pkgEntries) files.set(p, bytes);
+      for (const [p, bytes] of shellEntries) files.set(p, bytes);
+      cachedShellSpec = { scene: shellScene, files };
+      return cachedShellSpec;
     } catch {
-      cachedPackages = [];
+      cachedShellSpec = null;
+      return null;
     }
-    return cachedPackages;
+    })();
+    return shellSpecPromise;
+  };
+  // Prefetch optional shell files in parallel while the target world boots.
+  if (!disableShell && !replay && !inWorker) void loadShellSpec();
+
+  const maybeAttachShell = async (player) => {
+    if (!player || disableShell || replay || inWorker) return;
+    if (typeof player.entelechy?.attachShell !== "function") return;
+    const spec = await loadShellSpec();
+    if (!spec) return;
+    attachingShell = true;
+    shellTotalLeft = 0;
+    await told(0.84, "attaching shell...", lastBadge);
+    try {
+      await player.entelechy.attachShell(spec.scene, spec.files, { enforceComputeGpu: false });
+    } finally {
+      attachingShell = false;
+    }
+    player.say();
   };
 
   const openTargetFromCommand = async (rawTarget, { interactive = true } = {}) => {
@@ -392,6 +521,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
         if (b) lastBadge = formatBadge(b);
         player.say();
         if (!isRep) {
+          await maybeAttachShell(player);
           await told(0.95, "building first frame...", lastBadge);
           await player.step();
           if (player.failed) return;
@@ -493,7 +623,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   };
   connectMcpBridge();
 
-  // Native `Ctrl+O` / `Cmd+O` file open shortcut (identical to native Rust Player).
+  // Native `Ctrl+O` / `Cmd+O` file open shortcut (`Ctrl/Cmd+Shift+O` opens a scene folder).
   picker.addEventListener("change", async () => {
     const chosen = Array.from(picker.files || []);
     picker.value = "";
@@ -505,12 +635,54 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     }
     await openFolderFiles(chosen);
   });
+  dirPicker.addEventListener("change", async () => {
+    const chosen = Array.from(dirPicker.files || []);
+    dirPicker.value = "";
+    if (!chosen.length) return;
+    await openFolderFiles(chosen);
+  });
   window.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyO") {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === "KeyO") {
       event.preventDefault();
-      picker.click();
+      if (event.shiftKey) dirPicker.click();
+      else picker.click();
     }
   });
+
+  const walkDroppedEntry = async (entry, prefixPath, out) => {
+    if (!entry) return;
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push({ rel: prefixPath ? `${prefixPath}/${entry.name}` : entry.name, file });
+      return;
+    }
+    if (entry.isDirectory) {
+      const nextPrefix = prefixPath ? `${prefixPath}/${entry.name}` : entry.name;
+      const reader = entry.createReader();
+      while (true) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch || !batch.length) break;
+        for (const child of batch) {
+          await walkDroppedEntry(child, nextPrefix, out);
+        }
+      }
+    }
+  };
+  const collectDroppedEntries = async (dataTransfer) => {
+    const items = Array.from(dataTransfer?.items || []);
+    if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+      const entries = items.map((it) => it.webkitGetAsEntry()).filter(Boolean);
+      const out = [];
+      for (const entry of entries) {
+        await walkDroppedEntry(entry, "", out);
+      }
+      if (out.length) return out;
+    }
+    return Array.from(dataTransfer?.files || []).map((file) => ({
+      rel: file.webkitRelativePath || file.name,
+      file,
+    }));
+  };
 
   // Drag & drop any `.entc` capsule, `.bundle`, or scene folder onto the Player window.
   let dragDepth = 0;
@@ -528,11 +700,11 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     e.preventDefault();
     dragDepth = 0;
     document.body.classList.remove("dragover");
-    const dropped = Array.from(e.dataTransfer?.files || []);
+    const dropped = await collectDroppedEntries(e.dataTransfer);
     if (!dropped.length) return;
-    const cap = dropped.find((f) => /\.(entc|bundle)$/i.test(f.name));
-    if (cap) {
-      await openCapsuleBytes(new Uint8Array(await cap.arrayBuffer()), cap.name);
+    if (dropped.length === 1 && /\.(entc|bundle)$/i.test(dropped[0].rel)) {
+      const label = dropped[0].rel.split("/").pop() || dropped[0].rel;
+      await openCapsuleBytes(new Uint8Array(await dropped[0].file.arrayBuffer()), label);
       return;
     }
     await openFolderFiles(dropped);
@@ -617,6 +789,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       player.say();
       player.watch(roots);
       if (!replay) {
+        await maybeAttachShell(player);
         await told(0.95, "building first frame...", lastBadge);
         await player.step();
         if (player.failed) return;
@@ -628,6 +801,68 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       handleError(error);
     }
     return;
+  }
+
+  // 2b. External mounted world (`serve.mjs --world <dir|scene.esn>`).
+  let worldManifest = null;
+  try {
+    const worldRes = await fetch("/world-manifest", { cache: "no-store" });
+    if (worldRes.ok) {
+      const parsed = await worldRes.json();
+      if (parsed?.scene && Array.isArray(parsed.files) && parsed.files.length) {
+        worldManifest = parsed;
+      }
+    }
+  } catch {}
+  if (worldManifest) {
+    const token = ++loadToken;
+    try {
+      nameEl.textContent = worldManifest.scene.replace(/^__world_src__\//, "");
+      await told(0.08, "fetching mounted world...", `${prefix} · loading`);
+      const [worldEntries, pkgEntries] = await Promise.all([
+        Promise.all(
+          worldManifest.files.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
+        ),
+        loadCachedPackages(),
+      ]);
+      if (isStaleLoad(token)) return;
+      const files = [...pkgEntries, ...worldEntries];
+      await told(0.18, "starting entelechy...", `${prefix} · loading`);
+      if (isStaleLoad(token)) return;
+      if (webgl) globalThis.entelechy_webgl_only = true;
+      if (force) globalThis.entelechy_force_fallback = true;
+      if (trace) globalThis.entelechy_trace = true;
+      const player = await EntelechyPlayer.open({
+        glue,
+        files,
+        scene: worldManifest.scene,
+        backend,
+        pointer,
+        canvas,
+        shown,
+        onloading: makeLoading(token),
+        enforceComputeGpu: Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu"),
+      });
+      if (discardIfStale(token, player)) return;
+      attachPlayerHandlers(player);
+      activePlayer = player;
+      globalThis.player = player;
+      const b = player.backendName();
+      if (b) lastBadge = formatBadge(b);
+      player.say();
+      await maybeAttachShell(player);
+      if (discardIfStale(token, player)) return;
+      await told(0.95, "building first frame...", lastBadge);
+      await player.step();
+      if (discardIfStale(token, player) || player.failed) return;
+      finishLoading();
+      canvas.focus();
+      player.run();
+      return;
+    } catch (error) {
+      if (!isStaleLoad(token)) handleError(error);
+      return;
+    }
   }
 
   // 3. No target URL: boot the canonical native Rust EMPTY_STAGE + Rust
@@ -651,6 +886,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     activePlayer = player;
     globalThis.player = player;
     document.title = "Entelechy Player";
+    await maybeAttachShell(player);
     await player.step();
     if (player.failed) return;
     finishLoading();

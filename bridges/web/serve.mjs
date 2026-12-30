@@ -12,12 +12,14 @@
 // drives the browser Player identically to Native Rust `entelechy-player --serve`.
 //
 //   node bridges/web/serve.mjs [port] [--capsules <dir>] [--mcp [tcpPort]]
+//                              [--shell <dir|scene.esn>] [--world <dir|scene.esn>]
+//                              [--packages <dir>]
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -133,11 +135,57 @@ function attachWsReader(socket, head, onMessage, onClose) {
   if (buf.length) pump();
 }
 
+/// Resolves a `--shell` or `--world` argument (either a directory containing
+/// `scene.esn` or an explicit `.esn` file) into `{ dir, entry }`.
+function resolveProjectEntry(rawPath) {
+  if (!rawPath) return null;
+  const full = resolve(rawPath);
+  if (!existsSync(full)) return null;
+  if (statSync(full).isDirectory()) {
+    return { dir: full, entry: "scene.esn" };
+  }
+  return { dir: dirname(full), entry: basename(full) };
+}
+
+/// Lists all non-hidden files under `dir`, returning paths prefixed with `prefix`.
+function listMounted(dir, prefix) {
+  const walk = (cur) =>
+    readdirSync(cur).flatMap((name) => {
+      if (name.startsWith(".")) return [];
+      const full = join(cur, name);
+      if (statSync(full).isDirectory()) return walk(full);
+      const rel = relative(dir, full).split(sep).join("/");
+      return [`${prefix}/${rel}`];
+    });
+  return walk(dir);
+}
+
+/// Resolves a URL subpath under `prefix/` safely inside `baseDir` (read-only).
+function resolveMountedFile(baseDir, prefix, pathname) {
+  const head = `/${prefix}/`;
+  if (!pathname.startsWith(head)) return null;
+  const rel = decodeURIComponent(pathname.slice(head.length));
+  if (!rel || rel.includes("\0")) return null;
+  const target = resolve(baseDir, rel);
+  if (!target.startsWith(baseDir + sep) || !existsSync(target) || statSync(target).isDirectory()) {
+    return null;
+  }
+  return target;
+}
+
 /// Starts serving on `port` (0 for any free one) and resolves with the server.
 /// Pass `mcpPort` (number, e.g. `7788` or `0` for an ephemeral port) to also
 /// expose a TCP Creation Protocol door relayed to `/ws` on the live browser tab.
 export function serve(port = 0, options = {}) {
   const capsuleDir = options.capsuleDir ? resolve(options.capsuleDir) : null;
+  const shellMount = resolveProjectEntry(options.shellPath);
+  const worldMount = resolveProjectEntry(options.worldPath);
+  const extraPackageDirs = (options.packageDirs || [])
+    .flatMap((entry) => String(entry).split(/[;,]/))
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((dir) => resolve(dir))
+    .filter((dir) => existsSync(dir) && statSync(dir).isDirectory());
   const wantMcp = typeof options.mcpPort === "number" && Number.isFinite(options.mcpPort);
   const list = (dir) =>
     readdirSync(dir).flatMap((name) => {
@@ -145,6 +193,49 @@ export function serve(port = 0, options = {}) {
       const path = join(dir, name);
       return statSync(path).isDirectory() ? list(path) : [relative(root, path).split(sep).join("/")];
     });
+  const listExtraPackages = () => {
+    const seen = new Set();
+    const out = [];
+    for (const dir of extraPackageDirs) {
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(".") || !name.endsWith(".entpkg")) continue;
+        const pkgDir = join(dir, name);
+        if (!statSync(pkgDir).isDirectory()) continue;
+        for (const rel of listMounted(pkgDir, `packages/${name}`)) {
+          if (!seen.has(rel)) {
+            seen.add(rel);
+            out.push(rel);
+          }
+        }
+      }
+    }
+    return out;
+  };
+  const findExtraPackageFile = (pathname) => {
+    if (!pathname.startsWith("/packages/")) return null;
+    const rel = decodeURIComponent(pathname.slice("/packages/".length));
+    const slash = rel.indexOf("/");
+    if (slash <= 0) return null;
+    const pkgName = rel.slice(0, slash);
+    if (!pkgName.endsWith(".entpkg")) return null;
+    const rest = rel.slice(slash + 1);
+    for (const dir of extraPackageDirs) {
+      const pkgDir = resolve(dir, pkgName);
+      if (!pkgDir.startsWith(dir + sep) || !existsSync(pkgDir) || !statSync(pkgDir).isDirectory()) {
+        continue;
+      }
+      const target = resolve(pkgDir, rest);
+      if (target.startsWith(pkgDir + sep) && existsSync(target) && !statSync(target).isDirectory()) {
+        return target;
+      }
+    }
+    return null;
+  };
+  const serveFile = (response, fullPath) => {
+    const type = types[fullPath.slice(fullPath.lastIndexOf("."))] || "application/octet-stream";
+    response.writeHead(200, { "content-type": type, "cache-control": "no-store" });
+    response.end(readFileSync(fullPath));
+  };
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
     if (request.method !== "GET") return response.writeHead(405).end();
@@ -155,6 +246,60 @@ export function serve(port = 0, options = {}) {
     if (url.pathname === "/mcp-bridge") {
       response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       return response.end(JSON.stringify({ listen: mcpAddress }));
+    }
+    if (url.pathname === "/shell-manifest") {
+      const payload = shellMount
+        ? {
+            scene: `__shell__/${shellMount.entry}`,
+            files: listMounted(shellMount.dir, "__shell__"),
+          }
+        : { scene: null, files: [] };
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return response.end(JSON.stringify(payload));
+    }
+    if (url.pathname === "/shell-stamps") {
+      const stamps = shellMount
+        ? Object.fromEntries(
+            listMounted(shellMount.dir, "__shell__").map((p) => [
+              p,
+              statSync(resolve(shellMount.dir, p.slice("__shell__/".length))).mtimeMs,
+            ]),
+          )
+        : {};
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return response.end(JSON.stringify(stamps));
+    }
+    if (shellMount && url.pathname.startsWith("/__shell__/")) {
+      const target = resolveMountedFile(shellMount.dir, "__shell__", url.pathname);
+      if (!target) return response.writeHead(404).end();
+      return serveFile(response, target);
+    }
+    if (url.pathname === "/world-manifest") {
+      const payload = worldMount
+        ? {
+            scene: `__world_src__/${worldMount.entry}`,
+            files: listMounted(worldMount.dir, "__world_src__"),
+          }
+        : { scene: null, files: [] };
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return response.end(JSON.stringify(payload));
+    }
+    if (url.pathname === "/world-stamps") {
+      const stamps = worldMount
+        ? Object.fromEntries(
+            listMounted(worldMount.dir, "__world_src__").map((p) => [
+              p,
+              statSync(resolve(worldMount.dir, p.slice("__world_src__/".length))).mtimeMs,
+            ]),
+          )
+        : {};
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return response.end(JSON.stringify(stamps));
+    }
+    if (worldMount && url.pathname.startsWith("/__world_src__/")) {
+      const target = resolveMountedFile(worldMount.dir, "__world_src__", url.pathname);
+      if (!target) return response.writeHead(404).end();
+      return serveFile(response, target);
     }
     if (url.pathname === "/capsules") {
       const names =
@@ -185,8 +330,18 @@ export function serve(port = 0, options = {}) {
     if (url.pathname === "/list") {
       const roots = (url.searchParams.get("roots") || "").split(",").filter(Boolean);
       const inside = roots.map((dir) => resolve(root, dir)).filter((dir) => dir.startsWith(root + sep) && existsSync(dir));
+      const listed = inside.flatMap(list);
+      if (roots.includes("packages") && extraPackageDirs.length) {
+        const seen = new Set(listed);
+        for (const extra of listExtraPackages()) {
+          if (!seen.has(extra)) {
+            seen.add(extra);
+            listed.push(extra);
+          }
+        }
+      }
       response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      return response.end(JSON.stringify(inside.flatMap(list)));
+      return response.end(JSON.stringify(listed));
     }
     // What each file under the roots was last changed at, for a page
     // that watches them as a window's session watches its disk.
@@ -199,13 +354,13 @@ export function serve(port = 0, options = {}) {
     }
     const path = resolve(root, `.${decodeURIComponent(url.pathname)}`);
     if (!path.startsWith(root + sep) || !existsSync(path) || statSync(path).isDirectory()) {
+      const extraPkg = findExtraPackageFile(url.pathname);
+      if (extraPkg) return serveFile(response, extraPkg);
       return response.writeHead(404).end();
     }
-    const type = types[path.slice(path.lastIndexOf("."))] || "application/octet-stream";
     // Never kept: what is served is what is on disk now, as a page that
     // watches the files, and Entelechy rebuilt, must find.
-    response.writeHead(200, { "content-type": type, "cache-control": "no-store" });
-    response.end(readFileSync(path));
+    serveFile(response, path);
   });
 
   let mcpServer = null;
@@ -353,10 +508,19 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   let port = 7789;
   let capsuleDir = null;
+  let shellPath = null;
+  let worldPath = null;
+  const packageDirs = [];
   let mcpPort = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--capsules" && args[i + 1]) {
       capsuleDir = args[++i];
+    } else if (args[i] === "--shell" && args[i + 1]) {
+      shellPath = args[++i];
+    } else if (args[i] === "--world" && args[i + 1]) {
+      worldPath = args[++i];
+    } else if (args[i] === "--packages" && args[i + 1]) {
+      packageDirs.push(args[++i]);
     } else if (args[i] === "--mcp") {
       if (args[i + 1] && /^\d+$/.test(args[i + 1])) mcpPort = Number(args[++i]);
       else mcpPort = 7788;
@@ -364,8 +528,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       port = Number(args[i]);
     }
   }
-  const server = await serve(port, { capsuleDir, mcpPort });
+  const server = await serve(port, { capsuleDir, shellPath, worldPath, packageDirs, mcpPort });
   console.log(`serving ${root} on http://127.0.0.1:${server.address().port}/bridges/web/play.html`);
+  if (shellPath) console.log(`shell mounted from ${resolve(shellPath)}`);
+  if (worldPath) console.log(`world mounted from ${resolve(worldPath)}`);
+  if (packageDirs.length) console.log(`extra packages: ${packageDirs.join(", ")}`);
   if (server.mcpAddress) {
     console.log(`mcp bridge listening on ${server.mcpAddress} · entelechy mcp --attach ${server.mcpAddress}`);
   }
