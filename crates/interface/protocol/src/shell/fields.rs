@@ -87,6 +87,23 @@ impl Row {
             .iter()
             .find_map(|(k, v)| (*k == name).then_some(v))
     }
+
+    /// Converts this row into a JSON object for one-time virtual placeholder
+    /// seeding in [`entelechy_session::Kept`], keeping startup seeds guaranteed
+    /// identical to each table's sentinel row with zero duplicated schemas.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(self.fields.len());
+        for (name, val) in &self.fields {
+            let j = match val {
+                FieldVal::Bool(b) => serde_json::Value::Bool(*b),
+                FieldVal::Int(i) => serde_json::json!(*i),
+                FieldVal::Float(f) => serde_json::json!(*f),
+                FieldVal::Str(s) => serde_json::Value::String(s.clone()),
+            };
+            map.insert((*name).to_owned(), j);
+        }
+        serde_json::Value::Object(map)
+    }
 }
 
 /// Pre-parsed column mapping for one scalar lane of a Shell `TableElement`.

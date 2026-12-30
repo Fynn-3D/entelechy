@@ -25,9 +25,7 @@ use entelechy_kernel::{
     Context, Handle,
     clock::{self, Moment},
 };
-use entelechy_session::{
-    Change, Kept, Origin, Session, ShellRoute, Store, VirtualWorldInput, Warm,
-};
+use entelechy_session::{Change, Kept, Origin, Session, ShellRoute, Store, TableElement, Warm};
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
@@ -37,13 +35,18 @@ use self::dispatch::{
 use self::fields::{Row, SEED_PNG_1X1, ThumbAtlasState, empty_thumbs_image, pack_rows_for_table};
 use self::meta::{CachedGraphMeta, GraphStamp, params_signature};
 use self::project::{
-    build_edges_rows, build_kernels_rows, build_node_params_rows, build_nodes_rows,
+    StatusSnapshot, WorldTable, build_edges_rows, build_kernels_rows, build_nodes_rows,
     build_params_rows, build_ports_rows, build_proto_log_rows, build_status_rows,
-    build_swatches_rows, build_timings_rows, compact_wire_snippet, empty_status_seed,
-    sentinel_edge_seed, sentinel_kernel_seed, sentinel_node_param_seed, sentinel_node_seed,
-    sentinel_param_seed, sentinel_port_seed, sentinel_proto_log_seed, sentinel_swatch_row,
-    sentinel_swatch_seed, sentinel_timing_seed,
+    build_swatches_rows, build_timings_rows, compact_wire_snippet,
 };
+
+/// One declared `__world__/*` Shell input resolved once per Shell reload into
+/// its canonical [`WorldTable`] tag and compiled [`TableElement`] layout.
+struct BoundWorldInput {
+    table: WorldTable,
+    input_name: String,
+    layout: Option<TableElement>,
+}
 
 /// How often `ShellBridge` refreshes live telemetry (`status` / `timings` / `nodes`).
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -140,7 +143,8 @@ pub struct ShellBridge {
     last_target_root: Option<PathBuf>,
     last_target_stamp: GraphStamp,
     last_shell_stamp: GraphStamp,
-    cached_shell_inputs: Vec<VirtualWorldInput>,
+    bound_inputs: Vec<BoundWorldInput>,
+    wanted_tables: u16,
     graph_meta: CachedGraphMeta,
     last_param_sig: u64,
     last_paused: Option<bool>,
@@ -216,7 +220,8 @@ impl ShellBridge {
             last_target_root: None,
             last_target_stamp: GraphStamp::default(),
             last_shell_stamp: GraphStamp::default(),
-            cached_shell_inputs: Vec::new(),
+            bound_inputs: Vec::new(),
+            wanted_tables: 0,
             graph_meta: CachedGraphMeta::default(),
             last_param_sig: 0,
             last_paused: None,
@@ -691,26 +696,30 @@ impl ShellBridge {
     /// Live frame updates bypass `Kept` and JSON completely, injecting native
     /// `FieldData` / `Image` handles directly via [`Session::feed_input_field`].
     fn seed_initial_virtual_tables(&mut self) {
-        let initial: [(&str, Json); 10] = [
-            ("status.json", json!([empty_status_seed()])),
-            ("params.json", json!([sentinel_param_seed()])),
-            ("nodes.json", json!([sentinel_node_seed()])),
-            ("edges.json", json!([sentinel_edge_seed()])),
-            ("timings.json", json!([sentinel_timing_seed()])),
-            ("ports.json", json!([sentinel_port_seed()])),
-            ("kernels.json", json!([sentinel_kernel_seed()])),
-            ("node_params.json", json!([sentinel_node_param_seed()])),
-            ("swatches.json", json!([sentinel_swatch_seed()])),
-            ("proto_log.json", json!([sentinel_proto_log_seed()])),
-        ];
-        for (file, value) in initial {
-            let path = self.virtual_dir.join(file);
-            if let Ok(bytes) = serde_json::to_vec(&value) {
+        for table in WorldTable::TABLES {
+            let path = self.virtual_dir.join(table.file_name());
+            let payload = json!([table.sentinel_row().to_json()]);
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
                 let _ = self.overlay.write(&path, &bytes);
             }
         }
-        let thumbs_path = self.virtual_dir.join("thumbs.png");
+        let thumbs_path = self.virtual_dir.join(WorldTable::Thumbs.file_name());
         let _ = self.overlay.write(&thumbs_path, SEED_PNG_1X1);
+    }
+
+    fn refresh_bound_inputs(&mut self) {
+        self.bound_inputs.clear();
+        self.wanted_tables = 0;
+        for inp in self.session.virtual_world_inputs() {
+            if let Some(table) = WorldTable::from_file_name(&inp.file_name) {
+                self.wanted_tables |= table.bit();
+                self.bound_inputs.push(BoundWorldInput {
+                    table,
+                    input_name: inp.input_name,
+                    layout: inp.table,
+                });
+            }
+        }
     }
 
     fn project_target(
@@ -720,10 +729,10 @@ impl ShellBridge {
         meta: &TargetMeta,
     ) {
         let shell_reloaded = !self.last_shell_stamp.matches(&self.session);
-        if shell_reloaded || self.cached_shell_inputs.is_empty() {
-            self.cached_shell_inputs = self.session.virtual_world_inputs();
+        if shell_reloaded || self.bound_inputs.is_empty() {
+            self.refresh_bound_inputs();
         }
-        if self.cached_shell_inputs.is_empty() {
+        if self.bound_inputs.is_empty() {
             return;
         }
 
@@ -761,18 +770,14 @@ impl ShellBridge {
             return;
         }
 
-        // Rebuild cached Kernel UI annotations & structural counts strictly once per graph/revision!
+        // Rebuild cached Kernel UI annotations & structural counts strictly once per graph/revision.
         if target_graph_changed || !self.graph_meta.matches(target) {
             self.graph_meta.rebuild(target);
         }
 
         // Optional live node thumbnail atlas (0.00 ms when OFF; handle-cached & budgeted when ON).
-        let has_thumbs_input = self
-            .cached_shell_inputs
-            .iter()
-            .any(|i| i.file_name.starts_with("thumbs."));
         let mut thumbs_slots_changed = thumbs_changed;
-        if has_thumbs_input {
+        if (self.wanted_tables & WorldTable::Thumbs.bit()) != 0 {
             if self.thumbs_enabled && (graph_changed || thumbs_changed || thumb_tick_due) {
                 if target_graph_changed {
                     self.thumb_atlas.clear();
@@ -783,8 +788,8 @@ impl ShellBridge {
                     thumbs_slots_changed = true;
                 }
                 if let Some(atlas) = maybe_atlas {
-                    for inp in &self.cached_shell_inputs {
-                        if inp.file_name.starts_with("thumbs.") {
+                    for inp in &self.bound_inputs {
+                        if inp.table == WorldTable::Thumbs {
                             let _ = self
                                 .session
                                 .feed_input_image(&inp.input_name, atlas.clone());
@@ -797,8 +802,8 @@ impl ShellBridge {
                     thumbs_slots_changed = true;
                 }
                 let empty = empty_thumbs_image();
-                for inp in &self.cached_shell_inputs {
-                    if inp.file_name.starts_with("thumbs.") {
+                for inp in &self.bound_inputs {
+                    if inp.table == WorldTable::Thumbs {
                         let _ = self
                             .session
                             .feed_input_image(&inp.input_name, empty.clone());
@@ -808,19 +813,14 @@ impl ShellBridge {
             }
         }
 
-        // Refresh live `@palette` / `@toolbox` swatches ONLY if the scene actually declares
-        // them and at least one bound swatch Field handle changed (`0.00 ms` on scenes without).
-        let need_swatches = self
-            .cached_shell_inputs
-            .iter()
-            .any(|i| i.file_name == "swatches.json");
+        // Refresh live `@palette` / `@toolbox` swatches ONLY if declared and changed.
         let mut swatches_built: Option<Vec<Row>> = None;
         let mut swatches_changed = false;
-        if need_swatches {
+        if (self.wanted_tables & WorldTable::Swatches.bit()) != 0 {
             if self.graph_meta.swatch_specs.is_empty() {
                 if graph_changed {
                     self.graph_meta.last_swatch_count = 0;
-                    swatches_built = Some(vec![sentinel_swatch_row()]);
+                    swatches_built = Some(vec![WorldTable::Swatches.sentinel_row()]);
                 }
             } else {
                 let cur_handles: Vec<Option<Handle>> = self
@@ -840,55 +840,50 @@ impl ShellBridge {
             }
         }
 
-        let swatch_count = self.graph_meta.last_swatch_count;
-        for inp in &self.cached_shell_inputs {
-            let Some(table) = inp.table.as_ref() else {
+        let status_snap = StatusSnapshot {
+            graph_meta: &self.graph_meta,
+            meta,
+            preview_node,
+            dirty,
+            can_undo: !self.undo_stack.is_empty(),
+            can_redo: !self.redo_stack.is_empty(),
+            thumbs_enabled: self.thumbs_enabled,
+            swatch_count: self.graph_meta.last_swatch_count,
+            proto_log_count: self.proto_log.len() as i32,
+            proto_error: self.last_proto_error.as_deref(),
+        };
+        for inp in &self.bound_inputs {
+            let Some(layout) = inp.layout.as_ref() else {
                 continue;
             };
-            let rows_opt: Option<Vec<Row>> = match inp.file_name.as_str() {
-                "status.json"
+            let rows_opt: Option<Vec<Row>> = match inp.table {
+                WorldTable::Status
                     if state_changed || tick_due || thumbs_slots_changed || swatches_changed =>
                 {
-                    Some(build_status_rows(
-                        target,
-                        &self.graph_meta,
-                        meta,
-                        preview_node,
-                        dirty,
-                        !self.undo_stack.is_empty(),
-                        !self.redo_stack.is_empty(),
-                        self.thumbs_enabled,
-                        swatch_count,
-                        self.proto_log.len() as i32,
-                        self.last_proto_error.as_deref(),
-                    ))
+                    Some(build_status_rows(target, &status_snap))
                 }
-                "params.json" if param_changed || swatches_changed => {
+                WorldTable::Params if param_changed || swatches_changed => {
                     Some(build_params_rows(target, &self.graph_meta))
                 }
-                "nodes.json" if graph_changed || thumbs_slots_changed => {
+                WorldTable::Nodes if graph_changed || thumbs_slots_changed => {
                     Some(build_nodes_rows(target, self.thumb_atlas.slots()))
                 }
-                "edges.json" if graph_changed => Some(build_edges_rows(target)),
-                "timings.json" if graph_changed || tick_due => Some(build_timings_rows(target)),
-                "ports.json" if graph_changed => Some(build_ports_rows(target)),
-                "kernels.json" if graph_changed => {
+                WorldTable::Edges if graph_changed => Some(build_edges_rows(target)),
+                WorldTable::Timings if graph_changed || tick_due => {
+                    Some(build_timings_rows(target))
+                }
+                WorldTable::Ports if graph_changed => Some(build_ports_rows(target)),
+                WorldTable::Kernels if graph_changed => {
                     Some(build_kernels_rows(target, &self.graph_meta))
                 }
-                "node_params.json"
-                    if graph_changed
-                        || (param_changed && self.graph_meta.has_graph_bound_node_params) =>
-                {
-                    Some(build_node_params_rows(target, &self.graph_meta))
-                }
-                "swatches.json" if swatches_built.is_some() => swatches_built.clone(),
-                "proto_log.json" if proto_log_changed => {
+                WorldTable::Swatches if swatches_built.is_some() => swatches_built.clone(),
+                WorldTable::ProtoLog if proto_log_changed => {
                     Some(build_proto_log_rows(&self.proto_log))
                 }
                 _ => None,
             };
             if let Some(rows) = rows_opt
-                && let Ok(field_data) = pack_rows_for_table(table, &rows)
+                && let Ok(field_data) = pack_rows_for_table(layout, &rows)
             {
                 let _ = self.session.feed_input_field(&inp.input_name, field_data);
             }

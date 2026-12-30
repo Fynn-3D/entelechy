@@ -72,7 +72,6 @@ pub(super) struct CachedGraphMeta {
     pub(super) port_count: i32,
     pub(super) kernel_count: i32,
     pub(super) node_param_count: i32,
-    pub(super) has_graph_bound_node_params: bool,
     pub(super) swatch_specs: Vec<(i32, i32, NodeId, String)>,
     pub(super) last_swatch_handles: Vec<Option<Handle>>,
     pub(super) last_swatch_count: i32,
@@ -86,7 +85,6 @@ impl CachedGraphMeta {
         self.port_count = 0;
         self.kernel_count = 0;
         self.node_param_count = 0;
-        self.has_graph_bound_node_params = false;
         self.swatch_specs.clear();
         self.last_swatch_handles.clear();
         self.last_swatch_count = 0;
@@ -129,11 +127,6 @@ impl CachedGraphMeta {
         self.edge_count = count_edges(graph) as i32;
         self.port_count = count_ports(target) as i32;
         self.node_param_count = count_node_params(target) as i32;
-        self.has_graph_bound_node_params = graph.nodes.iter().any(|n| {
-            n.params
-                .values()
-                .any(|pv| matches!(pv, ParamValue::Graph(_)))
-        });
 
         // Pre-resolve any `@palette` / `@toolbox` live swatch bindings once per graph.
         let scene_param_idx: HashMap<&str, i32> = graph
@@ -333,37 +326,56 @@ pub(super) fn bound_input_element_count(
     Some(domain.count())
 }
 
+/// Applies explicit `@param(...)`, `@color`, or `enum` UI metadata declared in
+/// the Kernel source. Leaves undeclared bounds untouched (`None`) so Shells
+/// decide UI slider fallback ranges purely in `.ent`.
 pub(super) fn apply_param_ui_meta(
     meta: &ParamUiMeta,
-    min: &mut f32,
-    max: &mut f32,
-    step: &mut f32,
+    min: &mut Option<f32>,
+    max: &mut Option<f32>,
+    step: &mut Option<f32>,
     widget: &mut i32,
 ) {
     if let Some(lo) = meta.min {
-        *min = lo as f32;
+        *min = Some(lo as f32);
     }
     if let Some(hi) = meta.max {
-        *max = hi as f32;
+        *max = Some(hi as f32);
     }
     if let Some(st) = meta.step
         && st > 0.0
     {
-        *step = st as f32;
+        *step = Some(st as f32);
     }
     if meta.widget.as_deref() == Some("color") {
         *widget = 3;
-        *min = 0.0;
-        *max = 1.0;
-        *step = 0.01;
+        *min = Some(0.0);
+        *max = Some(1.0);
+        *step = Some(0.01);
     } else if !meta.enum_variants.is_empty() {
         *widget = 4;
-        *min = 0.0;
-        *max = (meta.enum_variants.len().saturating_sub(1)) as f32;
-        *step = 1.0;
+        *min = Some(0.0);
+        *max = Some((meta.enum_variants.len().saturating_sub(1)) as f32);
+        *step = Some(1.0);
     }
-    if *max <= *min {
-        *max = *min + 1.0;
+}
+
+/// Flattens optional declared `(min, max, step)` bounds into factual numeric
+/// columns. Emits `(0.0, 0.0, 0.0)` when the world declared no bounds
+/// (`max <= min`), keeping slider-range guessing out of the Host layer.
+pub(super) fn finalize_declared_bounds(
+    kind: i32,
+    lo: Option<f32>,
+    hi: Option<f32>,
+    step: Option<f32>,
+) -> (f32, f32, f32) {
+    if kind == 2 {
+        return (0.0, 1.0, 1.0);
+    }
+    match (lo, hi) {
+        (Some(a), Some(b)) if b > a => (a, b, step.unwrap_or(0.0)),
+        (Some(a), Some(_)) => (a, a + 1.0, step.unwrap_or(0.0)),
+        _ => (0.0, 0.0, step.unwrap_or(0.0)),
     }
 }
 
@@ -395,64 +407,6 @@ pub(super) fn unpack_value(val: &Value) -> (i32, f32, [f32; 4]) {
             [v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32],
         ),
         _ => (6, 0.0, [0.0; 4]),
-    }
-}
-
-pub(super) fn infer_range(
-    kind: i32,
-    def_val: f32,
-    cur_val: f32,
-    cur_lanes: [f32; 4],
-    def_lanes: [f32; 4],
-) -> (f32, f32, f32) {
-    match kind {
-        2 => (0.0, 1.0, 1.0),
-        1 => {
-            let (mut lo, mut hi) = if def_val < 0.0 {
-                let m = def_val.abs().max(10.0) * 2.0;
-                (-m, m)
-            } else {
-                (0.0, (def_val * 2.0).max(10.0))
-            };
-            lo = lo.min(cur_val.floor());
-            hi = hi.max(cur_val.ceil());
-            if (hi - lo) < 1.0 {
-                hi = lo + 1.0;
-            }
-            (lo, hi, 1.0)
-        }
-        3..=5 => {
-            let n = (kind - 1) as usize;
-            let mut max_abs = 1.0f32;
-            let mut has_neg = false;
-            for i in 0..n {
-                max_abs = max_abs.max(def_lanes[i].abs()).max(cur_lanes[i].abs());
-                if def_lanes[i] < 0.0 || cur_lanes[i] < 0.0 {
-                    has_neg = true;
-                }
-            }
-            let hi = if max_abs <= 1.0 { 1.0 } else { max_abs * 2.0 };
-            let lo = if has_neg { -hi } else { 0.0 };
-            (lo, hi, ((hi - lo) / 100.0).max(0.001))
-        }
-        _ => {
-            let (mut lo, mut hi) = if (0.0..=1.0).contains(&def_val) {
-                (0.0, 1.0)
-            } else if def_val < 0.0 {
-                let m = def_val.abs().max(1.0) * 2.0;
-                (-m, m)
-            } else {
-                (0.0, (def_val * 2.0).max(1.0))
-            };
-            if cur_val.is_finite() {
-                lo = lo.min(cur_val);
-                hi = hi.max(cur_val);
-            }
-            if (hi - lo) < 1e-4 {
-                hi = lo + 1.0;
-            }
-            (lo, hi, ((hi - lo) / 100.0).max(0.001))
-        }
     }
 }
 
@@ -540,22 +494,13 @@ pub(super) fn count_node_params(target: &Session) -> usize {
         .nodes
         .iter()
         .map(|node| {
-            target
-                .runtime()
-                .kernel(&node.kernel)
-                .map_or(0, |kv| kv.manifest().params.len())
+            target.runtime().kernel(&node.kernel).map_or(0, |kv| {
+                kv.manifest()
+                    .params
+                    .iter()
+                    .filter(|p| unpack_value(&p.default).0 <= 5)
+                    .count()
+            })
         })
         .sum()
-}
-
-pub(super) fn kernel_category(id_str: &str, ui: &KernelUiMeta) -> String {
-    if let Some(cat) = &ui.tool_category
-        && !cat.is_empty()
-    {
-        return cat.clone();
-    }
-    id_str
-        .find('.')
-        .map_or("core", |pos| &id_str[..pos])
-        .to_owned()
 }

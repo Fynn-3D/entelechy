@@ -598,10 +598,7 @@ struct KernelRow {
     id: [Int; 24];
     inputs: Int;
     outputs: Int;
-    out_is_image: Bool;
-    in0: [Int; 16];
-    in0_type: [Int; 24];
-    out0: [Int; 16];
+    out_type: [Int; 24];
 }
 
 input world: Image = stage;
@@ -772,28 +769,23 @@ struct StatusRow {
     can_redo: Bool;
     preview_node: Int;
     node_count: Int;
+    param_count: Int;
     node_param_count: Int;
     swatch_count: Int;
 }
 struct ParamRow {
     index: Int;
     valid: Bool;
-    name: [Int; 16];
-    kind: Int;
-    widget: Int;
-    min: Float;
-    max: Float;
-}
-struct NodeParamRow {
-    index: Int;
-    valid: Bool;
     node: Int;
     scene_param: Int;
+    name: [Int; 16];
     kind: Int;
     widget: Int;
     x: Float;
     y: Float;
     z: Float;
+    min: Float;
+    max: Float;
 }
 struct SwatchRow {
     index: Int;
@@ -814,7 +806,6 @@ struct KernelRow {
 input world: Image = stage;
 input status: Rows<StatusRow> = "__world__/status.json";
 input params: Rows<ParamRow> = "__world__/params.json";
-input node_params: Rows<NodeParamRow> = "__world__/node_params.json";
 input swatches: Rows<SwatchRow> = "__world__/swatches.json";
 input kernels: Rows<KernelRow> = "__world__/kernels.json";
 input cmd_preview: Rows<Int> = text "{\"id\":1,\"op\":\"preview\",\"node\":\"pal\"}";
@@ -850,20 +841,19 @@ kernel wb.probe@1 {
     requires { field.read; field.write; }
     input st: Rows<StatusRow>;
     input ps: Rows<ParamRow>;
-    input nps: Rows<NodeParamRow>;
     input sw: Rows<SwatchRow>;
     output result: Rows<Float>;
     compute {
         let i = element();
         let s = at(st, 0);
-        if i == 0 { return at(ps, 0).min; }             // size_px min = 8
-        if i == 1 { return at(ps, 0).max; }             // size_px max = 256
-        if i == 2 { return float(at(ps, 1).widget); }   // color_idx widget = 1 (palette)
-        if i == 3 { return at(ps, 2).max; }             // brush_px max = 8
-        if i == 4 { return float(at(nps, 0).widget); }  // pal.tint widget = 3 (color)
-        if i == 5 { return at(sw, 0).r; }               // live swatch[0].r = 0.25
-        if i == 6 { return float(s.preview_node); }     // preview_node idx
-        if i == 7 { return float(s.node_count); }       // node_count
+        if i == 0 { return at(ps, 0).min; }                  // size_px min = 8
+        if i == 1 { return at(ps, 0).max; }                  // size_px max = 256
+        if i == 2 { return float(at(ps, 1).widget); }        // color_idx widget = 1 (palette)
+        if i == 3 { return at(ps, 2).max; }                  // brush_px max = 8
+        if i == 4 { return float(at(ps, s.param_count).widget); } // pal.tint widget = 3 (color)
+        if i == 5 { return at(sw, 0).r; }                    // live swatch[0].r = 0.25
+        if i == 6 { return float(s.preview_node); }          // preview_node idx
+        if i == 7 { return float(s.node_count); }            // node_count
         if i == 8 { return if s.can_undo { 1.0 } else { 0.0 }; }
         return if s.can_redo { 1.0 } else { 0.0 };
     }
@@ -888,7 +878,6 @@ node cmd: wb.cmd@1 {
 node probe: wb.probe@1 {
     st <- status;
     ps <- params;
-    nps <- node_params;
     sw <- swatches;
     domain = 10;
 }
@@ -1471,20 +1460,27 @@ output result <- main.result;
     let mut meta = CachedGraphMeta::default();
     meta.rebuild(&target);
 
-    // Unannotated `sky_tint` projects raw Vec4 facts (`kind=5, widget=0, x/y/z/w`) —
-    // zero Host-side name heuristics; Shells decide widget choice in `.ent`.
-    let p_rows = build_params_rows(&target, &meta);
-    assert_eq!(p_rows.len(), 1);
-    assert_eq!(p_rows[0].get("kind"), Some(&FieldVal::Int(5)));
-    assert_eq!(p_rows[0].get("widget"), Some(&FieldVal::Int(0)));
-    assert_eq!(p_rows[0].get("w"), Some(&FieldVal::Float(0.65)));
+    // Unified `params.json` projects scene params first (`node = -1`, `0..param_count`)
+    // followed by node params (`node >= 0`). Unannotated params stay strictly
+    // policy-free (`widget = 0`, `min = max = step = 0.0`); explicit `@color`
+    // projects `widget = 3` and `[0, 1, 0.01]`.
+    let rows = build_params_rows(&target, &meta);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].get("node"), Some(&FieldVal::Int(-1)));
+    assert_eq!(rows[0].get("kind"), Some(&FieldVal::Int(5)));
+    assert_eq!(rows[0].get("widget"), Some(&FieldVal::Int(0)));
+    assert_eq!(rows[0].get("min"), Some(&FieldVal::Float(0.0)));
+    assert_eq!(rows[0].get("max"), Some(&FieldVal::Float(0.0)));
+    assert_eq!(rows[0].get("w"), Some(&FieldVal::Float(0.65)));
 
-    // Explicit `@color` annotation projects `widget = 3` alongside raw Vec4 lanes.
-    let np_rows = build_node_params_rows(&target, &meta);
-    assert_eq!(np_rows.len(), 2);
-    assert_eq!(np_rows[1].get("kind"), Some(&FieldVal::Int(5)));
-    assert_eq!(np_rows[1].get("widget"), Some(&FieldVal::Int(3)));
-    assert_eq!(np_rows[1].get("w"), Some(&FieldVal::Float(0.75)));
+    assert_eq!(rows[1].get("node"), Some(&FieldVal::Int(0)));
+    assert_eq!(rows[1].get("scene_param"), Some(&FieldVal::Int(0)));
+    assert_eq!(rows[2].get("node"), Some(&FieldVal::Int(0)));
+    assert_eq!(rows[2].get("kind"), Some(&FieldVal::Int(5)));
+    assert_eq!(rows[2].get("widget"), Some(&FieldVal::Int(3)));
+    assert_eq!(rows[2].get("min"), Some(&FieldVal::Float(0.0)));
+    assert_eq!(rows[2].get("max"), Some(&FieldVal::Float(1.0)));
+    assert_eq!(rows[2].get("w"), Some(&FieldVal::Float(0.75)));
 
     let mut play = Play::new(|| 0.0);
     let view = View {
@@ -1525,13 +1521,64 @@ output result <- main.result;
         "compose Vec4 failed: {r2}"
     );
 
-    let p_after = build_params_rows(&target, &meta);
-    assert_eq!(p_after[0].get("x"), Some(&FieldVal::Float(0.9)));
-    assert_eq!(p_after[0].get("w"), Some(&FieldVal::Float(0.5)));
+    let after = build_params_rows(&target, &meta);
+    assert_eq!(after[0].get("x"), Some(&FieldVal::Float(0.9)));
+    assert_eq!(after[0].get("w"), Some(&FieldVal::Float(0.5)));
+    assert_eq!(after[2].get("z"), Some(&FieldVal::Float(0.95)));
+    assert_eq!(after[2].get("w"), Some(&FieldVal::Float(0.4)));
+}
 
-    let np_after = build_node_params_rows(&target, &meta);
-    assert_eq!(np_after[1].get("z"), Some(&FieldVal::Float(0.95)));
-    assert_eq!(np_after[1].get("w"), Some(&FieldVal::Float(0.4)));
+#[test]
+fn world_table_seeds_match_sentinels_and_kernels_stay_policy_free() {
+    for table in WorldTable::TABLES {
+        let seed = table.sentinel_row().to_json();
+        assert!(
+            seed.is_object() && !seed.as_object().unwrap().is_empty(),
+            "table {} must produce a non-empty JSON seed",
+            table.file_name()
+        );
+        assert_eq!(WorldTable::from_file_name(table.file_name()), Some(table));
+    }
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let store = make_memory_scene(
+        "/world/scene.esn",
+        r#"
+param gain: Float = 1.5;
+kernel fx.plain@1 {
+    requires { field.write; }
+    param gain: Float = 1.5;
+    output result: Image;
+    compute { return vec4(gain, 0.0, 0.0, 1.0); }
+}
+node main: fx.plain@1 { gain = gain; domain = vec2(4, 4); }
+output result <- main.result;
+"#,
+    );
+    let mut target = Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+    let mut meta = CachedGraphMeta::default();
+    meta.rebuild(&target);
+
+    // Unannotated kernel carries raw `out_type = "Image"` and empty `category = ""`
+    // (no Rust-side dot-prefix guessing).
+    let krows = build_kernels_rows(&target, &meta);
+    assert_eq!(krows.len(), 1);
+    assert_eq!(
+        krows[0].get("category"),
+        Some(&FieldVal::Str(String::new()))
+    );
+    assert_eq!(
+        krows[0].get("out_type"),
+        Some(&FieldVal::Str("Image".to_owned()))
+    );
+
+    // Unannotated param carries factual `default_value` and `min = max = step = 0.0`.
+    let prows = build_params_rows(&target, &meta);
+    assert_eq!(prows.len(), 2);
+    assert_eq!(prows[0].get("default_value"), Some(&FieldVal::Float(1.5)));
+    assert_eq!(prows[0].get("min"), Some(&FieldVal::Float(0.0)));
+    assert_eq!(prows[0].get("max"), Some(&FieldVal::Float(0.0)));
+    assert_eq!(prows[0].get("step"), Some(&FieldVal::Float(0.0)));
 }
 
 #[test]
