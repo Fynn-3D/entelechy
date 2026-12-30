@@ -8,7 +8,7 @@
 //! plane. All UI, layout, widgets, and editing workflows live inside `S`'s
 //! `.ent` Kernels and `.esn` Graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use entelechy_graph::{Binding, Compare, DomainExpr, NodeId, ParamValue, Report, Source};
 use entelechy_kernel::{Context, Handle, KernelId, Value};
 use entelechy_session::{
-    Kept, KernelUiMeta, Laws, Session, ShellRoute, Snapshot, Store, Structure, VirtualWorldInput,
-    Warm,
+    Change, Kept, KernelUiMeta, Laws, Origin, Session, ShellRoute, Snapshot, Store, Structure,
+    VirtualWorldInput, Warm,
 };
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
@@ -42,6 +42,22 @@ const SHELL_THUMB_BUDGET: Duration = Duration::from_millis(4);
 
 /// Maximum number of pre-`compose` world snapshots retained in the Shell Undo stack.
 const SHELL_UNDO_LIMIT: usize = 32;
+
+/// Maximum number of recent raw protocol / hot-reload events projected to `__world__/proto_log.json`.
+const SHELL_PROTO_LOG_LIMIT: usize = 32;
+
+/// One raw protocol or disk hot-reload event recorded by the Host dumb bridge.
+#[derive(Clone, Debug)]
+struct ProtoLogEntry {
+    seq: u64,
+    origin: i32, // 0 = shell, 1 = agent (external protocol), 2 = disk (file hot-reload)
+    op: String,
+    channel: String,
+    ok: bool,
+    ms: f32,
+    req: String,
+    rep: String,
+}
 
 /// Cached per-graph structural metadata & parsed [`KernelUiMeta`] map.
 ///
@@ -222,6 +238,12 @@ pub struct ShellBridge {
     last_thumb_tick: Option<Instant>,
     last_failing: Option<String>,
     last_proto_error: Option<String>,
+    proto_log: VecDeque<ProtoLogEntry>,
+    proto_log_seq: u64,
+    last_proto_log_seq: u64,
+    last_history_rev: u64,
+    last_attempt_count: usize,
+    history_synced: bool,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     last_status_tick: Option<Instant>,
@@ -273,6 +295,12 @@ impl ShellBridge {
             last_thumb_tick: None,
             last_failing: None,
             last_proto_error: None,
+            proto_log: VecDeque::with_capacity(SHELL_PROTO_LOG_LIMIT),
+            proto_log_seq: 0,
+            last_proto_log_seq: 0,
+            last_history_rev: 0,
+            last_attempt_count: 0,
+            history_synced: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_status_tick: None,
@@ -387,9 +415,63 @@ impl ShellBridge {
         self.thumb_atlas.clear();
         self.last_failing = None;
         self.last_proto_error = None;
+        self.history_synced = false;
+        self.last_history_rev = 0;
+        self.last_attempt_count = 0;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_status_tick = None;
+    }
+
+    /// Records one raw Creation Protocol or file hot-reload event into the
+    /// Shell's ring buffer (`__world__/proto_log.json`, policy-free facts only)
+    /// and forwards the live response into `= protocol`.
+    ///
+    /// `origin`: `0` = Shell UI, `1` = external Agent (`--serve`/WebSocket/MCP/stdin),
+    /// `2` = disk hot-reload (`Origin::Document`).
+    pub fn record_protocol_event(
+        &mut self,
+        origin: i32,
+        channel: &str,
+        op: &str,
+        request: &str,
+        response: &str,
+        elapsed_ms: f32,
+    ) {
+        self.proto_log_seq = self.proto_log_seq.saturating_add(1);
+        let ok = extract_reply_error(response).is_none();
+        if !ok {
+            self.last_proto_error = extract_reply_error(response);
+        } else if origin != 2 {
+            self.last_proto_error = None;
+        }
+        let entry = ProtoLogEntry {
+            seq: self.proto_log_seq,
+            origin,
+            op: compact_wire_snippet(op, 16),
+            channel: compact_wire_snippet(channel, 16),
+            ok,
+            ms: if elapsed_ms.is_finite() {
+                elapsed_ms.max(0.0)
+            } else {
+                0.0
+            },
+            req: compact_wire_snippet(request, 96),
+            rep: compact_wire_snippet(response, 96),
+        };
+        if self.proto_log.len() >= SHELL_PROTO_LOG_LIMIT {
+            self.proto_log.pop_front();
+        }
+        self.proto_log.push_back(entry);
+        if !response.is_empty() && origin != 2 {
+            let _ = self.session.feed_protocol_reply(response);
+        }
+        self.last_status_tick = None;
+    }
+
+    /// Number of recent protocol/reload events currently retained in the ring buffer.
+    pub fn proto_log_len(&self) -> usize {
+        self.proto_log.len()
     }
 
     /// Evaluates one Shell frame over `target`'s picture and state, returning
@@ -417,8 +499,12 @@ impl ShellBridge {
             self.redo_stack.clear();
             self.last_proto_error = None;
             self.last_dirty = None;
+            self.history_synced = false;
+            self.last_history_rev = 0;
+            self.last_attempt_count = 0;
         }
         target.enable_working_buffer();
+        self.sync_disk_history(target);
 
         // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
         //    by live world data updates since `W -> S` feeds native Typed Fields!).
@@ -479,6 +565,13 @@ impl ShellBridge {
                     if line.is_empty() {
                         continue;
                     }
+                    let op_name = crate::parse_request(line)
+                        .ok()
+                        .and_then(|(_, req)| {
+                            req.get("op").and_then(Json::as_str).map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "raw".to_owned());
+                    let t0 = Instant::now();
                     let reply = execute_protocol_line_with_history(
                         target,
                         target_play.as_deref_mut(),
@@ -489,6 +582,8 @@ impl ShellBridge {
                         &mut self.redo_stack,
                         &mut self.thumbs_enabled,
                     );
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
                     last_reply = reply;
                     mutated = true;
                 }
@@ -527,10 +622,78 @@ impl ShellBridge {
 
     /// Seeds minimal neutral startup placeholders once before the Shell's first
     /// `sync()` so memory-backed Shells without disk fixtures load cleanly.
+    fn sync_disk_history(&mut self, target: &Session) {
+        let (cur_rev, _) = target.position();
+        let all_attempts = target.attempts_since(0);
+        if !self.history_synced {
+            self.last_history_rev = cur_rev;
+            self.last_attempt_count = all_attempts.len();
+            self.history_synced = true;
+            return;
+        }
+        if cur_rev > self.last_history_rev {
+            let mut max_rev = self.last_history_rev;
+            for record in target.changes_since(self.last_history_rev) {
+                max_rev = max_rev.max(record.revision);
+                if let Origin::Document(path) = &record.origin {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("document");
+                    let (op, req, rep) = match &record.change {
+                        Change::Published { id, to, .. } => (
+                            "publish",
+                            format!("{fname} -> {id}"),
+                            format!(r#"{{"ok":true,"kernel":"{id}","gen":{}}}"#, to.0),
+                        ),
+                        Change::Retired { id, .. } => (
+                            "retire",
+                            format!("{fname} -> {id}"),
+                            format!(r#"{{"ok":true,"retired":"{id}"}}"#),
+                        ),
+                        Change::Scene { document, .. } => (
+                            "reload",
+                            fname.to_owned(),
+                            format!(r#"{{"ok":true,"scene":"{fname}","ver":"{document:016x}"}}"#),
+                        ),
+                        Change::Documents { written } => (
+                            "reload",
+                            fname.to_owned(),
+                            format!(r#"{{"ok":true,"documents":{}}}"#, written.len()),
+                        ),
+                        _ => (
+                            "sync",
+                            fname.to_owned(),
+                            format!(r#"{{"ok":true,"rev":{}}}"#, record.revision),
+                        ),
+                    };
+                    self.record_protocol_event(2, "disk", op, &req, &rep, 0.0);
+                }
+            }
+            self.last_history_rev = max_rev.max(cur_rev);
+        }
+        if all_attempts.len() > self.last_attempt_count {
+            for attempt in &all_attempts[self.last_attempt_count..] {
+                if let Origin::Document(path) = &attempt.origin {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("document");
+                    let req = format!("{fname}: {}", attempt.subject);
+                    let rep = format!(r#"{{"ok":false,"error":{{"message":{:?}}}}}"#, attempt.why);
+                    self.record_protocol_event(2, "disk", "refused", &req, &rep, 0.0);
+                }
+            }
+            self.last_attempt_count = all_attempts.len();
+        }
+    }
+
+    /// Seeds initial virtual `__world__/*.json` tables and a 1x1 placeholder
+    /// `thumbs.png` in `Kept` so the Shell scene can compile its `input`s on open.
     /// Live frame updates bypass `Kept` and JSON completely, injecting native
     /// `FieldData` / `Image` handles directly via [`Session::feed_input_field`].
     fn seed_initial_virtual_tables(&mut self) {
-        let initial: [(&str, Json); 9] = [
+        let initial: [(&str, Json); 10] = [
             ("status.json", json!([empty_status_seed()])),
             ("params.json", json!([sentinel_param_seed()])),
             ("nodes.json", json!([sentinel_node_seed()])),
@@ -540,6 +703,7 @@ impl ShellBridge {
             ("kernels.json", json!([sentinel_kernel_seed()])),
             ("node_params.json", json!([sentinel_node_param_seed()])),
             ("swatches.json", json!([sentinel_swatch_seed()])),
+            ("proto_log.json", json!([sentinel_proto_log_seed()])),
         ];
         for (file, value) in initial {
             let path = self.virtual_dir.join(file);
@@ -594,11 +758,13 @@ impl ShellBridge {
         let thumbs_changed = self.last_thumbs_enabled != Some(self.thumbs_enabled);
         let dirty = target.is_dirty();
         let dirty_changed = self.last_dirty != Some(dirty);
+        let proto_log_changed = graph_changed || self.proto_log_seq != self.last_proto_log_seq;
         let state_changed = graph_changed
             || param_changed
             || preview_changed
             || thumbs_changed
             || dirty_changed
+            || proto_log_changed
             || self.last_paused != Some(meta.paused)
             || self.last_failing != failing;
         let tick_due = self
@@ -711,6 +877,7 @@ impl ShellBridge {
                         !self.redo_stack.is_empty(),
                         self.thumbs_enabled,
                         swatch_count,
+                        self.proto_log.len() as i32,
                         self.last_proto_error.as_deref(),
                     ))
                 }
@@ -730,6 +897,9 @@ impl ShellBridge {
                     Some(build_node_params_rows(target, &self.graph_meta))
                 }
                 "swatches.json" if swatches_built.is_some() => swatches_built.clone(),
+                "proto_log.json" if proto_log_changed => {
+                    Some(build_proto_log_rows(&self.proto_log))
+                }
                 _ => None,
             };
             if let Some(rows) = rows_opt
@@ -747,6 +917,7 @@ impl ShellBridge {
         self.last_preview_node = preview_node.map(str::to_owned);
         self.last_thumbs_enabled = Some(self.thumbs_enabled);
         self.last_failing = failing;
+        self.last_proto_log_seq = self.proto_log_seq;
         if state_changed || tick_due {
             self.last_status_tick = Some(now);
         }
@@ -1125,6 +1296,7 @@ fn empty_status_seed() -> Json {
         "kernel_count": 0,
         "node_param_count": 0,
         "swatch_count": 0,
+        "proto_log_count": 0,
         "world_w": 0,
         "world_h": 0,
         "scene": "",
@@ -1144,6 +1316,7 @@ fn build_status_rows(
     can_redo: bool,
     thumbs_enabled: bool,
     swatch_count: i32,
+    proto_log_count: i32,
     proto_error: Option<&str>,
 ) -> Vec<Row> {
     let graph = target.graph();
@@ -1201,6 +1374,7 @@ fn build_status_rows(
             .int("kernel_count", kernel_count)
             .int("node_param_count", node_param_count)
             .int("swatch_count", swatch_count)
+            .int("proto_log_count", proto_log_count)
             .int("world_w", meta.world_size.0 as i32)
             .int("world_h", meta.world_size.1 as i32)
             .str("scene", scene_name)
@@ -2170,6 +2344,81 @@ fn sentinel_swatch_row() -> Row {
         .bool("valid", false)
         .int("param_index", -1)
         .float("a", 1.0)
+}
+
+fn compact_wire_snippet(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars));
+    let mut prev_ws = false;
+    for ch in text.trim().chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
+fn sentinel_proto_log_seed() -> Json {
+    json!({
+        "index": -1,
+        "valid": false,
+        "seq": 0,
+        "origin": 0,
+        "ok": true,
+        "ms": 0.0,
+        "op": "",
+        "channel": "",
+        "req": "",
+        "rep": "",
+    })
+}
+
+fn sentinel_proto_log_row() -> Row {
+    Row::new()
+        .int("index", -1)
+        .bool("valid", false)
+        .int("seq", 0)
+        .int("origin", 0)
+        .bool("ok", true)
+        .float("ms", 0.0)
+        .str("op", "")
+        .str("channel", "")
+        .str("req", "")
+        .str("rep", "")
+}
+
+/// Projects recent protocol & disk hot-reload events newest-first (`index = 0` is latest).
+fn build_proto_log_rows(entries: &VecDeque<ProtoLogEntry>) -> Vec<Row> {
+    if entries.is_empty() {
+        return vec![sentinel_proto_log_row()];
+    }
+    entries
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(idx, e)| {
+            Row::new()
+                .int("index", idx as i32)
+                .bool("valid", true)
+                .int("seq", (e.seq.min(i32::MAX as u64)) as i32)
+                .int("origin", e.origin)
+                .bool("ok", e.ok)
+                .float("ms", e.ms)
+                .str("op", e.op.clone())
+                .str("channel", e.channel.clone())
+                .str("req", e.req.clone())
+                .str("rep", e.rep.clone())
+        })
+        .collect()
 }
 
 fn build_swatches_rows(
@@ -3764,5 +4013,62 @@ output result <- main.result;
         let np_after = build_node_params_rows(&target, &meta);
         assert_eq!(np_after[1].get("z"), Some(&FieldVal::Float(0.95)));
         assert_eq!(np_after[1].get("w"), Some(&FieldVal::Float(0.4)));
+    }
+
+    #[test]
+    fn proto_log_projects_newest_first_across_shell_agent_and_disk_origins() {
+        use crate::shell_fields::FieldVal;
+        let mut entries = VecDeque::new();
+        assert_eq!(build_proto_log_rows(&entries).len(), 1);
+        assert_eq!(
+            build_proto_log_rows(&entries)[0].get("valid"),
+            Some(&FieldVal::Bool(false))
+        );
+
+        entries.push_back(ProtoLogEntry {
+            seq: 1,
+            origin: 0,
+            op: "status".to_owned(),
+            channel: "shell".to_owned(),
+            ok: true,
+            ms: 0.4,
+            req: r#"{"id":1,"op":"status"}"#.to_owned(),
+            rep: r#"{"id":1,"ok":true}"#.to_owned(),
+        });
+        entries.push_back(ProtoLogEntry {
+            seq: 2,
+            origin: 1,
+            op: "compose".to_owned(),
+            channel: "websocket 1".to_owned(),
+            ok: false,
+            ms: 3.2,
+            req: r#"{"id":2,"op":"compose"}"#.to_owned(),
+            rep: r#"{"id":2,"ok":false,"error":{"message":"bad syntax"}}"#.to_owned(),
+        });
+        entries.push_back(ProtoLogEntry {
+            seq: 3,
+            origin: 2,
+            op: "publish".to_owned(),
+            channel: "disk".to_owned(),
+            ok: true,
+            ms: 0.0,
+            req: "shader.ent -> demo.main@1".to_owned(),
+            rep: r#"{"ok":true,"gen":2}"#.to_owned(),
+        });
+
+        let rows = build_proto_log_rows(&entries);
+        assert_eq!(rows.len(), 3);
+        // Newest-first ordering: index 0 is seq 3 (disk), index 1 is seq 2 (agent), index 2 is seq 1 (shell).
+        assert_eq!(rows[0].get("seq"), Some(&FieldVal::Int(3)));
+        assert_eq!(rows[0].get("origin"), Some(&FieldVal::Int(2)));
+        assert_eq!(
+            rows[0].get("op"),
+            Some(&FieldVal::Str("publish".to_owned()))
+        );
+        assert_eq!(rows[1].get("seq"), Some(&FieldVal::Int(2)));
+        assert_eq!(rows[1].get("origin"), Some(&FieldVal::Int(1)));
+        assert_eq!(rows[1].get("ok"), Some(&FieldVal::Bool(false)));
+        assert_eq!(rows[2].get("seq"), Some(&FieldVal::Int(1)));
+        assert_eq!(rows[2].get("origin"), Some(&FieldVal::Int(0)));
     }
 }

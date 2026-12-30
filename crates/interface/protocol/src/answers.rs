@@ -6,6 +6,7 @@
 //! or `publish`, queue behind it.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use serde_json::Value as Json;
 
@@ -28,6 +29,18 @@ pub trait Served {
         let _ = incoming;
         None
     }
+    /// Optional observation hook invoked whenever an incoming Creation Protocol
+    /// request is answered (including deferred `compose` / `publish` landings).
+    fn on_answered(
+        &mut self,
+        from: &str,
+        op: &str,
+        request_json: &str,
+        response_json: &str,
+        elapsed_ms: f32,
+    ) {
+        let _ = (from, op, request_json, response_json, elapsed_ms);
+    }
 }
 
 impl Served for Session {
@@ -48,6 +61,7 @@ pub struct Answers {
 struct Waiting {
     incoming: Incoming,
     id: Json,
+    started: Instant,
     on: On,
 }
 
@@ -72,10 +86,13 @@ impl Answers {
     /// Answers `incoming` now, or after the answer it queues behind; true
     /// when the process should end (a `quit` on standard input).
     pub fn answer(&mut self, served: &mut dyn Served, incoming: Incoming) -> bool {
+        let started = Instant::now();
         if let Ok((id, request)) = &incoming.parsed
             && let Err(error) = crate::ops::check(request)
         {
-            return send(&incoming, envelope(id, Err(error)), false);
+            let response = envelope(id, Err(error));
+            notify_answered(served, &incoming, &response, started);
+            return send(&incoming, response, false);
         }
         let changes = matches!(
             incoming.op(),
@@ -95,13 +112,12 @@ impl Answers {
             .and_then(Json::as_str)
             .is_some();
         match incoming.op() {
-            Some("compose" | "publish") if !targets_universe => {
-                self.begin(served.session(), incoming)
-            }
+            Some("compose" | "publish") if !targets_universe => self.begin(served, incoming),
             _ => {
                 let (response, quit) = served
                     .own(&incoming)
                     .unwrap_or_else(|| respond_from(served.session(), &incoming));
+                notify_answered(served, &incoming, &response, started);
                 send(&incoming, response, quit)
             }
         }
@@ -142,7 +158,9 @@ impl Answers {
             return false;
         };
         let waiting = self.waiting.take().expect("an answer waited");
-        let mut quit = send(&waiting.incoming, envelope(&waiting.id, result), false);
+        let response = envelope(&waiting.id, result);
+        notify_answered(served, &waiting.incoming, &response, waiting.started);
+        let mut quit = send(&waiting.incoming, response, false);
         for incoming in std::mem::take(&mut self.queued) {
             quit |= self.answer(served, incoming);
         }
@@ -151,11 +169,17 @@ impl Answers {
 
     /// Begins a `compose` or `publish`: answered now when it lands at once,
     /// otherwise kept waiting.
-    fn begin(&mut self, session: &mut Session, incoming: Incoming) -> bool {
+    fn begin(&mut self, served: &mut dyn Served, incoming: Incoming) -> bool {
+        let started = Instant::now();
         let (id, request) = match &incoming.parsed {
             Ok((id, request)) => (id.clone(), request),
-            Err(error) => return send(&incoming, envelope(&Json::Null, Err(error.clone())), false),
+            Err(error) => {
+                let response = envelope(&Json::Null, Err(error.clone()));
+                notify_answered(served, &incoming, &response, started);
+                return send(&incoming, response, false);
+            }
         };
+        let session = served.session();
         let before = session.act_for(Origin::Protocol(incoming.from.clone()));
         let begun = match Request::new(request) {
             Err(error) => Begun::Answered(Err(error)),
@@ -210,13 +234,32 @@ impl Answers {
         };
         session.act_for(before);
         match begun {
-            Begun::Answered(result) => send(&incoming, envelope(&id, result), false),
+            Begun::Answered(result) => {
+                let response = envelope(&id, result);
+                notify_answered(served, &incoming, &response, started);
+                send(&incoming, response, false)
+            }
             Begun::Waits(on) => {
-                self.waiting = Some(Waiting { incoming, id, on });
+                self.waiting = Some(Waiting {
+                    incoming,
+                    id,
+                    started,
+                    on,
+                });
                 false
             }
         }
     }
+}
+
+fn notify_answered(served: &mut dyn Served, incoming: &Incoming, response: &str, started: Instant) {
+    let op = incoming.op().unwrap_or("raw");
+    let req = match &incoming.parsed {
+        Ok((_, request)) => serde_json::to_string(request).unwrap_or_default(),
+        Err(err) => err.to_string(),
+    };
+    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+    served.on_answered(&incoming.from, op, &req, response, elapsed_ms);
 }
 
 /// What beginning a change came to.

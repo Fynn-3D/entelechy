@@ -110,10 +110,20 @@ fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
             }
             ans
         });
-        watch
-            .incoming
-            .reply
-            .send(entelechy_protocol::envelope(id, result));
+        let envelope = entelechy_protocol::envelope(id, result);
+        if let Some(shell) = &mut runner.hooks.shell {
+            let req_str = serde_json::to_string(req).unwrap_or_default();
+            shell.bridge.record_protocol_event(
+                1,
+                &watch.incoming.from,
+                "attention",
+                &req_str,
+                &envelope,
+                0.0,
+            );
+            shell.play.wake();
+        }
+        watch.incoming.reply.send(envelope);
     }
 }
 
@@ -967,6 +977,27 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
             _ => Err(serde_json::json!({ "message": self.0.play.status() })),
         };
         Some((entelechy_protocol::envelope(id, result), false))
+    }
+
+    fn on_answered(
+        &mut self,
+        from: &str,
+        op: &str,
+        request_json: &str,
+        response_json: &str,
+        elapsed_ms: f32,
+    ) {
+        if let Some(shell) = &mut self.0.hooks.shell {
+            shell.bridge.record_protocol_event(
+                1,
+                from,
+                op,
+                request_json,
+                response_json,
+                elapsed_ms,
+            );
+            shell.play.wake();
+        }
     }
 }
 
