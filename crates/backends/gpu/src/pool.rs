@@ -116,11 +116,20 @@ pub(crate) struct Spare {
 
 /// How many buffers the pile holds, and how many bytes; beyond that they
 /// return to the driver. Native holds a frame of ten million triangles drawn
-/// at 4K; a page stays tighter to respect the browser GPU process working set.
-pub(crate) const SPARE_BUFFERS: usize = if crate::PAGE { 128 } else { 384 };
+/// at 4K; a page stays tighter to respect the browser GPU process working set
+/// while comfortably fitting a full 3A world plus a self-hosted Shell overlay.
+pub(crate) const SPARE_BUFFERS: usize = if crate::PAGE { 192 } else { 384 };
+
+/// Evaluations a recycled buffer or texture mirror survives untouched before
+/// aging out: matches [`BIND_GROUP_MAX_AGE`] and [`PACK_MAX_AGE`] (`7`) so
+/// multiple sessions sharing one GPU device (World + self-hosted Shell, or
+/// Multiverse Stage tiles) never ping-pong evict each other's working sets
+/// between half-frames while stale resize/hot-swap allocations still release
+/// promptly.
+pub(crate) const SPARE_MAX_AGE: u64 = 7;
 
 pub(crate) const SPARE_BYTES: u64 = if crate::PAGE {
-    256 * 1024 * 1024
+    384 * 1024 * 1024
 } else {
     1024 * 1024 * 1024
 };
@@ -377,10 +386,11 @@ impl Spare {
             + zeroed.iter().map(|(buffer, _)| buffer.size()).sum::<u64>()
     }
 
-    /// An evaluation begins: what was kept before the last one began and
-    /// went untaken through it is let go ([`Spare::let_go`]), as a scene's
-    /// frames ask for the same buffers frame after frame and those no
-    /// frame took will not be asked for again soon.
+    /// An evaluation begins: what was kept more than [`SPARE_MAX_AGE`]
+    /// evaluations ago and went untaken through them is let go
+    /// ([`Spare::let_go`]), preserving shared working sets across multi-session
+    /// frames (e.g. World + Shell or Multiverse tiles) while aging out stale
+    /// allocations promptly.
     pub(crate) fn evaluation_begun(&self) {
         let now = self
             .evaluations
@@ -390,14 +400,14 @@ impl Spare {
         let mut zeroed = self.zeroed.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = lock_gone(&self.gone);
         held.retain(|(buffer, _, kept)| {
-            let fresh = kept + 1 >= now;
+            let fresh = kept + SPARE_MAX_AGE >= now;
             if !fresh {
                 gone.push(buffer.clone());
             }
             fresh
         });
         zeroed.retain(|(buffer, kept)| {
-            let fresh = kept + 1 >= now;
+            let fresh = kept + SPARE_MAX_AGE >= now;
             if !fresh {
                 gone.push(buffer.clone());
             }

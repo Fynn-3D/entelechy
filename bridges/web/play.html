@@ -74,8 +74,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
 <input id="picker" type="file" accept=".entc,.bundle,.esn">
-<input id="dir-picker" type="file" webkitdirectory multiple style="display:none">
-<div id="drop-veil">drop a .entc capsule, .bundle, or scene folder to open</div>
+<div id="drop-veil">drop a .entc capsule, .bundle, or self-contained .esn to open</div>
 <div id="prompt">Click to capture mouse · Esc to release</div>
 <div id="loading" data-stage="0">
   <div class="card">
@@ -123,7 +122,6 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   const canvas = document.getElementById("view");
   const shown = document.getElementById("shown");
   const picker = document.getElementById("picker");
-  const dirPicker = document.getElementById("dir-picker");
   const loading = document.getElementById("loading");
   const badgeEl = loading.querySelector(".badge");
   const nameEl = loading.querySelector(".name");
@@ -244,8 +242,7 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       console.warn(error.message);
     } else {
       badgeEl.textContent = `${prefix} · error`;
-      addAction("open .entc / scene", false, () => { picker.click(); });
-      addAction("open scene folder", Boolean(error && error.needFolder), () => { dirPicker.click(); });
+      addAction("open .entc / .esn", false, () => { picker.click(); });
       addAction("return to empty stage", false, () => { location.href = location.pathname; });
       console.error(error);
     }
@@ -295,50 +292,36 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     }
   };
 
-  const openFolderFiles = async (inputEntries) => {
-    const token = ++loadToken;
-    const entries = inputEntries.map((item) =>
-      item && item.file
-        ? { rel: String(item.rel || item.file.name).replace(/^\/+/, "").replace(/\\/g, "/"), file: item.file }
-        : { rel: String(item.webkitRelativePath || item.name).replace(/^\/+/, "").replace(/\\/g, "/"), file: item },
-    );
-    const files = [];
-    const scenes = [];
-    let firstCapsule = null;
-    for (const { rel, file } of entries) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!firstCapsule && /\.(entc|bundle)$/i.test(rel)) {
-        firstCapsule = { bytes, label: rel.split("/").pop() || rel };
-      }
-      files.push([rel, bytes]);
-      if (/\.esn$/i.test(rel)) scenes.push(rel);
-    }
-    if (isStaleLoad(token)) return;
-    scenes.sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
-    const chosen =
-      scenes.find((s) => /(^|\/)(scene|main)\.esn$/i.test(s)) ||
-      scenes[0];
-    if (!chosen) {
-      if (firstCapsule) {
-        await openCapsuleBytes(firstCapsule.bytes, firstCapsule.label);
-        return;
-      }
-      handleError(new Error("no .esn scene or .entc capsule found in the dropped files"));
+  const openLocalFile = async (file) => {
+    if (!file) return;
+    const name = String(file.name || "");
+    if (/\.(entc|bundle)$/i.test(name)) {
+      await openCapsuleBytes(new Uint8Array(await file.arrayBuffer()), name);
       return;
     }
+    if (!/\.esn$/i.test(name)) {
+      handleError(
+        new Error(
+          `unsupported file \`${name}\` — drop a standalone .entc / .bundle capsule or self-contained .esn (mount multi-file projects locally via \`serve.mjs --world\` or native \`entelechy-player\`)`,
+        ),
+      );
+      return;
+    }
+    const token = ++loadToken;
+    const bytes = new Uint8Array(await file.arrayBuffer());
     const pkgs = await loadCachedPackages();
     if (isStaleLoad(token)) return;
-    files.push(...pkgs);
+    const files = [[name, bytes], ...pkgs];
     await resetActivePlayer();
     showLoading();
-    nameEl.textContent = chosen;
+    nameEl.textContent = name;
     try {
       await told(0.18, "starting entelechy...", `${prefix} · loading`);
       if (isStaleLoad(token)) return;
       const player = await EntelechyPlayer.open({
         glue,
         files,
-        scene: chosen,
+        scene: name,
         backend,
         pointer,
         canvas,
@@ -363,13 +346,11 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
       player.run();
     } catch (error) {
       if (isStaleLoad(token)) return;
-      if (entries.length === 1 && /\.esn$/i.test(chosen)) {
-        const wrapped = new Error(`${error?.message || error} — drop the full scene folder (or a .entc capsule) when a .esn uses sibling kernels`);
-        wrapped.needFolder = true;
-        handleError(wrapped);
-      } else {
-        handleError(error);
-      }
+      handleError(
+        new Error(
+          `${error?.message || error} — multi-file .esn projects need a standalone .entc capsule in the browser (\`entelechy capsule\`), or run locally via \`serve.mjs --world\` / native \`entelechy-player\``,
+        ),
+      );
     }
   };
 
@@ -623,68 +604,21 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
   };
   connectMcpBridge();
 
-  // Native `Ctrl+O` / `Cmd+O` file open shortcut (`Ctrl/Cmd+Shift+O` opens a scene folder).
+  // Native `Ctrl+O` / `Cmd+O` file open shortcut for `.entc`, `.bundle`, or self-contained `.esn`.
   picker.addEventListener("change", async () => {
-    const chosen = Array.from(picker.files || []);
+    const file = picker.files?.[0];
     picker.value = "";
-    if (!chosen.length) return;
-    const cap = chosen.find((f) => /\.(entc|bundle)$/i.test(f.name));
-    if (cap) {
-      await openCapsuleBytes(new Uint8Array(await cap.arrayBuffer()), cap.name);
-      return;
-    }
-    await openFolderFiles(chosen);
-  });
-  dirPicker.addEventListener("change", async () => {
-    const chosen = Array.from(dirPicker.files || []);
-    dirPicker.value = "";
-    if (!chosen.length) return;
-    await openFolderFiles(chosen);
+    if (!file) return;
+    await openLocalFile(file);
   });
   window.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === "KeyO") {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyO") {
       event.preventDefault();
-      if (event.shiftKey) dirPicker.click();
-      else picker.click();
+      picker.click();
     }
   });
 
-  const walkDroppedEntry = async (entry, prefixPath, out) => {
-    if (!entry) return;
-    if (entry.isFile) {
-      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-      out.push({ rel: prefixPath ? `${prefixPath}/${entry.name}` : entry.name, file });
-      return;
-    }
-    if (entry.isDirectory) {
-      const nextPrefix = prefixPath ? `${prefixPath}/${entry.name}` : entry.name;
-      const reader = entry.createReader();
-      while (true) {
-        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-        if (!batch || !batch.length) break;
-        for (const child of batch) {
-          await walkDroppedEntry(child, nextPrefix, out);
-        }
-      }
-    }
-  };
-  const collectDroppedEntries = async (dataTransfer) => {
-    const items = Array.from(dataTransfer?.items || []);
-    if (items.length && typeof items[0].webkitGetAsEntry === "function") {
-      const entries = items.map((it) => it.webkitGetAsEntry()).filter(Boolean);
-      const out = [];
-      for (const entry of entries) {
-        await walkDroppedEntry(entry, "", out);
-      }
-      if (out.length) return out;
-    }
-    return Array.from(dataTransfer?.files || []).map((file) => ({
-      rel: file.webkitRelativePath || file.name,
-      file,
-    }));
-  };
-
-  // Drag & drop any `.entc` capsule, `.bundle`, or scene folder onto the Player window.
+  // Drag & drop any standalone `.entc` capsule, `.bundle`, or self-contained `.esn`.
   let dragDepth = 0;
   window.addEventListener("dragenter", (e) => {
     e.preventDefault();
@@ -700,14 +634,19 @@ Runs the same native Rust `EMPTY_STAGE` and `hud::stage_card` as native
     e.preventDefault();
     dragDepth = 0;
     document.body.classList.remove("dragover");
-    const dropped = await collectDroppedEntries(e.dataTransfer);
-    if (!dropped.length) return;
-    if (dropped.length === 1 && /\.(entc|bundle)$/i.test(dropped[0].rel)) {
-      const label = dropped[0].rel.split("/").pop() || dropped[0].rel;
-      await openCapsuleBytes(new Uint8Array(await dropped[0].file.arrayBuffer()), label);
+    const items = Array.from(e.dataTransfer?.items || []);
+    if (items.some((it) => typeof it.webkitGetAsEntry === "function" && it.webkitGetAsEntry()?.isDirectory)) {
+      handleError(
+        new Error(
+          "folders are not opened directly in the browser — pack multi-file projects into a standalone .entc capsule (`entelechy capsule`) or mount locally via `serve.mjs --world` / native `entelechy-player`",
+        ),
+      );
       return;
     }
-    await openFolderFiles(dropped);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (!dropped.length) return;
+    const cap = dropped.find((f) => /\.(entc|bundle)$/i.test(f.name));
+    await openLocalFile(cap || dropped[0]);
   });
 
   // 1. Direct `.entc` capsule or `.bundle` URL (`?capsule=...`).

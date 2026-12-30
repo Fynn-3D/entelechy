@@ -300,7 +300,7 @@ impl SpareMirrors {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         held.retain(|m| {
-            let fresh = m.kept + 1 >= now;
+            let fresh = m.kept + crate::pool::SPARE_MAX_AGE >= now;
             if !fresh {
                 gone.push(m.texture.clone());
             }

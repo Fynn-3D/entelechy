@@ -2858,10 +2858,17 @@ fn the_pile_lets_go_what_an_evaluation_went_without() {
         spare(&gpu) >= 64 * 64 * 16,
         "the released output's buffer is kept"
     );
+    // Survives interleaved multi-session evaluations (e.g. World + Shell or
+    // Multiverse tiles sharing one GPU device) within the 7-evaluation window.
+    for _ in 0..7 {
+        gpu.evaluation_begun();
+        assert!(
+            spare(&gpu) > 0,
+            "an evaluation within SPARE_MAX_AGE may still take it"
+        );
+    }
     gpu.evaluation_begun();
-    assert!(spare(&gpu) > 0, "an evaluation may still take it");
-    gpu.evaluation_begun();
-    assert_eq!(spare(&gpu), 0, "a whole evaluation went without it");
+    assert_eq!(spare(&gpu), 0, "unused buffer ages out after SPARE_MAX_AGE");
 }
 
 #[test]
@@ -2951,7 +2958,7 @@ fn a_frame_that_needs_one_buffer_at_a_time_keeps_one() {
     host.release(b).unwrap();
     let one = spare(&gpu) / 2;
     assert!(one >= 64 * 64 * 16, "both buffers are kept");
-    for _ in 0..3 {
+    for _ in 0..9 {
         gpu.evaluation_begun();
         for _ in 0..2 {
             let out = run(&mut host);
@@ -3843,12 +3850,18 @@ fn hardware_texture_mirroring_matches_cpu_across_2d_3d_aligned_unaligned_and_nar
         mirror_bytes() > 0,
         "released mirrors should enter SpareMirrors"
     );
-    gpu.evaluation_begun();
+    for _ in 0..7 {
+        gpu.evaluation_begun();
+        assert!(
+            mirror_bytes() > 0,
+            "mirrors must survive interleaved multi-session evaluations"
+        );
+    }
     gpu.evaluation_begun();
     assert_eq!(
         mirror_bytes(),
         0,
-        "unused mirrors should age out after an evaluation"
+        "unused mirrors should age out after SPARE_MAX_AGE evaluations"
     );
 
     // Verify cost-model selection for wide (`Word`) 2D Grids:

@@ -276,7 +276,7 @@ impl WebGlSpare {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         held.retain(|tex| {
-            let fresh = tex.kept_at + 1 >= now;
+            let fresh = tex.kept_at + crate::pool::SPARE_MAX_AGE >= now;
             if !fresh {
                 gone.push(tex.id);
             }
