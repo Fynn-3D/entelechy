@@ -122,6 +122,28 @@ pub fn emit_full_with_subgroups(
     )
 }
 
+/// Structured WGSL shader compilation summary for [`entelechy_rules::CompileNote`].
+#[derive(Clone, Debug, Default)]
+pub struct ShaderReport {
+    /// Whether this shader binds a failure record and requires frame-end check.
+    pub can_fail: bool,
+    /// Number of integer ops not statically proved safe against overflow/div-zero.
+    pub unproven_fails: usize,
+    /// Whether the module has work-budget accounting enabled.
+    pub accounted: bool,
+    /// Total statically proved runtime check elisions applied (`div/rem`,
+    /// `subscript`, `rows_at`, `no_overflow_int`).
+    pub elided_checks: usize,
+    /// Pure-constant dense `Op::Match` instructions lowered to WGSL `const` tables.
+    pub const_match_tables: usize,
+    /// Whether native `SHADER_F16` (`enable f16;`) storage bindings are active.
+    pub uses_f16: bool,
+    /// Whether a `group N` shader runs register-only via `subgroupShuffle`.
+    pub subgroup_group: bool,
+    /// Cooperative 2D shared-memory tile workgroup edge (`16`/`8`), or `0`.
+    pub tile_wg: u32,
+}
+
 /// Emits the module's compute shader with full hardware capabilities
 /// (`float32_filterable`, `subgroups`, and `shader_f16` native 16-bit float
 /// storage arrays).
@@ -136,10 +158,37 @@ pub fn emit_full_with_caps(
     subgroups: SubgroupCaps,
     shader_f16: bool,
 ) -> String {
+    emit_full_with_caps_report(
+        module,
+        packs,
+        textured,
+        longs,
+        half,
+        float32_filterable,
+        subgroups,
+        shader_f16,
+    )
+    .0
+}
+
+/// Same as [`emit_full_with_caps`], also returning a structured [`ShaderReport`]
+/// for GPU `CompileNote` telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_full_with_caps_report(
+    module: &Module,
+    packs: &[Vec<usize>],
+    textured: &[usize],
+    longs: Longs,
+    half: Half,
+    float32_filterable: bool,
+    subgroups: SubgroupCaps,
+    shader_f16: bool,
+) -> (String, ShaderReport) {
     let manifest = &module.manifest;
     let subgroup_group = uses_subgroup_group(module, subgroups);
+    let uses_f16 = shader_uses_f16(module, true, packs, textured, shader_f16);
     let mut out = String::new();
-    if shader_uses_f16(module, true, packs, textured, shader_f16) {
+    if uses_f16 {
         out.push_str("enable f16;\n");
     }
     if subgroup_group {
@@ -199,6 +248,10 @@ pub fn emit_full_with_caps(
     emit_functions(module, half, &mut out);
     let outline = OutlineInfo::compute(module);
     let safety = entelechy_ir::proof::derive_safety_facts(module);
+    let unproven_fails = unproven_fail_count(module, &safety);
+    let module_can_fail = module.accounted() || unproven_fails > 0;
+    let elided_checks = safety.total_elided();
+    let mut const_match_tables = 0usize;
     for (index, function) in module.functions.iter().enumerate() {
         if shader_f16 && function.name == entelechy_ir::QUANTIZE_F16_FN {
             // Route through `pack2x16float` + `unpack2x16float` with a runtime
@@ -217,7 +270,7 @@ pub fn emit_full_with_caps(
         {
             let name = function_name(index);
             let compute_name = format!("{name}_compute");
-            emit_function(
+            const_match_tables += emit_function(
                 &mut out,
                 module,
                 function,
@@ -229,6 +282,7 @@ pub fn emit_full_with_caps(
                 longs,
                 false,
                 shader_f16,
+                module_can_fail,
                 &outline,
             );
             let tile_w = tile_wg + 2 * radius;
@@ -246,7 +300,7 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             );
             continue;
         }
-        emit_function(
+        const_match_tables += emit_function(
             &mut out,
             module,
             function,
@@ -258,11 +312,12 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             longs,
             false,
             shader_f16,
+            module_can_fail,
             &outline,
         );
         out.push('\n');
     }
-    emit_function(
+    const_match_tables += emit_function(
         &mut out,
         module,
         &module.entry,
@@ -274,10 +329,11 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
         longs,
         subgroup_group,
         shader_f16,
+        module_can_fail,
         &outline,
     );
     if let Some(merge) = &module.merge {
-        emit_function(
+        const_match_tables += emit_function(
             &mut out,
             module,
             merge,
@@ -289,12 +345,13 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             longs,
             false,
             shader_f16,
+            module_can_fail,
             &outline,
         );
     }
     let flush = flush_fail(module);
     if let Some(init) = &module.init {
-        emit_function(
+        const_match_tables += emit_function(
             &mut out,
             module,
             init,
@@ -306,8 +363,19 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             longs,
             false,
             shader_f16,
+            module_can_fail,
             &outline,
         );
+        let report = ShaderReport {
+            can_fail: module_can_fail,
+            unproven_fails,
+            accounted: module.accounted(),
+            elided_checks,
+            const_match_tables,
+            uses_f16,
+            subgroup_group,
+            tile_wg,
+        };
         // Ordered work: one invocation walks the rows, carrying the value.
         let _ = writeln!(
             out,
@@ -339,15 +407,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             keep = keep_left(module),
             settle = settle_left(module),
         );
-        return out;
+        return (out, report);
     }
+    let report = ShaderReport {
+        can_fail: module_can_fail,
+        unproven_fails,
+        accounted: module.accounted(),
+        elided_checks,
+        const_match_tables,
+        uses_f16,
+        subgroup_group,
+        tile_wg,
+    };
     if let Mode::Group { size } = manifest.mode {
         if subgroup_group {
             emit_group_main_subgroup(&mut out, module, size);
         } else {
             emit_group_main(&mut out, module, size);
         }
-        return out;
+        return (out, report);
     }
     // A map of several outputs stores them from the entry. An emitting
     // scatter combines its returned pair into the target at once, as its
@@ -410,7 +488,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 }}",
             mask = entelechy_ir::WORK_BLOCK - 1,
         );
-        return out;
+        return (out, report);
     }
     if tile_wg > 0 {
         let mut fill_loops = String::new();
@@ -462,7 +540,7 @@ fn main(
     {flush}
 }}"
         );
-        return out;
+        return (out, report);
     }
     let _ = writeln!(
         out,
@@ -496,7 +574,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     {flush}
 }}"
     );
-    out
+    (out, report)
 }
 
 /// A group's entry point: a workgroup a group, a lane an invocation, each

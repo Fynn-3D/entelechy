@@ -550,6 +550,10 @@ pub(crate) struct Lazy {
     id: String,
     module: Validated,
     caps: ShaderCaps,
+    /// Whether this kernel's arithmetic/budget can fail (`wgsl::can_fail`),
+    /// precomputed once at `prepare` time so hot runtime paths (`execute_repeated`)
+    /// never recompute static safety analysis per frame.
+    pub(crate) fails: bool,
     /// Its input groups packed into storage buffers, known before it is built.
     pub(crate) packed: Vec<Vec<usize>>,
     /// Its inputs mirrored into hardware 2D/3D textures, known before it is built.
@@ -565,6 +569,7 @@ pub(crate) struct Lazy {
     device: wgpu::Device,
     wait: Wait,
     passes: Arc<PassCache>,
+    notes: Arc<GpuNoteLog>,
     unbuilt: Arc<Mutex<Vec<(Validated, String)>>>,
     heard: Arc<Mutex<Vec<String>>>,
     device_lost: Arc<std::sync::atomic::AtomicBool>,
@@ -611,6 +616,7 @@ impl Lazy {
             emit_shaders(
                 &self.device,
                 &self.passes,
+                Some(&self.notes),
                 self.caps,
                 &self.module,
                 self.textured.clone(),
@@ -646,6 +652,7 @@ impl Lazy {
                         emit_shaders(
                             &self.device,
                             &self.passes,
+                            Some(&self.notes),
                             self.caps,
                             &self.module,
                             self.textured.clone(),
@@ -1206,10 +1213,12 @@ impl WgpuBackend {
         } else {
             wgsl::plain_2d_linear_inputs(module, &textured)
         };
+        let fails = wgsl::can_fail(module);
         Ok(Lazy {
             id: module.manifest.id.to_string(),
             module: module.clone(),
             caps: self.shader_caps(),
+            fails,
             packed,
             textured,
             plain_2d_linear,
@@ -1218,6 +1227,7 @@ impl WgpuBackend {
             device: self.device.clone(),
             wait: self.wait,
             passes: Arc::clone(&self.passes),
+            notes: Arc::clone(&self.notes),
             unbuilt: Arc::clone(&self.unbuilt),
             heard: Arc::clone(&self.heard),
             device_lost: Arc::clone(&self.device_lost),
@@ -1242,6 +1252,7 @@ impl WgpuBackend {
         Ok(emit_shaders(
             &self.device,
             &self.passes,
+            Some(&self.notes),
             self.shader_caps(),
             module,
             textured,
@@ -1279,6 +1290,7 @@ fn make_shader_pass(
 fn emit_shaders(
     device: &wgpu::Device,
     passes: &PassCache,
+    notes: Option<&GpuNoteLog>,
     caps: ShaderCaps,
     module: &Validated,
     textured: Vec<usize>,
@@ -1292,7 +1304,7 @@ fn emit_shaders(
     let longs = caps.longs(module);
     let filtered = wgsl::filtered_uses(module);
     let samplers = wgsl::samplers_for(module, &textured, caps.float32_filterable);
-    let source = wgsl::emit_full_with_caps(
+    let (source, report) = wgsl::emit_full_with_caps_report(
         module,
         &packed,
         &textured,
@@ -1302,6 +1314,9 @@ fn emit_shaders(
         caps.subgroups,
         caps.shader_f16,
     );
+    if let Some(log) = notes {
+        record_gpu_note(log, module, &report, &textured, &packed);
+    }
     let mut entries = vec![
         dynamic_uniform_entry(wgsl::CONTEXT_BINDING),
         dynamic_uniform_entry(wgsl::PARAMS_BINDING),
@@ -1344,7 +1359,7 @@ fn emit_shaders(
     for k in 1..written {
         entries.push(storage_entry(wgsl::output_binding(module, k), false));
     }
-    let fails = wgsl::can_fail(module);
+    let fails = report.can_fail;
     if fails {
         entries.push(dynamic_storage_entry(wgsl::FAILURE_BINDING, false));
     }

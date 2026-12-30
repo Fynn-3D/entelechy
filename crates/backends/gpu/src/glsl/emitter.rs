@@ -9,6 +9,7 @@ pub(crate) fn emit_function(
     out: &mut String,
     module: &Module,
     function: &Function,
+    safety: &entelechy_ir::proof::FunctionSafety,
     name: &str,
     entry_outputs: Option<&[usize]>,
     packed: &[usize],
@@ -45,6 +46,7 @@ pub(crate) fn emit_function(
     let mut emitter = Emitter {
         out,
         module,
+        safety,
         packed,
         loops: Vec::new(),
         types,
@@ -100,6 +102,7 @@ fn float_lanes(ty: Type) -> bool {
 struct Emitter<'a> {
     out: &'a mut String,
     module: &'a Module,
+    safety: &'a entelechy_ir::proof::FunctionSafety,
     packed: &'a [usize],
     loops: Vec<(ValueId, bool)>,
     types: std::collections::HashMap<u32, Type>,
@@ -153,7 +156,11 @@ impl Emitter<'_> {
                 format!("({} * -1.0)", v(a))
             }
             Op::Unary(UnaryOp::Neg, a) if ty.is_int_kind() => {
-                format!("neg_{}({})", checked_name(*ty), v(a))
+                if !ty.is_64bit() && self.safety.no_overflow_int.contains(id) {
+                    format!("(-{})", v(a))
+                } else {
+                    format!("neg_{}({})", checked_name(*ty), v(a))
+                }
             }
             Op::Unary(UnaryOp::Neg, a) => format!("(-{})", v(a)),
             Op::Unary(UnaryOp::Not, a) => format!("(!{})", v(a)),
@@ -238,12 +245,29 @@ impl Emitter<'_> {
                 if let Some(name) = checked
                     && ty.is_int_kind()
                 {
-                    let helper = checked_name(*ty);
-                    let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
-                    self.line(depth, &format!("{ty_name} v{} = {text};", id.0));
-                    return;
+                    let safe_ovf = matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                        && !ty.is_64bit()
+                        && self.safety.no_overflow_int.contains(id);
+                    let safe_div = matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                        && !ty.is_64bit()
+                        && self.safety.safe_div_rem.contains(id);
+                    if !safe_ovf && !safe_div {
+                        let helper = checked_name(*ty);
+                        let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
+                        self.line(depth, &format!("{ty_name} v{} = {text};", id.0));
+                        return;
+                    }
                 }
                 match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                        if int_vector =>
+                    {
+                        format!("({} {symbol} {})", widen(a), widen(b))
+                    }
                     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor if int_vector => {
                         format!("({} {symbol} {})", widen(a), widen(b))
                     }
@@ -335,14 +359,22 @@ impl Emitter<'_> {
             Op::Subscript(array, index) => match self.type_of(*array) {
                 Type::Struct(struct_index) => {
                     let count = self.module.structs[struct_index as usize].fields.len();
-                    format!("{}.m[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                    if self.safety.in_bounds_subscript.contains(id) {
+                        format!("{}.m[{}]", v(array), v(index))
+                    } else {
+                        format!("{}.m[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                    }
                 }
                 other => {
                     let count = other
                         .order()
                         .or(other.lanes().map(|(n, _)| n))
                         .map_or(1, usize::from);
-                    format!("{}[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                    if self.safety.in_bounds_subscript.contains(id) {
+                        format!("{}[{}]", v(array), v(index))
+                    } else {
+                        format!("{}[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                    }
                 }
             },
             Op::Call(index, args) => format!(

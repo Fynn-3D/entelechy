@@ -718,7 +718,7 @@ fn measure(args: &[String]) -> Result<(), String> {
                 options.nodes = true;
                 continue;
             }
-            "--jit-notes" => {
+            "--jit-notes" | "--compile-notes" => {
                 options.jit_notes = true;
                 continue;
             }

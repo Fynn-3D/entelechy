@@ -54,13 +54,70 @@ use stage::*;
 use timing::*;
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use entelechy_abi::{Handle, Invocation, MadeFrom, Scope, Value, Version};
 use entelechy_ir::{Mode, Validated};
-use entelechy_rules::{ArithmeticError, Backend, Check, NativeOp, Prepared};
+use entelechy_rules::{ArithmeticError, Backend, Check, CompileNote, NativeOp, Prepared};
 use entelechy_rules::{ExecutionError, check_invocation};
+
+/// Bounded per-backend GPU shader compilation diagnostic ledger keyed by `kernel_id`.
+pub(crate) type GpuNoteLog = Mutex<HashMap<String, CompileNote>>;
+
+pub(crate) fn record_gpu_note(
+    notes: &GpuNoteLog,
+    module: &Validated,
+    report: &wgsl::ShaderReport,
+    textured: &[usize],
+    packed: &[Vec<usize>],
+) {
+    let kernel = module.manifest.id.to_string();
+    let path = if report.tile_wg > 0 {
+        format!("gpu.wgsl.tile{}", report.tile_wg)
+    } else if report.subgroup_group {
+        "gpu.wgsl.subgroup".to_owned()
+    } else {
+        "gpu.wgsl".to_owned()
+    };
+    let (loss, pass, head) = if report.can_fail {
+        let detail = match (report.accounted, report.unproven_fails) {
+            (true, 0) => "can_fail: accounted loop budget".to_owned(),
+            (true, n) => format!("can_fail: accounted budget + {n} unproven int op(s)"),
+            (false, n) => format!("can_fail: {n} unproven int op(s)"),
+        };
+        (Some("can_fail_sync".to_owned()), "wgsl.safety", detail)
+    } else if !packed.is_empty() {
+        (
+            Some("packed_inputs".to_owned()),
+            "wgsl.bindings",
+            format!("zero-fail; packed {} input group(s)", packed.len()),
+        )
+    } else {
+        (None, "wgsl.codegen", "zero-fail (no sync)".to_owned())
+    };
+    let f16_tag = if report.uses_f16 { "on" } else { "off" };
+    let reason = format!("{head}; f16={f16_tag}, tex={}", textured.len());
+    let mut map = notes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= 512 && !map.contains_key(&kernel) {
+        return;
+    }
+    map.insert(
+        kernel.clone(),
+        CompileNote {
+            kernel,
+            path,
+            loss,
+            pass: pass.to_owned(),
+            reason,
+            elided_checks: report.elided_checks,
+            const_match_tables: report.const_match_tables,
+        },
+    );
+}
 
 /// The GPU could not be opened.
 #[derive(Debug)]
@@ -182,6 +239,8 @@ pub(crate) struct WgpuBackend {
     /// Validated WGSL sources, bind group layouts, and live compute
     /// pipelines shared across passes of identical source and bindings.
     passes: Arc<prepare::PassCache>,
+    /// Structured GPU shader compilation notes (`--compile-notes` / `status`).
+    notes: Arc<GpuNoteLog>,
     /// What the device said by itself: an error no scope caught, its loss.
     /// A readback that fails says it too, as the cause is most often there.
     heard: Arc<Mutex<Vec<String>>>,
@@ -799,6 +858,7 @@ impl WgpuBackend {
             clock: std::sync::atomic::AtomicU8::new(clock::UNTRIED),
             frames: timing::Frames::default(),
             passes: Arc::new(prepare::PassCache::new(disk_cache)),
+            notes: Arc::default(),
             heard,
             device_lost,
             pending_checks,
@@ -1180,6 +1240,18 @@ impl Backend for WgpuBackend {
 
     fn uploaded(&self) -> u64 {
         self.uploaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn compile_notes(&self) -> Vec<CompileNote> {
+        let mut out: Vec<CompileNote> = self
+            .notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.kernel.cmp(&b.kernel).then_with(|| a.path.cmp(&b.path)));
+        out
     }
 
     fn upload(&self, handle: Handle, scope: &mut Scope<'_>) -> Result<bool, ExecutionError> {
@@ -1681,11 +1753,8 @@ impl Backend for WgpuBackend {
         let (input, output) = chain;
         // A pack is copied before each run and a textured chain input would
         // need a texture mirror refresh between iterations, so they go one by one.
-        if prepared
-            .as_any()
-            .downcast_ref::<Lazy>()
-            .is_some_and(|lazy| !lazy.packed.is_empty() || lazy.textured.contains(&input))
-        {
+        let lazy = prepared.as_any().downcast_ref::<Lazy>();
+        if lazy.is_some_and(|lazy| !lazy.packed.is_empty() || lazy.textured.contains(&input)) {
             return None;
         }
         // Only the planner's shape: a map of one output that comes back on one
@@ -1697,7 +1766,7 @@ impl Backend for WgpuBackend {
             || !module.manifest.memories.is_empty()
             || self.measured()
             // A run that can fail is checked a time at a time.
-            || wgsl::can_fail(module)
+            || lazy.map_or_else(|| wgsl::can_fail(module), |l| l.fails)
         {
             return None;
         }
@@ -2156,6 +2225,10 @@ impl Backend for GpuBackend {
 
     fn uploaded(&self) -> u64 {
         self.inner().uploaded()
+    }
+
+    fn compile_notes(&self) -> Vec<CompileNote> {
+        self.inner().compile_notes()
     }
 
     fn upload(&self, handle: Handle, scope: &mut Scope<'_>) -> Result<bool, ExecutionError> {

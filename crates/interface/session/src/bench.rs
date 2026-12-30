@@ -707,7 +707,7 @@ pub fn table(options: &Options, measured: &[Measured], before: Option<&[Measured
             if entry.compile_notes.is_empty() {
                 continue;
             }
-            out.push_str(&format!("\n{}, JIT compilation notes:\n", entry.backend));
+            out.push_str(&format!("\n{}, compilation notes:\n", entry.backend));
             out.push_str(
                 "  kernel                        path                elided  tables  loss                  pass          reason\n",
             );

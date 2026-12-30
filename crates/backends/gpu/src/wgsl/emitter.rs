@@ -15,8 +15,9 @@ pub(crate) fn emit_function(
     longs: Longs,
     subgroup_group: bool,
     shader_f16: bool,
+    module_can_fail: bool,
     outline: &OutlineInfo,
-) {
+) -> usize {
     let args = if entry && module.manifest.mode == Mode::Scan {
         format!(
             "coord: vec3<f32>, element: u32, carried: {}",
@@ -33,25 +34,32 @@ pub(crate) fn emit_function(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // Emit the function into a temporary buffer so any module-scope `const`
+    // lookup tables collected during lowering are placed immediately above
+    // this function before its body.
+    let mut fn_buf = String::new();
+    let mut luts = String::new();
     // A map's or a group's entry with several outputs stores each one
     // itself.
     let stores = entry && written_outputs(module) > 1;
     if stores {
-        let _ = writeln!(out, "fn {name}({args}) {{");
+        let _ = writeln!(fn_buf, "fn {name}({args}) {{");
     } else {
         let ret = function.result_type();
-        let _ = writeln!(out, "fn {name}({args}) -> {} {{", wgsl_type(ret));
+        let _ = writeln!(fn_buf, "fn {name}({args}) -> {} {{", wgsl_type(ret));
     }
     let mut types = std::collections::HashMap::new();
     let mut const_f32s = std::collections::HashMap::new();
     let mut const_safe_div = std::collections::HashSet::new();
     let mut const_nonzero_int = std::collections::HashSet::new();
+    let mut const_vals = std::collections::HashMap::new();
     types_and_consts_in(
         &function.body,
         &mut types,
         &mut const_f32s,
         &mut const_safe_div,
         &mut const_nonzero_int,
+        &mut const_vals,
     );
     let total_uses = if outline.is_enabled() {
         count_function_uses(function)
@@ -63,7 +71,11 @@ pub(crate) fn emit_function(
         const_f32s,
         const_safe_div,
         const_nonzero_int,
-        out,
+        const_vals,
+        out: &mut fn_buf,
+        luts: &mut luts,
+        fn_name: name,
+        const_match_tables: 0,
         module,
         function,
         safety,
@@ -74,30 +86,37 @@ pub(crate) fn emit_function(
         group_look: false,
         subgroup_group,
         shader_f16,
+        module_can_fail,
         outline,
         total_uses,
         next_batch: 0,
     };
     emitter.instructions(&function.body, 1);
+    let const_match_tables = emitter.const_match_tables;
     if stores {
         // A group's lanes past the domain's end store nothing.
         let group = matches!(module.manifest.mode, Mode::Group { .. });
         let indent = if group {
-            let _ = writeln!(out, "    if (group_inside) {{");
+            let _ = writeln!(fn_buf, "    if (group_inside) {{");
             "        "
         } else {
             "    "
         };
         for (k, result) in function.results.iter().enumerate() {
-            let _ = writeln!(out, "{indent}store_out{k}(element, v{});", result.0);
+            let _ = writeln!(fn_buf, "{indent}store_out{k}(element, v{});", result.0);
         }
         if group {
-            let _ = writeln!(out, "    }}");
+            let _ = writeln!(fn_buf, "    }}");
         }
     } else {
-        let _ = writeln!(out, "    return v{};", function.results[0].0);
+        let _ = writeln!(fn_buf, "    return v{};", function.results[0].0);
     }
-    let _ = writeln!(out, "}}");
+    let _ = writeln!(fn_buf, "}}");
+    if !luts.is_empty() {
+        out.push_str(&luts);
+    }
+    out.push_str(&fn_buf);
+    const_match_tables
 }
 
 /// Whether a block is short plain arithmetic, cheaper computed than
@@ -236,6 +255,9 @@ const WRITTEN_PLACES: u32 = 64;
 
 pub(crate) struct Emitter<'a> {
     out: &'a mut String,
+    luts: &'a mut String,
+    fn_name: &'a str,
+    const_match_tables: usize,
     module: &'a Module,
     function: &'a Function,
     safety: &'a entelechy_ir::proof::FunctionSafety,
@@ -256,6 +278,9 @@ pub(crate) struct Emitter<'a> {
     const_safe_div: std::collections::HashSet<u32>,
     /// Constant non-zero 32-bit integer values, so unsigned `udiv`/`urem` cannot fail.
     const_nonzero_int: std::collections::HashSet<u32>,
+    /// Compile-time constant scalar/vector values by id, for pure-constant
+    /// `Op::Match` lookup table lowering.
+    const_vals: std::collections::HashMap<u32, Value>,
     /// Whether a Long is a pair of words, every operation on it a helper
     /// (`LONG_PAIR_HELPERS`).
     pairs: bool,
@@ -269,6 +294,8 @@ pub(crate) struct Emitter<'a> {
     subgroup_group: bool,
     /// Whether native `SHADER_F16` `array<f16>` storage bindings are active.
     shader_f16: bool,
+    /// Whether any instruction in this module can fail (`can_fail_with_safety`).
+    module_can_fail: bool,
     /// Per-module multi-call outlining metadata for heavy flattened shaders.
     outline: &'a OutlineInfo,
     /// Total uses per `ValueId` in `function` (populated only when outlining).
@@ -298,10 +325,14 @@ fn types_and_consts_in(
     const_f32s: &mut std::collections::HashMap<u32, ([f32; 4], u8)>,
     const_safe_div: &mut std::collections::HashSet<u32>,
     const_nonzero_int: &mut std::collections::HashSet<u32>,
+    const_vals: &mut std::collections::HashMap<u32, Value>,
 ) {
     let safe_signed = |n: i32| n != 0 && n != -1;
     for instruction in body {
         types.insert(instruction.id.0, instruction.ty);
+        if let Some(cv) = eval_const_op(instruction, const_vals) {
+            const_vals.insert(instruction.id.0, cv);
+        }
         match &instruction.op {
             Op::Const(value) => match *value {
                 Value::Float(f) => {
@@ -367,9 +398,173 @@ fn types_and_consts_in(
                 const_f32s,
                 const_safe_div,
                 const_nonzero_int,
+                const_vals,
             );
         }
     }
+}
+
+/// Evaluates a single pure constant 32-bit scalar/vector instruction for
+/// WGSL `const` lookup table lowering. Rejects non-finite floats because
+/// WGSL forbids `NaN` / `±Inf` inside `const` array expressions.
+fn eval_const_op(
+    instruction: &Instruction,
+    known: &std::collections::HashMap<u32, Value>,
+) -> Option<Value> {
+    let finite_val = |v: &Value| -> bool {
+        match v {
+            Value::Float(f) => f.is_finite(),
+            Value::Vec2(a) => a.iter().all(|f| f.is_finite()),
+            Value::Vec3(a) => a.iter().all(|f| f.is_finite()),
+            Value::Vec4(a) => a.iter().all(|f| f.is_finite()),
+            Value::Int(_)
+            | Value::Bool(_)
+            | Value::IVec2(_)
+            | Value::IVec3(_)
+            | Value::IVec4(_) => true,
+            _ => false,
+        }
+    };
+    match &instruction.op {
+        Op::Const(value) if finite_val(value) => Some(value.clone()),
+        Op::Construct(parts) => match instruction.ty {
+            Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+                let mut lanes = Vec::with_capacity(4);
+                for part in parts {
+                    match known.get(&part.0)? {
+                        Value::Float(f) => lanes.push(*f),
+                        Value::Int(i) => lanes.push(*i as f32),
+                        Value::Vec2(a) => lanes.extend_from_slice(a),
+                        Value::Vec3(a) => lanes.extend_from_slice(a),
+                        _ => return None,
+                    }
+                }
+                if !lanes.iter().all(|f| f.is_finite()) {
+                    return None;
+                }
+                match (instruction.ty, lanes.as_slice()) {
+                    (Type::Vec2, &[a, b]) => Some(Value::Vec2([a, b])),
+                    (Type::Vec3, &[a, b, c]) => Some(Value::Vec3([a, b, c])),
+                    (Type::Vec4, &[a, b, c, d]) => Some(Value::Vec4([a, b, c, d])),
+                    _ => None,
+                }
+            }
+            Type::IVec2 | Type::IVec3 | Type::IVec4 => {
+                let mut lanes = Vec::with_capacity(4);
+                for part in parts {
+                    match known.get(&part.0)? {
+                        Value::Int(i) => lanes.push(*i),
+                        Value::IVec2(a) => lanes.extend_from_slice(a),
+                        Value::IVec3(a) => lanes.extend_from_slice(a),
+                        _ => return None,
+                    }
+                }
+                match (instruction.ty, lanes.as_slice()) {
+                    (Type::IVec2, &[a, b]) => Some(Value::IVec2([a, b])),
+                    (Type::IVec3, &[a, b, c]) => Some(Value::IVec3([a, b, c])),
+                    (Type::IVec4, &[a, b, c, d]) => Some(Value::IVec4([a, b, c, d])),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Op::Unary(UnaryOp::Neg, a) => match known.get(&a.0)? {
+            Value::Int(i) => i.checked_neg().map(Value::Int),
+            Value::Float(f) if f.is_finite() => Some(Value::Float(-*f)),
+            Value::Vec2([x, y]) => Some(Value::Vec2([-*x, -*y])),
+            Value::Vec3([x, y, z]) => Some(Value::Vec3([-*x, -*y, -*z])),
+            Value::Vec4([x, y, z, w]) => Some(Value::Vec4([-*x, -*y, -*z, -*w])),
+            Value::IVec2([x, y]) => Some(Value::IVec2([x.checked_neg()?, y.checked_neg()?])),
+            Value::IVec3([x, y, z]) => Some(Value::IVec3([
+                x.checked_neg()?,
+                y.checked_neg()?,
+                z.checked_neg()?,
+            ])),
+            Value::IVec4([x, y, z, w]) => Some(Value::IVec4([
+                x.checked_neg()?,
+                y.checked_neg()?,
+                z.checked_neg()?,
+                w.checked_neg()?,
+            ])),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluates a pure-constant dense `Op::Match` into `(lo, span, entries)` with
+/// `otherwise` filling gaps and the trailing sentinel slot `entries[span]`.
+fn wgsl_const_match_table(
+    ty: Type,
+    arms: &[(Vec<i32>, Block)],
+    otherwise: &Block,
+    outer_consts: &std::collections::HashMap<u32, Value>,
+) -> Option<(i32, usize, Vec<Value>)> {
+    let max_span: i64 = match ty {
+        Type::Int | Type::Float | Type::Bool => 256,
+        Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::IVec2 | Type::IVec3 | Type::IVec4 => 128,
+        _ => return None,
+    };
+    let all: Vec<(i32, usize)> = arms
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, (vals, _))| vals.iter().map(move |v| (*v, idx)))
+        .collect();
+    if all.len() < 3 {
+        return None;
+    }
+    let (lo, hi) = all
+        .iter()
+        .fold(None, |bounds: Option<(i32, i32)>, (v, _)| {
+            Some(bounds.map_or((*v, *v), |(lo, hi)| (lo.min(*v), hi.max(*v))))
+        })?;
+    let span_i64 = hi as i64 - lo as i64 + 1;
+    if !(3..=max_span).contains(&span_i64) {
+        return None;
+    }
+    let span = span_i64 as usize;
+    if span > all.len() * 4 + 16 {
+        return None;
+    }
+    let eval_arm = |block: &Block| -> Option<Value> {
+        let mut locals = std::collections::HashMap::new();
+        for inst in &block.body {
+            // Look up operands in locals first, falling back to outer constants.
+            let combined_get = |id: u32| locals.get(&id).or_else(|| outer_consts.get(&id));
+            let val = match &inst.op {
+                Op::Const(_) => eval_const_op(inst, &locals)?,
+                Op::Construct(parts) => {
+                    let mut tmp = std::collections::HashMap::new();
+                    for p in parts {
+                        tmp.insert(p.0, combined_get(p.0)?.clone());
+                    }
+                    eval_const_op(inst, &tmp)?
+                }
+                Op::Unary(UnaryOp::Neg, a) => {
+                    let mut tmp = std::collections::HashMap::new();
+                    tmp.insert(a.0, combined_get(a.0)?.clone());
+                    eval_const_op(inst, &tmp)?
+                }
+                _ => return None,
+            };
+            locals.insert(inst.id.0, val);
+        }
+        locals
+            .get(&block.result.0)
+            .or_else(|| outer_consts.get(&block.result.0))
+            .cloned()
+    };
+    let default_val = eval_arm(otherwise)?;
+    let mut arm_vals = Vec::with_capacity(arms.len());
+    for (_, arm) in arms {
+        arm_vals.push(eval_arm(arm)?);
+    }
+    let mut entries = vec![default_val; span + 1];
+    for (v, arm_idx) in &all {
+        let slot = (*v as i64 - lo as i64) as usize;
+        entries[slot] = arm_vals[*arm_idx].clone();
+    }
+    Some((lo, span, entries))
 }
 
 /// Whether `ty` contains a `Bool` (directly or inside a struct), which SPIR-V
@@ -637,10 +832,12 @@ impl Emitter<'_> {
                     _ => 1,
                 };
                 if self.subgroup_group {
-                    self.line(
-                        depth,
-                        "if (subgroupAny(fail_code != 0u)) { group_failed = true; fail_code = select(fail_code, 4u, fail_code == 0u); }",
-                    );
+                    if self.module_can_fail {
+                        self.line(
+                            depth,
+                            "if (subgroupAny(fail_code != 0u)) { group_failed = true; fail_code = select(fail_code, 4u, fail_code == 0u); }",
+                        );
+                    }
                     let lane_var = format!("sg_l_{}", id.0);
                     self.line(
                         depth,
@@ -747,9 +944,14 @@ impl Emitter<'_> {
             Op::Unary(UnaryOp::Neg, a) if self.type_of(*a).order().is_some() => {
                 format!("({} * -1.0)", v(a))
             }
-            // Integer negation records the least integer's overflow.
+            // Integer negation records the least integer's overflow unless
+            // statically proved free of `i32::MIN` overflow.
             Op::Unary(UnaryOp::Neg, a) if ty.is_int_kind() => {
-                format!("neg_{}({})", checked_name(*ty), v(a))
+                if !ty.is_64bit() && self.safety.no_overflow_int.contains(id) {
+                    format!("(-{})", v(a))
+                } else {
+                    format!("neg_{}({})", checked_name(*ty), v(a))
+                }
             }
             Op::Unary(UnaryOp::Neg, a) => format!("(-{})", v(a)),
             Op::Unary(UnaryOp::Not, a) => format!("(!{})", v(a)),
@@ -857,11 +1059,14 @@ impl Emitter<'_> {
                 if let Some(name) = checked
                     && ty.is_int_kind()
                 {
+                    let safe_ovf = matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                        && !ty.is_64bit()
+                        && self.safety.no_overflow_int.contains(id);
                     let safe_div = matches!(op, BinaryOp::Div | BinaryOp::Rem)
                         && !ty.is_64bit()
                         && (self.const_safe_div.contains(&b.0)
                             || self.safety.safe_div_rem.contains(id));
-                    if !safe_div {
+                    if !safe_ovf && !safe_div {
                         let helper = checked_name(*ty);
                         let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
                         self.line(depth, &format!("let v{}: {ty_name} = {text};", id.0));
@@ -869,6 +1074,9 @@ impl Emitter<'_> {
                     }
                 }
                 match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_vector => {
+                        format!("({} {symbol} {})", widen(a), widen(b))
+                    }
                     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor if long => {
                         format!("({} {symbol} {})", widen(a), widen(b))
                     }
@@ -1125,6 +1333,40 @@ impl Emitter<'_> {
                 arms,
                 otherwise,
             } => {
+                // Columns-table lowering: a dense pure-constant match compiles
+                // to one branchless constant-array lookup with a trailing
+                // default sentinel, eliminating Warp divergence and DXIL bloat.
+                if let Some((lo, span, entries)) =
+                    wgsl_const_match_table(*ty, arms, otherwise, &self.const_vals)
+                {
+                    let items: Vec<String> = entries.iter().map(literal).collect();
+                    // Naga rejects `bitcast<f32>(...)` (used for extreme floats
+                    // near `f32::MAX`) inside module-scope `const` expressions.
+                    if items.iter().all(|s| !s.contains("bitcast<")) {
+                        let lut_name = format!("LUT_{}_m{}", self.fn_name, id.0);
+                        let len = span + 1;
+                        let _ = writeln!(
+                            self.luts,
+                            "const {lut_name}: array<{ty_name}, {len}> = array<{ty_name}, {len}>({});",
+                            items.join(", ")
+                        );
+                        let offset = if lo == 0 {
+                            format!("bitcast<u32>({})", v(scrutinee))
+                        } else {
+                            format!("(bitcast<u32>({}) - {}u)", v(scrutinee), lo as u32)
+                        };
+                        self.line(depth, &format!("let lut_m{} = {lut_name};", id.0));
+                        self.line(
+                            depth,
+                            &format!(
+                                "let v{}: {ty_name} = lut_m{}[min({offset}, {span}u)];",
+                                id.0, id.0
+                            ),
+                        );
+                        self.const_match_tables += 1;
+                        return;
+                    }
+                }
                 if !arms.is_empty()
                     && let Some(callee) = tail_call_callee(otherwise)
                     && arms

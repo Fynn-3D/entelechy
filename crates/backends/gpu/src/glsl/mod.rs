@@ -203,7 +203,8 @@ pub fn emit(module: &Module) -> String {
 /// color targets per pass.
 pub fn emit_passes(module: &Module, packed: &[usize], max_draw_buffers: usize) -> Vec<GlslPass> {
     let written = written_outputs(module);
-    let fails = can_fail(module);
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
+    let fails = crate::wgsl::can_fail_with_safety(module, &safety);
     let mrt_fits = written > 1
         && written + usize::from(fails) <= max_draw_buffers.max(1)
         && module
@@ -214,7 +215,7 @@ pub fn emit_passes(module: &Module, packed: &[usize], max_draw_buffers: usize) -
             .all(|port| port.ty.schema.is_wide() && port.ty.schema.value_words() == 4);
     if written == 1 || mrt_fits {
         let outputs: Vec<usize> = (0..written).collect();
-        let raw = emit_pass_source(module, packed, &outputs, fails);
+        let raw = emit_pass_source(module, &safety, packed, &outputs, fails);
         return vec![GlslPass {
             source: pruned(&raw),
             outputs,
@@ -225,7 +226,7 @@ pub fn emit_passes(module: &Module, packed: &[usize], max_draw_buffers: usize) -
         .map(|k| {
             let pass_fails = k == 0 && fails;
             let outputs = vec![k];
-            let raw = emit_pass_source(module, packed, &outputs, pass_fails);
+            let raw = emit_pass_source(module, &safety, packed, &outputs, pass_fails);
             GlslPass {
                 source: pruned(&raw),
                 outputs,
@@ -235,7 +236,13 @@ pub fn emit_passes(module: &Module, packed: &[usize], max_draw_buffers: usize) -
         .collect()
 }
 
-fn emit_pass_source(module: &Module, packed: &[usize], outputs: &[usize], fails: bool) -> String {
+fn emit_pass_source(
+    module: &Module,
+    safety: &entelechy_ir::proof::SafetyFacts,
+    packed: &[usize],
+    outputs: &[usize],
+    fails: bool,
+) -> String {
     let mut out = String::with_capacity(4096);
     emit_preamble(&mut out, module, packed, outputs, fails);
     for (index, function) in module.functions.iter().enumerate() {
@@ -243,6 +250,7 @@ fn emit_pass_source(module: &Module, packed: &[usize], outputs: &[usize], fails:
             &mut out,
             module,
             function,
+            &safety.functions[index],
             &function_name(index),
             None,
             packed,
@@ -253,6 +261,7 @@ fn emit_pass_source(module: &Module, packed: &[usize], outputs: &[usize], fails:
         &mut out,
         module,
         &module.entry,
+        &safety.entry,
         "entry",
         Some(outputs),
         packed,

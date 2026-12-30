@@ -5006,8 +5006,35 @@ fn subgroup_group_exchanges_match_cpu_across_sizes_types_failures_and_fallback()
             caps,
         );
         assert!(
-            native_wgsl.contains("subgroupShuffle(") && native_wgsl.contains("subgroupAny("),
-            "expected subgroup shuffle codegen:\n{native_wgsl}"
+            native_wgsl.contains("subgroupShuffle(") && !native_wgsl.contains("subgroupAny("),
+            "expected zero-fail subgroup shuffle without failure ballot:\n{native_wgsl}"
+        );
+        // When arithmetic inside the subgroup kernel can fail, failure propagation
+        // via `subgroupAny(` must still be emitted.
+        let failing_probe = compile(
+            "kernel test.sg_probe_fail@1 {
+                requires { field.write; }
+                param n: Int = 1;
+                output out: Rows<Int>;
+                group 32 {
+                    let x = n + element();
+                    return exchange(x, lane() ^ 1);
+                }
+            }",
+        )
+        .unwrap();
+        let failing_wgsl = entelechy_gpu::wgsl::emit_full_with_subgroups(
+            &failing_probe,
+            &[],
+            &[],
+            entelechy_gpu::wgsl::Longs::Native,
+            entelechy_gpu::wgsl::Half::High,
+            true,
+            caps,
+        );
+        assert!(
+            failing_wgsl.contains("subgroupShuffle(") && failing_wgsl.contains("subgroupAny("),
+            "expected subgroup shuffle + failure ballot for failing kernel:\n{failing_wgsl}"
         );
         assert!(
             !native_wgsl.contains("var<workgroup>") && !native_wgsl.contains("workgroupBarrier()"),
@@ -11614,4 +11641,140 @@ kernel test.wgsl_batch_scope@1 {
             );
         }
     }
+}
+
+#[test]
+fn gpu_phase_g1_zero_fail_lut_and_compile_notes_match_cpu() {
+    let Ok(gpu) = GpuBackend::new() else {
+        return;
+    };
+    let safe_src = "kernel test.gpu_g1_lut@1 {
+        requires { field.read; field.write; }
+        input ops: Rows<Int>;
+        output color: Rows<Vec4>;
+        compute {
+            let raw = sample(ops);
+            let cycles = match raw {
+                -2 => 11,
+                -1 => 22,
+                0 => 4,
+                1 => 7,
+                2 | 3 => 12,
+                5 => 16,
+                _ => 99,
+            };
+            let pal = match raw & 7 {
+                0 => vec4(0.1, 0.2, 0.3, 1.0),
+                1 => vec4(0.4, 0.5, 0.6, 1.0),
+                2 => vec4(0.7, 0.8, 0.9, 1.0),
+                3 => vec4(1.0, 0.0, 0.5, 1.0),
+                _ => vec4(0.0, 0.0, 0.0, 1.0),
+            };
+            let lo = raw & 255;
+            let hi = (raw >>> 8) & 255;
+            let packed = (hi << 8) | lo;
+            let prod = packed * 3 - lo + (cycles & 255);
+            return pal + vec4(float(prod), float(-lo), 0.0, 0.0);
+        }
+    }";
+    let safe_mod = compile(safe_src).expect("compile safe");
+    assert!(
+        !entelechy_gpu::wgsl::can_fail(&safe_mod),
+        "all masked/bounded integer ops should prove zero-fail on GPU"
+    );
+    let wgsl = entelechy_gpu::wgsl::emit(&safe_mod);
+    assert!(
+        !wgsl.contains("var<storage, read_write> failure")
+            && !wgsl.contains("add_i32(")
+            && !wgsl.contains("sub_i32(")
+            && !wgsl.contains("mul_i32(")
+            && !wgsl.contains("neg_i32("),
+        "zero-fail WGSL must omit failure buffer and checked int helpers:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("const LUT_") && !wgsl.contains("switch ("),
+        "dense pure-constant matches must lower to WGSL const LUT arrays:\n{wgsl}"
+    );
+    let glsl_passes = entelechy_gpu::glsl::emit_passes(&safe_mod, &[], 4);
+    assert!(!glsl_passes[0].fails, "GLSL pass must also prove zero-fail");
+
+    // Execute on real GPU and compare bit-exact against CPU across negative /
+    // out-of-range / `i32::MIN` / `i32::MAX` scrutinees.
+    let raw_inputs: Vec<i32> = vec![i32::MIN, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 1024, i32::MAX];
+    let in_words: Vec<u32> = raw_inputs.iter().map(|&v| v as u32).collect();
+    let in_field = entelechy_abi::FieldData::from_storage(
+        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+        Domain::Rows(in_words.len() as u32),
+        in_words,
+    )
+    .expect("in field");
+
+    let run_backend = |use_gpu: bool| -> Vec<u32> {
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let h_in = host.adopt(in_field.clone()).expect("adopt");
+        let caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let inv = Invocation {
+            inputs: vec![h_in],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(raw_inputs.len() as u32),
+        };
+        let outs = {
+            let mut scope = Scope::new(&mut host, caps);
+            if use_gpu {
+                let prep = gpu.prepare(&safe_mod).expect("gpu prepare");
+                gpu.execute(prep.as_ref(), &safe_mod, &inv, &mut scope)
+                    .expect("gpu exec")
+            } else {
+                entelechy_cpu::CpuBackend
+                    .execute(&safe_mod, &inv, &mut scope)
+                    .expect("cpu exec")
+            }
+        };
+        if use_gpu {
+            let h = outs[0];
+            let byte_len = host
+                .schema(h)
+                .unwrap()
+                .storage_words(host.domain(h).unwrap().count())
+                * 4;
+            let device = host.resident(h).unwrap().expect("gpu resident");
+            Backend::download(&gpu, device, byte_len).expect("download")
+        } else {
+            host.data(outs[0]).expect("out").storage().to_vec()
+        }
+    };
+    assert_eq!(run_backend(true), run_backend(false));
+
+    // Also compile an unconstrained failing kernel and confirm `CompileNote`
+    // distinguishes `zero-fail` from `can_fail_sync`.
+    let fail_mod = compile(
+        "kernel test.gpu_g1_fail@1 {
+            requires { field.write; }
+            param a: Int = 1;
+            param b: Int = 2;
+            output out: Rows<Int>;
+            compute { return a + b; }
+        }",
+    )
+    .expect("compile fail");
+    assert!(entelechy_gpu::wgsl::can_fail(&fail_mod));
+    let fail_prep = gpu.prepare(&fail_mod).expect("prep fail");
+    gpu.finish(fail_prep.as_ref());
+
+    let notes = gpu.compile_notes();
+    let safe_note = notes
+        .iter()
+        .find(|n| n.kernel == "test.gpu_g1_lut@1")
+        .expect("safe GPU compile note");
+    assert!(safe_note.loss.is_none(), "got {safe_note:?}");
+    assert!(safe_note.elided_checks >= 3, "got {safe_note:?}");
+    assert!(safe_note.const_match_tables >= 2, "got {safe_note:?}");
+
+    let fail_note = notes
+        .iter()
+        .find(|n| n.kernel == "test.gpu_g1_fail@1")
+        .expect("fail GPU compile note");
+    assert_eq!(fail_note.loss.as_deref(), Some("can_fail_sync"));
 }

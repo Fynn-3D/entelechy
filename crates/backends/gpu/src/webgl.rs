@@ -1216,7 +1216,7 @@ impl Backend for WebGlBackend {
             || module.manifest.mode != Mode::Map
             || module.manifest.outputs.len() != 1
             || self.measured.load(Ordering::Relaxed)
-            || wgsl::can_fail(module)
+            || lazy.passes[0].fails
         {
             return None;
         }

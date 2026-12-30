@@ -192,8 +192,9 @@ pub fn emit_reduce_with_caps(
     );
     let outline = OutlineInfo::compute(module);
     let safety = entelechy_ir::proof::derive_safety_facts(module);
+    let module_can_fail = can_fail_with_safety(module, &safety);
     for (index, function) in module.functions.iter().enumerate() {
-        emit_function(
+        let _ = emit_function(
             &mut out,
             module,
             function,
@@ -205,11 +206,12 @@ pub fn emit_reduce_with_caps(
             longs,
             false,
             shader_f16,
+            module_can_fail,
             &outline,
         );
         out.push('\n');
     }
-    emit_function(
+    let _ = emit_function(
         &mut out,
         module,
         merge,
@@ -221,6 +223,7 @@ pub fn emit_reduce_with_caps(
         longs,
         false,
         shader_f16,
+        module_can_fail,
         &outline,
     );
     let element = wgsl_type(element_ty);

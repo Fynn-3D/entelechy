@@ -492,7 +492,11 @@ changed since, which is how a change is shown to cost nothing.",
                     switch("--nodes", "Measures every node as well."),
                     switch(
                         "--jit-notes",
-                        "Prints structured JIT SIMD/fallback notes and proved check elisions.",
+                        "Prints structured JIT/GPU compilation notes, check elisions, and fallbacks.",
+                    ),
+                    switch(
+                        "--compile-notes",
+                        "Alias for --jit-notes: prints structured JIT/GPU compilation notes.",
                     ),
                     window_flag(),
                     valued("--json", "<file>", "Writes the measurement to a file."),

@@ -1097,36 +1097,79 @@ pub const FAILED_BUDGET: u32 = 3;
 
 /// Whether the module's integer arithmetic can fail (`+ - *` overflow,
 /// `/ %` `udiv` `urem` by zero, `-` of the least integer) or its work is
-/// accounted. Only such a module's passes record failures.
+/// accounted, after subtracting operations statically proved safe by
+/// [`entelechy_ir::proof::derive_safety_facts`]. Only such a module's passes
+/// bind a failure record and wait for failure readback.
 pub fn can_fail(module: &Module) -> bool {
-    // An accounted module fails when its loops exceed the budget.
-    module.accounted()
-        || module
-            .functions
-            .iter()
-            .chain([&module.entry])
-            .chain(module.merge.iter())
-            .chain(module.init.iter())
-            .any(|function| function.body.iter().any(fails_within))
+    if module.accounted() {
+        return true;
+    }
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
+    can_fail_with_safety(module, &safety)
 }
 
-/// Whether an instruction or any nested one can fail.
-fn fails_within(instruction: &Instruction) -> bool {
-    let nested = |blocks: &[&Block]| {
-        blocks
-            .iter()
-            .any(|block| block.body.iter().any(fails_within))
-    };
-    let blocks = instruction.op.blocks();
-    if blocks.is_empty() {
-        fails(&instruction.op, instruction.ty)
-    } else {
-        nested(&blocks)
+/// Same as [`can_fail`] using precomputed [`entelechy_ir::proof::SafetyFacts`].
+pub fn can_fail_with_safety(module: &Module, safety: &entelechy_ir::proof::SafetyFacts) -> bool {
+    module.accounted() || unproven_fail_count(module, safety) > 0
+}
+
+/// Number of integer arithmetic instructions across `module` that were NOT
+/// statically proved free of overflow / division-by-zero / `MIN / -1` traps.
+pub fn unproven_fail_count(module: &Module, safety: &entelechy_ir::proof::SafetyFacts) -> usize {
+    let mut count = count_fails_in(&module.entry.body, &safety.entry);
+    for (i, func) in module.functions.iter().enumerate() {
+        if let Some(fs) = safety.functions.get(i) {
+            count += count_fails_in(&func.body, fs);
+        }
+    }
+    if let Some(merge) = &module.merge {
+        count += count_fails_in(&merge.body, &safety.merge);
+    }
+    if let Some(init) = &module.init {
+        count += count_fails_in(&init.body, &safety.init);
+    }
+    count
+}
+
+fn count_fails_in(body: &[Instruction], safety: &entelechy_ir::proof::FunctionSafety) -> usize {
+    let mut total = 0usize;
+    for inst in body {
+        let blocks = inst.op.blocks();
+        if blocks.is_empty() {
+            if op_can_fail_with_safety(inst, safety) {
+                total += 1;
+            }
+        } else {
+            for block in blocks {
+                total += count_fails_in(&block.body, safety);
+            }
+        }
+    }
+    total
+}
+
+fn op_can_fail_with_safety(
+    inst: &Instruction,
+    safety: &entelechy_ir::proof::FunctionSafety,
+) -> bool {
+    match &inst.op {
+        Op::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, ..)
+        | Op::Unary(UnaryOp::Neg, _)
+            if inst.ty.is_int_kind() =>
+        {
+            inst.ty.is_64bit() || !safety.no_overflow_int.contains(&inst.id)
+        }
+        Op::Binary(BinaryOp::Div | BinaryOp::Rem, ..) if inst.ty.is_int_kind() => {
+            inst.ty.is_64bit() || !safety.safe_div_rem.contains(&inst.id)
+        }
+        Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => true,
+        _ => false,
     }
 }
 
-/// Whether one operation of result type `ty` can fail.
-fn fails(op: &Op, ty: Type) -> bool {
+/// Whether one operation of result type `ty` can fail conservatively (without
+/// consulting static [`SafetyFacts`]), used for branch speculation and outlining.
+pub(crate) fn fails(op: &Op, ty: Type) -> bool {
     match op {
         Op::Binary(
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
