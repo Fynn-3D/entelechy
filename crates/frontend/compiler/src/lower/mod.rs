@@ -1138,7 +1138,7 @@ fn lower_function_body(
     name: &str,
 ) -> Result<(Function, Vec<(Capability, String)>), CompileError> {
     let structs = shared.structs;
-    let mut builder = Builder::new(shared, false, name, fields);
+    let mut builder = Box::new(Builder::new(shared, false, name, fields));
     builder.needs = Some(RefCell::new(Vec::new()));
     builder.type_env = generics.into_iter().collect();
     builder.const_env = consts.into_iter().collect();
@@ -2541,6 +2541,7 @@ impl<'a> Builder<'a> {
     /// Inlines a compile-time higher-order `fn(...) -> ...` parameter call with
     /// full lexical scoping (lambdas see only their parameters, captured values,
     /// and kernel uniform `param`s — never the callee's internal locals).
+    #[inline(never)]
     pub(super) fn call_fn_arg(
         &mut self,
         name: &str,

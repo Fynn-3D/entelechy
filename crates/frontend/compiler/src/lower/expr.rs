@@ -83,6 +83,9 @@ impl Builder<'_> {
     }
 
     /// [`Builder::value`], its place unrecorded.
+    /// Keeps common leaf, binary, and call expressions in a small frame while
+    /// outlining compound forms so `MAX_NESTING` recursive calls stay well
+    /// inside Wasm32's 1 MiB shadow stack.
     fn value_here(&mut self, expr: &Expr) -> Result<ValueId, CompileError> {
         match &expr.kind {
             ExprKind::Float(value) => {
@@ -99,6 +102,22 @@ impl Builder<'_> {
             ExprKind::Name(name) => self.name(name, expr.span),
             ExprKind::Neg(inner) => self.unary(UnaryOp::Neg, "-", inner, expr.span),
             ExprKind::Not(inner) => self.unary(UnaryOp::Not, "!", inner, expr.span),
+            ExprKind::Binary(op, left, right)
+                if !matches!(
+                    op,
+                    entelechy_language::BinaryOp::And | entelechy_language::BinaryOp::Or
+                ) =>
+            {
+                self.lower_binary(*op, left, right, expr.span)
+            }
+            ExprKind::Call(name, args) => self.call(name, args, expr.span),
+            _ => self.value_here_complex(expr),
+        }
+    }
+
+    #[inline(never)]
+    fn value_here_complex(&mut self, expr: &Expr) -> Result<ValueId, CompileError> {
+        match &expr.kind {
             // `&&` and `||` short-circuit, lowered as an `if` whose one
             // arm runs: `n != 0 && x / n > 1` divides only when `n` is
             // not zero.
@@ -152,110 +171,6 @@ impl Builder<'_> {
                         otherwise,
                     },
                 ))
-            }
-            ExprKind::Binary(op, left, right) => {
-                let op = match op {
-                    entelechy_language::BinaryOp::Add => BinaryOp::Add,
-                    entelechy_language::BinaryOp::Sub => BinaryOp::Sub,
-                    entelechy_language::BinaryOp::Mul => BinaryOp::Mul,
-                    entelechy_language::BinaryOp::Div => BinaryOp::Div,
-                    entelechy_language::BinaryOp::Rem => BinaryOp::Rem,
-                    entelechy_language::BinaryOp::Less => BinaryOp::Less,
-                    entelechy_language::BinaryOp::LessEqual => BinaryOp::LessEqual,
-                    entelechy_language::BinaryOp::Greater => BinaryOp::Greater,
-                    entelechy_language::BinaryOp::GreaterEqual => BinaryOp::GreaterEqual,
-                    entelechy_language::BinaryOp::Equal => BinaryOp::Equal,
-                    entelechy_language::BinaryOp::NotEqual => BinaryOp::NotEqual,
-                    entelechy_language::BinaryOp::And => BinaryOp::And,
-                    entelechy_language::BinaryOp::Or => BinaryOp::Or,
-                    entelechy_language::BinaryOp::BitAnd => BinaryOp::BitAnd,
-                    entelechy_language::BinaryOp::BitOr => BinaryOp::BitOr,
-                    entelechy_language::BinaryOp::BitXor => BinaryOp::BitXor,
-                    entelechy_language::BinaryOp::Shl => BinaryOp::Shl,
-                    entelechy_language::BinaryOp::Shr => BinaryOp::Shr,
-                    entelechy_language::BinaryOp::Ushr => BinaryOp::Ushr,
-                };
-                let left = self.value(left)?;
-                let right = self.value(right)?;
-                // Written numbers meet as their exact values.
-                if let Some(folded) = self.fold_written(op, left, right) {
-                    self.mark_large(folded, expr.span);
-                    return Ok(folded);
-                }
-                // What was written, for a refusal to name.
-                let written = (self.ty(left), self.ty(right));
-                let mut pair = [left, right];
-                self.adapt_all(&mut pair);
-                let [left, right] = pair;
-                // A product of matrices is its formula.
-                if op == BinaryOp::Mul
-                    && let Some(product) = self.matrix_product(left, right)
-                {
-                    return Ok(product);
-                }
-                let ty = op
-                    .result_type(self.ty(left), self.ty(right))
-                    .ok_or_else(|| {
-                        let (a, b) = written;
-                        // Two widths of one kind meet through a conversion.
-                        let widths = [a.scalar(), b.scalar()];
-                        let hint = self.truncated_hint(&[left, right]);
-                        // Two kinds of number meet through a conversion:
-                        // each that makes the operation hold is named, a
-                        // scalar beside a vector converting alone.
-                        let convert = |ty: Option<Type>| match ty {
-                            Some(Type::Float) => Some("float"),
-                            Some(Type::Int) => Some("int"),
-                            Some(Type::Double) => Some("double"),
-                            Some(Type::Long) => Some("long"),
-                            _ => None,
-                        };
-                        let vector = |ty: Type| ty.scalar() != Some(ty);
-                        let called = |ty: Type| match convert(Some(ty)) {
-                            Some(name) => name.to_owned(),
-                            None => ty.to_string(),
-                        };
-                        // `from` converted to `kind`, where `op` then holds.
-                        let joins = |from: Type, other: Type, kind: Type, first: bool| {
-                            let to = from.with_scalar(kind)?;
-                            let (x, y) = if first { (to, other) } else { (other, to) };
-                            op.result_type(x, y)?;
-                            Some(format!(
-                                "`{}(..)` the {}",
-                                convert(Some(kind))?,
-                                called(from)
-                            ))
-                        };
-                        let hint = match (widths[0], widths[1]) {
-                            _ if !hint.is_empty() => hint.to_owned(),
-                            (Some(x), Some(y))
-                                if x != y
-                                    && convert(Some(x)).is_some()
-                                    && convert(Some(y)).is_some() =>
-                            {
-                                let mut ways = Vec::new();
-                                if !vector(b) || vector(a) {
-                                    ways.extend(joins(b, a, x, false));
-                                }
-                                if !vector(a) || vector(b) {
-                                    ways.extend(joins(a, b, y, true));
-                                }
-                                match ways.as_slice() {
-                                    [] => String::new(),
-                                    [one] => format!("; convert: {one}"),
-                                    [one, other, ..] => format!(
-                                        "; they meet through a conversion: {one}, or {other}"
-                                    ),
-                                }
-                            }
-                            _ => String::new(),
-                        };
-                        semantic(
-                            expr.span,
-                            format!("cannot apply `{}` to {a} and {b}{hint}", op.symbol()),
-                        )
-                    })?;
-                Ok(self.emit(ty, Op::Binary(op, left, right)))
             }
             ExprKind::Member(inner, member) => {
                 // An enum's variant: unit-only `Phase.Walk` is an `Int`;
@@ -566,7 +481,16 @@ impl Builder<'_> {
                 }
                 Ok(self.emit(element, Op::Subscript(array_id, index_id)))
             }
-            ExprKind::Call(name, args) => self.call(name, args, expr.span),
+            ExprKind::Float(_)
+            | ExprKind::Int(_)
+            | ExprKind::Double(_)
+            | ExprKind::Long(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Name(_)
+            | ExprKind::Neg(_)
+            | ExprKind::Not(_)
+            | ExprKind::Binary(..)
+            | ExprKind::Call(..) => unreachable!("handled in value_here"),
             ExprKind::Struct { name, base, fields } => {
                 if self.resolve_adt(name)?.is_some() {
                     return Err(semantic(
@@ -2500,6 +2424,127 @@ impl Builder<'_> {
             .result_type(ty)
             .ok_or_else(|| semantic(span, format!("cannot apply `{symbol}` to {ty}")))?;
         Ok(self.emit(result, Op::Unary(op, inner)))
+    }
+
+    #[inline(never)]
+    fn lower_binary(
+        &mut self,
+        op: entelechy_language::BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+    ) -> Result<ValueId, CompileError> {
+        let op = match op {
+            entelechy_language::BinaryOp::Add => BinaryOp::Add,
+            entelechy_language::BinaryOp::Sub => BinaryOp::Sub,
+            entelechy_language::BinaryOp::Mul => BinaryOp::Mul,
+            entelechy_language::BinaryOp::Div => BinaryOp::Div,
+            entelechy_language::BinaryOp::Rem => BinaryOp::Rem,
+            entelechy_language::BinaryOp::Less => BinaryOp::Less,
+            entelechy_language::BinaryOp::LessEqual => BinaryOp::LessEqual,
+            entelechy_language::BinaryOp::Greater => BinaryOp::Greater,
+            entelechy_language::BinaryOp::GreaterEqual => BinaryOp::GreaterEqual,
+            entelechy_language::BinaryOp::Equal => BinaryOp::Equal,
+            entelechy_language::BinaryOp::NotEqual => BinaryOp::NotEqual,
+            entelechy_language::BinaryOp::And => BinaryOp::And,
+            entelechy_language::BinaryOp::Or => BinaryOp::Or,
+            entelechy_language::BinaryOp::BitAnd => BinaryOp::BitAnd,
+            entelechy_language::BinaryOp::BitOr => BinaryOp::BitOr,
+            entelechy_language::BinaryOp::BitXor => BinaryOp::BitXor,
+            entelechy_language::BinaryOp::Shl => BinaryOp::Shl,
+            entelechy_language::BinaryOp::Shr => BinaryOp::Shr,
+            entelechy_language::BinaryOp::Ushr => BinaryOp::Ushr,
+        };
+        let left = self.value(left)?;
+        let right = self.value(right)?;
+        // Written numbers meet as their exact values.
+        if let Some(folded) = self.fold_written(op, left, right) {
+            self.mark_large(folded, span);
+            return Ok(folded);
+        }
+        // What was written, for a refusal to name.
+        let written = (self.ty(left), self.ty(right));
+        let mut pair = [left, right];
+        self.adapt_all(&mut pair);
+        let [left, right] = pair;
+        // A product of matrices is its formula.
+        if op == BinaryOp::Mul
+            && let Some(product) = self.matrix_product(left, right)
+        {
+            return Ok(product);
+        }
+        let Some(ty) = op.result_type(self.ty(left), self.ty(right)) else {
+            return Err(self.binary_type_error(op, left, right, written, span));
+        };
+        Ok(self.emit(ty, Op::Binary(op, left, right)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn binary_type_error(
+        &self,
+        op: BinaryOp,
+        left: ValueId,
+        right: ValueId,
+        written: (Type, Type),
+        span: Span,
+    ) -> CompileError {
+        let (a, b) = written;
+        // Two widths of one kind meet through a conversion.
+        let widths = [a.scalar(), b.scalar()];
+        let hint = self.truncated_hint(&[left, right]);
+        // Two kinds of number meet through a conversion:
+        // each that makes the operation hold is named, a
+        // scalar beside a vector converting alone.
+        let convert = |ty: Option<Type>| match ty {
+            Some(Type::Float) => Some("float"),
+            Some(Type::Int) => Some("int"),
+            Some(Type::Double) => Some("double"),
+            Some(Type::Long) => Some("long"),
+            _ => None,
+        };
+        let vector = |ty: Type| ty.scalar() != Some(ty);
+        let called = |ty: Type| match convert(Some(ty)) {
+            Some(name) => name.to_owned(),
+            None => ty.to_string(),
+        };
+        // `from` converted to `kind`, where `op` then holds.
+        let joins = |from: Type, other: Type, kind: Type, first: bool| {
+            let to = from.with_scalar(kind)?;
+            let (x, y) = if first { (to, other) } else { (other, to) };
+            op.result_type(x, y)?;
+            Some(format!(
+                "`{}(..)` the {}",
+                convert(Some(kind))?,
+                called(from)
+            ))
+        };
+        let hint = match (widths[0], widths[1]) {
+            _ if !hint.is_empty() => hint.to_owned(),
+            (Some(x), Some(y))
+                if x != y && convert(Some(x)).is_some() && convert(Some(y)).is_some() =>
+            {
+                let mut ways = Vec::new();
+                if !vector(b) || vector(a) {
+                    ways.extend(joins(b, a, x, false));
+                }
+                if !vector(a) || vector(b) {
+                    ways.extend(joins(a, b, y, true));
+                }
+                match ways.as_slice() {
+                    [] => String::new(),
+                    [one] => format!("; convert: {one}"),
+                    [one, other, ..] => {
+                        format!("; they meet through a conversion: {one}, or {other}")
+                    }
+                }
+            }
+            _ => String::new(),
+        };
+        semantic(
+            span,
+            format!("cannot apply `{}` to {a} and {b}{hint}", op.symbol()),
+        )
     }
 }
 

@@ -185,12 +185,17 @@ function normalizeRelPath(rawPath, rootAbs, rootRel) {
   const slash = trimmed.replace(/\\/g, "/");
   const absNorm = typeof rootAbs === "string" ? rootAbs.replace(/\\/g, "/") : "";
   const relName = (rootRel || "scene.esn").replace(/\\/g, "/");
-  if (absNorm && slash.toLowerCase() === absNorm.toLowerCase()) {
+  // On macOS, `/var`, `/tmp`, and `/etc` are symlinks to `/private/...`;
+  // canonicalized paths from `trial` must match uncanonicalized `rootAbs`.
+  const stripMacPrivate = (p) => p.replace(/^\/private(?=\/(?:var|tmp|etc)\/)/i, "");
+  const slashCmp = stripMacPrivate(slash);
+  const absCmp = stripMacPrivate(absNorm);
+  if (absCmp && slashCmp.toLowerCase() === absCmp.toLowerCase()) {
     return relName;
   }
-  const absDir = absNorm.includes("/") ? absNorm.slice(0, absNorm.lastIndexOf("/") + 1) : "";
-  if (absDir && slash.toLowerCase().startsWith(absDir.toLowerCase())) {
-    const sub = slash.slice(absDir.length).replace(/^\/+/, "");
+  const absDir = absCmp.includes("/") ? absCmp.slice(0, absCmp.lastIndexOf("/") + 1) : "";
+  if (absDir && slashCmp.toLowerCase().startsWith(absDir.toLowerCase())) {
+    const sub = slashCmp.slice(absDir.length).replace(/^\/+/, "");
     return sub || relName;
   }
   if (/^fork:\/\//i.test(slash)) {

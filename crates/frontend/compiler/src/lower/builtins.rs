@@ -172,6 +172,69 @@ impl Builder<'_> {
         if let Some(binding) = self.fn_args.get(name).cloned() {
             return self.call_fn_arg(name, binding, args, span);
         }
+        if matches!(
+            name,
+            "put"
+                | "emit"
+                | "lane"
+                | "exchange"
+                | "sample"
+                | "at"
+                | "fetch"
+                | "at_linear"
+                | "at_repeat"
+                | "count"
+                | "size"
+                | "element"
+                | "coord"
+                | "domain"
+                | "time"
+                | "clock"
+                | "rate"
+                | "queued"
+                | "window"
+                | "scale"
+                | "pointer"
+                | "pointer_down"
+                | "button"
+                | "stick"
+                | "wheel"
+                | "key"
+                | "typed"
+                | "index"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "dvec2"
+                | "dvec3"
+                | "dvec4"
+                | "lvec2"
+                | "lvec3"
+                | "icoord"
+                | "idomain"
+                | "isize"
+                | "mat2"
+                | "mat3"
+                | "mat4"
+                | "dmat2"
+                | "dmat3"
+                | "dmat4"
+        ) {
+            return self.call_dispatched(name, args, span);
+        }
+        self.call_user_or_math(name, args, span)
+    }
+
+    #[inline(never)]
+    fn call_dispatched(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<ValueId, CompileError> {
         match name {
             "put" => {
                 // A write belongs to a step: the entry, or a function it
@@ -779,144 +842,161 @@ impl Builder<'_> {
                 }
                 Ok(self.emit(ty, Op::Construct(columns)))
             }
-            _ => {
-                // The document's functions first: one may stand for a
-                // math builtin of its name.
-                let found = self.function_index(name, span)?.map(|index| {
-                    let functions = self.shared.functions.borrow();
-                    let function = &functions[index as usize].1;
-                    (
-                        index as usize,
-                        function.args.clone(),
-                        function.result_type(),
-                    )
-                });
-                if let Some((index, expected, ret)) = found {
-                    // A function of a builtin's name stands for it in its
-                    // own document: a call that fits the builtin and not the
-                    // function says which it met.
-                    let hiding = |error: CompileError| match error {
-                        CompileError::Semantic {
-                            span,
-                            message,
-                            declaration,
-                        } if crate::help::builtin(name).is_some() => CompileError::Semantic {
-                            span,
-                            message: format!(
-                                "{message}; this `{name}` is the document's own function, which hides the builtin `{name}`"
-                            ),
-                            declaration,
-                        },
-                        other => other,
-                    };
-                    self.arity(name, args, expected.len(), span)
-                        .map_err(hiding)?;
-                    let mut ids = Vec::with_capacity(args.len());
-                    for (arg, expected) in args.iter().zip(expected) {
-                        let id = self.value(arg)?;
-                        let id = self.adapt(id, expected);
-                        if self.ty(id) != expected {
-                            return Err(hiding(semantic(
-                                arg.span,
-                                format!(
-                                    "`{name}` expects {} here, found {}",
-                                    self.describe(expected),
-                                    self.describe(self.ty(id))
-                                ),
-                            )));
-                        }
-                        ids.push(id);
-                    }
-                    self.called(index as u32, span)?;
-                    return Ok(self.emit(ret, Op::Call(index as u32, ids)));
-                }
-                if let Some((_, template)) = self.shared.templates.get(name) {
-                    return self.instantiate(template, args, span);
-                }
-                if YIELDING.contains(&name) {
-                    self.require(name, Capability::InputRead, span)?;
-                    self.arity(name, args, 0, span)?;
-                    return Ok(self.emit(Type::Int, Op::Pads));
-                }
-                if COMPOSED.contains(&name) {
-                    return self.composed(name, args, span);
-                }
-                if FORMULAS.contains(&name) {
-                    let mut ids = args
-                        .iter()
-                        .map(|arg| self.value(arg))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.adapt_all(&mut ids);
-                    return self.formula(name, &ids).ok_or_else(|| {
-                        let list = ids
-                            .iter()
-                            .map(|id| self.ty(*id).to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        semantic(span, format!("`{name}` cannot be applied to ({list})"))
-                    });
-                }
-                if let Some(intrinsic) = Intrinsic::from_name(name) {
-                    let mut ids = args
-                        .iter()
-                        .map(|arg| self.value(arg))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.adapt_all(&mut ids);
-                    let types = ids.iter().map(|id| self.ty(*id)).collect::<Vec<_>>();
-                    // A value converted to its own kind is itself, a
-                    // written number's width fixed as a `let` fixes it.
-                    let kind = match intrinsic {
-                        Intrinsic::ToFloat => Some(Type::Float),
-                        Intrinsic::ToInt => Some(Type::Int),
-                        Intrinsic::ToDouble => Some(Type::Double),
-                        Intrinsic::ToLong => Some(Type::Long),
-                        _ => None,
-                    };
-                    if let (Some(kind), [id], [ty]) = (kind, ids.as_slice(), types.as_slice())
-                        && ty.scalar() == Some(kind)
-                    {
-                        self.fix_width(*id)?;
-                        return Ok(*id);
-                    }
-                    let ty = intrinsic.result_type(&types).ok_or_else(|| {
-                        let list = types
-                            .iter()
-                            .map(|ty| ty.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        semantic(span, format!("`{name}` cannot be applied to ({list})"))
-                    })?;
-                    return Ok(self.emit(ty, Op::Intrinsic(intrinsic, ids)));
-                }
-                // A call its document sees no declaration of is written
-                // as its source writes it.
-                let name = entelechy_language::written_name(name);
-                // The Kernel's functions, then every builtin via `help`;
-                // not one of the name itself, which this call's document
-                // does not see.
-                let mut declared: Vec<&str> = self
-                    .shared
-                    .plain
-                    .keys()
-                    .chain(self.shared.templates.keys())
-                    .copied()
-                    .filter(|declared| *declared != name)
-                    .collect();
-                declared.sort_unstable();
-                let near = entelechy_language::nearest(name, declared)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        entelechy_language::nearest(name, crate::help::similar(name))
-                            .map(str::to_owned)
-                    });
-                let suggestion = entelechy_language::suggestion(near.as_deref());
-                Err(semantic(
-                    span,
-                    format!(
-                        "`{name}` is not a builtin, intrinsic, or function of this document or one it uses{suggestion}"
-                    ),
-                ))
-            }
+            _ => self.call_user_or_math(name, args, span),
         }
+    }
+
+    #[inline(never)]
+    fn call_user_or_math(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<ValueId, CompileError> {
+        // The document's functions first: one may stand for a
+        // math builtin of its name.
+        let found = self.function_index(name, span)?.map(|index| {
+            let functions = self.shared.functions.borrow();
+            let function = &functions[index as usize].1;
+            (
+                index as usize,
+                function.args.clone(),
+                function.result_type(),
+            )
+        });
+        if let Some((index, expected, ret)) = found {
+            // A function of a builtin's name stands for it in its
+            // own document: a call that fits the builtin and not the
+            // function says which it met.
+            let hiding = |error: CompileError| match error {
+                CompileError::Semantic {
+                    span,
+                    message,
+                    declaration,
+                } if crate::help::builtin(name).is_some() => CompileError::Semantic {
+                    span,
+                    message: format!(
+                        "{message}; this `{name}` is the document's own function, which hides the builtin `{name}`"
+                    ),
+                    declaration,
+                },
+                other => other,
+            };
+            self.arity(name, args, expected.len(), span)
+                .map_err(hiding)?;
+            let mut ids = Vec::with_capacity(args.len());
+            for (arg, expected) in args.iter().zip(expected) {
+                let id = self.value(arg)?;
+                let id = self.adapt(id, expected);
+                if self.ty(id) != expected {
+                    return Err(hiding(semantic(
+                        arg.span,
+                        format!(
+                            "`{name}` expects {} here, found {}",
+                            self.describe(expected),
+                            self.describe(self.ty(id))
+                        ),
+                    )));
+                }
+                ids.push(id);
+            }
+            self.called(index as u32, span)?;
+            return Ok(self.emit(ret, Op::Call(index as u32, ids)));
+        }
+        self.call_template_or_math(name, args, span)
+    }
+
+    #[inline(never)]
+    fn call_template_or_math(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<ValueId, CompileError> {
+        if let Some((_, template)) = self.shared.templates.get(name) {
+            return self.instantiate(template, args, span);
+        }
+        if YIELDING.contains(&name) {
+            self.require(name, Capability::InputRead, span)?;
+            self.arity(name, args, 0, span)?;
+            return Ok(self.emit(Type::Int, Op::Pads));
+        }
+        if COMPOSED.contains(&name) {
+            return self.composed(name, args, span);
+        }
+        if FORMULAS.contains(&name) {
+            let mut ids = args
+                .iter()
+                .map(|arg| self.value(arg))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.adapt_all(&mut ids);
+            return self.formula(name, &ids).ok_or_else(|| {
+                let list = ids
+                    .iter()
+                    .map(|id| self.ty(*id).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                semantic(span, format!("`{name}` cannot be applied to ({list})"))
+            });
+        }
+        if let Some(intrinsic) = Intrinsic::from_name(name) {
+            let mut ids = args
+                .iter()
+                .map(|arg| self.value(arg))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.adapt_all(&mut ids);
+            let types = ids.iter().map(|id| self.ty(*id)).collect::<Vec<_>>();
+            // A value converted to its own kind is itself, a
+            // written number's width fixed as a `let` fixes it.
+            let kind = match intrinsic {
+                Intrinsic::ToFloat => Some(Type::Float),
+                Intrinsic::ToInt => Some(Type::Int),
+                Intrinsic::ToDouble => Some(Type::Double),
+                Intrinsic::ToLong => Some(Type::Long),
+                _ => None,
+            };
+            if let (Some(kind), [id], [ty]) = (kind, ids.as_slice(), types.as_slice())
+                && ty.scalar() == Some(kind)
+            {
+                self.fix_width(*id)?;
+                return Ok(*id);
+            }
+            let ty = intrinsic.result_type(&types).ok_or_else(|| {
+                let list = types
+                    .iter()
+                    .map(|ty| ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                semantic(span, format!("`{name}` cannot be applied to ({list})"))
+            })?;
+            return Ok(self.emit(ty, Op::Intrinsic(intrinsic, ids)));
+        }
+        // A call its document sees no declaration of is written
+        // as its source writes it.
+        let name = entelechy_language::written_name(name);
+        // The Kernel's functions, then every builtin via `help`;
+        // not one of the name itself, which this call's document
+        // does not see.
+        let mut declared: Vec<&str> = self
+            .shared
+            .plain
+            .keys()
+            .chain(self.shared.templates.keys())
+            .copied()
+            .filter(|declared| *declared != name)
+            .collect();
+        declared.sort_unstable();
+        let near = entelechy_language::nearest(name, declared)
+            .map(str::to_owned)
+            .or_else(|| {
+                entelechy_language::nearest(name, crate::help::similar(name)).map(str::to_owned)
+            });
+        let suggestion = entelechy_language::suggestion(near.as_deref());
+        Err(semantic(
+            span,
+            format!(
+                "`{name}` is not a builtin, intrinsic, or function of this document or one it uses{suggestion}"
+            ),
+        ))
     }
 }
