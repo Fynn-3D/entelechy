@@ -748,3 +748,93 @@ fn reuse_live_loads_replaces_redundant_part_only_when_parent_survives_sweep() {
         "memory input must not rewrite Part into Extract"
     );
 }
+
+#[test]
+fn folds_constant_subscript_to_extract_and_cancels_construct() {
+    let inst = |id, ty, op| Instruction {
+        id: ValueId(id),
+        ty,
+        op,
+    };
+    let arr_ty = Type::Struct(0);
+    let arr_struct = crate::StructDef {
+        name: "[Float; 3]".into(),
+        fields: (0..3)
+            .map(|i| crate::Field {
+                name: i.to_string(),
+                ty: Type::Float,
+            })
+            .collect(),
+        element: Some(Type::Float),
+    };
+    let manifest = crate::Manifest {
+        id: crate::KernelId::new("test.const_subscript", 1).unwrap(),
+        mode: crate::Mode::Map,
+        requires: [crate::Capability::FieldRead, crate::Capability::FieldWrite]
+            .into_iter()
+            .collect(),
+        inputs: vec![crate::Port {
+            name: "x".into(),
+            ty: crate::PortType {
+                element: Type::Float,
+                shape: crate::Shape::Rows,
+                schema: entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+            },
+        }],
+        outputs: vec![crate::Port {
+            name: "out".into(),
+            ty: crate::PortType {
+                element: Type::Float,
+                shape: crate::Shape::Rows,
+                schema: entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+            },
+        }],
+        params: vec![],
+        memories: vec![],
+        budget: crate::DEFAULT_BUDGET,
+    };
+    let module = crate::Module {
+        manifest,
+        structs: vec![arr_struct],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                inst(0, Type::Float, Op::Sample(0)),
+                inst(1, Type::Float, Op::Const(Value::Float(10.0))),
+                inst(2, Type::Float, Op::Const(Value::Float(20.0))),
+                inst(3, arr_ty, Op::Construct(vec![ValueId(0), ValueId(1), ValueId(2)])),
+                // Negative index clamps to 0 -> Sample(0).
+                inst(4, Type::Int, Op::Const(Value::Int(-5))),
+                inst(5, Type::Float, Op::Subscript(ValueId(3), ValueId(4))),
+                // Out-of-bounds positive index clamps to 2 -> 20.0.
+                inst(6, Type::Int, Op::Const(Value::Int(99))),
+                inst(7, Type::Float, Op::Subscript(ValueId(3), ValueId(6))),
+                inst(8, Type::Float, Op::Binary(BinaryOp::Add, ValueId(5), ValueId(7))),
+            ],
+            results: vec![ValueId(8)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    };
+    let opt = crate::validate(optimize(module)).expect("optimized module validates");
+    assert!(
+        !opt.entry
+            .body
+            .iter()
+            .any(|i| matches!(i.op, Op::Subscript(..) | Op::Construct(_))),
+        "constant subscripts must fold directly through Construct: {:?}",
+        opt.entry.body
+    );
+    assert!(
+        opt.entry
+            .body
+            .iter()
+            .any(|i| matches!(i.op, Op::Const(Value::Float(v)) if (v - 20.0).abs() < 1e-6)),
+        "clamped index 99 must select slot 2 (20.0): {:?}",
+        opt.entry.body
+    );
+}
+

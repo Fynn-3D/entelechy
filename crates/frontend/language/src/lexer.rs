@@ -42,10 +42,10 @@ pub(crate) struct Lexeme {
     pub end: usize,
 }
 
-const PUNCTS: [&str; 37] = [
-    "..=", "..", "->", "<-", "<~", "<=", ">=", "==", "!=", "&&", "||", "=>", ">>>", "<<", ">>",
-    "{", "}", "(", ")", "[", "]", ":", ";", ",", "=", ".", "@", "+", "-", "*", "/", "%", "<", ">",
-    "&", "|", "^",
+const PUNCTS: [&str; 41] = [
+    "..=", "..", "->", "<-", "<~", "<=", ">=", "==", "!=", "+=", "-=", "*=", "/=", "&&", "||",
+    "=>", ">>>", "<<", ">>", "{", "}", "(", ")", "[", "]", ":", ";", ",", "=", ".", "@", "+", "-",
+    "*", "/", "%", "<", ">", "&", "|", "^",
 ];
 const SINGLE_EXTRA: [&str; 1] = ["!"];
 
@@ -248,7 +248,9 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Lexeme>, ParseError> {
             while index < chars.len() && chars[index].is_ascii_digit() {
                 advance(1, &mut index, &mut byte);
             }
-            if chars.get(index) == Some(&'.')
+            let after_dot = matches!(tokens.last().map(|l| &l.token), Some(Token::Punct(".")));
+            if !after_dot
+                && chars.get(index) == Some(&'.')
                 && chars.get(index + 1).is_some_and(|c| c.is_ascii_digit())
             {
                 is_float = true;

@@ -589,8 +589,35 @@ pub(crate) fn narrow_branch_structs(
     let mut next_id = highest(&body).saturating_add(1);
     let mut changed = false;
 
+    // Pass B0: ADT Case-of-Case deforestation — fuse a struct-producing
+    // `If`/`Match` whose arms construct known integer tags with its sole
+    // immediately following `Match` on `Extract(adt, tag_field)`, exposing
+    // `Construct` -> `Extract` cancellation in the follow-up `Simplify` pass.
+    // Just like narrowed reads in `optimize::narrowed`, a deforested
+    // intermediate ADT drops its binding name rather than keeping dead struct
+    // packing alive in the optimized Kernel.
+    let mut eliminated: HashSet<u32> = HashSet::new();
+    let body = fuse_tagged_dispatch(body, &results, &mut next_id, &mut eliminated, &mut changed);
+    let bindings = if eliminated.is_empty() {
+        bindings
+    } else {
+        bindings
+            .into_iter()
+            .filter(|(id, _)| !eliminated.contains(&id.0))
+            .collect()
+    };
+    let bound: HashSet<u32> = if eliminated.is_empty() {
+        bound.clone()
+    } else {
+        bindings.iter().map(|(id, _)| id.0).collect()
+    };
+
     // Pass B1: invariant struct-field factoring (bottom-up).
-    let body = factor_body(structs, body, bound, &mut next_id, &mut changed);
+    let body = if has_struct_branch(&body) {
+        factor_body(structs, body, &bound, &mut next_id, &mut changed)
+    } else {
+        body
+    };
 
     // Pass B2: single-field projection pushdown (single O(N) use-map over the
     // whole function, since ValueIds are unique across all nested blocks).
@@ -601,7 +628,7 @@ pub(crate) fn narrow_branch_structs(
         for &r in &results {
             uses.entry(r.0).or_insert(FieldUse::None).record_other();
         }
-        for &b in bound {
+        for &b in &bound {
             uses.entry(b).or_insert(FieldUse::None).record_other();
         }
         let mut narrowed_branches: HashMap<u32, u32> = HashMap::new();
@@ -1332,6 +1359,689 @@ fn remap_op(op: Op, alias: &HashMap<u32, ValueId>) -> Op {
         | Op::Size(_)
         | Op::Look) => op,
     }
+}
+
+/// Maximum net instruction growth allowed when cloning a consumer `Match` arm
+/// into multiple producer arms during ADT Case-of-Case deforestation.
+const MAX_TAG_FUSION_GROWTH: usize = 64;
+
+/// Pass B0: ADT Case-of-Case deforestation.
+///
+/// When an `Op::If` or `Op::Match` constructs a struct whose integer tag field
+/// is a compile-time constant in every arm, and its sole consumers are
+/// `tag = Op::Extract(adt, tag_field)` followed by `Op::Match { scrutinee: tag, .. }`
+/// (plus payload `Op::Extract`s inside that `Match`), fuse the matched consumer
+/// arm directly into each producer arm with fresh ids and substitute
+/// `adt -> arm.result` and `tag -> arm_tag_id`.
+///
+/// The follow-up `Simplify` pass immediately cancels `Construct` -> `Extract`
+/// and sweeps away the dead intermediate ADT struct and second switch.
+fn fuse_tagged_dispatch(
+    body: Vec<Instruction>,
+    results: &[ValueId],
+    next_id: &mut u32,
+    eliminated: &mut HashSet<u32>,
+    changed: &mut bool,
+) -> Vec<Instruction> {
+    let mut total_uses: HashMap<u32, usize> = HashMap::new();
+    count_all_uses_slice(&body, &mut total_uses);
+    for &r in results {
+        *total_uses.entry(r.0).or_insert(0) += 1;
+    }
+    let outer_consts = HashMap::new();
+    let outer_constructs = HashMap::new();
+    fuse_tagged_body(
+        body,
+        &total_uses,
+        &outer_consts,
+        &outer_constructs,
+        next_id,
+        eliminated,
+        changed,
+    )
+}
+
+fn visit_direct_operands(op: &Op, mut f: impl FnMut(ValueId)) {
+    match op {
+        Op::If { condition, .. } => f(*condition),
+        Op::Match { scrutinee, .. } => f(*scrutinee),
+        Op::Loop { init, bound, .. } => {
+            f(*init);
+            if let Some(b) = bound {
+                f(*b);
+            }
+        }
+        other => other.for_each_operand(f),
+    }
+}
+
+fn count_all_uses_slice(body: &[Instruction], counts: &mut HashMap<u32, usize>) {
+    for inst in body {
+        count_all_uses_inst(inst, counts);
+    }
+}
+
+fn count_all_uses_inst(inst: &Instruction, counts: &mut HashMap<u32, usize>) {
+    visit_direct_operands(&inst.op, |id| {
+        *counts.entry(id.0).or_insert(0) += 1;
+    });
+    inst.op.for_each_block(|block| {
+        count_all_uses_slice(&block.body, counts);
+        *counts.entry(block.result.0).or_insert(0) += 1;
+    });
+}
+
+fn count_uses_of_in_inst(inst: &Instruction, target: ValueId) -> usize {
+    let mut n = 0;
+    visit_direct_operands(&inst.op, |id| {
+        if id == target {
+            n += 1;
+        }
+    });
+    inst.op.for_each_block(|block| {
+        n += count_uses_of_in_block(block, target);
+    });
+    n
+}
+
+fn count_uses_of_in_block(block: &Block, target: ValueId) -> usize {
+    let mut n = usize::from(block.result == target);
+    for inst in &block.body {
+        n += count_uses_of_in_inst(inst, target);
+    }
+    n
+}
+
+fn op_mentions_any(op: &Op, targets: &[ValueId]) -> bool {
+    let mut found = false;
+    visit_direct_operands(op, |id| {
+        if targets.contains(&id) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    op.any_block(|block| {
+        targets.contains(&block.result)
+            || block
+                .body
+                .iter()
+                .any(|inst| op_mentions_any(&inst.op, targets))
+    })
+}
+
+/// Pure, infallible, side-effect-free straight-line instruction that may move
+/// before a producer `If`/`Match` without altering failure or memory order.
+fn is_hoistable_pure(inst: &Instruction) -> bool {
+    !can_fail(inst.ty, &inst.op)
+        && matches!(
+            inst.op,
+            Op::Const(_)
+                | Op::Param(_)
+                | Op::Arg(_)
+                | Op::Extract(..)
+                | Op::Construct(_)
+                | Op::Unary(..)
+                | Op::Binary(..)
+                | Op::Element
+                | Op::Coord
+                | Op::Domain
+                | Op::Count(_)
+                | Op::Size(_)
+                | Op::Index
+                | Op::Carried
+        )
+}
+
+fn inst_has_barrier(inst: &Instruction) -> bool {
+    matches!(inst.op, Op::Exchange(..) | Op::Spend(_) | Op::Look)
+        || inst
+            .op
+            .any_block(|b| b.body.iter().any(inst_has_barrier))
+}
+
+/// Resolves the constant integer tag `(tag_value, tag_value_id)` at `tag_field`
+/// for a producer arm's yielded `Construct`.
+fn arm_const_tag(
+    block: &Block,
+    tag_field: u32,
+    outer_consts: &HashMap<u32, i32>,
+    outer_constructs: &HashMap<u32, Vec<ValueId>>,
+) -> Option<(i32, ValueId)> {
+    let mut local_consts: HashMap<u32, i32> = HashMap::new();
+    let mut local_constructs: HashMap<u32, Vec<ValueId>> = HashMap::new();
+    for inst in &block.body {
+        match &inst.op {
+            Op::Const(Value::Int(k)) => {
+                local_consts.insert(inst.id.0, *k);
+            }
+            Op::Construct(parts) => {
+                local_constructs.insert(inst.id.0, parts.clone());
+            }
+            _ => {}
+        }
+    }
+    let parts = local_constructs
+        .get(&block.result.0)
+        .or_else(|| outer_constructs.get(&block.result.0))?;
+    let tag_val_id = *parts.get(tag_field as usize)?;
+    let tag_val = local_consts
+        .get(&tag_val_id.0)
+        .or_else(|| outer_consts.get(&tag_val_id.0))
+        .copied()?;
+    Some((tag_val, tag_val_id))
+}
+
+fn select_match_arm<'a>(
+    tag: i32,
+    arms: &'a [(Vec<i32>, Block)],
+    otherwise: &'a Block,
+) -> &'a Block {
+    for (vals, block) in arms {
+        if vals.contains(&tag) {
+            return block;
+        }
+    }
+    otherwise
+}
+
+fn clone_block_fresh(
+    block: &Block,
+    map: &mut HashMap<u32, ValueId>,
+    next_id: &mut u32,
+) -> Block {
+    let mut body = Vec::with_capacity(block.body.len());
+    for inst in &block.body {
+        let fresh = ValueId(*next_id);
+        *next_id += 1;
+        let op = clone_op_fresh(&inst.op, map, next_id);
+        map.insert(inst.id.0, fresh);
+        body.push(Instruction {
+            id: fresh,
+            ty: inst.ty,
+            op,
+        });
+    }
+    let result = remap_id(block.result, map);
+    Block { body, result }
+}
+
+fn clone_op_fresh(op: &Op, map: &mut HashMap<u32, ValueId>, next_id: &mut u32) -> Op {
+    match op {
+        Op::If {
+            condition,
+            then,
+            otherwise,
+        } => Op::If {
+            condition: remap_id(*condition, map),
+            then: clone_block_fresh(then, map, next_id),
+            otherwise: clone_block_fresh(otherwise, map, next_id),
+        },
+        Op::Match {
+            scrutinee,
+            arms,
+            otherwise,
+        } => Op::Match {
+            scrutinee: remap_id(*scrutinee, map),
+            arms: arms
+                .iter()
+                .map(|(vals, b)| (vals.clone(), clone_block_fresh(b, map, next_id)))
+                .collect(),
+            otherwise: clone_block_fresh(otherwise, map, next_id),
+        },
+        Op::Loop {
+            count,
+            bound,
+            init,
+            until,
+            body,
+        } => Op::Loop {
+            count: *count,
+            bound: bound.map(|b| remap_id(b, map)),
+            init: remap_id(*init, map),
+            until: until
+                .as_ref()
+                .map(|b| clone_block_fresh(b, map, next_id)),
+            body: clone_block_fresh(body, map, next_id),
+        },
+        Op::Each { count, body } => Op::Each {
+            count: *count,
+            body: clone_block_fresh(body, map, next_id),
+        },
+        Op::Lanes { body } => Op::Lanes {
+            body: clone_block_fresh(body, map, next_id),
+        },
+        other => remap_op(other.clone(), map),
+    }
+}
+
+fn append_matched_arm(
+    mut prod_arm: Block,
+    p_id: ValueId,
+    tag_id: ValueId,
+    tag_val_id: ValueId,
+    consumer_arm: &Block,
+    next_id: &mut u32,
+) -> Block {
+    let mut map: HashMap<u32, ValueId> = HashMap::new();
+    map.insert(p_id.0, prod_arm.result);
+    map.insert(tag_id.0, tag_val_id);
+    let cloned = clone_block_fresh(consumer_arm, &mut map, next_id);
+    prod_arm.body.extend(cloned.body);
+    prod_arm.result = cloned.result;
+    prod_arm
+}
+
+fn fuse_tagged_block(
+    block: Block,
+    total_uses: &HashMap<u32, usize>,
+    outer_consts: &HashMap<u32, i32>,
+    outer_constructs: &HashMap<u32, Vec<ValueId>>,
+    next_id: &mut u32,
+    eliminated: &mut HashSet<u32>,
+    changed: &mut bool,
+) -> Block {
+    Block {
+        body: fuse_tagged_body(
+            block.body,
+            total_uses,
+            outer_consts,
+            outer_constructs,
+            next_id,
+            eliminated,
+            changed,
+        ),
+        result: block.result,
+    }
+}
+
+fn fuse_tagged_body(
+    body: Vec<Instruction>,
+    total_uses: &HashMap<u32, usize>,
+    outer_consts: &HashMap<u32, i32>,
+    outer_constructs: &HashMap<u32, Vec<ValueId>>,
+    next_id: &mut u32,
+    eliminated: &mut HashSet<u32>,
+    changed: &mut bool,
+) -> Vec<Instruction> {
+    // First recurse bottom-up into all nested blocks while tracking dominating
+    // integer constants and struct constructions.
+    let mut consts = outer_consts.clone();
+    let mut constructs = outer_constructs.clone();
+    let mut rewritten: Vec<Instruction> = Vec::with_capacity(body.len());
+    for mut inst in body {
+        inst.op = match inst.op {
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => Op::If {
+                condition,
+                then: fuse_tagged_block(
+                    then,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+                otherwise: fuse_tagged_block(
+                    otherwise,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+            },
+            Op::Match {
+                scrutinee,
+                arms,
+                otherwise,
+            } => Op::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|(vals, b)| {
+                        (
+                            vals,
+                            fuse_tagged_block(
+                                b,
+                                total_uses,
+                                &consts,
+                                &constructs,
+                                next_id,
+                                eliminated,
+                                changed,
+                            ),
+                        )
+                    })
+                    .collect(),
+                otherwise: fuse_tagged_block(
+                    otherwise,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+            },
+            Op::Loop {
+                count,
+                bound: limit,
+                init,
+                until,
+                body,
+            } => Op::Loop {
+                count,
+                bound: limit,
+                init,
+                until: until.map(|b| {
+                    fuse_tagged_block(
+                        b,
+                        total_uses,
+                        &consts,
+                        &constructs,
+                        next_id,
+                        eliminated,
+                        changed,
+                    )
+                }),
+                body: fuse_tagged_block(
+                    body,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+            },
+            Op::Each { count, body } => Op::Each {
+                count,
+                body: fuse_tagged_block(
+                    body,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+            },
+            Op::Lanes { body } => Op::Lanes {
+                body: fuse_tagged_block(
+                    body,
+                    total_uses,
+                    &consts,
+                    &constructs,
+                    next_id,
+                    eliminated,
+                    changed,
+                ),
+            },
+            other => other,
+        };
+        match &inst.op {
+            Op::Const(Value::Int(k)) => {
+                consts.insert(inst.id.0, *k);
+            }
+            Op::Construct(parts) => {
+                constructs.insert(inst.id.0, parts.clone());
+            }
+            _ => {}
+        }
+        rewritten.push(inst);
+    }
+
+    // Now scan for `(producer If/Match -> [hoistable pure]* -> Extract(p, tag_field) -> [hoistable pure]* -> Match(tag))`.
+    let mut consts = outer_consts.clone();
+    let mut constructs = outer_constructs.clone();
+    let mut out: Vec<Instruction> = Vec::with_capacity(rewritten.len());
+    let mut i = 0;
+    let n = rewritten.len();
+    let mut slots: Vec<Option<Instruction>> = rewritten.into_iter().map(Some).collect();
+
+    while i < n {
+        let mut prod = slots[i].take().expect("instruction present");
+        let mut next_idx = i + 1;
+
+        // Loop to collapse chained ADT dispatches (`a -> Hit -> Result -> Float`).
+        while matches!(prod.ty, Type::Struct(_))
+            && matches!(prod.op, Op::If { .. } | Op::Match { .. })
+        {
+            let p_id = prod.id;
+            // 1. Locate `tag_inst = Extract(p_id, tag_field)` across hoistable pure ops.
+            let mut k = next_idx;
+            let mut tag_pos = None;
+            let mut tag_field = 0u32;
+            while k < n {
+                let inst = slots[k].as_ref().expect("slot live");
+                if let Op::Extract(src, field) = inst.op
+                    && src == p_id
+                    && inst.ty == Type::Int
+                {
+                    tag_pos = Some(k);
+                    tag_field = field;
+                    break;
+                }
+                if is_hoistable_pure(inst) && !op_mentions_any(&inst.op, &[p_id]) {
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(t_pos) = tag_pos else {
+                break;
+            };
+            let tag_id = slots[t_pos].as_ref().expect("tag slot").id;
+
+            // 2. Locate `c_inst = Match { scrutinee: tag_id, .. }` across hoistable pure ops.
+            let mut m = t_pos + 1;
+            let mut match_pos = None;
+            while m < n {
+                let inst = slots[m].as_ref().expect("slot live");
+                if let Op::Match { scrutinee, .. } = inst.op
+                    && scrutinee == tag_id
+                {
+                    match_pos = Some(m);
+                    break;
+                }
+                if is_hoistable_pure(inst) && !op_mentions_any(&inst.op, &[p_id, tag_id]) {
+                    m += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(c_pos) = match_pos else {
+                break;
+            };
+            let c_ref = slots[c_pos].as_ref().expect("consumer match slot");
+            if inst_has_barrier(c_ref) {
+                break;
+            }
+
+            // 3. Verify `p_id` and `tag_id` do not escape outside `(tag_inst, c_inst)`.
+            let p_total = total_uses.get(&p_id.0).copied().unwrap_or(0);
+            let t_total = total_uses.get(&tag_id.0).copied().unwrap_or(0);
+            let p_in_c = count_uses_of_in_inst(c_ref, p_id);
+            let t_in_c = count_uses_of_in_inst(c_ref, tag_id);
+            if p_total != 1 + p_in_c || t_total != t_in_c {
+                break;
+            }
+
+            // 4. Verify every arm of `prod` yields a `Construct` with a constant Int tag.
+            let arm_tags: Option<Vec<(i32, ValueId)>> = match &prod.op {
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    let t = arm_const_tag(then, tag_field, &consts, &constructs);
+                    let e = arm_const_tag(otherwise, tag_field, &consts, &constructs);
+                    t.zip(e).map(|(a, b)| vec![a, b])
+                }
+                Op::Match {
+                    arms, otherwise, ..
+                } => {
+                    let mut tags = Vec::with_capacity(arms.len() + 1);
+                    let mut all_ok = true;
+                    for (_, b) in arms {
+                        if let Some(pair) = arm_const_tag(b, tag_field, &consts, &constructs) {
+                            tags.push(pair);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok
+                        && let Some(e) = arm_const_tag(otherwise, tag_field, &consts, &constructs)
+                    {
+                        tags.push(e);
+                        Some(tags)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(arm_tags) = arm_tags else {
+                break;
+            };
+
+            // 5. Check instruction-growth budget before fusing.
+            let Op::Match {
+                arms: c_arms,
+                otherwise: c_else,
+                ..
+            } = &c_ref.op
+            else {
+                break;
+            };
+            let c_size: usize = c_arms.iter().map(|(_, b)| size(&b.body)).sum::<usize>()
+                + size(&c_else.body);
+            let cloned_size: usize = arm_tags
+                .iter()
+                .map(|&(tv, _)| size(&select_match_arm(tv, c_arms, c_else).body))
+                .sum();
+            if cloned_size > c_size.saturating_add(MAX_TAG_FUSION_GROWTH) {
+                break;
+            }
+
+            // 6. Commit fusion: hoist pure intervening ops before `prod`, consume
+            //    `tag_inst` and `c_inst`, and splice matched consumer arms into `prod`.
+            for slot in &mut slots[next_idx..t_pos] {
+                if let Some(hoisted) = slot.take() {
+                    match &hoisted.op {
+                        Op::Const(Value::Int(k)) => {
+                            consts.insert(hoisted.id.0, *k);
+                        }
+                        Op::Construct(parts) => {
+                            constructs.insert(hoisted.id.0, parts.clone());
+                        }
+                        _ => {}
+                    }
+                    out.push(hoisted);
+                }
+            }
+            let _ = slots[t_pos].take();
+            for slot in &mut slots[(t_pos + 1)..c_pos] {
+                if let Some(hoisted) = slot.take() {
+                    match &hoisted.op {
+                        Op::Const(Value::Int(k)) => {
+                            consts.insert(hoisted.id.0, *k);
+                        }
+                        Op::Construct(parts) => {
+                            constructs.insert(hoisted.id.0, parts.clone());
+                        }
+                        _ => {}
+                    }
+                    out.push(hoisted);
+                }
+            }
+            let c_inst = slots[c_pos].take().expect("consumer match taken");
+            let c_id = c_inst.id;
+            let c_ty = c_inst.ty;
+            let Op::Match {
+                arms: c_arms,
+                otherwise: c_else,
+                ..
+            } = c_inst.op
+            else {
+                unreachable!()
+            };
+
+            let fused_op = match prod.op {
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let (t_val, t_vid) = arm_tags[0];
+                    let (e_val, e_vid) = arm_tags[1];
+                    let then_c = select_match_arm(t_val, &c_arms, &c_else);
+                    let else_c = select_match_arm(e_val, &c_arms, &c_else);
+                    Op::If {
+                        condition,
+                        then: append_matched_arm(then, p_id, tag_id, t_vid, then_c, next_id),
+                        otherwise: append_matched_arm(
+                            otherwise, p_id, tag_id, e_vid, else_c, next_id,
+                        ),
+                    }
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    let mut fused_arms = Vec::with_capacity(arms.len());
+                    for ((vals, arm_block), &(tv, t_vid)) in arms.into_iter().zip(&arm_tags) {
+                        let c_arm = select_match_arm(tv, &c_arms, &c_else);
+                        fused_arms.push((
+                            vals,
+                            append_matched_arm(arm_block, p_id, tag_id, t_vid, c_arm, next_id),
+                        ));
+                    }
+                    let (e_val, e_vid) = *arm_tags.last().expect("otherwise tag");
+                    let else_c = select_match_arm(e_val, &c_arms, &c_else);
+                    Op::Match {
+                        scrutinee,
+                        arms: fused_arms,
+                        otherwise: append_matched_arm(
+                            otherwise, p_id, tag_id, e_vid, else_c, next_id,
+                        ),
+                    }
+                }
+                other => other,
+            };
+
+            eliminated.insert(p_id.0);
+            eliminated.insert(tag_id.0);
+            prod = Instruction {
+                id: c_id,
+                ty: c_ty,
+                op: fused_op,
+            };
+            next_idx = c_pos + 1;
+            *changed = true;
+        }
+
+        match &prod.op {
+            Op::Const(Value::Int(k)) => {
+                consts.insert(prod.id.0, *k);
+            }
+            Op::Construct(parts) => {
+                constructs.insert(prod.id.0, parts.clone());
+            }
+            _ => {}
+        }
+        out.push(prod);
+        i = next_idx;
+    }
+
+    out
 }
 
 /// Returns a bitmask of `Int`/`Bool` Kernel parameter indices (`0..64`) in
@@ -2251,6 +2961,185 @@ mod tests {
             spec.functions.is_empty(),
             "specialized constant-selector arm should inline and prune dead helpers: {:?}",
             spec.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn deforests_tagged_adt_case_of_case_and_preserves_escaping_adt() {
+        let hit_ty = Type::Struct(0);
+        let hit_struct = StructDef {
+            name: "Hit".into(),
+            fields: vec![
+                Field {
+                    name: "$tag".into(),
+                    ty: Type::Int,
+                },
+                Field {
+                    name: "$p0".into(),
+                    ty: Type::Float,
+                },
+            ],
+            element: None,
+        };
+        let make_mod = |escape_adt: bool| {
+            let mut body = vec![
+                inst(0, Type::Int, Op::Param(0)),
+                inst(1, Type::Float, Op::Sample(0)),
+                inst(2, Type::Float, Op::Const(Value::Float(0.0))),
+                inst(
+                    3,
+                    hit_ty,
+                    Op::Match {
+                        scrutinee: ValueId(0),
+                        arms: vec![(
+                            vec![0],
+                            Block {
+                                body: vec![
+                                    inst(4, Type::Int, Op::Const(Value::Int(0))),
+                                    inst(
+                                        5,
+                                        hit_ty,
+                                        Op::Construct(vec![ValueId(4), ValueId(2)]),
+                                    ),
+                                ],
+                                result: ValueId(5),
+                            },
+                        )],
+                        otherwise: Block {
+                            body: vec![
+                                inst(6, Type::Int, Op::Const(Value::Int(1))),
+                                inst(
+                                    7,
+                                    hit_ty,
+                                    Op::Construct(vec![ValueId(6), ValueId(1)]),
+                                ),
+                            ],
+                            result: ValueId(7),
+                        },
+                    },
+                ),
+                // Pure intervening op hoisted before producer during fusion.
+                inst(8, Type::Float, Op::Const(Value::Float(2.0))),
+                inst(9, Type::Int, Op::Extract(ValueId(3), 0)),
+                inst(
+                    10,
+                    Type::Float,
+                    Op::Match {
+                        scrutinee: ValueId(9),
+                        arms: vec![(
+                            vec![0],
+                            Block {
+                                body: vec![inst(11, Type::Float, Op::Const(Value::Float(1.0)))],
+                                result: ValueId(11),
+                            },
+                        )],
+                        otherwise: Block {
+                            body: vec![
+                                inst(12, Type::Float, Op::Extract(ValueId(3), 1)),
+                                inst(
+                                    13,
+                                    Type::Float,
+                                    Op::Binary(BinaryOp::Mul, ValueId(12), ValueId(8)),
+                                ),
+                            ],
+                            result: ValueId(13),
+                        },
+                    },
+                ),
+            ];
+            let result = if escape_adt {
+                body.push(inst(14, Type::Float, Op::Extract(ValueId(3), 1)));
+                body.push(inst(
+                    15,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Add, ValueId(10), ValueId(14)),
+                ));
+                ValueId(15)
+            } else {
+                ValueId(10)
+            };
+            Module {
+                manifest: Manifest {
+                    id: KernelId::new("test.adt_deforest", 1).unwrap(),
+                    mode: Mode::Map,
+                    requires: [Capability::FieldRead, Capability::FieldWrite]
+                        .into_iter()
+                        .collect(),
+                    inputs: vec![Port {
+                        name: "x".into(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    }],
+                    outputs: vec![Port {
+                        name: "out".into(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    }],
+                    params: vec![crate::Param {
+                        name: "kind".into(),
+                        ty: Type::Int,
+                        default: Value::Int(0),
+                    }],
+                    memories: vec![],
+                    budget: crate::DEFAULT_BUDGET,
+                },
+                structs: vec![hit_struct.clone()],
+                functions: vec![],
+                entry: Function {
+                    name: "entry".into(),
+                    args: vec![],
+                    body,
+                    results: vec![result],
+                    bindings: vec![(ValueId(3), "hit".into())],
+                },
+                merge: None,
+                init: None,
+            }
+        };
+
+        let deforested = validate(optimize(make_mod(false))).expect("deforested module validates");
+        let match_count = deforested
+            .entry
+            .body
+            .iter()
+            .filter(|i| matches!(i.op, Op::Match { .. }))
+            .count();
+        assert_eq!(
+            match_count, 1,
+            "producer+consumer ADT match must collapse into 1 match: {:?}",
+            deforested.entry.body
+        );
+        assert!(
+            !deforested
+                .entry
+                .body
+                .iter()
+                .any(|i| matches!(i.op, Op::Construct(_) | Op::Extract(..))),
+            "intermediate ADT Construct/Extract must disappear completely: {:?}",
+            deforested.entry.body
+        );
+        assert!(
+            !deforested.entry.bindings.iter().any(|(_, n)| n == "hit"),
+            "deforested intermediate ADT binding must be dropped cleanly"
+        );
+
+        let escaping = validate(optimize(make_mod(true))).expect("escaping module validates");
+        let esc_matches = escaping
+            .entry
+            .body
+            .iter()
+            .filter(|i| matches!(i.op, Op::Match { .. }))
+            .count();
+        assert_eq!(
+            esc_matches, 2,
+            "escaping ADT used after consumer match must NOT be deforested: {:?}",
+            escaping.entry.body
         );
     }
 }

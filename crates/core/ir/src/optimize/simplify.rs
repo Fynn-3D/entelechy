@@ -217,6 +217,33 @@ impl<'a> Simplify<'a> {
                     other
                 }
             };
+            // A subscript at a literal index is a static `Extract` at the clamped
+            // slot, eliminating stack-spilled dynamic indexing and exposing
+            // `Construct` -> `Extract` cancellation immediately below.
+            let op = if let Op::Subscript(array, index) = &op
+                && let Some((_, Some(Op::Const(Value::Int(k))))) = self.defs.get(index.0)
+                && let Some((arr_ty, _)) = self.defs.get(array.0)
+            {
+                let count = match *arr_ty {
+                    Type::Struct(s) => self
+                        .ctx
+                        .structs
+                        .get(s as usize)
+                        .filter(|d| d.is_array())
+                        .map_or(0, |d| d.fields.len()),
+                    other => other
+                        .order()
+                        .or(other.lanes().map(|(n, _)| n))
+                        .map_or(0, usize::from),
+                };
+                if count > 0 {
+                    Op::Extract(*array, (*k).clamp(0, count as i32 - 1) as u32)
+                } else {
+                    op
+                }
+            } else {
+                op
+            };
             // A part straight out of its construction is that part.
             if let Op::Extract(source, k) = &op
                 && let Some((_, Some(Op::Construct(parts)))) = self.defs.get(source.0)

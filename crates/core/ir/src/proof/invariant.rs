@@ -13,8 +13,9 @@ use super::interval::{AbsVal, Interval};
 // ── Symbolic Invariant Parser & Conservation Prover ────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RelOp {
+pub(super) enum RelOp {
     Eq,
+    Ne,
     Ge,
     Le,
     Gt,
@@ -22,7 +23,7 @@ enum RelOp {
 }
 
 #[derive(Clone, Debug)]
-enum InvExpr {
+pub(super) enum InvExpr {
     Num(f64),
     Ref(Vec<String>),
     Neg(Box<InvExpr>),
@@ -31,10 +32,10 @@ enum InvExpr {
 }
 
 #[derive(Clone, Debug)]
-struct ParsedInvariant {
-    rel: RelOp,
-    lhs: InvExpr,
-    rhs: InvExpr,
+pub(super) struct ParsedInvariant {
+    pub(super) rel: RelOp,
+    pub(super) lhs: InvExpr,
+    pub(super) rhs: InvExpr,
 }
 
 pub(super) fn prove_invariant(
@@ -44,15 +45,50 @@ pub(super) fn prove_invariant(
     text: &str,
     limits: SaturateLimits,
 ) -> ProofVerdict {
-    let parsed = match parse_invariant(text) {
-        Ok(p) => p,
+    let clauses = match parse_conjunction(text) {
+        Ok(c) => c,
         Err(msg) => {
             return ProofVerdict::Unknown {
                 reason: format!("invalid invariant syntax: {msg}"),
             };
         }
     };
+    let mut all_rules = Vec::new();
+    let mut total_iters = 0usize;
+    let mut total_eclasses = 0usize;
+    for parsed in &clauses {
+        match prove_single_invariant(module, output_abs, assumptions, parsed, text, limits) {
+            ProofVerdict::Proved {
+                rules_used,
+                iterations,
+                eclasses,
+            } => {
+                for r in rules_used {
+                    if !all_rules.contains(&r) {
+                        all_rules.push(r);
+                    }
+                }
+                total_iters += iterations;
+                total_eclasses += eclasses;
+            }
+            other => return other,
+        }
+    }
+    ProofVerdict::Proved {
+        rules_used: all_rules,
+        iterations: total_iters,
+        eclasses: total_eclasses,
+    }
+}
 
+fn prove_single_invariant(
+    module: &Module,
+    output_abs: &[AbsVal],
+    assumptions: &ProofAssumptions,
+    parsed: &ParsedInvariant,
+    text: &str,
+    limits: SaturateLimits,
+) -> ProofVerdict {
     match parsed.rel {
         RelOp::Eq => {
             let mut eg = EGraph::new();
@@ -94,7 +130,7 @@ pub(super) fn prove_invariant(
                 }
             }
         }
-        RelOp::Ge | RelOp::Le | RelOp::Gt | RelOp::Lt => {
+        RelOp::Ne | RelOp::Ge | RelOp::Le | RelOp::Gt | RelOp::Lt => {
             // Evaluate interval bounds of both sides using our sound abstract outputs!
             let interp = IntervalInterp::new(module, assumptions);
             let li = match eval_inv_interval(&interp, module, output_abs, &parsed.lhs) {
@@ -108,6 +144,7 @@ pub(super) fn prove_invariant(
             let diff = li.sub(ri);
             if diff.is_finite() {
                 let holds = match parsed.rel {
+                    RelOp::Ne => diff.lo > 0.0 || diff.hi < 0.0,
                     RelOp::Ge => diff.lo >= 0.0,
                     RelOp::Gt => diff.lo > 0.0,
                     RelOp::Le => diff.hi <= 0.0,
@@ -122,6 +159,7 @@ pub(super) fn prove_invariant(
                     };
                 }
                 let impossible = match parsed.rel {
+                    RelOp::Ne => diff.lo == 0.0 && diff.hi == 0.0,
                     RelOp::Ge => diff.hi < 0.0,
                     RelOp::Gt => diff.hi <= 0.0,
                     RelOp::Le => diff.lo > 0.0,
@@ -177,6 +215,7 @@ pub(super) fn prove_invariant(
                         && d.is_finite()
                     {
                         let holds = match parsed.rel {
+                            RelOp::Ne => d != 0.0,
                             RelOp::Ge => d >= 0.0,
                             RelOp::Gt => d > 0.0,
                             RelOp::Le => d <= 0.0,
@@ -281,7 +320,7 @@ fn resolve_path_egraph(
     Err(format!("unknown symbol `{}` in invariant", parts.join(".")))
 }
 
-fn project_egraph(
+pub(super) fn project_egraph(
     eg: &mut EGraph,
     structs: &[StructDef],
     mut cur: Id,
@@ -296,7 +335,11 @@ fn project_egraph(
     Ok(cur)
 }
 
-fn field_index_and_type(structs: &[StructDef], ty: Type, seg: &str) -> Result<(u32, Type), String> {
+pub(super) fn field_index_and_type(
+    structs: &[StructDef],
+    ty: Type,
+    seg: &str,
+) -> Result<(u32, Type), String> {
     match ty {
         Type::Struct(sidx) => {
             let def = structs
@@ -381,7 +424,7 @@ fn lower_inv_to_egraph(
     }
 }
 
-fn coerce_inv_pair(eg: &mut EGraph, ea: Id, ta: Type, eb: Id, tb: Type) -> (Id, Id) {
+pub(super) fn coerce_inv_pair(eg: &mut EGraph, ea: Id, ta: Type, eb: Id, tb: Type) -> (Id, Id) {
     if ta == tb {
         return (ea, eb);
     }
@@ -546,10 +589,12 @@ enum Tok {
     LParen,
     RParen,
     EqEq,
+    BangEq,
     Ge,
     Le,
     Gt,
     Lt,
+    AmpAmp,
 }
 
 fn tokenize_inv(s: &str) -> Result<Vec<Tok>, String> {
@@ -593,6 +638,14 @@ fn tokenize_inv(s: &str) -> Result<Vec<Tok>, String> {
             }
             b'=' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
                 out.push(Tok::EqEq);
+                i += 2;
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                out.push(Tok::BangEq);
+                i += 2;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                out.push(Tok::AmpAmp);
                 i += 2;
             }
             b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
@@ -743,27 +796,37 @@ impl InvParser {
             other => Err(format!("expected expression, got {other:?}")),
         }
     }
+
+    fn parse_relation(&mut self) -> Result<ParsedInvariant, String> {
+        let lhs = self.parse_expr()?;
+        let rel = match self.next() {
+            Some(Tok::EqEq) => RelOp::Eq,
+            Some(Tok::BangEq) => RelOp::Ne,
+            Some(Tok::Ge) => RelOp::Ge,
+            Some(Tok::Le) => RelOp::Le,
+            Some(Tok::Gt) => RelOp::Gt,
+            Some(Tok::Lt) => RelOp::Lt,
+            other => {
+                return Err(format!(
+                    "expected `==`, `!=`, `>=`, `<=`, `>`, or `<`, got {other:?}"
+                ));
+            }
+        };
+        let rhs = self.parse_expr()?;
+        Ok(ParsedInvariant { rel, lhs, rhs })
+    }
 }
 
-fn parse_invariant(s: &str) -> Result<ParsedInvariant, String> {
+pub(super) fn parse_conjunction(s: &str) -> Result<Vec<ParsedInvariant>, String> {
     let toks = tokenize_inv(s)?;
     let mut p = InvParser { toks, pos: 0 };
-    let lhs = p.parse_expr()?;
-    let rel = match p.next() {
-        Some(Tok::EqEq) => RelOp::Eq,
-        Some(Tok::Ge) => RelOp::Ge,
-        Some(Tok::Le) => RelOp::Le,
-        Some(Tok::Gt) => RelOp::Gt,
-        Some(Tok::Lt) => RelOp::Lt,
-        other => {
-            return Err(format!(
-                "expected `==`, `>=`, `<=`, `>`, or `<`, got {other:?}"
-            ));
-        }
-    };
-    let rhs = p.parse_expr()?;
+    let mut clauses = vec![p.parse_relation()?];
+    while p.peek() == Some(&Tok::AmpAmp) {
+        p.next();
+        clauses.push(p.parse_relation()?);
+    }
     if p.peek().is_some() {
         return Err("unexpected trailing tokens in invariant".into());
     }
-    Ok(ParsedInvariant { rel, lhs, rhs })
+    Ok(clauses)
 }

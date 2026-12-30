@@ -597,6 +597,42 @@ pub fn forms() -> Vec<Form> {
             "The manifest of a package directory: what it is called and the least language and IR it needs.",
         ),
         form(
+            "var",
+            "expression",
+            "var x = 0.0;   x += 1.0;   s.pos.x = 2.0;   loop n { acc += a[index()]; }",
+            "A local SSA variable scoped to its block, reassigned with `=`, `+=`, `-=`, `*=`, or `/=` on names, nested struct fields, vector lanes/swizzles, or array indices, and threaded cleanly through statement `if`, `match`, and `loop n { ... }` with `break;`; `var` stays unreserved as a binding name.",
+        ),
+        form(
+            "tuple",
+            "expression",
+            "(Int, Float)   let (a, b) = (1, 2.0);   t.0   loop n with (a = 0, b = 1.0) { (a + 1, b * 2.0) }",
+            "A fixed-size anonymous product value lowered to an interned struct with positional `.0`, `.1`, ... access, destructurable via `let (a, b)` or `var (a, b)`, and accepted as multi-carry state in `loop n with (a = ..., b = ...)`.",
+        ),
+        form(
+            "adt",
+            "kernel",
+            "type Hit = enum { Miss, Circle(Float), Node { id: Int; dist: Float; } };   Hit.Circle(r)   match h { Hit.Miss => 0.0, Hit.Circle(r) => r, Hit.Node { dist } => dist }",
+            "A fixed-size non-recursive tagged enum carrying unit, tuple, or named struct payloads, packed into a flat IR struct `{ $tag: Int, ... }` with exact-type slot reuse across variants and exhaustive `match` destructuring; unit-only enums stay `Int`.",
+        ),
+        form(
+            "generics",
+            "kernel",
+            "struct Pair<A, B> { first: A; second: B; }   type Option<T> = enum { None, Some(T) };   fn sum<const N>(a: [Float; N]) -> Float { ... }",
+            "Monomorphized generic structs, payloaded enums, type aliases, and functions with type parameters `<T, U>` and positive integer `const N` array-length parameters, lowered to concrete fixed-size IR types with cycle rejection.",
+        ),
+        form(
+            "lambda",
+            "expression",
+            "fn map<T, U, const N>(a: [T; N], f: fn(T) -> U) -> [U; N] { ... }   map(xs, |x| x * scale + bias)",
+            "Compile-time higher-order `fn(T, ...) -> U` function parameters accepting named functions, math builtins, or non-escaping lambdas `|x| expr` / `|| expr` that capture outer values by value and specialize completely into plain IR calls with zero runtime closures.",
+        ),
+        form(
+            "contracts",
+            "kernel",
+            "fn safe_div(a: Float, b: Float) -> Float requires b > 0.0 ensures result >= 0.0 { ... }   require src.a >= 0.0;   ensure out.a + out.b == src.a + src.b;",
+            "Compile-time `requires` / `ensures` contracts on `fn` and `require` / `ensure` conservation and inequality laws on `kernel`, verified statically via Octagon relational analysis, path-sensitive intervals, and E-Graph saturation with zero runtime overhead.",
+        ),
+        form(
             "qualified",
             "document",
             "let n = random::fbm2(p);   let m = ui_panel::Mark { b: 1 };   input marks: Rows<ui_panel::Mark>;",

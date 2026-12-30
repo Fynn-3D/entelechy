@@ -274,12 +274,23 @@ impl Declared {
 
     fn same_ref(&self, other: DeclaredRef<'_>) -> bool {
         match (self, other) {
-            (Declared::Struct(a), DeclaredRef::Struct(b)) => a
-                .fields
-                .iter()
-                .map(|(name, ty)| (&name.value, &ty.value))
-                .eq(b.fields.iter().map(|(name, ty)| (&name.value, &ty.value))),
-            (Declared::Type(a), DeclaredRef::Type(b)) => a.target.value == b.target.value,
+            (Declared::Struct(a), DeclaredRef::Struct(b)) => {
+                a.generics
+                    .iter()
+                    .map(|g| &g.value)
+                    .eq(b.generics.iter().map(|g| &g.value))
+                    && a.fields
+                        .iter()
+                        .map(|(name, ty)| (&name.value, &ty.value))
+                        .eq(b.fields.iter().map(|(name, ty)| (&name.value, &ty.value)))
+            }
+            (Declared::Type(a), DeclaredRef::Type(b)) => {
+                a.generics
+                    .iter()
+                    .map(|g| &g.value)
+                    .eq(b.generics.iter().map(|g| &g.value))
+                    && a.target.value == b.target.value
+            }
             _ => false,
         }
     }
@@ -292,6 +303,9 @@ impl Declared {
                 for (_, ty) in &d.fields {
                     visit_type_words(&ty.value, &mut seen);
                 }
+            }
+            Declared::Type(d) if d.payload_enum.is_some() => {
+                d.visit_payload_types(|ty| visit_type_words(ty, &mut seen));
             }
             Declared::Type(d) if d.variants().is_none() => {
                 visit_type_words(&d.target.value, seen);
@@ -308,6 +322,15 @@ impl Declared {
                 .fields
                 .iter()
                 .any(|(_, ty)| visit_type_words_until(&ty.value, &mut predicate)),
+            Declared::Type(d) if d.payload_enum.is_some() => {
+                let mut found = false;
+                d.visit_payload_types(|ty| {
+                    if !found && visit_type_words_until(ty, &mut predicate) {
+                        found = true;
+                    }
+                });
+                found
+            }
             Declared::Type(d) if d.variants().is_none() => {
                 visit_type_words_until(&d.target.value, predicate)
             }
@@ -349,25 +372,37 @@ impl Declared {
                     value: name,
                     span: d.name.span,
                 },
+                generics: d.generics.clone(),
                 fields: d
                     .fields
                     .iter()
                     .map(|(field, ty)| (field.clone(), retype(ty)))
                     .collect(),
             }),
-            // An enum's variants name no type.
-            Declared::Type(d) => Declared::Type(TypeAlias {
-                origin: d.origin.clone(),
-                name: Spanned {
-                    value: name,
-                    span: d.name.span,
-                },
-                target: if d.variants().is_some() {
+            // A unit enum's variants name no type; a payloaded enum retypes its payload fields.
+            Declared::Type(d) => {
+                let payload_enum = d.retyped_payload(rename);
+                let target = if let Some(variants) = &payload_enum {
+                    Spanned {
+                        value: TypeAlias::format_payload_enum(variants),
+                        span: d.target.span,
+                    }
+                } else if d.variants().is_some() {
                     d.target.clone()
                 } else {
                     retype(&d.target)
-                },
-            }),
+                };
+                Declared::Type(TypeAlias {
+                    origin: d.origin.clone(),
+                    name: Spanned {
+                        value: name,
+                        span: d.name.span,
+                    },
+                    generics: d.generics.clone(),
+                    target,
+                    payload_enum,
+                })
+            }
         }
     }
 }
@@ -381,6 +416,11 @@ fn fn_retype_names_until<'a>(decl: &'a FnDecl, mut predicate: impl FnMut(&'a str
         .any(|(_, ty)| visit_type_words_until(&ty.value, &mut predicate))
         || visit_type_words_until(&decl.ret.value, &mut predicate)
         || visit_block_until(&decl.body, &mut |name, call| !call && predicate(name))
+        || decl
+            .requires
+            .iter()
+            .chain(&decl.ensures)
+            .any(|(_, cond)| crate::rename::visit_until(cond, &mut |name, call| !call && predicate(name)))
 }
 
 /// The declarations among `candidates` (those of one name) the document `file`
@@ -1261,6 +1301,7 @@ fn put_before(kernel: &mut Kernel, outer: (&[StructDecl], &[TypeAlias], &[FnDecl
                     &decl.name,
                     ty(&decl.name.value).unwrap_or_else(|| decl.name.value.clone()),
                 ),
+                generics: decl.generics.clone(),
                 fields: decl
                     .fields
                     .iter()
@@ -1274,13 +1315,25 @@ fn put_before(kernel: &mut Kernel, outer: (&[StructDecl], &[TypeAlias], &[FnDecl
     let mut aliases: Vec<TypeAlias> = if has_type_shadow {
         types
             .iter()
-            .map(|alias| TypeAlias {
-                origin: alias.origin.clone(),
-                name: spanned(
-                    &alias.name,
-                    ty(&alias.name.value).unwrap_or_else(|| alias.name.value.clone()),
-                ),
-                target: spanned(&alias.target, renamed_type(&alias.target.value, &ty)),
+            .map(|alias| {
+                let payload_enum = alias.retyped_payload(&ty);
+                let target = if let Some(variants) = &payload_enum {
+                    spanned(&alias.target, TypeAlias::format_payload_enum(variants))
+                } else if alias.variants().is_some() {
+                    alias.target.clone()
+                } else {
+                    spanned(&alias.target, renamed_type(&alias.target.value, &ty))
+                };
+                TypeAlias {
+                    origin: alias.origin.clone(),
+                    name: spanned(
+                        &alias.name,
+                        ty(&alias.name.value).unwrap_or_else(|| alias.name.value.clone()),
+                    ),
+                    generics: alias.generics.clone(),
+                    target,
+                    payload_enum,
+                }
             })
             .collect()
     } else {

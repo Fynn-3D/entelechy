@@ -7,6 +7,7 @@ pub(crate) fn emit_function(
     out: &mut String,
     module: &Module,
     function: &Function,
+    safety: &entelechy_ir::proof::FunctionSafety,
     name: &str,
     entry: bool,
     packed: &[Vec<usize>],
@@ -65,6 +66,7 @@ pub(crate) fn emit_function(
         out,
         module,
         function,
+        safety,
         packed,
         textured,
         loops: Vec::new(),
@@ -236,6 +238,7 @@ pub(crate) struct Emitter<'a> {
     out: &'a mut String,
     module: &'a Module,
     function: &'a Function,
+    safety: &'a entelechy_ir::proof::FunctionSafety,
     /// The input groups read from packed storage buffers.
     packed: &'a [Vec<usize>],
     /// Inputs bound as hardware 2D/3D textures.
@@ -854,10 +857,11 @@ impl Emitter<'_> {
                 if let Some(name) = checked
                     && ty.is_int_kind()
                 {
-                    let safe_const = matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                    let safe_div = matches!(op, BinaryOp::Div | BinaryOp::Rem)
                         && !ty.is_64bit()
-                        && self.const_safe_div.contains(&b.0);
-                    if !safe_const {
+                        && (self.const_safe_div.contains(&b.0)
+                            || self.safety.safe_div_rem.contains(id));
+                    if !safe_div {
                         let helper = checked_name(*ty);
                         let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
                         self.line(depth, &format!("let v{}: {ty_name} = {text};", id.0));
@@ -1007,7 +1011,11 @@ impl Emitter<'_> {
                         .or(other.lanes().map(|(n, _)| n))
                         .map_or(1, usize::from),
                 };
-                format!("{}[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                if self.safety.in_bounds_subscript.contains(id) {
+                    format!("{}[{}]", v(array), v(index))
+                } else {
+                    format!("{}[clamp({}, 0, {})]", v(array), v(index), count - 1)
+                }
             }
             Op::Call(index, args) => format!(
                 "{}({})",
@@ -1321,6 +1329,8 @@ impl Emitter<'_> {
             Op::At(input, index) => {
                 if self.textured.contains(&(*input as usize)) {
                     format!("at_in{input}({})", v(index))
+                } else if self.safety.in_bounds_rows_at.contains(id) {
+                    format!("load_in{input}(u32({}))", v(index))
                 } else {
                     format!("load_in{input}(index_in{input}({}))", v(index))
                 }
@@ -1344,13 +1354,19 @@ impl Emitter<'_> {
                 }
                 let last = stride.saturating_sub(type_words(self.module, *ty));
                 // The addressed element, else this one.
-                let element = match at {
-                    Some(at) => v(at),
-                    None => match self.output_shape() {
-                        Shape::Rows => "i32(element)".to_owned(),
-                        Shape::Grid => "coord.xy".to_owned(),
-                        Shape::Volume => "coord".to_owned(),
-                    },
+                let element_idx = match at {
+                    Some(at) if self.safety.in_bounds_rows_at.contains(id) => {
+                        format!("u32({})", v(at))
+                    }
+                    Some(at) => format!("index_in{input}({})", v(at)),
+                    None => {
+                        let own = match self.output_shape() {
+                            Shape::Rows => "i32(element)",
+                            Shape::Grid => "coord.xy",
+                            Shape::Volume => "coord",
+                        };
+                        format!("index_in{input}({own})")
+                    }
                 };
                 let base = format!("b{}", id.0);
                 // In words, native `f16` scalars, or bytes for other narrow inputs.
@@ -1366,7 +1382,7 @@ impl Emitter<'_> {
                     self.line(
                         depth,
                         &format!(
-                            "let {base} = index_in{input}({element}) * {stride}u + u32(clamp({offset}, 0i, {last}i));"
+                            "let {base} = {element_idx} * {stride}u + u32(clamp({offset}, 0i, {last}i));"
                         ),
                     );
                     let (expression, _) = compose(self.module, *ty, 0, &|_, k| {
@@ -1385,7 +1401,7 @@ impl Emitter<'_> {
                     self.line(
                         depth,
                         &format!(
-                            "let {base} = index_in{input}({element}) * {element_size}u + u32(clamp({offset}, 0i, {last}i)) * {scalar_size}u;"
+                            "let {base} = {element_idx} * {element_size}u + u32(clamp({offset}, 0i, {last}i)) * {scalar_size}u;"
                         ),
                     );
                     let (buffer, offset) =
@@ -1898,3 +1914,91 @@ pub(crate) fn collect_if_chain<'a>(
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::map;
+
+    #[test]
+    fn safety_facts_elide_proved_wgsl_bounds_and_div_checks() {
+        let proved = entelechy_compiler::compile(
+            r#"
+            kernel test.proved_elision@1 {
+                requires { field.read; field.write; }
+                input buf: Rows<Int>;
+                output out: Rows<Int>;
+                compute {
+                    let n = count(buf);
+                    let arr = [10, 20, 30, 40];
+                    var acc = 0;
+                    if n >= 2 {
+                        loop n - 1 {
+                            let i = index();
+                            acc += at(buf, i + 1);
+                        }
+                    }
+                    loop 4 {
+                        let j = index();
+                        acc += arr[j] + 100 / (j + 1);
+                    }
+                    return acc;
+                }
+            }
+            "#,
+        )
+        .expect("proved kernel compiles");
+        let wgsl = map::emit(&proved);
+        let entry_fn = wgsl
+            .split("fn entry(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn main(").next())
+            .expect("shader has entry");
+        assert!(
+            entry_fn.contains("load_in0(u32(") && !entry_fn.contains("index_in0("),
+            "proved `at(buf, i + 1)` should elide `index_in0` clamp:\n{entry_fn}"
+        );
+        assert!(
+            !entry_fn.contains("[clamp("),
+            "proved `arr[j]` should elide subscript `clamp`:\n{entry_fn}"
+        );
+        assert!(
+            !entry_fn.contains("div_i32("),
+            "proved `100 / (j + 1)` should elide `div_i32`:\n{entry_fn}"
+        );
+
+        let unproved = entelechy_compiler::compile(
+            r#"
+            kernel test.unproved_elision@1 {
+                requires { field.read; field.write; }
+                input buf: Rows<Int>;
+                param k: Int = 0;
+                output out: Rows<Int>;
+                compute {
+                    let arr = [10, 20, 30, 40];
+                    return at(buf, k) + arr[k] + 100 / k;
+                }
+            }
+            "#,
+        )
+        .expect("unproved kernel compiles");
+        let unproved_wgsl = map::emit(&unproved);
+        let unproved_entry = unproved_wgsl
+            .split("fn entry(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn main(").next())
+            .expect("shader has entry");
+        assert!(
+            unproved_entry.contains("index_in0("),
+            "unproved `at(buf, k)` must retain `index_in0` clamp:\n{unproved_entry}"
+        );
+        assert!(
+            unproved_entry.contains("[clamp("),
+            "unproved `arr[k]` must retain subscript `clamp`:\n{unproved_entry}"
+        );
+        assert!(
+            unproved_entry.contains("div_i32("),
+            "unproved `100 / k` must retain `div_i32`:\n{unproved_entry}"
+        );
+    }
+}
+

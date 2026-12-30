@@ -20,21 +20,95 @@
 //!   violated.
 
 mod additive;
+mod contract;
 mod interp;
 mod interval;
 mod invariant;
+mod octagon;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::egraph::{ProofVerdict, ReduceLawsProof, SaturateLimits, prove_reduce_laws};
-use crate::{IrHash, KernelId, Validated, number_names};
+use crate::{IrHash, KernelId, Module, Validated, ValueId, number_names};
 
+pub use contract::{
+    ContractViolation, ContractViolationKind, FnContractSpec, verify_fn_contracts,
+};
 pub use interval::Interval;
 
-use interp::IntervalInterp;
+use interp::{CallRelContext, FnScope, IntervalInterp};
 use invariant::prove_invariant;
+
+/// Per-function statically proved runtime check elisions derived by the
+/// Octagon + path-sensitive interval abstract interpreter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionSafety {
+    /// Integer `Op::Binary(Div | Rem)` instructions proven to have a non-zero
+    /// divisor and to be free of `MIN / -1` signed overflow on every path.
+    pub safe_div_rem: BTreeSet<ValueId>,
+    /// `Op::Subscript(array, index)` instructions proven `0 <= index < len` on
+    /// every path.
+    pub in_bounds_subscript: BTreeSet<ValueId>,
+    /// `Op::At(input, index)` and `Op::Part { input, at: Some(index), .. }`
+    /// instructions on 1D `Rows` inputs proven `0 <= index < count(input)` on
+    /// every path.
+    pub in_bounds_rows_at: BTreeSet<ValueId>,
+}
+
+impl FunctionSafety {
+    /// Total number of proved check elision sites inside this function.
+    pub fn total(&self) -> usize {
+        self.safe_div_rem.len() + self.in_bounds_subscript.len() + self.in_bounds_rows_at.len()
+    }
+}
+
+/// Machine-checked safety facts for a validated IR [`Module`], keyed by exact
+/// function and instruction [`ValueId`] so JIT and GPU backends can elide
+/// redundant bounds clamps and division-by-zero checks with zero semantic change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafetyFacts {
+    /// Proved sites in `module.entry`.
+    pub entry: FunctionSafety,
+    /// Proved sites in `module.merge` (when `Mode::Reduce`).
+    pub merge: FunctionSafety,
+    /// Proved sites in `module.init` (when `Mode::Scan`).
+    pub init: FunctionSafety,
+    /// Proved sites in `module.functions[i]`.
+    pub functions: Vec<FunctionSafety>,
+}
+
+impl SafetyFacts {
+    /// Total number of proved check elision sites across the whole module.
+    pub fn total_elided(&self) -> usize {
+        self.entry.total()
+            + self.merge.total()
+            + self.init.total()
+            + self.functions.iter().map(FunctionSafety::total).sum::<usize>()
+    }
+}
+
+/// Derives sound per-instruction [`SafetyFacts`] directly over `module`'s
+/// exact instruction [`ValueId`]s (without re-optimizing or renumbering) so
+/// backends (`entelechy-jit`, `entelechy-gpu`) can elide proved checks safely.
+pub fn derive_safety_facts(module: &Module) -> SafetyFacts {
+    let assumptions = ProofAssumptions::default();
+    let mut interp = IntervalInterp::new(module, &assumptions).with_strict_wrapping();
+    let _ = interp.eval_function_in(FnScope::Entry, &module.entry, &[], &CallRelContext::default());
+    if let Some(init) = &module.init {
+        let _ = interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
+    }
+    if let Some(merge) = &module.merge {
+        let args: Vec<_> = merge
+            .args
+            .iter()
+            .map(|&ty| interp.abstract_of_type(ty, Interval::any_finite()))
+            .collect();
+        let _ = interp.eval_function_in(FnScope::Merge, merge, &args, &CallRelContext::default());
+    }
+    interp.into_safety_facts()
+}
 
 /// Optional input/parameter range assumptions supplied to [`prove_module`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -106,7 +180,7 @@ pub fn prove_module(
     let semantic_hash = module.semantic_hash();
     let opt = crate::optimize((**module).clone());
 
-    // 1. Path-sensitive interval abstract interpretation over `entry`.
+    // 1. Path-sensitive interval + Octagon abstract interpretation over `entry`.
     let mut interp = IntervalInterp::new(&opt, assumptions);
     let results = interp.eval_function(&opt.entry, &[]);
 

@@ -2333,3 +2333,564 @@ fn nested_partial_early_returns_and_breaks_lower_cleanly() {
         "{message}"
     );
 }
+
+#[test]
+fn ssa_var_assignment_tuples_and_multi_carry_loops_compile_and_diagnose() {
+    // 1. Local `var`, reassignment, compound ops, nested path/vector/array assignment,
+    //    control-flow SSA threading (`if`/`else if`/`else`, `match`, `Guard`, `loop`, `break;`).
+    let module = compile(
+        r#"
+        kernel test.ssa_all@1 {
+            requires { field.write; }
+            struct Cam { pos: Vec2; zoom: Float; }
+            struct State { cam: Cam; score: Int; }
+            param seed: Int = 3;
+            output out: Rows<Int>;
+            fn step_pair(x: Int, y: Float) -> (Int, Float) {
+                var a: Int = x;
+                var b: Float = y;
+                if a > 0 {
+                    a += 2;
+                    b *= 1.5;
+                } else if a == 0 {
+                    a = 1;
+                } else {
+                    a -= 1;
+                    b /= 2.0;
+                }
+                match a {
+                    1 => { a += 10; },
+                    2 | 3 => { a += 20; },
+                    _ => { a += 30; },
+                }
+                return (a, b);
+            }
+            compute {
+                let (p0, p1) = step_pair(seed, 2.0);
+                var (u, v) = (p0, int(p1));
+                u += v;
+                // Partial-exit Guard with mutated `var`:
+                if u > 1000 {
+                    return -1;
+                } else {
+                    u += 5;
+                }
+                // Nested struct field, vector lane/swizzle, literal + dynamic array write:
+                var st = State { cam: Cam { pos: vec2(1.0, 2.0), zoom: 1.0 }, score: u };
+                st.cam.zoom = 2.5;
+                st.cam.pos.x += 3.0;
+                st.cam.pos.xy = vec2(4.0, 5.0);
+                let st2 = State { ..st, cam.zoom: 3.0, cam.pos.y: 9.0 };
+                var arr = [1, 2, 3, 4, 5, 6];
+                arr[0] = 10;
+                var dyn_idx = 2;
+                arr[dyn_idx] += 20;
+                // Statement `loop` with nested `loop`, `until`, and `break;` inside `Guard`:
+                var total = 0;
+                var k = 0;
+                loop 10 until k >= 6 {
+                    if k == 4 {
+                        total += 100;
+                        break;
+                    } else {
+                        total += arr[k];
+                    }
+                    loop 2 {
+                        total += 1;
+                    }
+                    k += 1;
+                }
+                // Multi-carry expression `loop` + nested tuple projection `t.0.1`:
+                let res = loop 5 with (acc = 0, step = 1) {
+                    return (acc + step, step + 1);
+                };
+                let nested: ((Int, Float), Int) = ((res.0, st2.cam.zoom), res.1);
+                let z = int(nested.0.1);
+                // `var` remains unreserved as an identifier in `let var = ...`:
+                let var = total + st2.score + nested.0.0 + z;
+                return var;
+            }
+        }
+        "#,
+    )
+    .expect("all Step 4 SSA/tuple/multi-loop forms compile and validate");
+    assert_eq!(module.manifest.outputs.len(), 1);
+
+    // 2. Tuple parameter defaults and `Rows<(Int, Float)>` ports.
+    compile(
+        r#"
+        kernel test.tuple_port@1 {
+            requires { field.read; field.write; }
+            input pairs: Rows<(Int, Float)>;
+            param bias: (Int, Float) = (1, 0.5);
+            output out: Rows<(Int, Float)>;
+            compute {
+                let (a, b) = sample(pairs);
+                return (a + bias.0, b + bias.1);
+            }
+        }
+        "#,
+    )
+    .expect("tuple ports and defaults compile");
+
+    // 3. Negative diagnostics:
+    // Assigning to immutable `let`:
+    let (_, msg) = semantic(
+        "kernel t.imm@1 { requires { field.write; } output out: Rows<Int>;
+            compute { let x = 1; x = 2; return x; } }",
+    );
+    assert!(msg.contains("cannot assign to immutable binding `x`"), "{msg}");
+
+    // Assigning to function parameter:
+    let (_, msg) = semantic(
+        "kernel t.arg@1 { requires { field.write; } output out: Rows<Int>;
+            fn f(a: Int) -> Int { a = 2; return a; }
+            compute { return f(1); } }",
+    );
+    assert!(msg.contains("cannot assign to function parameter `a`"), "{msg}");
+
+    // Assigning to outer `var` inside a pure expression `if`:
+    let (_, msg) = semantic(
+        "kernel t.expr_mut@1 { requires { field.write; } output out: Rows<Int>;
+            compute { var x = 1; let y = if true { x = 2; return x; } else { return x; }; return y; } }",
+    );
+    assert!(msg.contains("cannot assign to outer `var` `x`"), "{msg}");
+
+    // Bare `break;` in a value-carrying `loop with`:
+    let (_, msg) = semantic(
+        "kernel t.bare_break@1 { requires { field.write; } output out: Rows<Int>;
+            compute { return loop 4 with a = 0 { if a == 2 { break; } return a + 1; }; } }",
+    );
+    assert!(msg.contains("needs `break value;`"), "{msg}");
+
+    // Value `break x;` in a statement `loop`:
+    let (_, msg) = semantic(
+        "kernel t.val_break@1 { requires { field.write; } output out: Rows<Int>;
+            compute { var a = 0; loop 4 { if a == 2 { break 1; } a += 1; } return a; } }",
+    );
+    assert!(msg.contains("takes `break;` with no value"), "{msg}");
+
+    // Nested struct update without `..base`:
+    let (_, msg) = semantic(
+        "kernel t.nobase@1 { requires { field.write; }
+            struct A { x: Int; } struct B { a: A; }
+            output out: Rows<Int>;
+            compute { let b = B { a.x: 1 }; return b.a.x; } }",
+    );
+    assert!(msg.contains("needs `..base`"), "{msg}");
+}
+
+#[test]
+fn payloaded_enums_and_exhaustive_match_destructuring_compile_and_diagnose() {
+    // 1. Unit, tuple, and struct variants; exact-type slot packing; `Rows<Hit>` port;
+    //    `param` default; struct <-> enum mutual composition; expression `match`,
+    //    statement `match` mutating `var`, `Guard` partial-exit `match`, and `StmtLoop` `match`.
+    let module = compile(
+        r#"
+        kernel test.adt_all@1 {
+            requires { field.read; field.write; }
+            struct Material { albedo: Vec3; rough: Float; }
+            type Hit = enum {
+                Miss,
+                Circle(Float),
+                Line(Float),
+                Box(Vec2, Float),
+                Node { id: Int; dist: Float; mat: Material; },
+            };
+            struct RayPacket { hit: Hit; bounces: Int; }
+            input hits: Rows<Hit>;
+            param fallback: Hit = Hit.Circle(2.0);
+            output out: Rows<Hit>;
+            fn eval_hit(h: Hit) -> Float {
+                return match h {
+                    Hit.Miss => 0.0,
+                    Hit.Circle(r) => r * 2.0,
+                    Hit.Line(d) => d + 1.0,
+                    Hit.Box(sz, r) => sz.x + sz.y + r,
+                    Hit.Node { id, dist: d, mat } => float(id) + d + mat.rough,
+                };
+            }
+            compute {
+                let h = sample(hits);
+                let pkt = RayPacket { hit: h, bounces: 1 };
+                var score = eval_hit(pkt.hit) + eval_hit(fallback);
+                // Statement `match` mutating `var`:
+                match h {
+                    Hit.Miss => { score += 1.0; },
+                    Hit.Circle(r) => { score += r; },
+                    Hit.Node { id } => { score += float(id); },
+                    _ => { score += 0.5; },
+                }
+                // Partial-exit `Guard` `match` with payload destructuring:
+                match h {
+                    Hit.Circle(r) => {
+                        if r < 0.0 {
+                            return Hit.Miss;
+                        }
+                        score += r;
+                    },
+                    _ => {},
+                }
+                // Statement `loop` with `match` + `break;`:
+                var cur = h;
+                loop 3 {
+                    match cur {
+                        Hit.Miss => { break; },
+                        Hit.Circle(r) => { cur = Hit.Line(r + 1.0); },
+                        Hit.Line(d) => { cur = Hit.Box(vec2(d, score), d); },
+                        Hit.Box(sz, r) => {
+                            cur = Hit.Node {
+                                id: int(sz.x),
+                                dist: r,
+                                mat: Material { albedo: vec3(1.0, 0.5, 0.25), rough: 0.2 },
+                            };
+                        },
+                        Hit.Node { dist } => {
+                            score += dist;
+                            break;
+                        },
+                    }
+                }
+                return cur;
+            }
+        }
+        "#,
+    )
+    .expect("payloaded enum ADT compiles and validates");
+    // Exact-type slot packing: Circle(Float), Line(Float), Box(_, Float), Node { dist: Float }
+    // all share ONE Float slot: {$tag: Int, $p0: Float, $p1: Vec2, $p2: Int, $p3: Material} = 5 fields!
+    let hit_def = module
+        .structs
+        .iter()
+        .find(|s| s.name == "Hit")
+        .expect("Hit struct emitted");
+    assert_eq!(
+        hit_def.fields.len(),
+        5,
+        "exact-type slot packing should reuse Float slot across Circle/Line/Box/Node: {:?}",
+        hit_def.fields
+    );
+
+    // 2. Unit-only enums keep exact Type::Int representation (100% backwards compatible).
+    let unit_mod = compile(
+        r#"
+        kernel test.unit_enum_compat@1 {
+            requires { field.write; }
+            type Mode = enum { Idle, Walk = 10 };
+            output out: Rows<Mode>;
+            compute {
+                let m = Mode.Walk;
+                return match m {
+                    Mode.Idle => 0,
+                    Mode.Walk => 10,
+                };
+            }
+        }
+        "#,
+    )
+    .expect("unit enum stays Type::Int");
+    assert_eq!(unit_mod.manifest.outputs[0].element(), entelechy_ir::Type::Int);
+
+    // 3. Negative diagnostics:
+    // Missing variant in exhaustive match:
+    let (_, msg) = semantic(
+        "kernel t.miss@1 { requires { field.write; }
+            type Opt = enum { None, Some(Float) };
+            output out: Rows<Float>;
+            compute { let o = Opt.None; return match o { Opt.Some(x) => x }; } }",
+    );
+    assert!(msg.contains("leaves out `Opt.None`"), "{msg}");
+
+    // Direct recursive enum rejected:
+    let (_, msg) = semantic(
+        "kernel t.rec1@1 { requires { field.write; }
+            type List = enum { Nil, Cons(Int, List) };
+            output out: Rows<Int>;
+            compute { return 0; } }",
+    );
+    assert!(msg.contains("cannot contain itself"), "{msg}");
+
+    // Indirect recursive enum <-> struct cycle rejected:
+    let (_, msg) = semantic(
+        "kernel t.rec2@1 { requires { field.write; }
+            struct Wrap { next: Node; }
+            type Node = enum { Leaf, Branch(Wrap) };
+            output out: Rows<Int>;
+            compute { return 0; } }",
+    );
+    assert!(msg.contains("contain one another"), "{msg}");
+
+    // Direct `.field` access on payloaded enum rejected:
+    let (_, msg) = semantic(
+        "kernel t.field@1 { requires { field.write; }
+            type Opt = enum { None, Some(Float) };
+            output out: Rows<Int>;
+            compute { let o = Opt.Some(1.0); return o.tag; } }",
+    );
+    assert!(msg.contains("inspect its variants with `match`"), "{msg}");
+
+    // Wrong tuple arity in pattern:
+    let (_, msg) = semantic(
+        "kernel t.arity@1 { requires { field.write; }
+            type Pair = enum { Empty, Two(Int, Float) };
+            output out: Rows<Int>;
+            compute { let p = Pair.Empty; return match p { Pair.Empty => 0, Pair.Two(a) => a }; } }",
+    );
+    assert!(msg.contains("carries 2 value(s), but pattern binds 1"), "{msg}");
+
+    // Matching payloaded variant without bindings:
+    let (_, msg) = semantic(
+        "kernel t.nobind@1 { requires { field.write; }
+            type Opt = enum { None, Some(Float) };
+            output out: Rows<Float>;
+            compute { let o = Opt.None; return match o { Opt.None => 0.0, Opt.Some => 1.0 }; } }",
+    );
+    assert!(msg.contains("carries 1 value(s)"), "{msg}");
+}
+
+#[test]
+fn generic_types_const_n_higher_order_lambdas_and_contracts_compile_and_diagnose() {
+    // 1. Generic structs, generic payloaded enums, nested `>>`, `const N` array
+    //    generics, higher-order `fn(...) -> ...` parameters with named functions,
+    //    builtins, capturing lambdas, forwarding, and verified `requires`/`ensures`.
+    let module = compile(
+        r#"
+        kernel test.step6_all@1 {
+            requires { field.read; field.write; }
+            struct Pair<A, B> { first: A; second: B; }
+            struct Buf<T, const N> { items: [T; N]; len: Int; }
+            type Option<T> = enum { None, Some(T) };
+
+            input xs: Rows<Option<Float>>;
+            param fallback: Option<Float> = Option<Float>.Some(2.0);
+            param scale: Float = 3.0;
+            output out: Rows<Float>;
+
+            fn unwrap_or<T>(opt: Option<T>, fb: T) -> T {
+                return match opt {
+                    Option.Some(v) => v,
+                    Option.None => fb,
+                };
+            }
+
+            fn square(x: Float) -> Float { return x * x; }
+
+            fn map_arr<T, U, const N>(a: [T; N], f: fn(T) -> U) -> [U; N] {
+                return [each N { f(a[index()]) }];
+            }
+
+            fn apply_twice<T>(x: T, f: fn(T) -> T) -> T {
+                return f(f(x));
+            }
+
+            fn sum_arr<const N>(a: [Float; N]) -> Float {
+                var acc = 0.0;
+                loop N {
+                    acc += a[index()];
+                }
+                return acc + float(N);
+            }
+
+            fn safe_div(a: Float, b: Float) -> Float
+                requires b > 0.0
+                ensures result >= 0.0
+            {
+                return abs(a) / b;
+            }
+
+            fn clamp_span(x: Int, lo: Int, hi: Int) -> Int
+                requires lo <= hi
+                ensures result >= lo && result <= hi
+            {
+                return clamp(x, lo, hi);
+            }
+
+            fn double_sum(a: Float, b: Float) -> Float
+                ensures result == a * 2.0 + b * 2.0
+            {
+                return (a + b) * 2.0;
+            }
+
+            compute {
+                let x = unwrap_or(sample(xs), unwrap_or(fallback, 1.0));
+                let nested: Option<Pair<Int, Float>> = Option<Pair<Int, Float>>.Some(
+                    Pair<Int, Float> { first: 2, second: x }
+                );
+                let base = match nested {
+                    Option.Some(p) => float(p.first) + p.second,
+                    Option.None => 0.0,
+                };
+                let bias = base * 0.5;
+                let ints = [1, 2, 3, 4];
+                // Capturing lambda + generic const N + inferred return type U:
+                let mapped = map_arr(ints, |v| float(v) * scale + bias);
+                // Named user function + math builtin + forwarding lambda:
+                let sq = map_arr(mapped, square);
+                let ab = map_arr(sq, abs);
+                let buf = Buf<Float, 4> { items: ab, len: 4 };
+                let s = sum_arr(buf.items);
+                let twice = apply_twice(base, |v| v + bias);
+                let clamped = float(clamp_span(element(), 0, 10));
+                let q = if scale > 0.0 { safe_div(s, scale) } else { 0.0 };
+                return double_sum(q, twice) + clamped;
+            }
+        }
+        "#,
+    )
+    .expect("Step 6 generics, const N, higher-order lambdas, and fn contracts compile");
+    assert!(
+        module.structs.iter().any(|s| s.name == "Option<Float>"),
+        "monomorphized Option<Float>"
+    );
+    assert!(
+        module
+            .structs
+            .iter()
+            .any(|s| s.name == "Option<Pair<Int, Float>>"),
+        "monomorphized nested Option<Pair<Int, Float>>"
+    );
+
+    // 2. Kernel `require` / `ensure` conservation law proved at compile time!
+    compile(
+        r#"
+        kernel test.conserve_ok@1 {
+            requires { field.read; field.write; }
+            struct Account { a: Float; b: Float; }
+            input src: Rows<Account>;
+            param transfer: Float = 1.0;
+            output out: Rows<Account>;
+            require src.a >= 10.0;
+            require src.b >= 0.0;
+            require transfer >= 0.0 && transfer <= 10.0;
+            ensure out.a + out.b == src.a + src.b;
+            ensure out.a >= 0.0;
+            compute {
+                let s = sample(src);
+                return Account { a: s.a - transfer, b: s.b + transfer };
+            }
+        }
+        "#,
+    )
+    .expect("kernel conservation and inequality contracts prove at compile time");
+
+    // 3. Negative diagnostics:
+    // Kernel conservation law violated (money duplication bug):
+    let (_, msg) = semantic(
+        r#"
+        kernel test.conserve_bad@1 {
+            requires { field.read; field.write; }
+            struct Account { a: Float; b: Float; }
+            input src: Rows<Account>;
+            param transfer: Float = 1.0;
+            output out: Rows<Account>;
+            ensure out.a + out.b == src.a + src.b;
+            compute {
+                let s = sample(src);
+                return Account { a: s.a - transfer, b: s.b + transfer * 2.0 };
+            }
+        }
+        "#,
+    );
+    assert!(msg.contains("disproved at compile time"), "{msg}");
+
+    // Fn precondition violated at call site (`safe_div(1.0, 0.0)`):
+    let (_, msg) = semantic(
+        r#"
+        kernel test.pre_bad@1 {
+            requires { field.write; }
+            output out: Rows<Float>;
+            fn safe_div(a: Float, b: Float) -> Float
+                requires b > 0.0
+            {
+                return a / b;
+            }
+            compute { return safe_div(1.0, 0.0); }
+        }
+        "#,
+    );
+    assert!(msg.contains("violates precondition"), "{msg}");
+
+    // Fn postcondition violated:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.post_bad@1 {
+            requires { field.write; }
+            output out: Rows<Float>;
+            fn bad_abs(x: Float) -> Float
+                ensures result >= 0.0
+            {
+                return x - 1.0;
+            }
+            compute { return bad_abs(1.0); }
+        }
+        "#,
+    );
+    assert!(msg.contains("postcondition `ensures result >= 0.0` failed"), "{msg}");
+
+    // Direct recursive generic struct rejected:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.rec_gstruct@1 {
+            requires { field.write; }
+            struct Node<T> { val: T; next: Node<T>; }
+            output out: Rows<Int>;
+            compute { let n: Node<Int> = Node<Int> { val: 1, next: Node<Int> { val: 2, next: 0 } }; return n.val; }
+        }
+        "#,
+    );
+    assert!(msg.contains("cannot contain itself"), "{msg}");
+
+    // Indirect / polymorphic recursive generic type rejected:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.rec_gcycle@1 {
+            requires { field.write; }
+            struct A<T> { b: B<T>; }
+            struct B<T> { a: A<T>; }
+            output out: Rows<Int>;
+            compute { let x: A<Int> = A<Int> { b: B<Int> { a: 0 } }; return 0; }
+        }
+        "#,
+    );
+    assert!(msg.contains("recursive generic type"), "{msg}");
+
+    // Recursive generic enum rejected:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.rec_genum@1 {
+            requires { field.write; }
+            type List<T> = enum { Nil, Cons(T, List<T>) };
+            output out: Rows<Int>;
+            compute { let x = List<Int>.Nil; return 0; }
+        }
+        "#,
+    );
+    assert!(msg.contains("cannot contain itself"), "{msg}");
+
+    // Standalone / escaping lambda rejected:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.escape_lam@1 {
+            requires { field.write; }
+            output out: Rows<Float>;
+            compute { let f = |x: Float| x + 1.0; return 0.0; }
+        }
+        "#,
+    );
+    assert!(msg.contains("compile-time arguments"), "{msg}");
+
+    // Function type used outside `fn` parameter position rejected:
+    let (_, msg) = semantic(
+        r#"
+        kernel test.fn_port@1 {
+            requires { field.write; }
+            output out: fn(Float) -> Float;
+            compute { return 0.0; }
+        }
+        "#,
+    );
+    assert!(msg.contains("not a port type"), "{msg}");
+}
+
+
+

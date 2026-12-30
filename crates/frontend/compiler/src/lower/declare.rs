@@ -14,36 +14,93 @@ use crate::CompileError;
 
 use super::{Structs, describe, resolve_type, semantic};
 
-/// The Kernel's declared types: its enums, then its structs, whose fields
-/// may hold an enum.
+/// The Kernel's declared types: its unit-only enums, then its structs and
+/// payloaded enums in dependency order so structs and enums may reference
+/// one another freely while rejecting cycles.
 pub(super) fn structs(kernel: &Kernel) -> Result<Structs, CompileError> {
     let structs = Structs::default();
     for decl in &kernel.types {
-        let Some(variants) = decl.variants() else {
-            continue;
-        };
-        let name = &decl.name.value;
-        if name == "Image" || Type::from_str(name).is_ok() {
-            return Err(
-                semantic(decl.name.span, format!("`{name}` is already a type name"))
-                    .in_declaration(name),
+        if let Some(variants) = decl.variants() {
+            let name = &decl.name.value;
+            if !decl.generics.is_empty() {
+                return Err(semantic(
+                    decl.name.span,
+                    format!(
+                        "unit-only enum `{name}` cannot take generic parameters; add a payload variant"
+                    ),
+                )
+                .in_declaration(name));
+            }
+            if name == "Image" || Type::from_str(name).is_ok() {
+                return Err(
+                    semantic(decl.name.span, format!("`{name}` is already a type name"))
+                        .in_declaration(name),
+                );
+            }
+            if structs.is_enum(name) {
+                return Err(
+                    semantic(decl.name.span, format!("type `{name}` is defined twice"))
+                        .in_declaration(name),
+                );
+            }
+            structs.declare_enum(
+                name.clone(),
+                variants
+                    .into_iter()
+                    .map(|(variant, number)| (variant.to_owned(), number))
+                    .collect(),
             );
+        } else if !decl.generics.is_empty() {
+            let name = &decl.name.value;
+            if name == "Image" || Type::from_str(name).is_ok() {
+                return Err(
+                    semantic(decl.name.span, format!("`{name}` is already a type name"))
+                        .in_declaration(name),
+                );
+            }
+            if structs.has_generic_type(name) || structs.is_enum(name) {
+                return Err(
+                    semantic(decl.name.span, format!("type `{name}` is defined twice"))
+                        .in_declaration(name),
+                );
+            }
+            if decl.payload_enum.is_some() {
+                structs.declare_generic_adt(decl.clone());
+            } else {
+                structs.declare_generic_alias(decl.clone());
+            }
         }
-        if structs.is_enum(name) {
-            return Err(
-                semantic(decl.name.span, format!("type `{name}` is defined twice"))
-                    .in_declaration(name),
-            );
-        }
-        structs.declare_enum(
-            name.clone(),
-            variants
-                .into_iter()
-                .map(|(variant, number)| (variant.to_owned(), number))
-                .collect(),
-        );
     }
-    struct_table_in(structs, &kernel.structs)
+    let mut concrete_structs = Vec::new();
+    for decl in &kernel.structs {
+        if !decl.generics.is_empty() {
+            let name = &decl.name.value;
+            if name == "Image" || Type::from_str(name).is_ok() {
+                return Err(
+                    semantic(decl.name.span, format!("`{name}` is a builtin type name"))
+                        .in_declaration(name),
+                );
+            }
+            if structs.has_generic_type(name) || structs.is_enum(name) {
+                return Err(
+                    semantic(decl.name.span, format!("struct `{name}` is defined twice"))
+                        .in_declaration(name),
+                );
+            }
+            structs.declare_generic_struct(decl.clone());
+        } else {
+            concrete_structs.push(decl.clone());
+        }
+    }
+    let payload_enums: Vec<&entelechy_language::TypeAlias> = kernel
+        .types
+        .iter()
+        .filter(|decl| decl.payload_enum.is_some() && decl.generics.is_empty())
+        .collect();
+    if payload_enums.is_empty() {
+        return struct_table_in(structs, &concrete_structs);
+    }
+    nominal_table_in(structs, &concrete_structs, &payload_enums)
 }
 
 /// The struct table the declarations make, in order.
@@ -64,6 +121,237 @@ fn struct_table_in(
         struct_entry(&structs, decl).map_err(|error| error.in_declaration(&decl.name.value))?;
     }
     Ok(structs)
+}
+
+enum NominalDecl<'a> {
+    Struct(&'a entelechy_language::StructDecl),
+    Adt(&'a entelechy_language::TypeAlias),
+}
+
+impl<'a> NominalDecl<'a> {
+    fn name(&self) -> &'a str {
+        match self {
+            Self::Struct(d) => &d.name.value,
+            Self::Adt(d) => &d.name.value,
+        }
+    }
+
+    fn span(&self) -> Span {
+        match self {
+            Self::Struct(d) => d.name.span,
+            Self::Adt(d) => d.name.span,
+        }
+    }
+
+    fn field_type_strings(&self) -> Vec<&'a str> {
+        match self {
+            Self::Struct(d) => d.fields.iter().map(|(_, ty)| ty.value.as_str()).collect(),
+            Self::Adt(d) => {
+                let mut out = Vec::new();
+                if let Some(variants) = &d.payload_enum {
+                    for v in variants {
+                        match &v.payload {
+                            entelechy_language::EnumPayload::Unit => {}
+                            entelechy_language::EnumPayload::Tuple(tys) => {
+                                out.extend(tys.iter().map(|t| t.value.as_str()));
+                            }
+                            entelechy_language::EnumPayload::Struct(fields) => {
+                                out.extend(fields.iter().map(|(_, t)| t.value.as_str()));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Lowers structs and payloaded enums together in topological dependency order,
+/// rejecting direct or indirect recursive cycles.
+fn nominal_table_in(
+    structs: Structs,
+    struct_decls: &[entelechy_language::StructDecl],
+    adt_decls: &[&entelechy_language::TypeAlias],
+) -> Result<Structs, CompileError> {
+    let items: Vec<NominalDecl<'_>> = adt_decls
+        .iter()
+        .copied()
+        .map(NominalDecl::Adt)
+        .chain(struct_decls.iter().map(NominalDecl::Struct))
+        .collect();
+    let mut state = vec![0u8; items.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(items.len());
+    fn deps(items: &[NominalDecl<'_>], item: &NominalDecl<'_>) -> Vec<usize> {
+        let mut out = Vec::new();
+        for ty_str in item.field_type_strings() {
+            for word in ty_str
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty() && *w != item.name())
+            {
+                if let Some(i) = items.iter().position(|d| d.name() == word)
+                    && !out.contains(&i)
+                {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
+    fn visit(
+        items: &[NominalDecl<'_>],
+        i: usize,
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+        walk: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        match state[i] {
+            2 => return Ok(()),
+            1 => {
+                let at = walk.iter().position(|&w| w == i).unwrap_or(0);
+                let names: Vec<String> = walk[at..]
+                    .iter()
+                    .map(|&w| format!("`{}`", items[w].name()))
+                    .collect();
+                return Err(semantic(
+                    items[i].span(),
+                    format!("types {} contain one another", names.join(" and ")),
+                )
+                .in_declaration(items[i].name()));
+            }
+            _ => {}
+        }
+        state[i] = 1;
+        walk.push(i);
+        for j in deps(items, &items[i]) {
+            visit(items, j, state, order, walk)?;
+        }
+        walk.pop();
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..items.len() {
+        visit(&items, i, &mut state, &mut order, &mut Vec::new())?;
+    }
+    for idx in order {
+        match items[idx] {
+            NominalDecl::Struct(decl) => {
+                struct_entry(&structs, decl)
+                    .map_err(|error| error.in_declaration(&decl.name.value))?;
+            }
+            NominalDecl::Adt(decl) => {
+                adt_entry(&structs, decl)
+                    .map_err(|error| error.in_declaration(&decl.name.value))?;
+            }
+        }
+    }
+    Ok(structs)
+}
+
+/// Lowers one payloaded enum into a compact flat `StructDef` `{ $tag: Int, ... }`
+/// reusing payload slots of identical IR `Type` across distinct variants.
+pub(super) fn adt_entry(
+    structs: &Structs,
+    decl: &entelechy_language::TypeAlias,
+) -> Result<(), CompileError> {
+    let name = &decl.name.value;
+    if name == "Image" || Type::from_str(name).is_ok() {
+        return Err(semantic(
+            decl.name.span,
+            format!("`{name}` is already a type name"),
+        ));
+    }
+    if structs.is_enum(name) || structs.adt(name).is_some() || structs.find(name).is_some() {
+        return Err(semantic(
+            decl.name.span,
+            format!("type `{name}` is defined twice"),
+        ));
+    }
+    let variants_ast = decl.payload_enum.as_ref().expect("payloaded enum");
+    let mut fields: Vec<Field> = vec![Field {
+        name: "$tag".into(),
+        ty: Type::Int,
+    }];
+    let mut field_types: Vec<Type> = vec![Type::Int];
+    fn alloc_slot(
+        ty: Type,
+        field_types: &mut Vec<Type>,
+        fields: &mut Vec<Field>,
+        used: &mut Vec<bool>,
+    ) -> u32 {
+        for slot in 1..field_types.len() {
+            if !used[slot] && field_types[slot] == ty {
+                used[slot] = true;
+                return slot as u32;
+            }
+        }
+        let slot = field_types.len();
+        fields.push(Field {
+            name: format!("$p{}", slot - 1),
+            ty,
+        });
+        field_types.push(ty);
+        used.push(true);
+        slot as u32
+    }
+    let mut variants = Vec::with_capacity(variants_ast.len());
+    for v in variants_ast {
+        let mut used = vec![false; field_types.len()];
+        used[0] = true;
+        let payload = match &v.payload {
+            entelechy_language::EnumPayload::Unit => super::AdtPayload::Unit,
+            entelechy_language::EnumPayload::Tuple(tys) => {
+                let mut slots = Vec::with_capacity(tys.len());
+                for ty_name in tys {
+                    if ty_name.value == *name {
+                        return Err(semantic(
+                            ty_name.span,
+                            format!("enum `{name}` cannot contain itself"),
+                        ));
+                    }
+                    let ty = resolve_type(ty_name, structs)?;
+                    let slot = alloc_slot(ty, &mut field_types, &mut fields, &mut used);
+                    slots.push((slot, ty));
+                }
+                super::AdtPayload::Tuple(slots)
+            }
+            entelechy_language::EnumPayload::Struct(vfields) => {
+                let mut slots = Vec::with_capacity(vfields.len());
+                for (fname, ty_name) in vfields {
+                    if ty_name.value == *name {
+                        return Err(semantic(
+                            ty_name.span,
+                            format!("enum `{name}` cannot contain itself"),
+                        ));
+                    }
+                    let ty = resolve_type(ty_name, structs)?;
+                    let slot = alloc_slot(ty, &mut field_types, &mut fields, &mut used);
+                    slots.push((fname.value.clone(), slot, ty));
+                }
+                super::AdtPayload::Struct(slots)
+            }
+        };
+        variants.push(super::AdtVariant {
+            name: v.name.value.clone(),
+            tag: v.tag,
+            payload,
+        });
+    }
+    let def = StructDef::record(name.clone(), fields);
+    super::fits(&structs.borrow(), &def, decl.name.span)?;
+    let struct_idx = {
+        let mut table = structs.borrow_mut();
+        table.push(def);
+        (table.len() - 1) as u32
+    };
+    structs.declare_adt(super::AdtDef {
+        name: name.clone(),
+        struct_idx,
+        field_types,
+        variants,
+    });
+    Ok(())
 }
 
 /// The declarations a type written `ty` names, and those their fields
@@ -166,11 +454,11 @@ fn dependency_order(
 }
 
 /// One struct appended to `structs`.
-fn struct_entry(
+pub(super) fn struct_entry(
     structs: &Structs,
     decl: &entelechy_language::StructDecl,
 ) -> Result<(), CompileError> {
-    if structs.is_enum(&decl.name.value) {
+    if structs.is_enum(&decl.name.value) || structs.adt(&decl.name.value).is_some() {
         return Err(semantic(
             decl.name.span,
             format!("`{}` is already an enum", decl.name.value),
@@ -271,15 +559,26 @@ fn literal_with(
                 other => fail(format!("cannot negate `{other}`")),
             })
         }
-        ExprKind::Array(elements) => Ok(Value::Record(
+        ExprKind::Array(elements) | ExprKind::Tuple(elements) => Ok(Value::Record(
             elements
                 .iter()
                 .map(|element| literal_in(element, fields_of))
                 .collect::<Result<_, _>>()?,
         )),
         ExprKind::Repeat(element, count) => {
+            let n = match &count.value {
+                entelechy_language::ArrayCount::Literal(n) => *n as usize,
+                entelechy_language::ArrayCount::Const(name) => {
+                    return Err(semantic(
+                        count.span,
+                        format!(
+                            "const generic parameter `{name}` cannot be used in a literal outside a generic `fn`"
+                        ),
+                    ));
+                }
+            };
             let value = literal_in(element, fields_of)?;
-            Ok(Value::Record(vec![value; count.value as usize]))
+            Ok(Value::Record(vec![value; n]))
         }
         ExprKind::Struct { name, base, fields } => {
             if base.is_some() {
@@ -690,8 +989,11 @@ pub(super) fn aliases(
 ) -> Result<Vec<(String, PortType)>, CompileError> {
     let mut aliases: Vec<(String, PortType)> = Vec::new();
     for decl in &kernel.types {
-        // An enum is a value's type, among the structs.
-        if decl.variants().is_some() {
+        // An enum or generic type is resolved through `Structs`.
+        if decl.variants().is_some()
+            || decl.payload_enum.is_some()
+            || !decl.generics.is_empty()
+        {
             continue;
         }
         let ty = alias_entry(decl, structs, &aliases)
@@ -708,7 +1010,7 @@ fn alias_entry(
     aliases: &[(String, PortType)],
 ) -> Result<PortType, CompileError> {
     let name = &decl.name.value;
-    if structs.is_enum(name) {
+    if structs.is_enum(name) || structs.adt(name).is_some() {
         return Err(semantic(
             decl.name.span,
             format!("type `{name}` is defined twice"),
@@ -1100,11 +1402,9 @@ pub(super) fn manifest(
         .map(|decl| {
             // Any Kernel value type crosses as its words.
             let ty = resolve_type(&decl.ty, structs)?;
-            let default = constant(
-                &with_variants(&decl.default, &|name| structs.variants(name))?,
-                ty,
-                &structs.borrow(),
-            )?;
+            let with_unit = with_variants(&decl.default, &|name| structs.variants(name))?;
+            let expanded = expand_adt_literals(&with_unit, structs)?;
+            let default = constant(&expanded, ty, &structs.borrow())?;
             Ok::<_, CompileError>(Param {
                 name: decl.name.value.clone(),
                 ty,
@@ -1222,6 +1522,7 @@ pub(crate) fn with_variants(
         },
         ExprKind::Neg(inner) => ExprKind::Neg(Box::new(with_variants(inner, variants_of)?)),
         ExprKind::Array(elements) => ExprKind::Array(each(elements)?),
+        ExprKind::Tuple(elements) => ExprKind::Tuple(each(elements)?),
         ExprKind::Repeat(element, count) => ExprKind::Repeat(
             Box::new(with_variants(element, variants_of)?),
             count.clone(),
@@ -1244,4 +1545,242 @@ pub(crate) fn with_variants(
         kind,
         span: expr.span,
     })
+}
+
+/// Converts payloaded enum literal constructors (`Hit.Miss`, `Hit.Circle(1.0)`,
+/// `Hit.Node { id: 1, dist: 0.5 }`) into positional record literals (`Tuple`)
+/// matching the backing `StructDef` layout so `param` defaults work seamlessly.
+fn expand_adt_literals(expr: &Expr, structs: &Structs) -> Result<Expr, CompileError> {
+    let span = expr.span;
+    let build = |adt: &super::AdtDef, tag: i32, assigned: &[(u32, Expr)]| -> Expr {
+        let table = structs.borrow();
+        let mut parts = Vec::with_capacity(adt.field_types.len());
+        parts.push(Expr {
+            kind: ExprKind::Int(i64::from(tag)),
+            span,
+        });
+        for (slot, &ty) in adt.field_types.iter().enumerate().skip(1) {
+            if let Some((_, val)) = assigned.iter().find(|(s, _)| *s as usize == slot) {
+                parts.push(val.clone());
+            } else {
+                parts.push(zero_expr(ty, &table, span));
+            }
+        }
+        Expr {
+            kind: ExprKind::Tuple(parts),
+            span,
+        }
+    };
+    let kind = match &expr.kind {
+        ExprKind::Member(base, variant) => {
+            if let ExprKind::Name(name) = &base.kind {
+                if name.contains('<') {
+                    let _ = resolve_type(
+                        &Spanned {
+                            value: name.clone(),
+                            span: base.span,
+                        },
+                        structs,
+                    );
+                }
+                if let Some(adt) = structs.adt(name) {
+                    let v = adt
+                        .variants
+                        .iter()
+                        .find(|v| v.name == *variant)
+                        .ok_or_else(|| {
+                            semantic(span, format!("`{name}` has no variant `{variant}`"))
+                        })?;
+                    if !matches!(v.payload, super::AdtPayload::Unit) {
+                        return Err(semantic(
+                            span,
+                            format!("`{name}.{variant}` requires payload arguments"),
+                        ));
+                    }
+                    return Ok(build(&adt, v.tag, &[]));
+                }
+            }
+            expr.kind.clone()
+        }
+        ExprKind::VariantTuple {
+            enum_name,
+            variant,
+            args,
+        } => {
+            if enum_name.value.contains('<') {
+                let _ = resolve_type(enum_name, structs);
+            }
+            let Some(adt) = structs.adt(&enum_name.value) else {
+                return Err(semantic(
+                    enum_name.span,
+                    format!("`{}` is not a payloaded enum", enum_name.value),
+                ));
+            };
+            let v = adt
+                .variants
+                .iter()
+                .find(|v| v.name == variant.value)
+                .ok_or_else(|| {
+                    semantic(
+                        variant.span,
+                        format!("`{}` has no variant `{}`", adt.name, variant.value),
+                    )
+                })?;
+            let super::AdtPayload::Tuple(slots) = &v.payload else {
+                return Err(semantic(
+                    variant.span,
+                    format!("`{}.{}` is not a tuple variant", adt.name, v.name),
+                ));
+            };
+            if args.len() != slots.len() {
+                return Err(semantic(
+                    span,
+                    format!(
+                        "`{}.{}` takes {} argument(s), found {}",
+                        adt.name,
+                        v.name,
+                        slots.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            let mut assigned = Vec::with_capacity(slots.len());
+            for ((slot, _), arg) in slots.iter().zip(args) {
+                assigned.push((*slot, expand_adt_literals(arg, structs)?));
+            }
+            return Ok(build(&adt, v.tag, &assigned));
+        }
+        ExprKind::VariantStruct {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            if enum_name.value.contains('<') {
+                let _ = resolve_type(enum_name, structs);
+            }
+            let Some(adt) = structs.adt(&enum_name.value) else {
+                return Err(semantic(
+                    enum_name.span,
+                    format!("`{}` is not a payloaded enum", enum_name.value),
+                ));
+            };
+            let v = adt
+                .variants
+                .iter()
+                .find(|v| v.name == variant.value)
+                .ok_or_else(|| {
+                    semantic(
+                        variant.span,
+                        format!("`{}` has no variant `{}`", adt.name, variant.value),
+                    )
+                })?;
+            let super::AdtPayload::Struct(fspecs) = &v.payload else {
+                return Err(semantic(
+                    variant.span,
+                    format!("`{}.{}` is not a struct variant", adt.name, v.name),
+                ));
+            };
+            let mut given: Vec<Option<Expr>> = vec![None; fspecs.len()];
+            for (fname, fexpr) in fields {
+                let pos = fspecs
+                    .iter()
+                    .position(|(d, _, _)| d == &fname.value)
+                    .ok_or_else(|| {
+                        semantic(
+                            fname.span,
+                            format!(
+                                "`{}.{}` has no field `{}`",
+                                adt.name, v.name, fname.value
+                            ),
+                        )
+                    })?;
+                if given[pos].is_some() {
+                    return Err(semantic(
+                        fname.span,
+                        format!("field `{}` is set twice", fname.value),
+                    ));
+                }
+                given[pos] = Some(expand_adt_literals(fexpr, structs)?);
+            }
+            let mut assigned = Vec::with_capacity(fspecs.len());
+            for ((declared, slot, _), val) in fspecs.iter().zip(given) {
+                let Some(val) = val else {
+                    return Err(semantic(
+                        span,
+                        format!("`{}.{}` needs field `{declared}`", adt.name, v.name),
+                    ));
+                };
+                assigned.push((*slot, val));
+            }
+            return Ok(build(&adt, v.tag, &assigned));
+        }
+        ExprKind::Neg(inner) => ExprKind::Neg(Box::new(expand_adt_literals(inner, structs)?)),
+        ExprKind::Array(elements) => ExprKind::Array(
+            elements
+                .iter()
+                .map(|e| expand_adt_literals(e, structs))
+                .collect::<Result<_, _>>()?,
+        ),
+        ExprKind::Tuple(elements) => ExprKind::Tuple(
+            elements
+                .iter()
+                .map(|e| expand_adt_literals(e, structs))
+                .collect::<Result<_, _>>()?,
+        ),
+        ExprKind::Repeat(element, count) => ExprKind::Repeat(
+            Box::new(expand_adt_literals(element, structs)?),
+            count.clone(),
+        ),
+        ExprKind::Struct { name, base, fields } => ExprKind::Struct {
+            name: name.clone(),
+            base: match base {
+                Some(b) => Some(Box::new(expand_adt_literals(b, structs)?)),
+                None => None,
+            },
+            fields: fields
+                .iter()
+                .map(|(f, v)| Ok((f.clone(), expand_adt_literals(v, structs)?)))
+                .collect::<Result<_, CompileError>>()?,
+        },
+        other => other.clone(),
+    };
+    Ok(Expr { kind, span })
+}
+
+fn zero_expr(ty: Type, structs: &[StructDef], span: Span) -> Expr {
+    let kind = match ty {
+        Type::Int => ExprKind::Int(0),
+        Type::Long => ExprKind::Long(0),
+        Type::Float => ExprKind::Float(0.0),
+        Type::Double => ExprKind::Double(0.0),
+        Type::Bool => ExprKind::Bool(false),
+        Type::Vec2 => ExprKind::Call("vec2".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 2]),
+        Type::Vec3 => ExprKind::Call("vec3".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 3]),
+        Type::Vec4 => ExprKind::Call("vec4".into(), vec![Expr { kind: ExprKind::Float(0.0), span }; 4]),
+        Type::IVec2 => ExprKind::Call("ivec2".into(), vec![Expr { kind: ExprKind::Int(0), span }; 2]),
+        Type::IVec3 => ExprKind::Call("ivec3".into(), vec![Expr { kind: ExprKind::Int(0), span }; 3]),
+        Type::IVec4 => ExprKind::Call("ivec4".into(), vec![Expr { kind: ExprKind::Int(0), span }; 4]),
+        Type::DVec2 => ExprKind::Call("dvec2".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 2]),
+        Type::DVec3 => ExprKind::Call("dvec3".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 3]),
+        Type::DVec4 => ExprKind::Call("dvec4".into(), vec![Expr { kind: ExprKind::Double(0.0), span }; 4]),
+        Type::LVec2 => ExprKind::Call("lvec2".into(), vec![Expr { kind: ExprKind::Long(0), span }; 2]),
+        Type::LVec3 => ExprKind::Call("lvec3".into(), vec![Expr { kind: ExprKind::Long(0), span }; 3]),
+        Type::Mat2 => ExprKind::Call("mat2".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
+        Type::Mat3 => ExprKind::Call("mat3".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
+        Type::Mat4 => ExprKind::Call("mat4".into(), vec![Expr { kind: ExprKind::Float(0.0), span }]),
+        Type::DMat2 => ExprKind::Call("dmat2".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
+        Type::DMat3 => ExprKind::Call("dmat3".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
+        Type::DMat4 => ExprKind::Call("dmat4".into(), vec![Expr { kind: ExprKind::Double(0.0), span }]),
+        Type::Struct(idx) => {
+            let def = &structs[idx as usize];
+            ExprKind::Tuple(
+                def.fields
+                    .iter()
+                    .map(|f| zero_expr(f.ty, structs, span))
+                    .collect(),
+            )
+        }
+        _ => ExprKind::Int(0),
+    };
+    Expr { kind, span }
 }

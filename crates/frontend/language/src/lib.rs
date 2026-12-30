@@ -611,6 +611,10 @@ pub struct Kernel {
     /// `group N { ... }`: elements in groups of `N` that hand each other
     /// values through `exchange`.
     pub group: Option<GroupDecl>,
+    /// Compile-time `require <expr>;` preconditions (`(source_text, parsed_expr)`).
+    pub contract_requires: Vec<(Spanned<String>, Expr)>,
+    /// Compile-time `ensure <expr>;` postconditions / invariants (`(source_text, parsed_expr)`).
+    pub contract_ensures: Vec<(Spanned<String>, Expr)>,
 }
 
 /// `group N { ... }`: how many elements a group holds, each a lane of it,
@@ -669,15 +673,47 @@ pub struct MergeDecl {
     pub span: Span,
 }
 
-/// `type Name = Shape<Element>;`: a transparent alias of a port type.
+/// If `param` is a `const` generic parameter (`"const N"`), returns its name (`"N"`).
+pub fn const_generic_name(param: &str) -> Option<&str> {
+    param.strip_prefix("const ").map(str::trim)
+}
+
+/// `type Name<T, const N> = Shape<Element>;` or `type Name<T> = enum { ... };`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeAlias {
     /// Alias name; must start with an uppercase letter.
     pub name: Spanned<String>,
-    /// The port type it stands for, as written, e.g. `Grid<Tile>`.
+    /// Optional type and `const` generic parameters (`T`, `const N`).
+    pub generics: Vec<Spanned<String>>,
+    /// The port type or enum summary it stands for, as written.
     pub target: Spanned<String>,
+    /// Structured variants when any enum variant carries a payload; `None`
+    /// for unit-only enums (which lower to `Type::Int`) and port aliases.
+    pub payload_enum: Option<Vec<EnumVariantDecl>>,
     /// Where it was written, when another document than the Kernel's.
     pub origin: Option<Origin>,
+}
+
+/// One variant of a payloaded `enum` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantDecl {
+    /// Variant name; starts with an uppercase letter.
+    pub name: Spanned<String>,
+    /// Discriminant tag (`0, 1, 2, ...`).
+    pub tag: i32,
+    /// Payload carried by this variant.
+    pub payload: EnumPayload,
+}
+
+/// Payload shape of a variant in a payloaded `enum`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnumPayload {
+    /// Unit variant with no payload (`Miss`).
+    Unit,
+    /// Positional tuple payload (`Circle(Float)`, `Box(Vec2, Float)`).
+    Tuple(Vec<Spanned<String>>),
+    /// Named struct payload (`Node { id: Int; dist: Float; }`).
+    Struct(Vec<(Spanned<String>, Spanned<String>)>),
 }
 
 /// Where a declaration a Kernel inherits was written: the document, as the
@@ -692,9 +728,12 @@ pub struct Origin {
 }
 
 impl TypeAlias {
-    /// The variants an `enum` names, in order, each with its number;
-    /// `None` for a port type.
+    /// The variants a unit-only `enum` names, in order, each with its number;
+    /// `None` for a port type or payloaded `enum`.
     pub fn variants(&self) -> Option<Vec<(&str, i32)>> {
+        if self.payload_enum.is_some() {
+            return None;
+        }
         let inner = self
             .target
             .value
@@ -708,13 +747,89 @@ impl TypeAlias {
             })
             .collect()
     }
+
+    /// Formats a payloaded enum's variants as a canonical `enum { ... }` summary.
+    pub(crate) fn format_payload_enum(variants: &[EnumVariantDecl]) -> String {
+        let parts: Vec<String> = variants
+            .iter()
+            .map(|v| match &v.payload {
+                EnumPayload::Unit => format!("{} = {}", v.name.value, v.tag),
+                EnumPayload::Tuple(tys) => {
+                    let inner: Vec<&str> = tys.iter().map(|t| t.value.as_str()).collect();
+                    format!("{}({}) = {}", v.name.value, inner.join(", "), v.tag)
+                }
+                EnumPayload::Struct(fields) => {
+                    let inner: Vec<String> = fields
+                        .iter()
+                        .map(|(n, t)| format!("{}: {}", n.value, t.value))
+                        .collect();
+                    format!("{} {{ {} }} = {}", v.name.value, inner.join("; "), v.tag)
+                }
+            })
+            .collect();
+        format!("enum {{ {} }}", parts.join(", "))
+    }
+
+    /// Retypes all payload field types of a payloaded enum with `rename`.
+    pub(crate) fn retyped_payload(
+        &self,
+        rename: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Vec<EnumVariantDecl>> {
+        let variants = self.payload_enum.as_ref()?;
+        let retype = |ty: &Spanned<String>| Spanned {
+            value: renamed_type(&ty.value, rename),
+            span: ty.span,
+        };
+        Some(
+            variants
+                .iter()
+                .map(|v| EnumVariantDecl {
+                    name: v.name.clone(),
+                    tag: v.tag,
+                    payload: match &v.payload {
+                        EnumPayload::Unit => EnumPayload::Unit,
+                        EnumPayload::Tuple(tys) => {
+                            EnumPayload::Tuple(tys.iter().map(retype).collect())
+                        }
+                        EnumPayload::Struct(fields) => EnumPayload::Struct(
+                            fields.iter().map(|(n, t)| (n.clone(), retype(t))).collect(),
+                        ),
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    /// Visits every type string referenced by payload variants.
+    pub(crate) fn visit_payload_types<'a>(&'a self, mut seen: impl FnMut(&'a str)) {
+        let Some(variants) = &self.payload_enum else {
+            return;
+        };
+        for v in variants {
+            match &v.payload {
+                EnumPayload::Unit => {}
+                EnumPayload::Tuple(tys) => {
+                    for ty in tys {
+                        seen(&ty.value);
+                    }
+                }
+                EnumPayload::Struct(fields) => {
+                    for (_, ty) in fields {
+                        seen(&ty.value);
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// `struct Name { field: Type; ... }`
+/// `struct Name<T, const N> { field: Type; ... }`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDecl {
     /// Struct name; must start with an uppercase letter.
     pub name: Spanned<String>,
+    /// Optional type and `const` generic parameters (`T`, `const N`).
+    pub generics: Vec<Spanned<String>>,
     /// Fields as `(name, type)`; an array type is written `[Type; N]`.
     pub fields: Vec<(Spanned<String>, Spanned<String>)>,
     /// Where it was written, when another document than the Kernel's.
@@ -799,17 +914,21 @@ pub struct ParamDecl {
     pub default_range: Range<usize>,
 }
 
-/// `fn name(arg: Type, ...) -> Type { ... }`
+/// `fn name<T, const N>(arg: Type, ...) -> Type [requires e] [ensures e] { ... }`
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
     /// Function name.
     pub name: Spanned<String>,
-    /// Type parameters as written, `fn twice<T>(v: T) -> T`.
+    /// Type and `const` parameters as written, `fn twice<T>(v: T) -> T` or `fn sum<const N>(...)`.
     pub generics: Vec<Spanned<String>>,
     /// Arguments as `(name, type)`.
     pub args: Vec<(Spanned<String>, Spanned<String>)>,
     /// Return type name as written.
     pub ret: Spanned<String>,
+    /// Compile-time `requires <expr>` preconditions (`(source_text, parsed_expr)`).
+    pub requires: Vec<(Spanned<String>, Expr)>,
+    /// Compile-time `ensures <expr>` postconditions (`(source_text, parsed_expr)`).
+    pub ensures: Vec<(Spanned<String>, Expr)>,
     /// Body, shared: every Kernel that inherits the function holds the
     /// one body.
     pub body: std::sync::Arc<Block>,
@@ -949,11 +1068,11 @@ pub enum ExprKind {
     Member(Box<Expr>, String),
     /// `[a, b, c]`: an array of the listed elements, all of one type.
     Array(Vec<Expr>),
-    /// `[value; n]`: an array of `n` copies of a value.
-    Repeat(Box<Expr>, Spanned<u32>),
+    /// `[value; n]`: an array of `n` copies of a value (`n` is a literal or `const N`).
+    Repeat(Box<Expr>, Spanned<ArrayCount>),
     /// `[each n { body }]`: an array built element by element, the body
     /// run once per element with `index()` its position.
-    Each(Spanned<u32>, Box<Block>),
+    Each(Spanned<ArrayCount>, Box<Block>),
     /// `array[index]`: the element at an `Int` index, clamped into the
     /// array; a literal index is checked when compiled.
     Subscript(Box<Expr>, Box<Expr>),
@@ -995,9 +1114,30 @@ pub enum ExprKind {
         /// The `_` arm; none where every arm names variants.
         otherwise: Option<Box<Block>>,
     },
-    /// `break expr;` in a loop body: the loop ends after this iteration
-    /// with that value.
-    Break(Box<Expr>),
+    /// `(a, b)` or `(a, b, c)`: a fixed-size tuple value.
+    Tuple(Vec<Expr>),
+    /// `var name [: Type] = value;`: a block-local mutable SSA binding.
+    VarDecl {
+        /// Binding name.
+        name: Spanned<String>,
+        /// Optional explicit type annotation.
+        ty: Option<Spanned<String>>,
+        /// Initial value expression.
+        value: Box<Expr>,
+    },
+    /// `(expr : Type)` produced by `let name: Type = expr;`.
+    Typed(Box<Expr>, Spanned<String>),
+    /// `target = value;` or `target op= value;` on a mutable `var` binding.
+    Assign {
+        /// Destination variable and optional `.field`/`.0`/`[index]` path.
+        target: AssignTarget,
+        /// Optional compound operator (`+`, `-`, `*`, `/`).
+        op: Option<BinaryOp>,
+        /// Right-hand value expression.
+        value: Box<Expr>,
+    },
+    /// `break expr;` in an expression loop or `break;` in a statement loop.
+    Break(Option<Box<Expr>>),
     /// Fallthrough of a statement-level `if` arm that gives no value:
     /// execution continues past the `if`.
     Fall,
@@ -1011,19 +1151,98 @@ pub enum ExprKind {
         /// [`ExprKind::Fall`].
         after: Box<Block>,
     },
-    /// `loop count with name = init until done { body }`.
+    /// `loop count with name = init until done { body }` or multi-carry
+    /// `loop count with (a = init_a, b = init_b) until done { body }`.
     Loop {
         /// The iteration count, an `Int` read once before the loop.
         count: Box<Expr>,
-        /// Name of the carried value inside `until` and `body`.
+        /// Name of the first carried value inside `until` and `body`.
         name: Spanned<String>,
-        /// Initial carried value.
+        /// Initial value of the first carried binding.
         init: Box<Expr>,
+        /// Additional carried `(name, init)` pairs for multi-carry loops.
+        more: Vec<(Spanned<String>, Expr)>,
         /// Optional exit test evaluated before each iteration.
         until: Option<Box<Expr>>,
-        /// The body, yielding the next carried value.
+        /// The body, yielding the next carried value (or tuple).
         body: Box<Block>,
     },
+    /// `loop count [until done] { ... }`: statement-level loop threading
+    /// mutated outer `var` bindings automatically into `Op::Loop`.
+    StmtLoop {
+        /// The iteration count, an `Int` read once before the loop.
+        count: Box<Expr>,
+        /// Optional exit test evaluated before each iteration.
+        until: Option<Box<Expr>>,
+        /// Statement body (`Fall` or `Break(None)` paths).
+        body: Box<Block>,
+    },
+    /// `Enum.Variant(a, b)`: constructs a tuple-payloaded enum variant.
+    VariantTuple {
+        /// Enum type name.
+        enum_name: Spanned<String>,
+        /// Variant name.
+        variant: Spanned<String>,
+        /// Positional payload expressions.
+        args: Vec<Expr>,
+    },
+    /// `Enum.Variant { field: expr, ... }`: constructs a struct-payloaded enum variant.
+    VariantStruct {
+        /// Enum type name.
+        enum_name: Spanned<String>,
+        /// Variant name.
+        variant: Spanned<String>,
+        /// Named payload field expressions.
+        fields: Vec<(Spanned<String>, Expr)>,
+    },
+    /// `|x, y| expr` or `|x: Float| { ... }`: non-escaping compile-time lambda
+    /// specialized at call sites taking a `fn(...) -> ...` parameter.
+    Lambda {
+        /// Parameter names with optional explicit type annotations.
+        params: Vec<(Spanned<String>, Option<Spanned<String>>)>,
+        /// Lambda body block.
+        body: Box<Block>,
+    },
+}
+
+/// Compile-time array count: either a positive integer literal or a `const`
+/// generic parameter name (`const N`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrayCount {
+    /// Positive integer literal count (`4`).
+    Literal(u32),
+    /// Const generic parameter name (`N`).
+    Const(String),
+}
+
+/// Assignment destination: a mutable `var` root followed by optional
+/// field, tuple-index, or array-index projection steps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssignTarget {
+    /// Root mutable variable name.
+    pub root: Spanned<String>,
+    /// Projection steps from the root to the mutated leaf.
+    pub steps: Vec<AssignStep>,
+}
+
+/// One projection step in an [`AssignTarget`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssignStep {
+    /// Struct field, vector component, or tuple element index (`.x`, `.0`).
+    Field(Spanned<String>),
+    /// Array, vector, or matrix subscript (`[index]`).
+    Index(Expr),
+}
+
+/// Payload bindings attached to an enum `match` arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VariantBindings {
+    /// No payload bindings (`Hit.Miss` or unit enum `Phase.Idle`).
+    Unit,
+    /// Positional bindings (`Hit.Circle(r)`, `Hit.Box(pos, _)`).
+    Tuple(Vec<Spanned<String>>),
+    /// Named struct bindings (`Hit.Node { id, dist: d }`).
+    Struct(Vec<(Spanned<String>, Spanned<String>)>),
 }
 
 /// One arm of a `match`: the values it takes and what it yields.
@@ -1033,6 +1252,8 @@ pub struct MatchArm {
     pub values: Vec<Spanned<i32>>,
     /// The variants named, `Phase.Idle | Phase.Walk`, as enum and variant.
     pub variants: Vec<(Spanned<String>, Spanned<String>)>,
+    /// Payload bindings for a destructured enum variant arm.
+    pub bindings: VariantBindings,
     /// The arm's block: `{ lets; value }`, or a bare expression.
     pub body: Block,
 }

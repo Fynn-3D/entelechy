@@ -191,11 +191,13 @@ pub fn emit_reduce_with_caps(
         wgsl_type(element_ty)
     );
     let outline = OutlineInfo::compute(module);
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
     for (index, function) in module.functions.iter().enumerate() {
         emit_function(
             &mut out,
             module,
             function,
+            &safety.functions[index],
             &function_name(index),
             false,
             packs,
@@ -211,6 +213,7 @@ pub fn emit_reduce_with_caps(
         &mut out,
         module,
         merge,
+        &safety.merge,
         "merge",
         false,
         packs,

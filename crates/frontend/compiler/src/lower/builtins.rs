@@ -169,6 +169,9 @@ impl Builder<'_> {
         args: &[Expr],
         span: Span,
     ) -> Result<ValueId, CompileError> {
+        if let Some(binding) = self.fn_args.get(name).cloned() {
+            return self.call_fn_arg(name, binding, args, span);
+        }
         match name {
             "put" => {
                 // A write belongs to a step: the entry, or a function it

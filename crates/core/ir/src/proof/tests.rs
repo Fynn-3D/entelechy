@@ -2507,3 +2507,631 @@ fn square_and_div_on_inf_and_diagnostic_deduplication() {
         other => panic!("expected Unknown div-zero risk, got {other:?}"),
     }
 }
+
+#[test]
+fn octagon_derives_relational_rows_bounds_subscript_and_div_safety_facts() {
+    // Kernel:
+    //   let n = count(buf);
+    //   let n1 = n - 1;
+    //   loop 1024 bound n1 with acc = 0 {
+    //     let i = index;
+    //     let j = i + 1;
+    //     let v = buf.at(j); // PROVED 0 <= i + 1 < count(buf) without overflow!
+    //     let k = j % 4;     // Wait: test guarded div `100 / (i + 1)` (PROVED >= 1, no MIN/-1)
+    //     acc + v + (100 / j)
+    //   }
+    // Also test a helper called twice with safe args (summary cache hit + interprocedural arg_lt_count)
+    // and a second helper called once safe and once unsafe (must NOT be elided).
+    let mut req = Capabilities::default();
+    req.insert(Capability::FieldRead);
+    req.insert(Capability::FieldWrite);
+    let rows_int = PortType {
+        element: Type::Int,
+        shape: Shape::Rows,
+        schema: Schema::new(vec![Scalar::Int]),
+    };
+
+    // Helper 0: fn read_in_bounds(idx: Int) -> Int { buf.at(idx) }
+    let helper_safe = Function {
+        name: "read_in_bounds".into(),
+        args: vec![Type::Int],
+        body: vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::At(0, ValueId(0)),
+            },
+        ],
+        results: vec![ValueId(1)],
+        bindings: vec![],
+    };
+
+    // Helper 1: fn div_maybe_unsafe(a: Int, b: Int) -> Int { a / b }
+    // Called once with b = 2 (safe) and once with b = param (could be 0 or -1):
+    // must NOT appear in `safe_div_rem`!
+    let helper_mixed = Function {
+        name: "div_maybe_unsafe".into(),
+        args: vec![Type::Int, Type::Int],
+        body: vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::Arg(1),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Int,
+                op: Op::Binary(BinaryOp::Div, ValueId(0), ValueId(1)),
+            },
+        ],
+        results: vec![ValueId(2)],
+        bindings: vec![],
+    };
+
+    let arr4 = StructDef {
+        name: "[Int; 4]".into(),
+        fields: (0..4)
+            .map(|k| crate::Field {
+                name: k.to_string(),
+                ty: Type::Int,
+            })
+            .collect(),
+        element: Some(Type::Int),
+    };
+
+    let module = validate(Module {
+        manifest: Manifest {
+            id: "proof.octagon_safety@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![Port {
+                name: "buf".into(),
+                ty: rows_int.clone(),
+            }],
+            params: vec![Param {
+                name: "p".into(),
+                ty: Type::Int,
+                default: Value::Int(1),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: rows_int,
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![arr4],
+        functions: vec![helper_safe, helper_mixed],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Int,
+                    op: Op::Count(0),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Sub, ValueId(0), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(0)),
+                },
+                Instruction {
+                    id: ValueId(4),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(100)),
+                },
+                Instruction {
+                    id: ValueId(5),
+                    ty: Type::Int,
+                    op: Op::Param(0),
+                },
+                Instruction {
+                    id: ValueId(6),
+                    ty: Type::Struct(0),
+                    op: Op::Construct(vec![ValueId(1), ValueId(1), ValueId(1), ValueId(1)]),
+                },
+                // Loop 1024 bound (count(buf) - 1): forces widened Octagon path (> 256).
+                Instruction {
+                    id: ValueId(7),
+                    ty: Type::Int,
+                    op: Op::Loop {
+                        count: 1024,
+                        bound: Some(ValueId(2)),
+                        init: ValueId(3),
+                        until: None,
+                        body: Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(8),
+                                    ty: Type::Int,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(9),
+                                    ty: Type::Int,
+                                    op: Op::Index,
+                                },
+                                Instruction {
+                                    id: ValueId(10),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(9), ValueId(1)),
+                                },
+                                // Relational bounds: 0 <= i + 1 < count(buf)
+                                Instruction {
+                                    id: ValueId(11),
+                                    ty: Type::Int,
+                                    op: Op::At(0, ValueId(10)),
+                                },
+                                // Interprocedural safe call #1 (proves helper 0's At is in bounds)
+                                Instruction {
+                                    id: ValueId(12),
+                                    ty: Type::Int,
+                                    op: Op::Call(0, vec![ValueId(10)]),
+                                },
+                                // Interprocedural safe call #2 (identical context -> summary hit)
+                                Instruction {
+                                    id: ValueId(13),
+                                    ty: Type::Int,
+                                    op: Op::Call(0, vec![ValueId(10)]),
+                                },
+                                // Proved safe div: j = i + 1 >= 1 (cannot be 0 or -1)
+                                Instruction {
+                                    id: ValueId(14),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Div, ValueId(4), ValueId(10)),
+                                },
+                                Instruction {
+                                    id: ValueId(15),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(8), ValueId(11)),
+                                },
+                                Instruction {
+                                    id: ValueId(16),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(15), ValueId(12)),
+                                },
+                                Instruction {
+                                    id: ValueId(17),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(16), ValueId(13)),
+                                },
+                                Instruction {
+                                    id: ValueId(18),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(17), ValueId(14)),
+                                },
+                            ],
+                            result: ValueId(18),
+                        },
+                    },
+                },
+                // Subscript loop 4: 0 <= i < 4 proved in bounds
+                Instruction {
+                    id: ValueId(19),
+                    ty: Type::Int,
+                    op: Op::Loop {
+                        count: 4,
+                        bound: None,
+                        init: ValueId(7),
+                        until: None,
+                        body: Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(20),
+                                    ty: Type::Int,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(21),
+                                    ty: Type::Int,
+                                    op: Op::Index,
+                                },
+                                Instruction {
+                                    id: ValueId(22),
+                                    ty: Type::Int,
+                                    op: Op::Subscript(ValueId(6), ValueId(21)),
+                                },
+                                Instruction {
+                                    id: ValueId(23),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(20), ValueId(22)),
+                                },
+                            ],
+                            result: ValueId(23),
+                        },
+                    },
+                },
+                // Unbounded param + 1 MUST NOT be assumed >= 1 under strict_wrapping
+                // (if p == i32::MAX, p + 1 wraps to i32::MIN!)
+                Instruction {
+                    id: ValueId(24),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(0)),
+                },
+                Instruction {
+                    id: ValueId(25),
+                    ty: Type::Bool,
+                    op: Op::Binary(BinaryOp::GreaterEqual, ValueId(5), ValueId(24)),
+                },
+                Instruction {
+                    id: ValueId(26),
+                    ty: Type::Int,
+                    op: Op::If {
+                        condition: ValueId(25),
+                        then: Block {
+                            body: vec![
+                                // p >= 0, so p + 2 could wrap to i32::MIN + 1 if p == i32::MAX!
+                                Instruction {
+                                    id: ValueId(27),
+                                    ty: Type::Int,
+                                    op: Op::Const(Value::Int(2)),
+                                },
+                                Instruction {
+                                    id: ValueId(28),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(5), ValueId(27)),
+                                },
+                                Instruction {
+                                    id: ValueId(29),
+                                    ty: Type::Bool,
+                                    op: Op::Binary(BinaryOp::Less, ValueId(28), ValueId(0)),
+                                },
+                                Instruction {
+                                    id: ValueId(30),
+                                    ty: Type::Int,
+                                    op: Op::If {
+                                        condition: ValueId(29),
+                                        then: Block {
+                                            body: vec![Instruction {
+                                                id: ValueId(31),
+                                                ty: Type::Int,
+                                                op: Op::At(0, ValueId(28)),
+                                            }],
+                                            result: ValueId(31),
+                                        },
+                                        otherwise: Block {
+                                            body: vec![Instruction {
+                                                id: ValueId(32),
+                                                ty: Type::Int,
+                                                op: Op::Const(Value::Int(0)),
+                                            }],
+                                            result: ValueId(32),
+                                        },
+                                    },
+                                },
+                            ],
+                            result: ValueId(30),
+                        },
+                        otherwise: Block {
+                            body: vec![Instruction {
+                                id: ValueId(33),
+                                ty: Type::Int,
+                                op: Op::Const(Value::Int(0)),
+                            }],
+                            result: ValueId(33),
+                        },
+                    },
+                },
+                // Helper 1 called once safe (b=2), once unsafe (b=p) -> must NOT elide.
+                Instruction {
+                    id: ValueId(34),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(2)),
+                },
+                Instruction {
+                    id: ValueId(35),
+                    ty: Type::Int,
+                    op: Op::Call(1, vec![ValueId(4), ValueId(34)]),
+                },
+                Instruction {
+                    id: ValueId(36),
+                    ty: Type::Int,
+                    op: Op::Call(1, vec![ValueId(4), ValueId(5)]),
+                },
+                // i32::MIN / -1 hazard: divisor is -1 (non-zero, but dividend is unconstrained param!)
+                Instruction {
+                    id: ValueId(37),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(-1)),
+                },
+                Instruction {
+                    id: ValueId(38),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Div, ValueId(5), ValueId(37)),
+                },
+                Instruction {
+                    id: ValueId(39),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(19), ValueId(26)),
+                },
+                Instruction {
+                    id: ValueId(40),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(39), ValueId(35)),
+                },
+                Instruction {
+                    id: ValueId(41),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(40), ValueId(36)),
+                },
+                Instruction {
+                    id: ValueId(42),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(41), ValueId(38)),
+                },
+            ],
+            results: vec![ValueId(42)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    let facts = derive_safety_facts(&module);
+    // 1. Relational loop offset `buf.at(i + 1)` inside `loop 1024 bound (count(buf) - 1)` is PROVED.
+    assert!(
+        facts.entry.in_bounds_rows_at.contains(&ValueId(11)),
+        "expected relational buf.at(i + 1) to be proved in-bounds: {facts:?}"
+    );
+    // 2. Proved safe integer division `100 / (i + 1)`.
+    assert!(
+        facts.entry.safe_div_rem.contains(&ValueId(14)),
+        "expected 100 / (i + 1) to be proved safe_div_rem: {facts:?}"
+    );
+    // 3. Subscript `arr[i]` inside `loop 4` is PROVED.
+    assert!(
+        facts.entry.in_bounds_subscript.contains(&ValueId(22)),
+        "expected arr[i] to be proved in-bounds: {facts:?}"
+    );
+    // 4. Interprocedural helper 0 (`buf.at(idx)` where caller passes `0 <= i + 1 < count(buf)`) is PROVED.
+    assert!(
+        facts.functions[0].in_bounds_rows_at.contains(&ValueId(1)),
+        "expected interprocedural helper buf.at(idx) to be proved in-bounds: {facts:?}"
+    );
+    // 5. NEGATIVE: `p >= 0; let x = p + 2; if x < count(buf) { buf.at(x) }` must NOT be elided
+    //    because `p == i32::MAX` overflows and wraps `x` negative!
+    assert!(
+        !facts.entry.in_bounds_rows_at.contains(&ValueId(31)),
+        "wrapping p + 2 must NOT be proved in-bounds: {facts:?}"
+    );
+    // 6. NEGATIVE: helper 1 called once safe and once unsafe must NOT be elided.
+    assert!(
+        !facts.functions[1].safe_div_rem.contains(&ValueId(2)),
+        "mixed safe/unsafe helper div must NOT be proved safe: {facts:?}"
+    );
+    // 7. NEGATIVE: `param / -1` can hit i32::MIN / -1 signed overflow -> must NOT be elided.
+    assert!(
+        !facts.entry.safe_div_rem.contains(&ValueId(38)),
+        "param / -1 must NOT be proved safe (i32::MIN / -1 hazard): {facts:?}"
+    );
+}
+
+#[test]
+fn verify_fn_contracts_checks_preconditions_octagon_and_egraph_postconditions() {
+    let mut req = Capabilities::none();
+    req.insert(Capability::FieldWrite);
+
+    // Function 0: `clamp_span(x: Int, lo: Int, hi: Int) -> Int`
+    //   requires lo <= hi
+    //   ensures result >= lo && result <= hi
+    let clamp_fn = Function {
+        name: "clamp_span".into(),
+        args: vec![Type::Int, Type::Int, Type::Int],
+        body: vec![
+            Instruction { id: ValueId(0), ty: Type::Int, op: Op::Arg(0) },
+            Instruction { id: ValueId(1), ty: Type::Int, op: Op::Arg(1) },
+            Instruction { id: ValueId(2), ty: Type::Int, op: Op::Arg(2) },
+            Instruction {
+                id: ValueId(3),
+                ty: Type::Int,
+                op: Op::Intrinsic(Intrinsic::Clamp, vec![ValueId(0), ValueId(1), ValueId(2)]),
+            },
+        ],
+        results: vec![ValueId(3)],
+        bindings: vec![],
+    };
+
+    // Function 1: `double_sum(a: Float, b: Float) -> Float`
+    //   requires b > 0.0
+    //   ensures result == a + a + b + b
+    let double_fn = Function {
+        name: "double_sum".into(),
+        args: vec![Type::Float, Type::Float],
+        body: vec![
+            Instruction { id: ValueId(0), ty: Type::Float, op: Op::Arg(0) },
+            Instruction { id: ValueId(1), ty: Type::Float, op: Op::Arg(1) },
+            Instruction { id: ValueId(2), ty: Type::Float, op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)) },
+            Instruction { id: ValueId(3), ty: Type::Float, op: Op::Const(Value::Float(2.0)) },
+            Instruction { id: ValueId(4), ty: Type::Float, op: Op::Binary(BinaryOp::Mul, ValueId(2), ValueId(3)) },
+        ],
+        results: vec![ValueId(4)],
+        bindings: vec![],
+    };
+
+    let build = |entry: Function| {
+        validate(Module {
+            manifest: Manifest {
+                id: "test.contracts@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![
+                    Param { name: "x".into(), ty: Type::Int, default: Value::Int(5) },
+                    Param { name: "lo".into(), ty: Type::Int, default: Value::Int(0) },
+                    Param { name: "hi".into(), ty: Type::Int, default: Value::Int(10) },
+                    Param { name: "b".into(), ty: Type::Float, default: Value::Float(1.0) },
+                ],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![clamp_fn.clone(), double_fn.clone()],
+            entry,
+            merge: None,
+            init: None,
+        })
+        .unwrap()
+    };
+
+    let specs = vec![
+        FnContractSpec {
+            fn_index: 0,
+            name: "clamp_span".into(),
+            arg_names: vec!["x".into(), "lo".into(), "hi".into()],
+            requires: vec!["lo <= hi".into()],
+            ensures: vec!["result >= lo && result <= hi".into()],
+        },
+        FnContractSpec {
+            fn_index: 1,
+            name: "double_sum".into(),
+            arg_names: vec!["a".into(), "b".into()],
+            requires: vec!["b > 0.0".into()],
+            ensures: vec!["result == a * 2.0 + b * 2.0".into()],
+        },
+    ];
+
+    // 1. Valid entry: guards `lo <= hi` and `b > 0.0` before calling -> zero violations!
+    let valid_entry = Function {
+        name: "entry".into(),
+        args: vec![],
+        body: vec![
+            Instruction { id: ValueId(0), ty: Type::Int, op: Op::Param(0) },
+            Instruction { id: ValueId(1), ty: Type::Int, op: Op::Param(1) },
+            Instruction { id: ValueId(2), ty: Type::Int, op: Op::Param(2) },
+            Instruction { id: ValueId(3), ty: Type::Float, op: Op::Param(3) },
+            Instruction { id: ValueId(4), ty: Type::Bool, op: Op::Binary(BinaryOp::LessEqual, ValueId(1), ValueId(2)) },
+            Instruction {
+                id: ValueId(5),
+                ty: Type::Int,
+                op: Op::If {
+                    condition: ValueId(4),
+                    then: Block {
+                        body: vec![Instruction {
+                            id: ValueId(6),
+                            ty: Type::Int,
+                            op: Op::Call(0, vec![ValueId(0), ValueId(1), ValueId(2)]),
+                        }],
+                        result: ValueId(6),
+                    },
+                    otherwise: Block {
+                        body: vec![],
+                        result: ValueId(0),
+                    },
+                },
+            },
+            Instruction { id: ValueId(7), ty: Type::Float, op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(5)]) },
+            Instruction { id: ValueId(8), ty: Type::Float, op: Op::Const(Value::Float(0.0)) },
+            Instruction { id: ValueId(9), ty: Type::Bool, op: Op::Binary(BinaryOp::Greater, ValueId(3), ValueId(8)) },
+            Instruction {
+                id: ValueId(10),
+                ty: Type::Float,
+                op: Op::If {
+                    condition: ValueId(9),
+                    then: Block {
+                        body: vec![Instruction {
+                            id: ValueId(11),
+                            ty: Type::Float,
+                            op: Op::Call(1, vec![ValueId(7), ValueId(3)]),
+                        }],
+                        result: ValueId(11),
+                    },
+                    otherwise: Block {
+                        body: vec![],
+                        result: ValueId(8),
+                    },
+                },
+            },
+        ],
+        results: vec![ValueId(10)],
+        bindings: vec![],
+    };
+    let valid_mod = build(valid_entry);
+    let violations = verify_fn_contracts(
+        &valid_mod,
+        &ProofAssumptions::default(),
+        &specs,
+        SaturateLimits::default(),
+    );
+    assert!(violations.is_empty(), "expected all contracts proved: {violations:?}");
+
+    // 2. Invalid entry: calls `double_sum(1.0, 0.0)` violating `b > 0.0`!
+    let bad_entry = Function {
+        name: "entry".into(),
+        args: vec![],
+        body: vec![
+            Instruction { id: ValueId(0), ty: Type::Float, op: Op::Const(Value::Float(1.0)) },
+            Instruction { id: ValueId(1), ty: Type::Float, op: Op::Const(Value::Float(0.0)) },
+            Instruction { id: ValueId(2), ty: Type::Float, op: Op::Call(1, vec![ValueId(0), ValueId(1)]) },
+        ],
+        results: vec![ValueId(2)],
+        bindings: vec![],
+    };
+    let bad_mod = build(bad_entry);
+    let bad_violations = verify_fn_contracts(
+        &bad_mod,
+        &ProofAssumptions::default(),
+        &specs,
+        SaturateLimits::default(),
+    );
+    assert_eq!(bad_violations.len(), 1, "{bad_violations:?}");
+    assert_eq!(
+        bad_violations[0].kind,
+        ContractViolationKind::PreconditionAtCall {
+            caller_fn: None,
+            call_site: ValueId(2),
+            clause_index: 0,
+        }
+    );
+
+    // 3. Invalid postcondition: `result == a + b` on `double_sum` -> disproved!
+    let bad_post_specs = vec![FnContractSpec {
+        fn_index: 1,
+        name: "double_sum".into(),
+        arg_names: vec!["a".into(), "b".into()],
+        requires: vec!["b > 0.0".into()],
+        ensures: vec!["result == a + b".into()],
+    }];
+    let post_violations = verify_fn_contracts(
+        &valid_mod,
+        &ProofAssumptions::default(),
+        &bad_post_specs,
+        SaturateLimits::default(),
+    );
+    assert_eq!(post_violations.len(), 1, "{post_violations:?}");
+    assert_eq!(
+        post_violations[0].kind,
+        ContractViolationKind::Postcondition { clause_index: 0 }
+    );
+}
+
+

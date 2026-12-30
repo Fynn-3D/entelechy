@@ -102,15 +102,23 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
         .unwrap_or(1)
         .max(pair)
         .max(1) as u32;
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
     let mut shared = Shared::default();
     let mut functions = Vec::new();
     // The module's functions first, so a call's index is the IR's.
-    for function in &module.functions {
+    for (index, function) in module.functions.iter().enumerate() {
         let sig = signature(module, function, Kind::Function);
         let params = sig.params.clone();
         let ty = shared.type_index(sig);
-        let body = Fx::new(module, &mut shared, &helpers, params, max_stride)
-            .function(function, Kind::Function);
+        let body = Fx::new(
+            module,
+            &safety.functions[index],
+            &mut shared,
+            &helpers,
+            params,
+            max_stride,
+        )
+        .function(function, Kind::Function);
         functions.push((ty, body));
     }
     let scan = module.manifest.mode == Mode::Scan;
@@ -119,7 +127,7 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
     let sig = signature(module, &module.entry, entry_kind);
     let params = sig.params.clone();
     let ty = shared.type_index(sig);
-    let body = Fx::new(module, &mut shared, &helpers, params, max_stride)
+    let body = Fx::new(module, &safety.entry, &mut shared, &helpers, params, max_stride)
         .function(&module.entry, entry_kind);
     exports.push(("0".to_owned(), functions.len() as u32));
     functions.push((ty, body));
@@ -131,7 +139,7 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
         };
         let params = sig.params.clone();
         let ty = shared.type_index(sig);
-        let body = Fx::new(module, &mut shared, &helpers, params, max_stride)
+        let body = Fx::new(module, &safety.init, &mut shared, &helpers, params, max_stride)
             .function(init, Kind::Function);
         exports.push((exports.len().to_string(), functions.len() as u32));
         functions.push((ty, body));
@@ -142,8 +150,8 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
         let sig = signature(module, merge, Kind::Merge);
         let params = sig.params.clone();
         let ty = shared.type_index(sig);
-        let body =
-            Fx::new(module, &mut shared, &helpers, params, max_stride).function(merge, Kind::Merge);
+        let body = Fx::new(module, &safety.merge, &mut shared, &helpers, params, max_stride)
+            .function(merge, Kind::Merge);
         exports.push((exports.len().to_string(), functions.len() as u32));
         functions.push((ty, body));
         has_merge = true;

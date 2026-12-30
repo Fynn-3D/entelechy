@@ -736,6 +736,8 @@ form Vec4
   Vec4
 form Volume
   Volume<T>
+form adt
+  type Hit = enum { Miss, Circle(Float), Node { id: Int; dist: Float; } };   Hit.Circle(r)   match h { Hit.Miss => 0.0, Hit.Circle(r) => r, Hit.Node { dist } => dist }
 form and
   a && b   a || b   !a
 form annotation
@@ -752,6 +754,8 @@ form budget
   budget 100000;
 form compute
   compute { return value; }
+form contracts
+  fn safe_div(a: Float, b: Float) -> Float requires b > 0.0 ensures result >= 0.0 { ... }   require src.a >= 0.0;   ensure out.a + out.b == src.a + src.b;
 form each
   [each n { body }]
 form enum
@@ -762,6 +766,8 @@ form fn
   fn name(a: Float) -> Float { ... }   fn name<T>(a: T) -> T { ... }
 form font
   node g: font "fonts/x.ttf" { codes <- wanted.result; }
+form generics
+  struct Pair<A, B> { first: A; second: B; }   type Option<T> = enum { None, Some(T) };   fn sum<const N>(a: [Float; N]) -> Float { ... }
 form grad
   node g: grad { of <- loss.result; wrt <- weights.result; }
 form graph
@@ -776,6 +782,8 @@ form input
   input x: Image;   = "atlas.png";   = text "ENTELECHY";   = frames "clip/" at 30;
 form kernel
   kernel id@version { requires { ... } input ... output ... compute { ... } }
+form lambda
+  fn map<T, U, const N>(a: [T; N], f: fn(T) -> U) -> [U; N] { ... }   map(xs, |x| x * scale + bias)
 form let
   let name = expr;   let { x, y: top } = value;
 form loop
@@ -814,7 +822,11 @@ form struct
   Name { a: 1.0, b: 2 }   Name { ..base, a: 3.0 }
 form times
   times = 5;   carry port <- output;
+form tuple
+  (Int, Float)   let (a, b) = (1, 2.0);   t.0   loop n with (a = 0, b = 1.0) { (a + 1, b * 2.0) }
 form type
   type Cells = Grid<Int>;   struct Cell { alive: Int; age: Float; }
 form use
   use "kernels/";   use "name.entpkg";
+form var
+  var x = 0.0;   x += 1.0;   s.pos.x = 2.0;   loop n { acc += a[index()]; }

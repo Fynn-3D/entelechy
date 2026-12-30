@@ -198,6 +198,7 @@ pub fn emit_full_with_caps(
     }
     emit_functions(module, half, &mut out);
     let outline = OutlineInfo::compute(module);
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
     for (index, function) in module.functions.iter().enumerate() {
         if shader_f16 && function.name == entelechy_ir::QUANTIZE_F16_FN {
             // Route through `pack2x16float` + `unpack2x16float` with a runtime
@@ -220,6 +221,7 @@ pub fn emit_full_with_caps(
                 &mut out,
                 module,
                 function,
+                &safety.functions[index],
                 &compute_name,
                 false,
                 packs,
@@ -248,6 +250,7 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             &mut out,
             module,
             function,
+            &safety.functions[index],
             &function_name(index),
             false,
             packs,
@@ -263,6 +266,7 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
         &mut out,
         module,
         &module.entry,
+        &safety.entry,
         "entry",
         true,
         packs,
@@ -274,14 +278,34 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
     );
     if let Some(merge) = &module.merge {
         emit_function(
-            &mut out, module, merge, "merge", false, packs, textured, longs, false, shader_f16,
+            &mut out,
+            module,
+            merge,
+            &safety.merge,
+            "merge",
+            false,
+            packs,
+            textured,
+            longs,
+            false,
+            shader_f16,
             &outline,
         );
     }
     let flush = flush_fail(module);
     if let Some(init) = &module.init {
         emit_function(
-            &mut out, module, init, "init", false, packs, textured, longs, false, shader_f16,
+            &mut out,
+            module,
+            init,
+            &safety.init,
+            "init",
+            false,
+            packs,
+            textured,
+            longs,
+            false,
+            shader_f16,
             &outline,
         );
         // Ordered work: one invocation walks the rows, carrying the value.

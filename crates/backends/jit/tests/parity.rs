@@ -1843,3 +1843,268 @@ fn at_repeat_trilinear_and_anisotropic_match_cpu_bit_for_bit() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn ssa_var_tuples_and_multi_carry_loops_match_cpu_and_differentiate() {
+    let source = r#"
+        kernel test.ssa_exec@1 {
+            requires { field.read; field.write; }
+            struct PairState { pos: Vec2; weight: Float; }
+            input xs: Rows<Float>;
+            output out: Rows<Float>;
+            fn step_pair(x: Float) -> (Float, Float) {
+                var a: Float = x;
+                var b: Float = 1.0;
+                if a > 2.0 {
+                    a += 1.0;
+                    b *= 2.0;
+                } else {
+                    a *= 3.0;
+                }
+                return (a, b);
+            }
+            compute {
+                let x = sample(xs);
+                let (p0, p1) = step_pair(x);
+                var st = PairState { pos: vec2(p0, p1), weight: 1.0 };
+                st.pos.x += 0.5;
+                let st2 = PairState { ..st, pos.y: st.pos.y + 2.0 };
+                var arr = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+                var idx = 2;
+                arr[idx] += x;
+                var sum = 0.0;
+                var k = 0;
+                loop 6 {
+                    if k == 4 {
+                        sum += 10.0;
+                        break;
+                    } else {
+                        sum += arr[k];
+                    }
+                    k += 1;
+                }
+                let (m0, m1) = loop 3 with (acc = 0.0, s = x) {
+                    return (acc + s, s * 2.0);
+                };
+                return sum + st2.pos.x + st2.pos.y + m0 + m1;
+            }
+        }
+    "#;
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    use entelechy_ir::adjoint::{AdjointTarget, adjoint};
+    let module = compile(source).expect("Step 4 kernel compiles");
+    let jit = JitBackend::new().unwrap();
+    let prep = jit.prepare(&module).unwrap();
+    let xs: Vec<u32> = [0.5f32, 1.5, 2.5, 3.5].into_iter().map(f32::to_bits).collect();
+    let xs_data = FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
+    let run = |on_jit: bool| {
+        let mut host = Host::new(1 << 20);
+        let inp = host.adopt(xs_data.clone()).unwrap();
+        let inv = Invocation {
+            inputs: vec![inp],
+            params: vec![],
+            domain: Domain::Rows(4),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = if on_jit {
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+        };
+        host.data(out)
+            .unwrap()
+            .storage()
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect::<Vec<_>>()
+    };
+    let cpu = run(false);
+    let jit_out = run(true);
+    assert_eq!(cpu, jit_out);
+    // Hand-verify x = 0.5:
+    // step_pair(0.5) => (1.5, 1.0); st2.pos = (2.0, 3.0);
+    // arr = [1, 2, 3.5, 4, 5, 6]; loop sums k=0..3 (1+2+3.5+4=10.5) + k=4 (+10 & break) = 20.5;
+    // multi-carry: (0,0.5) -> (0.5,1.0) -> (1.5,2.0) -> (3.5,4.0); m0+m1 = 7.5;
+    // total = 20.5 + 2.0 + 3.0 + 7.5 = 33.0.
+    assert!((cpu[0] - 33.0).abs() < 1e-5, "got {}", cpu[0]);
+    // Verify reverse-mode AD (`adjoint`) works directly on SSA `var` / tuple / `StmtLoop` IR!
+    let adj = adjoint(&module, AdjointTarget::Input(0)).expect("Step 4 IR differentiates cleanly");
+    assert!(!adj.vjp.entry.body.is_empty());
+}
+
+#[test]
+fn payloaded_enums_in_rows_match_cpu_jit_and_differentiate() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    use entelechy_ir::adjoint::{AdjointTarget, adjoint};
+    let source = r#"
+        kernel test.adt_exec@1 {
+            requires { field.read; field.write; }
+            type ShapeHit = enum {
+                Miss,
+                Circle(Float),
+                Box { w: Float; h: Float; },
+            };
+            input xs: Rows<Float>;
+            output out: Rows<Float>;
+            fn make_hit(x: Float) -> ShapeHit {
+                if x < 0.0 {
+                    return ShapeHit.Miss;
+                } else if x < 2.0 {
+                    return ShapeHit.Circle(x * 3.0);
+                } else {
+                    return ShapeHit.Box { w: x, h: x + 1.0 };
+                }
+            }
+            compute {
+                let x = sample(xs);
+                let hit = make_hit(x);
+                return match hit {
+                    ShapeHit.Miss => 0.5,
+                    ShapeHit.Circle(r) => r * r,
+                    ShapeHit.Box { w, h } => w * h,
+                };
+            }
+        }
+    "#;
+    let module = compile(source).expect("ADT kernel compiles");
+    let jit = JitBackend::new().unwrap();
+    let prep = jit.prepare(&module).unwrap();
+    let xs: Vec<u32> = [-1.0f32, 1.0, 2.0, 3.0].into_iter().map(f32::to_bits).collect();
+    let xs_data = FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(4), &xs).unwrap();
+    let run = |on_jit: bool| {
+        let mut host = Host::new(1 << 20);
+        let inp = host.adopt(xs_data.clone()).unwrap();
+        let inv = Invocation {
+            inputs: vec![inp],
+            params: vec![],
+            domain: Domain::Rows(4),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = if on_jit {
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+        };
+        host.data(out)
+            .unwrap()
+            .storage()
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect::<Vec<_>>()
+    };
+    let cpu = run(false);
+    let jit_out = run(true);
+    assert_eq!(cpu, jit_out);
+    // -1.0 -> Miss => 0.5
+    //  1.0 -> Circle(3.0) => 9.0
+    //  2.0 -> Box { w: 2.0, h: 3.0 } => 6.0
+    //  3.0 -> Box { w: 3.0, h: 4.0 } => 12.0
+    assert_eq!(cpu, vec![0.5, 9.0, 6.0, 12.0]);
+    // Reverse-mode AD differentiates cleanly through payloaded enum construction & match!
+    let adj = adjoint(&module, AdjointTarget::Input(0)).expect("ADT differentiates cleanly");
+    assert!(!adj.vjp.entry.body.is_empty());
+}
+
+#[test]
+fn generic_types_const_n_higher_order_lambdas_and_contracts_match_cpu_jit_and_differentiate() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    use entelechy_ir::adjoint::{AdjointTarget, adjoint};
+    let source = r#"
+        kernel test.step6_exec@1 {
+            requires { field.read; field.write; }
+            struct Pair<A, B> { first: A; second: B; }
+            type Option<T> = enum { None, Some(T) };
+
+            input xs: Rows<Float>;
+            param scale: Float = 2.0;
+            output out: Rows<Float>;
+
+            fn unwrap_or<T>(opt: Option<T>, fb: T) -> T {
+                return match opt {
+                    Option.Some(v) => v,
+                    Option.None => fb,
+                };
+            }
+
+            fn map_arr<T, U, const N>(a: [T; N], f: fn(T) -> U) -> [U; N] {
+                return [each N { f(a[index()]) }];
+            }
+
+            fn sum_arr<const N>(a: [Float; N]) -> Float {
+                var acc = 0.0;
+                loop N {
+                    acc += a[index()];
+                }
+                return acc;
+            }
+
+            fn safe_div(a: Float, b: Float) -> Float
+                requires b > 0.0
+                ensures result >= 0.0
+            {
+                return abs(a) / b;
+            }
+
+            compute {
+                let x = sample(xs);
+                let opt = if x > 0.0 {
+                    Option<Pair<Float, Float>>.Some(Pair<Float, Float> { first: x, second: x + 1.0 })
+                } else {
+                    Option<Pair<Float, Float>>.None
+                };
+                let p = unwrap_or(opt, Pair<Float, Float> { first: 0.5, second: 1.5 });
+                let bias = p.second;
+                let arr = [1, 2, 3];
+                // Captures `bias` by value, uses kernel `param scale`, infers `U = Float`, `N = 3`:
+                let ys = map_arr(arr, |k| float(k) * scale + bias);
+                let total = sum_arr(ys);
+                return if scale > 0.0 { safe_div(total, scale) + p.first } else { 0.0 };
+            }
+        }
+    "#;
+    let module = compile(source).expect("Step 6 kernel compiles");
+    let jit = JitBackend::new().unwrap();
+    let prep = jit.prepare(&module).unwrap();
+    let xs: Vec<u32> = [-1.0f32, 2.0, 4.0].into_iter().map(f32::to_bits).collect();
+    let xs_data =
+        FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Rows(3), &xs).unwrap();
+    let run = |on_jit: bool| {
+        let mut host = Host::new(1 << 20);
+        let inp = host.adopt(xs_data.clone()).unwrap();
+        let inv = Invocation {
+            inputs: vec![inp],
+            params: vec![Value::Float(2.0)],
+            domain: Domain::Rows(3),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = if on_jit {
+            jit.execute(prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+        };
+        host.data(out)
+            .unwrap()
+            .storage()
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect::<Vec<_>>()
+    };
+    let cpu = run(false);
+    let jit_out = run(true);
+    assert_eq!(cpu, jit_out);
+    // Hand-verify:
+    // scale = 2.0, arr = [1, 2, 3], sum(k*2 + bias) = 12 + 3*bias, /2 = 6 + 1.5*bias, + first
+    // x = -1.0 -> None -> Pair(0.5, 1.5): 6 + 1.5*1.5 + 0.5 = 8.75
+    // x =  2.0 -> Some(Pair(2.0, 3.0)):   6 + 1.5*3.0 + 2.0 = 12.5
+    // x =  4.0 -> Some(Pair(4.0, 5.0)):   6 + 1.5*5.0 + 4.0 = 17.5
+    assert_eq!(cpu, vec![8.75, 12.5, 17.5]);
+    // Reverse-mode AD differentiates cleanly through generic types, const N, and inlined lambdas!
+    let adj = adjoint(&module, AdjointTarget::Input(0)).expect("Step 6 kernel differentiates");
+    assert!(!adj.vjp.entry.body.is_empty());
+}
+
+
+

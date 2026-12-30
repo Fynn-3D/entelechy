@@ -125,10 +125,19 @@ scalar is never narrow.
 
 Inside `compute`, a body is `let` bindings and a result.
 
-- **Bindings.** `let n = ..;`; `let { x, y } = window();` binds fields by
-  name; `let { x: width, y: height } = window();` renames them. A binding
+- **Bindings and SSA `var`.** `let n = ..;` (with optional `: Type`) is
+  immutable; `let { x, y: top } = value;` and `let (a, b) = pair;`
+  destructure structs and tuples. `var x = ..;` (contextual, so `let var = ..;`
+  stays valid) declares a local SSA variable reassigned with `=`, `+=`, `-=`,
+  `*=`, or `/=` on names, nested struct fields (`s.pos.x = 1.0;`), vector
+  lanes/swizzles (`v.xy += d;`), or array indices (`a[i] = v;`), threaded
+  cleanly across statement `if`, `match`, and statement `loop`. A binding
   named `_` binds nothing. `expr;` is a statement for its effect, the same
   as `let _ = expr;`.
+- **Tuples.** `(a, b)` builds a fixed-size positional product `(A, B)`,
+  indexed with `.0`, `.1`, ... (and chained `t.0.1`), lowered to an interned
+  struct; usable as function returns, ports (`Rows<(Int, Float)>`), params,
+  and destructured with `let (a, b)` / `var (a, b)`.
 - **Arithmetic.** `+ - * /` and `%` (remainder truncated like `/`, on
   `Int` and `Float`, componentwise on vectors). `Int` and `Float` are kept
   apart, except that `vec2`, `vec3`, `vec4` take `Int` components and
@@ -157,33 +166,45 @@ Inside `compute`, a body is `let` bindings and a result.
   value beside a fallthrough arm (`if a { emit(p); } else { 5 }`) is
   refused: end the statement with `;`, or exit with `return` / `break`.
 - **`match`.** `match i { 0 => a, 1 | 2 => { let x = ..; x }, 8..16 => c,
-  16..=31 => d, _ => b }` on an `Int`. The `_` arm comes last;
-  a range `..` stops before its end, `..=` takes it, at most 256 values;
-  no value in two arms; every arm the same type. Arms that name every
-  variant of an enum need no `_`; a value that is no variant takes the
-  last arm.
-- **Enums.** `type Mode = enum { Idle, Walk, Attack = 10, Guard };` names
-  `Int`s: a variant is the number written after it, else one past the
-  variant before it, the first 0 (`Mode.Guard` is 11), and no two are one
-  number. `Mode.Walk` is its `Int`; `Mode` is a type a value, a field, a
-  port's element and a parameter may have, and it is an `Int` there; a
-  scene writes a variant where it writes a number, a node's param or its
-  own. A
-  `match` naming variants names them all or ends with `_`. A variant whose
-  number is kept, in a memory or a file, is written with it, so a variant
-  written before it does not move it.
-- **`loop`.** `loop n with x = init until done { next }` is an
-  expression. A nested loop reads its enclosing loops' carried values,
-  and a scan's step its own, by name. The count is a literal (its bound,
-  at most 65536) or any `Int` expression, read once and run whole (a
-  negative one as zero), so `loop depth with ...` takes a parameter and
-  `loop count(rows) with ...` walks every row: the element's budget is
-  what bounds it, and past that the run fails, named. A count of zero yields the
-  carried value. `if done { break x; }` among a loop body's statements
-  stops the innermost loop after that iteration with that value, of the
-  carried type.
+  16..=31 => d, _ => b }` on an `Int`, unit enum, or payloaded enum. The
+  `_` arm comes last; a range `..` stops before its end, `..=` takes it,
+  at most 256 values; no value in two arms; every arm the same type. Arms
+  that name every variant of an enum need no `_`; payloaded variants
+  destructure via `Hit.Circle(r)` or `Hit.Node { id, dist: d }`.
+- **Enums.** Unit-only `type Mode = enum { Idle, Walk, Attack = 10, Guard };`
+  names `Int`s (`Mode.Guard` is 11) and stays `Int` in ports, params, and
+  scenes. Payloaded non-recursive enums (`type Hit = enum { Miss,
+  Circle(Float), Node { id: Int; dist: Float; } };`) lower to compact flat
+  structs `{ $tag: Int, ... }` with exact-type slot reuse across variants,
+  support `Rows<Hit>` ports and `param` defaults, and require exhaustive
+  `match` inspection.
+- **`loop`.** `loop n with x = init until done { next }` and multi-carry
+  `loop n with (a = 0, b = 1.0) until done { (a + 1, b * 2.0) }` are
+  expressions. Statement `loop n [until done] { acc += a[index()]; if stop
+  { break; } }` threads mutated outer `var`s automatically. The count is a
+  literal or `const N` parameter (its static bound, at most 65536) or any
+  `Int` expression, read once and run whole (a negative one as zero): the
+  element's budget bounds it. `break value;` (or `break;` in a statement
+  loop) exits the innermost loop early.
 - **Structs.** `Name { a: .., b: .. }` builds one; `Name { ..base, a: .. }`
-  copies one with fields replaced.
+  copies one with fields replaced, including nested field updates
+  (`State { ..s, cam.zoom: z }`).
+- **Generics and `const N`.** `struct Pair<A, B> { first: A; second: B; }`,
+  `struct Buf<T, const N> { items: [T; N]; }`, `type Option<T> = enum {
+  None, Some(T) };`, and `fn sum<const N>(a: [Float; N]) -> Float`
+  monomorphize on demand to fixed-size concrete IR types (nested `>>`
+  closes cleanly; recursive generic types are refused).
+- **Higher-order `fn` parameters and lambdas.** A `fn` may take a
+  compile-time `f: fn(T, ...) -> U` parameter and be called with a named
+  function, math builtin, or non-escaping lambda `|x| expr` / `|x: Float|
+  { ... }` / `|| expr` capturing outer bindings by value; every call
+  specializes away completely into plain IR with zero runtime closures.
+- **Compile-time contracts.** Functions may declare `requires <cond>` and
+  `ensures <cond>` (naming `result` for the return value), and Kernels may
+  declare `require <cond>;` and `ensure <cond>;` (conservation equalities
+  and inequalities over inputs, params, and outputs). Every clause is
+  checked statically at compile time via Octagon relational analysis,
+  path-sensitive intervals, and E-Graph saturation with zero runtime code.
 - **Nesting.** An expression or block nests at most 256 deep, counting
   what encloses it and operators chained before it (`a + b + c` is three
   deep at `c`); past that the document is refused, saying where; split a

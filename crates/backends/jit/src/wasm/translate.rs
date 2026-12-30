@@ -184,6 +184,7 @@ fn by_type(v: Val, ops: [u8; 4]) -> u8 {
 /// One function being translated.
 pub struct Fx<'a> {
     module: &'a Module,
+    safety: &'a entelechy_ir::proof::FunctionSafety,
     shared: &'a mut Shared,
     /// The IR functions' indices in the module, by IR function index.
     code: Vec<u8>,
@@ -228,6 +229,7 @@ struct GroupSlots {
 impl<'a> Fx<'a> {
     pub fn new(
         module: &'a Module,
+        safety: &'a entelechy_ir::proof::FunctionSafety,
         shared: &'a mut Shared,
         helpers: &'a HashMap<&'static str, u32>,
         params: Vec<Val>,
@@ -236,6 +238,7 @@ impl<'a> Fx<'a> {
         let scratch = shared.reserve(max_stride * 4);
         Self {
             module,
+            safety,
             shared,
             code: Vec::new(),
             params,
@@ -1343,7 +1346,7 @@ impl<'a> Fx<'a> {
                 let word = self.words(a)[0];
                 vec![self.un(word, I32_EQZ, Val::I32)]
             }
-            Op::Binary(op, a, b) => self.binary(*op, a, b),
+            Op::Binary(op, a, b) => self.binary(id, *op, a, b),
             Op::Construct(parts) => {
                 if ty.components().is_none() {
                     parts.iter().flat_map(|part| self.words(part)).collect()
@@ -1405,10 +1408,14 @@ impl<'a> Fx<'a> {
                     (address, false)
                 };
                 let raw = self.words(index)[0];
-                let zero = self.i32c(0);
-                let last = self.i32c(count as i32 - 1);
-                let low = self.smax(raw, zero);
-                let clamped = self.smin(low, last);
+                let clamped = if self.safety.in_bounds_subscript.contains(&id) {
+                    raw
+                } else {
+                    let zero = self.i32c(0);
+                    let last = self.i32c(count as i32 - 1);
+                    let low = self.smax(raw, zero);
+                    self.smin(low, last)
+                };
                 let scaled = self.mul_imm(clamped, byte_size(&tys) as i32);
                 let address = self.bin(base, scaled, I32_ADD, Val::I32);
                 if readonly
@@ -1598,7 +1605,13 @@ impl<'a> Fx<'a> {
                 self.element_words(*input, index, ty, &tys)
             }
             Op::At(input, address) => {
-                let at = self.address_index(*input, address);
+                let at = if self.ty(address) == Type::Int
+                    && self.safety.in_bounds_rows_at.contains(&id)
+                {
+                    self.words(address)[0]
+                } else {
+                    self.address_index(*input, address)
+                };
                 let tys = word_types(self.module, ty);
                 self.element_words(*input, at, ty, &tys)
             }
@@ -1616,7 +1629,13 @@ impl<'a> Fx<'a> {
                     return self.part_words(*input, index, within, ty, &tys);
                 };
                 let within = self.part_offset(*input, path, byte_size(&tys) as usize / 4, unit);
-                let index = self.address_index(*input, at);
+                let index = if self.ty(at) == Type::Int
+                    && self.safety.in_bounds_rows_at.contains(&id)
+                {
+                    self.words(at)[0]
+                } else {
+                    self.address_index(*input, at)
+                };
                 self.part_words(*input, index, within, ty, &tys)
             }
             Op::AtLinear(input, position) => {
@@ -2099,6 +2118,7 @@ impl<'a> Fx<'a> {
 
     fn binary(
         &mut self,
+        id: entelechy_ir::ValueId,
         op: BinaryOp,
         a: &entelechy_ir::ValueId,
         b: &entelechy_ir::ValueId,
@@ -2110,27 +2130,38 @@ impl<'a> Fx<'a> {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_like => {
                 self.zip2(&wa, &wb, |fx, x, y| fx.checked(x, y, op))
             }
-            BinaryOp::Div | BinaryOp::Rem if int_like => self.zip2(&wa, &wb, |fx, x, y| {
-                let zero = fx.compare_imm(y, 0, [I32_EQ, 0x51, 0, 0]);
-                fx.fail_if(zero, DIVISION_BY_ZERO);
-                let min = if y.1 == Val::I64 {
-                    i64::MIN
-                } else {
-                    i64::from(i32::MIN)
-                };
-                let is_min = fx.compare_imm(x, min, [I32_EQ, 0x51, 0, 0]);
-                let minus_one = fx.compare_imm(y, -1, [I32_EQ, 0x51, 0, 0]);
-                let overflow = fx.bin(is_min, minus_one, I32_AND, Val::I32);
-                fx.fail_if(overflow, OVERFLOW);
-                let unsafe_ = fx.bin(zero, overflow, I32_OR, Val::I32);
-                let one = fx.iconst(y, 1);
-                let divisor = fx.select(unsafe_, one, y);
-                if op == BinaryOp::Div {
-                    fx.arith(x, divisor, [0x6d, 0x7f, 0, 0])
-                } else {
-                    fx.arith(x, divisor, [0x6f, 0x81, 0, 0])
+            BinaryOp::Div | BinaryOp::Rem if int_like => {
+                if self.safety.safe_div_rem.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| {
+                        if op == BinaryOp::Div {
+                            fx.arith(x, y, [0x6d, 0x7f, 0, 0])
+                        } else {
+                            fx.arith(x, y, [0x6f, 0x81, 0, 0])
+                        }
+                    });
                 }
-            }),
+                self.zip2(&wa, &wb, |fx, x, y| {
+                    let zero = fx.compare_imm(y, 0, [I32_EQ, 0x51, 0, 0]);
+                    fx.fail_if(zero, DIVISION_BY_ZERO);
+                    let min = if y.1 == Val::I64 {
+                        i64::MIN
+                    } else {
+                        i64::from(i32::MIN)
+                    };
+                    let is_min = fx.compare_imm(x, min, [I32_EQ, 0x51, 0, 0]);
+                    let minus_one = fx.compare_imm(y, -1, [I32_EQ, 0x51, 0, 0]);
+                    let overflow = fx.bin(is_min, minus_one, I32_AND, Val::I32);
+                    fx.fail_if(overflow, OVERFLOW);
+                    let unsafe_ = fx.bin(zero, overflow, I32_OR, Val::I32);
+                    let one = fx.iconst(y, 1);
+                    let divisor = fx.select(unsafe_, one, y);
+                    if op == BinaryOp::Div {
+                        fx.arith(x, divisor, [0x6d, 0x7f, 0, 0])
+                    } else {
+                        fx.arith(x, divisor, [0x6f, 0x81, 0, 0])
+                    }
+                })
+            }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 let ops = match op {
                     BinaryOp::Add => [0, 0, 0x92, 0xa0],

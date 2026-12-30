@@ -35,11 +35,14 @@ pub(crate) fn callable() -> Vec<&'static str> {
 mod composite;
 mod declare;
 mod expr;
+mod generics;
 mod matrix;
+mod ssa;
 mod written;
 
 use declare::{RESERVED_BUILTINS, aliases, manifest, port_type, structs};
 pub(crate) use declare::{literal, literal_exact, literal_in, literal_of_type, with_variants};
+pub(crate) use generics::{RecordedFnContract, verify_contracts};
 
 /// A name with its article: "an Int", "a Float", "a u8".
 fn a(name: &str) -> String {
@@ -77,8 +80,32 @@ fn parse_type(name: &Spanned<String>) -> Result<Type, CompileError> {
     })
 }
 
-/// The struct table while a Kernel lowers: declared structs, then every
-/// array type met, `[T; N]` interned once by element and count.
+/// Metadata for a payloaded fixed-size `enum` lowered to a flat `StructDef`.
+#[derive(Clone, Debug)]
+pub(super) struct AdtDef {
+    pub(super) name: String,
+    pub(super) struct_idx: u32,
+    /// Layout of the backing `StructDef`: `[Type::Int ($tag), payload slots...]`.
+    pub(super) field_types: Vec<Type>,
+    pub(super) variants: Vec<AdtVariant>,
+}
+
+/// One variant of a payloaded `enum`.
+#[derive(Clone, Debug)]
+pub(super) struct AdtVariant {
+    pub(super) name: String,
+    pub(super) tag: i32,
+    pub(super) payload: AdtPayload,
+}
+
+/// Slot mapping for one variant's payload fields inside the backing `StructDef`.
+#[derive(Clone, Debug)]
+pub(super) enum AdtPayload {
+    Unit,
+    Tuple(Vec<(u32, Type)>),
+    Struct(Vec<(String, u32, Type)>),
+}
+
 /// The struct table while a Kernel lowers, with its names indexed: a
 /// struct is looked up by name in constant time. The table only grows,
 /// so the index catches up with what was appended when it is asked.
@@ -87,11 +114,23 @@ struct Structs {
     table: RefCell<Vec<StructDef>>,
     index: RefCell<std::collections::HashMap<String, u32>>,
     indexed: std::cell::Cell<usize>,
-    /// The declared enums, each with its variants in order and the `Int`
-    /// each is.
+    /// The declared unit-only enums, each with its variants in order and the
+    /// `Int` each is.
     enums: RefCell<Vec<(String, Variants)>>,
-    /// Each enum's variants by name, for a variant found without a walk.
+    /// Each unit-only enum's variants by name, for a variant found without a walk.
     numbers: RefCell<std::collections::HashMap<String, std::collections::HashMap<String, i32>>>,
+    /// Declared payloaded enums by name.
+    adts: RefCell<std::collections::HashMap<String, AdtDef>>,
+    /// Reverse lookup from backing `StructDef` index to payloaded enum name.
+    adt_by_struct: RefCell<std::collections::HashMap<u32, String>>,
+    /// Generic struct declarations (`struct Pair<A, B> { ... }`), monomorphized on demand.
+    generic_structs: RefCell<std::collections::HashMap<String, entelechy_language::StructDecl>>,
+    /// Generic payloaded enum declarations (`type Option<T> = enum { ... };`), monomorphized on demand.
+    generic_adts: RefCell<std::collections::HashMap<String, entelechy_language::TypeAlias>>,
+    /// Generic type aliases (`type VecBuf<const N> = [Float; N];`), expanded on demand.
+    generic_aliases: RefCell<std::collections::HashMap<String, entelechy_language::TypeAlias>>,
+    /// Active generic instantiations stack for cycle and infinite-expansion rejection.
+    instantiating: RefCell<Vec<String>>,
 }
 
 impl std::ops::Deref for Structs {
@@ -108,7 +147,7 @@ impl Structs {
         self.table.into_inner()
     }
 
-    /// Declares the enum `name` with its variants in order.
+    /// Declares the unit-only enum `name` with its variants in order.
     fn declare_enum(&self, name: String, variants: Variants) {
         self.numbers.borrow_mut().insert(
             name.clone(),
@@ -120,12 +159,55 @@ impl Structs {
         self.enums.borrow_mut().push((name, variants));
     }
 
-    /// Whether an enum named `name` is declared.
+    /// Declares a payloaded enum backed by `def.struct_idx`.
+    fn declare_adt(&self, def: AdtDef) {
+        self.adt_by_struct
+            .borrow_mut()
+            .insert(def.struct_idx, def.name.clone());
+        self.adts.borrow_mut().insert(def.name.clone(), def);
+    }
+
+    fn declare_generic_struct(&self, decl: entelechy_language::StructDecl) {
+        self.generic_structs
+            .borrow_mut()
+            .insert(decl.name.value.clone(), decl);
+    }
+
+    fn declare_generic_adt(&self, decl: entelechy_language::TypeAlias) {
+        self.generic_adts
+            .borrow_mut()
+            .insert(decl.name.value.clone(), decl);
+    }
+
+    fn declare_generic_alias(&self, decl: entelechy_language::TypeAlias) {
+        self.generic_aliases
+            .borrow_mut()
+            .insert(decl.name.value.clone(), decl);
+    }
+
+    fn has_generic_type(&self, name: &str) -> bool {
+        self.generic_structs.borrow().contains_key(name)
+            || self.generic_adts.borrow().contains_key(name)
+            || self.generic_aliases.borrow().contains_key(name)
+    }
+
+    /// Looks up a payloaded enum by name.
+    fn adt(&self, name: &str) -> Option<AdtDef> {
+        self.adts.borrow().get(name).cloned()
+    }
+
+    /// Looks up a payloaded enum by its backing `StructDef` index.
+    fn adt_by_struct(&self, struct_idx: u32) -> Option<AdtDef> {
+        let name = self.adt_by_struct.borrow().get(&struct_idx)?.clone();
+        self.adts.borrow().get(&name).cloned()
+    }
+
+    /// Whether a unit-only enum named `name` is declared.
     fn is_enum(&self, name: &str) -> bool {
         self.numbers.borrow().contains_key(name)
     }
 
-    /// The variants of the enum named `name`, when one is declared.
+    /// The variants of the unit-only enum named `name`, when one is declared.
     fn variants(&self, name: &str) -> Option<Variants> {
         self.enums
             .borrow()
@@ -211,9 +293,33 @@ fn names_value_type(name: &Spanned<String>, structs: &Structs) -> bool {
     named
 }
 
-/// Resolves a type name: a plain type, a struct, or `[Type; N]`
-/// (interned).
+/// Resolves a type name: a plain type, a struct, a generic `struct`/`enum`
+/// instantiation (`Pair<Int, Float>`, `Option<Vec2>`, `TextBuf<64>`), a tuple
+/// `(A, B)`, or `[Type; N]` (interned).
 fn resolve_type(name: &Spanned<String>, structs: &Structs) -> Result<Type, CompileError> {
+    if name.value.trim_start().starts_with("fn(") {
+        return Err(semantic(
+            name.span,
+            "function types `fn(...) -> ...` are compile-time parameters on `fn` only",
+        ));
+    }
+    if ssa::wrapped_in_parens(&name.value) {
+        let inner = &name.value[1..name.value.len() - 1];
+        let parts = ssa::split_top_level(inner, ',');
+        if parts.len() >= 2 {
+            let mut elems = Vec::with_capacity(parts.len());
+            for part in parts {
+                elems.push(resolve_type(
+                    &Spanned {
+                        value: part.trim().to_owned(),
+                        span: name.span,
+                    },
+                    structs,
+                )?);
+            }
+            return ssa::tuple_type(structs, &elems, name.span);
+        }
+    }
     if let Some(inner) = name.value.strip_prefix('[') {
         let Some((element, count)) = inner
             .strip_suffix(']')
@@ -252,7 +358,171 @@ fn resolve_type(name: &Spanned<String>, structs: &Structs) -> Result<Type, Compi
     if let Some(index) = structs.find(&name.value) {
         return Ok(Type::Struct(index));
     }
+    // On-demand monomorphization of generic structs, generic payloaded enums,
+    // and generic type aliases (`Pair<Int, Float>`, `Option<Vec2>`, `Buf<64>`).
+    if let Some((base, args_str)) = generics::split_generic_type(&name.value) {
+        return instantiate_generic_type(base, args_str, name.span, structs);
+    }
+    if structs.has_generic_type(&name.value) {
+        return Err(semantic(
+            name.span,
+            format!(
+                "`{}` is a generic type and requires type/const arguments, e.g. `{}<...>`",
+                name.value, name.value
+            ),
+        ));
+    }
     parse_type(name)
+}
+
+/// Monomorphizes a generic `struct`, payloaded `enum`, or `type` alias into
+/// a concrete IR `StructDef` (or resolved type) on first use.
+fn instantiate_generic_type(
+    base: &str,
+    args_str: &str,
+    span: Span,
+    structs: &Structs,
+) -> Result<Type, CompileError> {
+    let raw_args = ssa::split_top_level(args_str, ',');
+    let g_struct = structs.generic_structs.borrow().get(base).cloned();
+    let g_adt = structs.generic_adts.borrow().get(base).cloned();
+    let g_alias = structs.generic_aliases.borrow().get(base).cloned();
+
+    let params: &[Spanned<String>] = if let Some(ref d) = g_struct {
+        &d.generics
+    } else if let Some(ref d) = g_adt {
+        &d.generics
+    } else if let Some(ref d) = g_alias {
+        &d.generics
+    } else {
+        return Err(semantic(span, format!("`{base}` is not a generic type")));
+    };
+
+    if raw_args.len() != params.len() {
+        return Err(semantic(
+            span,
+            format!(
+                "`{base}` takes {} generic argument(s), found {}",
+                params.len(),
+                raw_args.len()
+            ),
+        ));
+    }
+
+    let mut type_env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut const_env: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut canon_args: Vec<String> = Vec::with_capacity(params.len());
+
+    for (param, arg) in params.iter().zip(raw_args) {
+        let arg = arg.trim();
+        if let Some(cname) = entelechy_language::const_generic_name(&param.value) {
+            let val: u32 = arg.parse().map_err(|_| {
+                semantic(
+                    span,
+                    format!(
+                        "`{base}` expects a positive integer for `const {cname}`, found `{arg}`"
+                    ),
+                )
+            })?;
+            if val == 0 {
+                return Err(semantic(
+                    span,
+                    format!("`{base}` expects a positive integer for `const {cname}`, found 0"),
+                ));
+            }
+            const_env.insert(cname.to_owned(), val);
+            canon_args.push(val.to_string());
+        } else {
+            let resolved = resolve_type(
+                &Spanned {
+                    value: arg.to_owned(),
+                    span,
+                },
+                structs,
+            )?;
+            let desc = describe(resolved, &structs.borrow());
+            type_env.insert(param.value.clone(), desc.clone());
+            canon_args.push(desc);
+        }
+    }
+
+    let canonical = format!("{base}<{}>", canon_args.join(", "));
+    if let Some(idx) = structs.find(&canonical) {
+        return Ok(Type::Struct(idx));
+    }
+
+    {
+        let stack = structs.instantiating.borrow();
+        if stack.contains(&canonical) || stack.len() >= 16 {
+            return Err(semantic(
+                span,
+                format!("recursive generic type `{canonical}` has no fixed size"),
+            ));
+        }
+    }
+    structs.instantiating.borrow_mut().push(canonical.clone());
+
+    let result = if let Some(mut decl) = g_struct {
+        decl.name = Spanned {
+            value: canonical.clone(),
+            span: decl.name.span,
+        };
+        decl.generics.clear();
+        for (_, fty) in &mut decl.fields {
+            fty.value = generics::substitute_type(&fty.value, &type_env, &const_env);
+        }
+        declare::struct_entry(structs, &decl).map(|()| {
+            Type::Struct(
+                structs
+                    .find(&canonical)
+                    .expect("instantiated struct was pushed"),
+            )
+        })
+    } else if let Some(mut decl) = g_adt {
+        decl.name = Spanned {
+            value: canonical.clone(),
+            span: decl.name.span,
+        };
+        decl.generics.clear();
+        if let Some(ref mut variants) = decl.payload_enum {
+            for v in variants.iter_mut() {
+                match &mut v.payload {
+                    entelechy_language::EnumPayload::Unit => {}
+                    entelechy_language::EnumPayload::Tuple(tys) => {
+                        for t in tys.iter_mut() {
+                            t.value = generics::substitute_type(&t.value, &type_env, &const_env);
+                        }
+                    }
+                    entelechy_language::EnumPayload::Struct(fields) => {
+                        for (_, t) in fields.iter_mut() {
+                            t.value = generics::substitute_type(&t.value, &type_env, &const_env);
+                        }
+                    }
+                }
+            }
+        }
+        declare::adt_entry(structs, &decl).map(|()| {
+            Type::Struct(
+                structs
+                    .find(&canonical)
+                    .expect("instantiated enum was pushed"),
+            )
+        })
+    } else if let Some(decl) = g_alias {
+        let substituted = generics::substitute_type(&decl.target.value, &type_env, &const_env);
+        resolve_type(
+            &Spanned {
+                value: substituted,
+                span,
+            },
+            structs,
+        )
+    } else {
+        unreachable!()
+    };
+
+    structs.instantiating.borrow_mut().pop();
+    result
 }
 
 /// The most values a function's `[each ...]` builders may unroll: one
@@ -417,7 +687,10 @@ pub(crate) fn check_templates(kernel: &Kernel, checked: &[String]) -> Vec<Compil
     };
     let mut faults = Vec::new();
     for declaration in &kernel.functions {
-        if !checked.contains(&declaration.name.value) || !declaration.generics.is_empty() {
+        if !checked.contains(&declaration.name.value)
+            || !declaration.generics.is_empty()
+            || generics::has_fn_param(declaration)
+        {
             continue;
         }
         let mut ports = Vec::new();
@@ -457,7 +730,16 @@ pub(crate) fn check_templates(kernel: &Kernel, checked: &[String]) -> Vec<Compil
             .map(|(index, port)| (port.name.clone(), index as u32 + 1))
             .collect();
         let name = declaration.name.value.as_str();
-        if let Err(error) = lower_function(&shared, declaration, fields, Vec::new(), name) {
+        if let Err(error) = lower_function(
+            &shared,
+            declaration,
+            fields,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            name,
+        ) {
             faults.push(error);
         }
     }
@@ -470,6 +752,16 @@ pub(crate) fn lower_placed(
     id: Option<&KernelId>,
     checked: &[String],
 ) -> Result<(Module, crate::SourcePlaces), CompileError> {
+    lower_full(kernel, id, checked).map(|(module, places, _)| (module, places))
+}
+
+/// [`lower_placed`], plus every lowered function's declared `requires`/`ensures`
+/// contracts for compile-time proof verification.
+pub(crate) fn lower_full(
+    kernel: &Kernel,
+    id: Option<&KernelId>,
+    checked: &[String],
+) -> Result<(Module, crate::SourcePlaces, Vec<RecordedFnContract>), CompileError> {
     let structs = structs(kernel)?;
     let aliases = aliases(kernel, &structs)?;
     let manifest = manifest(kernel, id, &structs, &aliases)?;
@@ -500,6 +792,7 @@ pub(crate) fn lower_placed(
                     depth: 0,
                     ty: expected,
                     pair: None,
+                    field: None,
                 },
             ));
         }
@@ -627,10 +920,12 @@ pub(crate) fn lower_placed(
     let Shared {
         functions,
         places: function_places,
+        fn_contracts,
         ..
     } = shared;
     places.functions = function_places.into_inner();
     let functions: Vec<Function> = functions.into_inner().into_iter().map(|(_, f)| f).collect();
+    let contracts = fn_contracts.into_inner();
     let module = Module {
         manifest,
         structs: structs.into_inner(),
@@ -650,11 +945,11 @@ pub(crate) fn lower_placed(
             .unwrap_or_default();
         return Err(semantic(span, why));
     }
-    Ok((module, places))
+    Ok((module, places, contracts))
 }
 
 /// What every block of `kernel` resolves names against: its functions
-/// registered, a function with a Field or type parameter as a template.
+/// registered, a function with a Field, type, const, or `fn(...)` parameter as a template.
 fn shared_of<'a>(
     kernel: &'a Kernel,
     manifest: &'a Manifest,
@@ -662,9 +957,9 @@ fn shared_of<'a>(
     aliases: &'a [(String, PortType)],
     record: Option<u32>,
 ) -> Result<Shared<'a>, CompileError> {
-    // A function with a Field parameter is a template, instantiated per
-    // port binding; the others lower where first called. A function may
-    // call any other, whatever their order, so long as no chain of calls
+    // A function with a Field, generic, or `fn(...)` parameter is a template,
+    // instantiated per binding; the others lower where first called. A function
+    // may call any other, whatever their order, so long as no chain of calls
     // reaches back to it.
     let mut shared = Shared {
         manifest,
@@ -676,6 +971,8 @@ fn shared_of<'a>(
         calls: std::cell::Cell::new(0),
         places: RefCell::new(Vec::new()),
         last_places: RefCell::new(crate::Places::new()),
+        fn_contracts: RefCell::new(Vec::new()),
+        last_contract: RefCell::new(None),
         lowered: RefCell::new(BTreeMap::new()),
         instances: RefCell::new(BTreeMap::new()),
         lowering: RefCell::new(Vec::new()),
@@ -699,9 +996,23 @@ fn shared_of<'a>(
                 format!("function `{}` is defined twice", declaration.name.value),
             ));
         }
-        let mut has_field = false;
+        let mut is_template = !declaration.generics.is_empty();
         for (_, ty) in &declaration.args {
-            if declaration.generics.iter().any(|g| g.value == ty.value) {
+            if ty.value.trim_start().starts_with("fn(") {
+                if generics::parse_fn_type(&ty.value).is_none() {
+                    return Err(semantic(
+                        ty.span,
+                        format!(
+                            "`{}` is not a valid function type; write `fn(T, ...) -> U`",
+                            ty.value
+                        ),
+                    )
+                    .in_declaration(&declaration.name.value));
+                }
+                is_template = true;
+                continue;
+            }
+            if generics::mentions_generic(&ty.value, &declaration.generics) {
                 continue;
             }
             if !names_value_type(ty, structs) {
@@ -709,10 +1020,10 @@ fn shared_of<'a>(
                     semantic(ty.span, format!("`{}` is not a type", ty.value))
                         .in_declaration(&declaration.name.value)
                 })?;
-                has_field = true;
+                is_template = true;
             }
         }
-        if has_field || !declaration.generics.is_empty() {
+        if is_template {
             shared
                 .templates
                 .insert(declaration.name.value.as_str(), (position, declaration));
@@ -731,8 +1042,8 @@ struct Shared<'a> {
     structs: &'a Structs,
     aliases: &'a [(String, PortType)],
     functions: RefCell<Vec<(String, Function)>>,
-    /// Functions with a Field or type parameter, by their position among
-    /// the Kernel's functions.
+    /// Functions with a Field, generic, or `fn(...)` parameter, by their
+    /// position among the Kernel's functions.
     templates: std::collections::HashMap<&'a str, (usize, &'a FnDecl)>,
     /// The other functions by name, with their position; each lowers
     /// where first called.
@@ -745,6 +1056,10 @@ struct Shared<'a> {
     places: RefCell<Vec<crate::Places>>,
     /// The places of the function lowered last, until it is added.
     last_places: RefCell<crate::Places>,
+    /// Recorded contracts for lowered functions that declare `requires`/`ensures`.
+    fn_contracts: RefCell<Vec<RecordedFnContract>>,
+    /// Contract of the function lowered last, until its index is assigned.
+    last_contract: RefCell<Option<RecordedFnContract>>,
     /// Each plain function lowered so far, by position, to its index in
     /// `functions`.
     lowered: RefCell<BTreeMap<usize, u32>>,
@@ -764,12 +1079,18 @@ struct Shared<'a> {
 }
 
 /// Lowers a function body. `fields` binds a template's Field parameters
-/// to input ports; `name` names the result.
+/// to input ports; `generics`/`consts`/`fn_args` bind type, const, and
+/// compile-time higher-order function parameters; `extra_args` supplies
+/// caller-captured values for inlined lambdas; `name` names the result.
+#[allow(clippy::too_many_arguments)]
 fn lower_function(
     shared: &Shared<'_>,
     declaration: &FnDecl,
     fields: Vec<(String, u32)>,
     generics: Vec<(String, Type)>,
+    consts: Vec<(String, u32)>,
+    fn_args: Vec<(String, generics::FnArgBinding)>,
+    extra_args: Vec<(String, Type)>,
     name: &str,
 ) -> Result<(Function, Vec<(Capability, String)>), CompileError> {
     // A function lowers where first called, inside its caller's lowering.
@@ -789,56 +1110,70 @@ fn lower_function(
         .lowering
         .borrow_mut()
         .push(declaration.name.value.clone());
-    let lowered = lower_function_body(shared, declaration, fields, generics, name)
-        .map_err(|error| error.in_declaration(&declaration.name.value));
+    let lowered = lower_function_body(
+        shared,
+        declaration,
+        fields,
+        generics,
+        consts,
+        fn_args,
+        extra_args,
+        name,
+    )
+    .map_err(|error| error.in_declaration(&declaration.name.value));
     shared.lowering.borrow_mut().pop();
     shared.calls.set(depth - 1);
     lowered
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_function_body(
     shared: &Shared<'_>,
     declaration: &FnDecl,
     fields: Vec<(String, u32)>,
     generics: Vec<(String, Type)>,
+    consts: Vec<(String, u32)>,
+    fn_args: Vec<(String, generics::FnArgBinding)>,
+    extra_args: Vec<(String, Type)>,
     name: &str,
 ) -> Result<(Function, Vec<(Capability, String)>), CompileError> {
     let structs = shared.structs;
-    let bound = |ty: &Spanned<String>| -> Option<Type> {
-        generics
-            .iter()
-            .find(|(parameter, _)| parameter == &ty.value)
-            .map(|(_, bound)| *bound)
-    };
     let mut builder = Builder::new(shared, false, name, fields);
     builder.needs = Some(RefCell::new(Vec::new()));
-    for (name, ty) in &declaration.args {
-        if builder.fields.iter().any(|(field, _)| field == &name.value) {
+    builder.type_env = generics.into_iter().collect();
+    builder.const_env = consts.into_iter().collect();
+    builder.fn_args = fn_args.into_iter().collect();
+    for (param_name, ty) in &declaration.args {
+        if builder.fields.iter().any(|(field, _)| field == &param_name.value)
+            || builder.fn_args.contains_key(&param_name.value)
+        {
             continue;
         }
-        let ty = match bound(ty) {
-            Some(ty) => ty,
-            None => resolve_type(ty, structs)?,
-        };
+        let ty = builder.resolve_type(ty)?;
         if builder
             .args
             .iter()
-            .any(|(existing, _)| existing == &name.value)
+            .any(|(existing, _)| existing == &param_name.value)
         {
             return Err(semantic(
-                name.span,
-                format!("argument `{}` is declared twice", name.value),
+                param_name.span,
+                format!("argument `{}` is declared twice", param_name.value),
             ));
         }
-        builder.args.push((name.value.clone(), ty));
+        builder.args.push((param_name.value.clone(), ty));
     }
-    let ret = match bound(&declaration.ret) {
-        Some(ty) => ty,
-        None => {
+    let declared_arg_names: Vec<String> = builder.args.iter().map(|(n, _)| n.clone()).collect();
+    for (cap_name, cap_ty) in extra_args {
+        builder.args.push((cap_name, cap_ty));
+    }
+    let ret = match builder.resolve_type(&declaration.ret) {
+        Ok(ty) => ty,
+        Err(err) => {
             if declaration
                 .generics
                 .iter()
                 .any(|parameter| parameter.value == declaration.ret.value)
+                && !builder.type_env.contains_key(&declaration.ret.value)
             {
                 return Err(semantic(
                     declaration.ret.span,
@@ -848,7 +1183,7 @@ fn lower_function_body(
                     ),
                 ));
             }
-            resolve_type(&declaration.ret, structs)?
+            return Err(err);
         }
     };
     let result = builder.block_with(
@@ -872,6 +1207,76 @@ fn lower_function_body(
             ),
         ));
     }
+    // Type-check `requires` / `ensures` contract clauses in scratch buffers and
+    // roll them back so zero contract code enters the runtime IR.
+    if !declaration.requires.is_empty() || !declaration.ensures.is_empty() {
+        for (_, cond) in &declaration.requires {
+            let mark = builder.types.len();
+            builder.buffers.push(Vec::new());
+            let checked = builder.value(cond);
+            builder.buffers.pop();
+            let id = match checked {
+                Ok(id) => id,
+                Err(err) => {
+                    builder.forget_from(mark);
+                    return Err(err);
+                }
+            };
+            let cond_ty = builder.ty(id);
+            builder.forget_from(mark);
+            if cond_ty != Type::Bool {
+                return Err(semantic(
+                    cond.span,
+                    format!(
+                        "`requires` clause must be a Bool, found {}",
+                        describe(cond_ty, &structs.borrow())
+                    ),
+                ));
+            }
+        }
+        for (_, cond) in &declaration.ensures {
+            let mark = builder.types.len();
+            builder.buffers.push(Vec::new());
+            let start = builder.locals.len();
+            builder.scopes.push(start);
+            builder.bound.push(BTreeSet::new());
+            builder
+                .locals
+                .push(("result".to_owned(), Local::Value(result)));
+            let checked = builder.value(cond);
+            builder.scopes.pop();
+            builder.bound.pop();
+            builder.locals.truncate(start);
+            builder.buffers.pop();
+            let id = match checked {
+                Ok(id) => id,
+                Err(err) => {
+                    builder.forget_from(mark);
+                    return Err(err);
+                }
+            };
+            let cond_ty = builder.ty(id);
+            builder.forget_from(mark);
+            if cond_ty != Type::Bool {
+                return Err(semantic(
+                    cond.span,
+                    format!(
+                        "`ensures` clause must be a Bool, found {}",
+                        describe(cond_ty, &structs.borrow())
+                    ),
+                ));
+            }
+        }
+        shared.last_contract.replace(Some(RecordedFnContract {
+            fn_index: 0,
+            name: name.to_owned(),
+            arg_names: declared_arg_names,
+            requires: declaration.requires.iter().map(|(s, _)| s.clone()).collect(),
+            ensures: declaration.ensures.iter().map(|(s, _)| s.clone()).collect(),
+        }));
+    } else {
+        shared.last_contract.replace(None);
+    }
     let needs = builder
         .needs
         .take()
@@ -885,8 +1290,9 @@ fn lower_function_body(
 }
 
 /// A template instance: its name, the input ports bound to its Field
-/// parameters, and its type parameters as the IR spells them.
-type Instance = (String, Vec<u32>, Vec<String>);
+/// parameters, its type parameters, its const integer parameters, and its
+/// higher-order function argument keys.
+type Instance = (String, Vec<u32>, Vec<String>, Vec<u32>, Vec<String>);
 
 /// Where an enclosing block's result is headed, for error wording when a
 /// nested early-exit path gives the wrong type.
@@ -912,6 +1318,9 @@ pub(super) enum ExitTarget {
     },
     /// A `loop` body that may `break`, yielding `(carried, stopped)`.
     Break { carried: Type, pair: Type },
+    /// A statement `loop count [until cond] { ... }` body yielding packed
+    /// mutated outer `var` values (and optional `stopped: Bool`).
+    StmtLoop,
     /// A block whose result type is inferred from its own leaves (`scatter`,
     /// `if`-expression arm, `match` arm, or `[each ...]`).
     Infer,
@@ -921,6 +1330,8 @@ pub(super) enum ExitTarget {
 #[derive(Clone)]
 enum Local {
     Value(ValueId),
+    /// A mutable SSA local variable bound by `var`.
+    Var(ValueId),
     /// The carried value of the loop that introduced the name.
     Carried {
         depth: usize,
@@ -928,6 +1339,9 @@ enum Local {
         /// For a loop that may `break`: the struct of the value and
         /// whether it stopped; the name is its first field.
         pair: Option<Type>,
+        /// For multi-carry `loop count with (a = ..., b = ...)`: the field
+        /// index inside the carried tuple and the tuple's type.
+        field: Option<(u32, Type)>,
     },
 }
 
@@ -942,8 +1356,19 @@ struct Builder<'a> {
     args: Vec<(String, Type)>,
     /// Field parameters bound to input ports, for a template's instance.
     fields: Vec<(String, u32)>,
+    /// Generic type parameters bound in this function instance (`T` -> `Type::Float`).
+    type_env: std::collections::HashMap<String, Type>,
+    /// Generic const integer parameters bound in this function instance (`N` -> `4`).
+    const_env: std::collections::HashMap<String, u32>,
+    /// Higher-order compile-time `fn(...) -> ...` parameters bound in this instance.
+    fn_args: std::collections::HashMap<String, generics::FnArgBinding>,
     /// Visible bindings, innermost last.
     locals: Vec<(String, Local)>,
+    /// Minimum index in `locals` that an assignment may mutate; bumped when
+    /// entering pure expression contexts so outer `var`s cannot be mutated there.
+    var_floor: usize,
+    /// Active statement loop context when lowering a `StmtLoop` body.
+    stmt_loop: Option<ssa::StmtLoopCtx>,
     /// Index into `locals` where each open block scope starts.
     scopes: Vec<usize>,
     /// The names bound in each open block scope, so a repeated name in
@@ -988,7 +1413,12 @@ impl<'a> Builder<'a> {
             name: name.to_owned(),
             args: Vec::new(),
             fields,
+            type_env: std::collections::HashMap::new(),
+            const_env: std::collections::HashMap::new(),
+            fn_args: std::collections::HashMap::new(),
             locals: Vec::new(),
+            var_floor: 0,
+            stmt_loop: None,
             scopes: vec![0],
             bound: vec![BTreeSet::new()],
             buffers: vec![Vec::new()],
@@ -1001,6 +1431,76 @@ impl<'a> Builder<'a> {
             truncated: BTreeSet::new(),
             too_large: std::collections::HashMap::new(),
             places: crate::Places::new(),
+        }
+    }
+
+    /// Resolves a written type string in the current generic scope (`type_env`
+    /// and `const_env`), monomorphizing generic structs and enums on demand.
+    pub(super) fn resolve_type(&self, ty: &Spanned<String>) -> Result<Type, CompileError> {
+        if self.type_env.is_empty() && self.const_env.is_empty() {
+            return resolve_type(ty, self.shared.structs);
+        }
+        let type_names: std::collections::HashMap<String, String> = self
+            .type_env
+            .iter()
+            .map(|(k, v)| (k.clone(), self.describe(*v)))
+            .collect();
+        let sub = generics::substitute_type(&ty.value, &type_names, &self.const_env);
+        resolve_type(
+            &Spanned {
+                value: sub,
+                span: ty.span,
+            },
+            self.shared.structs,
+        )
+    }
+
+    /// Resolves a payloaded enum name (plain or generic like `Option<T>`) in
+    /// the current generic scope, monomorphizing on demand and surfacing real
+    /// instantiation errors (such as recursive generic enums).
+    pub(super) fn resolve_adt(
+        &self,
+        name: &Spanned<String>,
+    ) -> Result<Option<AdtDef>, CompileError> {
+        if let Some(adt) = self.shared.structs.adt(&name.value) {
+            return Ok(Some(adt));
+        }
+        let is_generic_adt = generics::split_generic_type(&name.value)
+            .is_some_and(|(base, _)| self.shared.structs.generic_adts.borrow().contains_key(base));
+        if is_generic_adt {
+            if let Type::Struct(idx) = self.resolve_type(name)? {
+                return Ok(self.shared.structs.adt_by_struct(idx));
+            }
+            return Ok(None);
+        }
+        if name.value.contains('<') || self.type_env.contains_key(&name.value) {
+            QUIET.set(true);
+            let res = self.resolve_type(name);
+            QUIET.set(false);
+            if let Ok(Type::Struct(idx)) = res {
+                return Ok(self.shared.structs.adt_by_struct(idx));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves an `ArrayCount` literal or `const N` parameter in scope.
+    pub(super) fn resolve_array_count(
+        &self,
+        count: &Spanned<entelechy_language::ArrayCount>,
+    ) -> Result<u32, CompileError> {
+        match &count.value {
+            entelechy_language::ArrayCount::Literal(n) => Ok(*n),
+            entelechy_language::ArrayCount::Const(name) => {
+                self.const_env.get(name).copied().ok_or_else(|| {
+                    semantic(
+                        count.span,
+                        format!(
+                            "`{name}` is not a `const` generic parameter in scope"
+                        ),
+                    )
+                })
+            }
         }
     }
 
@@ -1204,14 +1704,28 @@ impl<'a> Builder<'a> {
         describe(ty, &self.structs())
     }
 
-    /// Reads the current loop's carried value, or its first field when
-    /// the loop may `break`.
-    pub(super) fn read_carried(&mut self, ty: Type, pair: Option<Type>) -> ValueId {
-        match pair {
-            None => self.emit(ty, Op::Carried),
-            Some(pair) => {
+    /// Reads the current loop's carried value, or its field when the loop
+    /// carries a tuple or may `break`.
+    pub(super) fn read_carried(
+        &mut self,
+        ty: Type,
+        pair: Option<Type>,
+        field: Option<(u32, Type)>,
+    ) -> ValueId {
+        match (pair, field) {
+            (None, None) => self.emit(ty, Op::Carried),
+            (Some(pair), None) => {
                 let carried = self.emit(pair, Op::Carried);
                 self.emit(ty, Op::Extract(carried, 0))
+            }
+            (None, Some((idx, tuple_ty))) => {
+                let carried = self.emit(tuple_ty, Op::Carried);
+                self.emit(ty, Op::Extract(carried, idx))
+            }
+            (Some(pair), Some((idx, tuple_ty))) => {
+                let carried = self.emit(pair, Op::Carried);
+                let tuple = self.emit(tuple_ty, Op::Extract(carried, 0));
+                self.emit(ty, Op::Extract(tuple, idx))
             }
         }
     }
@@ -1412,9 +1926,10 @@ impl<'a> Builder<'a> {
         self.bound.push(BTreeSet::new());
         let lowered = (|| {
             for (name, value) in &block.lets {
-                // A statement for its effect: `put(...)`, or `let _ = ...`.
+                // A statement for its effect or SSA mutation: `var`, assignment,
+                // statement `if` / `match` / `loop`, `put(...)`, or `let _ = ...`.
                 if name.value == "_" {
-                    self.value(value)?;
+                    self.lower_stmt(value)?;
                     continue;
                 }
                 if self
@@ -1451,18 +1966,32 @@ impl<'a> Builder<'a> {
         lowered
     }
 
-    /// Whether `name` is bound here: a local, an argument or a parameter.
+    /// Whether `name` is bound here: a local, an argument, a const generic, or a parameter.
     fn binds(&self, name: &str) -> bool {
         self.locals.iter().any(|(local, _)| local == name)
             || self.args.iter().any(|(arg, _)| arg == name)
+            || self.const_env.contains_key(name)
             || self.manifest.params.iter().any(|param| param.name == name)
+    }
+
+    /// Whether `name` is a local value, function argument, or const generic
+    /// that a lambda must capture from its enclosing lexical scope.
+    fn binds_capture(&self, name: &str) -> bool {
+        self.locals.iter().any(|(local, _)| local == name)
+            || self.args.iter().any(|(arg, _)| arg == name)
+            || self.const_env.contains_key(name)
     }
 
     fn name(&mut self, name: &str, span: Span) -> Result<ValueId, CompileError> {
         if let Some((_, local)) = self.locals.iter().rev().find(|(local, _)| local == name) {
             return match local.clone() {
-                Local::Value(id) => Ok(id),
-                Local::Carried { depth, ty, pair } => {
+                Local::Value(id) | Local::Var(id) => Ok(id),
+                Local::Carried {
+                    depth,
+                    ty,
+                    pair,
+                    field,
+                } => {
                     if depth != self.loops.len() {
                         return Err(semantic(
                             span,
@@ -1471,13 +2000,16 @@ impl<'a> Builder<'a> {
                             ),
                         ));
                     }
-                    Ok(self.read_carried(ty, pair))
+                    Ok(self.read_carried(ty, pair, field))
                 }
             };
         }
         if let Some(index) = self.args.iter().position(|(arg, _)| arg == name) {
             let ty = self.args[index].1;
             return Ok(self.emit(ty, Op::Arg(index as u32)));
+        }
+        if let Some(&val) = self.const_env.get(name) {
+            return Ok(self.emit(Type::Int, Op::Const(entelechy_ir::Value::Int(val as i32))));
         }
         if let Some(index) = self.manifest.params.iter().position(|p| p.name == name) {
             let ty = self.manifest.params[index].ty;
@@ -1508,6 +2040,7 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|(local, _)| local.as_str())
             .chain(self.args.iter().map(|(arg, _)| arg.as_str()))
+            .chain(self.const_env.keys().map(String::as_str))
             .chain(self.manifest.params.iter().map(|p| p.name.as_str()))
             .chain(self.manifest.inputs.iter().map(|port| port.name.as_str()))
             .collect();
@@ -1520,9 +2053,10 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// Calls a template: its Field parameters bind to the input ports the
-    /// arguments name, checked by shape and layout; each binding's
-    /// instance lowers once and takes the other arguments by value.
+    /// Calls a template: binds Field parameters, structurally unifies generic
+    /// type and `const N` parameters, and specializes compile-time higher-order
+    /// `fn(...) -> ...` parameters (named functions or lexically capturing
+    /// non-escaping lambdas) into plain IR `Op::Call`.
     fn instantiate(
         &mut self,
         template: &FnDecl,
@@ -1531,34 +2065,39 @@ impl<'a> Builder<'a> {
     ) -> Result<ValueId, CompileError> {
         let name = template.name.value.as_str();
         self.arity(name, args, template.args.len(), span)?;
+        let (type_params, const_params) = generics::split_generic_params(&template.generics);
+
         let mut fields = Vec::new();
         let mut indices = Vec::new();
         let mut values = Vec::new();
-        let mut generics: Vec<(String, Type)> = Vec::new();
+        let mut type_env: std::collections::HashMap<String, Type> =
+            std::collections::HashMap::new();
+        let mut const_env: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        let mut deferred_fn_args: Vec<(&Spanned<String>, &Spanned<String>, &Expr)> = Vec::new();
+
+        // Pass 1: Bind all value and Field parameters so input generic type/const
+        // parameters are known before checking higher-order `fn(...) -> ...` args.
         for ((param, ty), arg) in template.args.iter().zip(args) {
-            // A type parameter binds to its first argument's type; later
-            // arguments of it must agree.
-            if template.generics.iter().any(|g| g.value == ty.value) {
+            if ty.value.trim_start().starts_with("fn(") {
+                deferred_fn_args.push((param, ty, arg));
+                continue;
+            }
+            if generics::mentions_generic(&ty.value, &template.generics) {
                 let id = self.value(arg)?;
+                self.fix_width(id)?;
                 let actual = self.ty(id);
-                match generics
-                    .iter()
-                    .find(|(parameter, _)| parameter == &ty.value)
-                {
-                    Some((_, bound)) if *bound != actual => {
-                        return Err(semantic(
-                            arg.span,
-                            format!(
-                                "`{name}` takes `{}` as {} here, but as {} for an earlier argument",
-                                ty.value,
-                                self.describe(actual),
-                                self.describe(*bound)
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                    None => generics.push((ty.value.clone(), actual)),
-                }
+                generics::unify_type_pattern(
+                    name,
+                    &ty.value,
+                    actual,
+                    &type_params,
+                    &const_params,
+                    &mut type_env,
+                    &mut const_env,
+                    self.shared.structs,
+                    arg.span,
+                )?;
                 values.push(id);
                 continue;
             }
@@ -1598,13 +2137,242 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let key = (
+
+        // Pass 2: Resolve higher-order `fn(P0, ...) -> R` arguments (named
+        // functions, forwarded `fn` params, or non-escaping capturing lambdas).
+        let mut fn_args: Vec<(String, generics::FnArgBinding)> = Vec::new();
+        let mut fn_arg_keys: Vec<String> = Vec::new();
+        let mut extra_args: Vec<(String, Type)> = Vec::new();
+
+        for (param, ty, arg) in deferred_fn_args {
+            let Some((param_pats, ret_pat)) = generics::parse_fn_type(&ty.value) else {
+                return Err(semantic(
+                    ty.span,
+                    format!("`{}` is not a valid function type", ty.value),
+                ));
+            };
+            // Resolve parameter types of `fn(P0, ...) -> R` using Pass-1 bindings
+            // (and optional explicit lambda parameter annotations).
+            let mut fn_param_tys = Vec::with_capacity(param_pats.len());
+            for (pi, p_pat) in param_pats.iter().enumerate() {
+                if let ExprKind::Lambda { params, .. } = &arg.kind
+                    && let Some((_, Some(ann))) = params.get(pi)
+                {
+                    let ann_ty = self.resolve_type(ann)?;
+                    generics::unify_type_pattern(
+                        name,
+                        p_pat,
+                        ann_ty,
+                        &type_params,
+                        &const_params,
+                        &mut type_env,
+                        &mut const_env,
+                        self.shared.structs,
+                        ann.span,
+                    )?;
+                }
+                let type_names: std::collections::HashMap<String, String> = type_env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.describe(*v)))
+                    .collect();
+                let sub = generics::substitute_type(p_pat, &type_names, &const_env);
+                let resolved = resolve_type(
+                    &Spanned {
+                        value: sub,
+                        span: arg.span,
+                    },
+                    self.shared.structs,
+                )
+                .map_err(|_| {
+                    semantic(
+                        arg.span,
+                        format!(
+                            "`{name}` cannot infer `{p_pat}` for `{}`; annotate the lambda parameter or pass a typed argument",
+                            param.value
+                        ),
+                    )
+                })?;
+                fn_param_tys.push(resolved);
+            }
+
+            let (binding, key, probed_ret) = match &arg.kind {
+                ExprKind::Name(fn_name) => {
+                    if let Some(forwarded) = self.fn_args.get(fn_name).cloned() {
+                        match forwarded {
+                            generics::FnArgBinding::Named(target) => {
+                                let ret_ty =
+                                    self.probe_named_fn(&target, &fn_param_tys, arg.span)?;
+                                let key = format!("fn:{target}");
+                                (generics::FnArgBinding::Named(target), key, ret_ty)
+                            }
+                            generics::FnArgBinding::Lambda {
+                                params,
+                                body,
+                                captures,
+                            } => {
+                                if params.len() != fn_param_tys.len() {
+                                    return Err(semantic(
+                                        arg.span,
+                                        format!(
+                                            "`{}` expects {} argument(s), found {}",
+                                            param.value,
+                                            fn_param_tys.len(),
+                                            params.len()
+                                        ),
+                                    ));
+                                }
+                                let mut remapped = Vec::with_capacity(captures.len());
+                                let mut probe_caps = Vec::with_capacity(captures.len());
+                                let mut cap_sig = Vec::with_capacity(captures.len());
+                                for (cname, old_idx, cty) in captures {
+                                    let val = self.emit(cty, Op::Arg(old_idx));
+                                    let new_idx = values.len() as u32;
+                                    values.push(val);
+                                    extra_args
+                                        .push((format!("$cap_{}", extra_args.len()), cty));
+                                    remapped.push((cname.clone(), new_idx, cty));
+                                    probe_caps.push((cname, val));
+                                    cap_sig.push(format!("{cty:?}"));
+                                }
+                                let ret_ty = self.probe_lambda(
+                                    &params,
+                                    &fn_param_tys,
+                                    &probe_caps,
+                                    &body,
+                                )?;
+                                let key = format!(
+                                    "fwd:{}:{}:[{}]",
+                                    arg.span.line,
+                                    arg.span.column,
+                                    cap_sig.join(",")
+                                );
+                                (
+                                    generics::FnArgBinding::Lambda {
+                                        params,
+                                        body,
+                                        captures: remapped,
+                                    },
+                                    key,
+                                    ret_ty,
+                                )
+                            }
+                        }
+                    } else {
+                        let ret_ty = self.probe_named_fn(fn_name, &fn_param_tys, arg.span)?;
+                        let key = format!("fn:{fn_name}");
+                        (generics::FnArgBinding::Named(fn_name.clone()), key, ret_ty)
+                    }
+                }
+                ExprKind::Lambda { params, body } => {
+                    if params.len() != fn_param_tys.len() {
+                        return Err(semantic(
+                            arg.span,
+                            format!(
+                                "`{}` expects a function of {} argument(s), found lambda with {}",
+                                param.value,
+                                fn_param_tys.len(),
+                                params.len()
+                            ),
+                        ));
+                    }
+                    let bound_names: Vec<String> =
+                        params.iter().map(|(p, _)| p.value.clone()).collect();
+                    let free = generics::free_vars_in_block(body, &bound_names);
+                    let mut captures = Vec::new();
+                    let mut probe_caps = Vec::new();
+                    let mut cap_sig = Vec::new();
+                    for fv in free {
+                        if self.binds_capture(&fv) {
+                            let cap_val = self.name(&fv, arg.span)?;
+                            self.fix_width(cap_val)?;
+                            let cap_ty = self.ty(cap_val);
+                            let cap_idx = values.len() as u32;
+                            values.push(cap_val);
+                            extra_args.push((format!("$cap_{}", extra_args.len()), cap_ty));
+                            captures.push((fv.clone(), cap_idx, cap_ty));
+                            probe_caps.push((fv, cap_val));
+                            cap_sig.push(format!("{cap_ty:?}"));
+                        }
+                    }
+                    let ret_ty =
+                        self.probe_lambda(params, &fn_param_tys, &probe_caps, body)?;
+                    let key = format!(
+                        "lam:{}:{}:[{}]",
+                        arg.span.line,
+                        arg.span.column,
+                        cap_sig.join(",")
+                    );
+                    (
+                        generics::FnArgBinding::Lambda {
+                            params: params.clone(),
+                            body: (**body).clone(),
+                            captures,
+                        },
+                        key,
+                        ret_ty,
+                    )
+                }
+                _ => {
+                    return Err(semantic(
+                        arg.span,
+                        format!(
+                            "`{name}` expects a function name or lambda `|...| ...` for `{}` (`{}`)",
+                            param.value, ty.value
+                        ),
+                    ));
+                }
+            };
+
+            generics::unify_type_pattern(
+                name,
+                &ret_pat,
+                probed_ret,
+                &type_params,
+                &const_params,
+                &mut type_env,
+                &mut const_env,
+                self.shared.structs,
+                arg.span,
+            )?;
+            fn_args.push((param.value.clone(), binding));
+            fn_arg_keys.push(key);
+        }
+
+        // Preserve declared generic parameter order for deterministic instance keys.
+        let mut generics_vec: Vec<(String, Type)> = Vec::with_capacity(type_params.len());
+        for tp in &type_params {
+            let Some(&ty) = type_env.get(tp) else {
+                return Err(semantic(
+                    span,
+                    format!(
+                        "`{name}` uses `{tp}`, which no argument binds; a type parameter is bound by an argument's type"
+                    ),
+                ));
+            };
+            generics_vec.push((tp.clone(), ty));
+        }
+        let mut consts_vec: Vec<(String, u32)> = Vec::with_capacity(const_params.len());
+        for cp in &const_params {
+            let Some(&val) = const_env.get(cp) else {
+                return Err(semantic(
+                    span,
+                    format!(
+                        "`{name}` uses `const {cp}`, which no argument binds; a const parameter is bound by an argument's type"
+                    ),
+                ));
+            };
+            consts_vec.push((cp.clone(), val));
+        }
+
+        let key: Instance = (
             name.to_owned(),
             indices.clone(),
-            generics
+            generics_vec
                 .iter()
                 .map(|(_, ty)| format!("{ty:?}"))
                 .collect::<Vec<_>>(),
+            consts_vec.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            fn_arg_keys.clone(),
         );
         let existing = self.shared.instances.borrow().get(&key).copied();
         let index = match existing {
@@ -1614,17 +2382,22 @@ impl<'a> Builder<'a> {
                 let bound = indices
                     .iter()
                     .map(|i| self.manifest.inputs[*i as usize].name.clone())
-                    .chain(generics.iter().map(|(_, ty)| self.describe(*ty)))
+                    .chain(generics_vec.iter().map(|(_, ty)| self.describe(*ty)))
+                    .chain(consts_vec.iter().map(|(_, v)| v.to_string()))
+                    .chain(fn_arg_keys.iter().cloned())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let instance = lower_function(
                     self.shared,
                     template,
                     fields,
-                    generics.clone(),
+                    generics_vec.clone(),
+                    consts_vec.clone(),
+                    fn_args,
+                    extra_args,
                     &format!("{name}<{bound}>"),
                 )
-                .map_err(|error| match (error, generics.is_empty()) {
+                .map_err(|error| match (error, generics_vec.is_empty() && consts_vec.is_empty()) {
                     // An error in a generic body names the instance.
                     (
                         CompileError::Semantic {
@@ -1634,11 +2407,14 @@ impl<'a> Builder<'a> {
                         },
                         false,
                     ) => {
-                        let bound = generics
+                        let bound = generics_vec
                             .iter()
                             .map(|(parameter, ty)| {
                                 format!("`{parameter}` as {}", self.describe(*ty))
                             })
+                            .chain(consts_vec.iter().map(|(parameter, val)| {
+                                format!("`const {parameter}` as {val}")
+                            }))
                             .collect::<Vec<_>>()
                             .join(", ");
                         CompileError::Semantic {
@@ -1657,7 +2433,12 @@ impl<'a> Builder<'a> {
                         .places
                         .borrow_mut()
                         .push(self.shared.last_places.take());
-                    (functions.len() - 1) as u32
+                    let idx = (functions.len() - 1) as u32;
+                    if let Some(mut contract) = self.shared.last_contract.take() {
+                        contract.fn_index = idx as usize;
+                        self.shared.fn_contracts.borrow_mut().push(contract);
+                    }
+                    idx
                 };
                 self.shared.needs.borrow_mut().insert(index, needs);
                 self.shared.instances.borrow_mut().insert(key, index);
@@ -1670,6 +2451,162 @@ impl<'a> Builder<'a> {
         };
         self.called(index, span)?;
         Ok(self.emit(ret, Op::Call(index, values)))
+    }
+
+    /// Probes calling a named function or builtin with placeholder arguments of
+    /// `param_tys` inside a scratch buffer to verify its signature and infer its
+    /// return type, leaving zero instructions behind.
+    fn probe_named_fn(
+        &mut self,
+        fn_name: &str,
+        param_tys: &[Type],
+        span: Span,
+    ) -> Result<Type, CompileError> {
+        let mark = self.types.len();
+        let saved_needs = self.needs.as_ref().map(|n| n.borrow().len());
+        self.buffers.push(Vec::new());
+        let start = self.locals.len();
+        self.scopes.push(start);
+        self.bound.push(BTreeSet::new());
+        let prev_floor = self.var_floor;
+        self.var_floor = self.locals.len();
+        let mut dummy_exprs = Vec::with_capacity(param_tys.len());
+        for (i, &pty) in param_tys.iter().enumerate() {
+            let dname = format!("$fn_probe_{i}");
+            let dummy = self.zero_value(pty);
+            self.locals.push((dname.clone(), Local::Value(dummy)));
+            dummy_exprs.push(Expr {
+                kind: ExprKind::Name(dname),
+                span,
+            });
+        }
+        let res = self.call(fn_name, &dummy_exprs, span).map(|id| self.ty(id));
+        self.var_floor = prev_floor;
+        self.scopes.pop();
+        self.bound.pop();
+        self.locals.truncate(start);
+        self.buffers.pop();
+        self.forget_from(mark);
+        if let (Some(needs), Some(len)) = (&self.needs, saved_needs) {
+            needs.borrow_mut().truncate(len);
+        }
+        res
+    }
+
+    /// Probes lowering a lambda body in a scratch buffer to check types and
+    /// infer its return type, leaving zero instructions behind.
+    fn probe_lambda(
+        &mut self,
+        params: &[(Spanned<String>, Option<Spanned<String>>)],
+        param_tys: &[Type],
+        captures: &[(String, ValueId)],
+        body: &Block,
+    ) -> Result<Type, CompileError> {
+        let mark = self.types.len();
+        let saved_needs = self.needs.as_ref().map(|n| n.borrow().len());
+        self.buffers.push(Vec::new());
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_args = std::mem::take(&mut self.args);
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![0]);
+        let saved_bound = std::mem::replace(&mut self.bound, vec![BTreeSet::new()]);
+        let saved_floor = self.var_floor;
+        let saved_loops = std::mem::take(&mut self.loops);
+
+        for (cname, cid) in captures {
+            self.locals.push((cname.clone(), Local::Value(*cid)));
+        }
+        for ((pname, _), &pty) in params.iter().zip(param_tys) {
+            let dummy = self.zero_value(pty);
+            self.locals.push((pname.value.clone(), Local::Value(dummy)));
+        }
+        self.var_floor = self.locals.len();
+
+        let res = self.block(body).map(|id| self.ty(id));
+
+        self.locals = saved_locals;
+        self.args = saved_args;
+        self.scopes = saved_scopes;
+        self.bound = saved_bound;
+        self.var_floor = saved_floor;
+        self.loops = saved_loops;
+        self.buffers.pop();
+        self.forget_from(mark);
+        if let (Some(needs), Some(len)) = (&self.needs, saved_needs) {
+            needs.borrow_mut().truncate(len);
+        }
+        res
+    }
+
+    /// Inlines a compile-time higher-order `fn(...) -> ...` parameter call with
+    /// full lexical scoping (lambdas see only their parameters, captured values,
+    /// and kernel uniform `param`s — never the callee's internal locals).
+    pub(super) fn call_fn_arg(
+        &mut self,
+        name: &str,
+        binding: generics::FnArgBinding,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<ValueId, CompileError> {
+        match binding {
+            generics::FnArgBinding::Named(target) => self.call(&target, args, span),
+            generics::FnArgBinding::Lambda {
+                params,
+                body,
+                captures,
+            } => {
+                self.arity(name, args, params.len(), span)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for (arg_expr, (_, ann)) in args.iter().zip(&params) {
+                    let mut id = self.value(arg_expr)?;
+                    if let Some(ann_ty) = ann {
+                        let expected = self.resolve_type(ann_ty)?;
+                        id = self.adapt(id, expected);
+                        if self.ty(id) != expected {
+                            return Err(semantic(
+                                arg_expr.span,
+                                format!(
+                                    "`{name}` expects {} here, found {}",
+                                    self.describe(expected),
+                                    self.describe(self.ty(id))
+                                ),
+                            ));
+                        }
+                    }
+                    self.fix_width(id)?;
+                    eval_args.push(id);
+                }
+                let mut cap_vals = Vec::with_capacity(captures.len());
+                for (cname, cap_idx, cap_ty) in captures {
+                    let val = self.emit(cap_ty, Op::Arg(cap_idx));
+                    cap_vals.push((cname, val));
+                }
+
+                let saved_locals = std::mem::take(&mut self.locals);
+                let saved_args = std::mem::take(&mut self.args);
+                let saved_scopes = std::mem::replace(&mut self.scopes, vec![0]);
+                let saved_bound = std::mem::replace(&mut self.bound, vec![BTreeSet::new()]);
+                let saved_floor = self.var_floor;
+                let saved_loops = std::mem::take(&mut self.loops);
+
+                for (cname, cid) in cap_vals {
+                    self.locals.push((cname, Local::Value(cid)));
+                }
+                for ((pname, _), val) in params.iter().zip(eval_args) {
+                    self.locals.push((pname.value.clone(), Local::Value(val)));
+                }
+                self.var_floor = self.locals.len();
+
+                let res = self.block(&body);
+
+                self.locals = saved_locals;
+                self.args = saved_args;
+                self.scopes = saved_scopes;
+                self.bound = saved_bound;
+                self.var_floor = saved_floor;
+                self.loops = saved_loops;
+                res
+            }
+        }
     }
 
     fn input_index(&self, expr: &Expr, what: &str) -> Result<(u32, &Port), CompileError> {
@@ -1789,8 +2726,16 @@ impl<'a> Builder<'a> {
             return Ok(Some(*index));
         }
         self.refuse_cycle(name, span)?;
-        let (function, needs) =
-            lower_function(self.shared, declaration, Vec::new(), Vec::new(), name)?;
+        let (function, needs) = lower_function(
+            self.shared,
+            declaration,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            name,
+        )?;
         let index = {
             let mut functions = self.shared.functions.borrow_mut();
             functions.push((name.to_owned(), function));
@@ -1798,7 +2743,12 @@ impl<'a> Builder<'a> {
                 .places
                 .borrow_mut()
                 .push(self.shared.last_places.take());
-            (functions.len() - 1) as u32
+            let idx = (functions.len() - 1) as u32;
+            if let Some(mut contract) = self.shared.last_contract.take() {
+                contract.fn_index = idx as usize;
+                self.shared.fn_contracts.borrow_mut().push(contract);
+            }
+            idx
         };
         self.shared.needs.borrow_mut().insert(index, needs);
         self.shared.lowered.borrow_mut().insert(position, index);

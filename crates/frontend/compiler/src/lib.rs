@@ -114,8 +114,17 @@ pub fn compile_kernel(
 ) -> Result<Validated, CompileError> {
     // Every pass below walks the tree or the IR by recursion.
     entelechy_language::on_a_deep_stack(|| {
-        let module = lower::lower(kernel, id, &[])?;
-        let module = entelechy_ir::validate(entelechy_ir::optimize(module))?;
+        let (module, places, fn_contracts) = lower::lower_full(kernel, id, &[])?;
+        let has_contracts = !kernel.contract_requires.is_empty()
+            || !kernel.contract_ensures.is_empty()
+            || !fn_contracts.is_empty();
+        let module = if has_contracts {
+            let validated_unopt = entelechy_ir::validate(module)?;
+            lower::verify_contracts(kernel, &validated_unopt, &places, &fn_contracts)?;
+            entelechy_ir::validate(entelechy_ir::optimize((*validated_unopt).clone()))?
+        } else {
+            entelechy_ir::validate(entelechy_ir::optimize(module))?
+        };
         // A backend that runs a group's lanes one at a time holds what
         // crosses an exchange as an array of its lanes: one past what a
         // value may hold is refused here, where the group is written.

@@ -352,6 +352,7 @@ fn compile_once(
         .max(1);
     let mut context = jit.make_context();
     let mut fbc = FunctionBuilderContext::new();
+    let safety = entelechy_ir::proof::derive_safety_facts(module);
     let mut functions_bytes = Vec::with_capacity(module.functions.len());
     let mut init_bytes = Some(0);
     let mut merge_bytes = Some(0);
@@ -360,7 +361,14 @@ fn compile_once(
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
             Fx::new(
-                module, &mut jit, builder, &imports, &functions, ptr, max_stride,
+                module,
+                &safety.functions[index],
+                &mut jit,
+                builder,
+                &imports,
+                &functions,
+                ptr,
+                max_stride,
             )
             .function(function, Kind::Function, &format!("f{index}"))?;
         }
@@ -374,7 +382,14 @@ fn compile_once(
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
             Fx::new(
-                module, &mut jit, builder, &imports, &functions, ptr, max_stride,
+                module,
+                &safety.init,
+                &mut jit,
+                builder,
+                &imports,
+                &functions,
+                ptr,
+                max_stride,
             )
             .function(init, Kind::Function, "init")?;
         }
@@ -388,7 +403,14 @@ fn compile_once(
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
             Fx::new(
-                module, &mut jit, builder, &imports, &functions, ptr, max_stride,
+                module,
+                &safety.merge,
+                &mut jit,
+                builder,
+                &imports,
+                &functions,
+                ptr,
+                max_stride,
             )
             .function(merge, Kind::Merge, "merge")?;
         }
@@ -401,7 +423,14 @@ fn compile_once(
     {
         let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
         Fx::new(
-            module, &mut jit, builder, &imports, &functions, ptr, max_stride,
+            module,
+            &safety.entry,
+            &mut jit,
+            builder,
+            &imports,
+            &functions,
+            ptr,
+            max_stride,
         )
         .function(
             &module.entry,
@@ -483,6 +512,7 @@ struct ViewOnce {
 /// One function being translated.
 struct Fx<'a, 'b> {
     module: &'a Module,
+    safety: &'a entelechy_ir::proof::FunctionSafety,
     jit: &'a mut JITModule,
     b: FunctionBuilder<'b>,
     ptr: types::Type,
@@ -585,6 +615,7 @@ impl<'a, 'b> Fx<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         module: &'a Module,
+        safety: &'a entelechy_ir::proof::FunctionSafety,
         jit: &'a mut JITModule,
         mut b: FunctionBuilder<'b>,
         imports: &Imports,
@@ -636,6 +667,7 @@ impl<'a, 'b> Fx<'a, 'b> {
         let ctx = b.block_params(entry_block)[0];
         Self {
             module,
+            safety,
             jit,
             b,
             ptr,
@@ -2149,7 +2181,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 let flipped = self.b.ins().icmp_imm(IntCC::Equal, word, 0);
                 vec![self.word_of(flipped)]
             }
-            Op::Binary(op, a, b) => self.binary(*op, a, b),
+            Op::Binary(op, a, b) => self.binary(id, *op, a, b),
             Op::Construct(parts) => {
                 // A float vector's components may widen from integers;
                 // anything else is its parts' scalars end to end.
@@ -2223,10 +2255,14 @@ impl<'a, 'b> Fx<'a, 'b> {
                     (address, self.flags)
                 };
                 let raw = self.words(index)[0];
-                let zero = self.i32c(0);
-                let last = self.i32c(count as i64 - 1);
-                let low = self.b.ins().smax(raw, zero);
-                let clamped = self.b.ins().smin(low, last);
+                let clamped = if self.safety.in_bounds_subscript.contains(&id) {
+                    raw
+                } else {
+                    let zero = self.i32c(0);
+                    let last = self.i32c(count as i64 - 1);
+                    let low = self.b.ins().smax(raw, zero);
+                    self.b.ins().smin(low, last)
+                };
                 let scaled = self.b.ins().imul_imm(clamped, byte_size(&tys) as i64);
                 let offset = self.b.ins().uextend(self.ptr, scaled);
                 let address = self.b.ins().iadd(base, offset);
@@ -2716,7 +2752,13 @@ impl<'a, 'b> Fx<'a, 'b> {
                 self.element_words(*input, index, ty, &tys)
             }
             Op::At(input, address) => {
-                let at = self.address_index(*input, address);
+                let at = if self.ty(address) == Type::Int
+                    && self.safety.in_bounds_rows_at.contains(&id)
+                {
+                    self.words(address)[0]
+                } else {
+                    self.address_index(*input, address)
+                };
                 let tys = word_types(self.module, ty);
                 self.element_words(*input, at, ty, &tys)
             }
@@ -2743,7 +2785,13 @@ impl<'a, 'b> Fx<'a, 'b> {
                     return self.part_words(*input, index, within, ty, &tys);
                 };
                 let within = self.part_offset(*input, path, byte_size(&tys) as usize / 4, unit);
-                let index = self.address_index(*input, at);
+                let index = if self.ty(at) == Type::Int
+                    && self.safety.in_bounds_rows_at.contains(&id)
+                {
+                    self.words(at)[0]
+                } else {
+                    self.address_index(*input, at)
+                };
                 self.part_words(*input, index, within, ty, &tys)
             }
             Op::AtLinear(input, position) => {
@@ -2868,6 +2916,7 @@ impl<'a, 'b> Fx<'a, 'b> {
 
     fn binary(
         &mut self,
+        id: entelechy_ir::ValueId,
         op: BinaryOp,
         a: &entelechy_ir::ValueId,
         b: &entelechy_ir::ValueId,
@@ -2888,6 +2937,15 @@ impl<'a, 'b> Fx<'a, 'b> {
                 })
             }
             BinaryOp::Div | BinaryOp::Rem if int_like => {
+                if self.safety.safe_div_rem.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| {
+                        if op == BinaryOp::Div {
+                            fx.b.ins().sdiv(x, y)
+                        } else {
+                            fx.b.ins().srem(x, y)
+                        }
+                    });
+                }
                 // A zero divisor and MIN / -1 fail; the division runs on a
                 // safe divisor so it cannot trap.
                 self.zip2(&wa, &wb, |fx, x, y| {

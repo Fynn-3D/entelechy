@@ -1223,6 +1223,8 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
             generics,
             args,
             ret,
+            requires,
+            ensures,
             body,
             origin: _,
         } = function;
@@ -1246,6 +1248,12 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
                 aty.value.len(),
                 aty.value
             );
+        }
+        for (r, _) in requires {
+            let _ = write!(key, "req{}:{},", r.value.len(), r.value);
+        }
+        for (e, _) in ensures {
+            let _ = write!(key, "ens{}:{},", e.value.len(), e.value);
         }
         let _ = write!(
             key,
@@ -1273,10 +1281,15 @@ fn hashed(
             generics,
             args,
             ret,
+            requires,
+            ensures,
             body,
             origin,
         } = function;
-        let _ = write!(key, "fn{name:?}{generics:?}{args:?}{ret:?}{origin:?}");
+        let _ = write!(
+            key,
+            "fn{name:?}{generics:?}{args:?}{ret:?}{requires:?}{ensures:?}{origin:?}"
+        );
         let _ = write!(key, "{:032x}", body_hash(store, body));
     }
     format!("{:032x}", key.finish())

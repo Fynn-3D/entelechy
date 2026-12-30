@@ -32,11 +32,23 @@ impl FnDecl {
         } else {
             self.body.clone()
         };
+        let requires = self
+            .requires
+            .iter()
+            .map(|(text, e)| (text.clone(), expr(e, renames)))
+            .collect();
+        let ensures = self
+            .ensures
+            .iter()
+            .map(|(text, e)| (text.clone(), expr(e, renames)))
+            .collect();
         FnDecl {
             name: Spanned {
                 value: name,
                 span: self.name.span,
             },
+            requires,
+            ensures,
             body,
             ..self.clone()
         }
@@ -60,6 +72,16 @@ impl FnDecl {
             value: renamed_type(&ty.value, rename),
             span: ty.span,
         };
+        let requires = self
+            .requires
+            .iter()
+            .map(|(text, e)| (text.clone(), expr(e, renames)))
+            .collect();
+        let ensures = self
+            .ensures
+            .iter()
+            .map(|(text, e)| (text.clone(), expr(e, renames)))
+            .collect();
         FnDecl {
             args: self
                 .args
@@ -67,6 +89,8 @@ impl FnDecl {
                 .map(|(name, ty)| (name.clone(), retype(ty)))
                 .collect(),
             ret: retype(&self.ret),
+            requires,
+            ensures,
             body,
             ..self.clone()
         }
@@ -182,12 +206,34 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
         ExprKind::Member(inner, _)
         | ExprKind::Repeat(inner, _)
         | ExprKind::Neg(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Break(inner) => visit(inner, seen),
-        ExprKind::Array(items) => {
+        | ExprKind::Not(inner) => visit(inner, seen),
+        ExprKind::Break(inner) => {
+            if let Some(inner) = inner {
+                visit(inner, seen);
+            }
+        }
+        ExprKind::Array(items) | ExprKind::Tuple(items) => {
             for item in items {
                 visit(item, seen);
             }
+        }
+        ExprKind::VarDecl { ty, value, .. } => {
+            if let Some(ty) = ty {
+                visit_type_words(&ty.value, |w| seen(w, false));
+            }
+            visit(value, seen);
+        }
+        ExprKind::Typed(value, ty) => {
+            visit_type_words(&ty.value, |w| seen(w, false));
+            visit(value, seen);
+        }
+        ExprKind::Assign { target, value, .. } => {
+            for step in &target.steps {
+                if let crate::AssignStep::Index(idx) = step {
+                    visit(idx, seen);
+                }
+            }
+            visit(value, seen);
         }
         ExprKind::Each(_, body) => visit_block(body, seen),
         ExprKind::Subscript(array, index) | ExprKind::Binary(_, array, index) => {
@@ -195,7 +241,7 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
             visit(index, seen);
         }
         ExprKind::Struct { name, base, fields } => {
-            seen(name.value.as_str(), false);
+            visit_type_words(&name.value, |w| seen(w, false));
             if let Some(base) = base {
                 visit(base, seen);
             }
@@ -228,6 +274,9 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
         } => {
             visit(scrutinee, seen);
             for arm in arms {
+                for (enum_name, _) in &arm.variants {
+                    visit_type_words(&enum_name.value, |w| seen(w, false));
+                }
                 visit_block(&arm.body, seen);
             }
             if let Some(otherwise) = otherwise {
@@ -237,14 +286,49 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
         ExprKind::Loop {
             count,
             init,
+            more,
             until,
             body,
             ..
         } => {
             visit(count, seen);
             visit(init, seen);
+            for (_, extra) in more {
+                visit(extra, seen);
+            }
             if let Some(until) = until {
                 visit(until, seen);
+            }
+            visit_block(body, seen);
+        }
+        ExprKind::StmtLoop { count, until, body } => {
+            visit(count, seen);
+            if let Some(until) = until {
+                visit(until, seen);
+            }
+            visit_block(body, seen);
+        }
+        ExprKind::VariantTuple {
+            enum_name, args, ..
+        } => {
+            visit_type_words(&enum_name.value, |w| seen(w, false));
+            for arg in args {
+                visit(arg, seen);
+            }
+        }
+        ExprKind::VariantStruct {
+            enum_name, fields, ..
+        } => {
+            visit_type_words(&enum_name.value, |w| seen(w, false));
+            for (_, value) in fields {
+                visit(value, seen);
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            for (_, ty) in params {
+                if let Some(ty) = ty {
+                    visit_type_words(&ty.value, |w| seen(w, false));
+                }
             }
             visit_block(body, seen);
         }
@@ -264,7 +348,10 @@ pub(crate) fn visit_block_until<'a, F: FnMut(&'a str, bool) -> bool>(
     visit_until(&block.result, predicate)
 }
 
-fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &mut F) -> bool {
+pub(crate) fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(
+    expr: &'a Expr,
+    predicate: &mut F,
+) -> bool {
     match &expr.kind {
         ExprKind::Float(_)
         | ExprKind::Int(_)
@@ -272,22 +359,45 @@ fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &
         | ExprKind::Long(_)
         | ExprKind::Bool(_)
         | ExprKind::Fall => false,
-        ExprKind::Name(name) => predicate(name.as_str(), false),
+        ExprKind::Name(name) => {
+            if name.contains('<') {
+                visit_type_words_until(name, |w| predicate(w, false))
+            } else {
+                predicate(name.as_str(), false)
+            }
+        }
         ExprKind::Call(name, args) => {
             predicate(name.as_str(), true) || args.iter().any(|arg| visit_until(arg, predicate))
         }
         ExprKind::Member(inner, _)
         | ExprKind::Repeat(inner, _)
         | ExprKind::Neg(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Break(inner) => visit_until(inner, predicate),
-        ExprKind::Array(items) => items.iter().any(|item| visit_until(item, predicate)),
+        | ExprKind::Not(inner) => visit_until(inner, predicate),
+        ExprKind::Break(inner) => inner.as_deref().is_some_and(|i| visit_until(i, predicate)),
+        ExprKind::Array(items) | ExprKind::Tuple(items) => {
+            items.iter().any(|item| visit_until(item, predicate))
+        }
+        ExprKind::VarDecl { ty, value, .. } => {
+            ty.as_ref()
+                .is_some_and(|t| visit_type_words_until(&t.value, |w| predicate(w, false)))
+                || visit_until(value, predicate)
+        }
+        ExprKind::Typed(value, ty) => {
+            visit_type_words_until(&ty.value, |w| predicate(w, false))
+                || visit_until(value, predicate)
+        }
+        ExprKind::Assign { target, value, .. } => {
+            target.steps.iter().any(|step| match step {
+                crate::AssignStep::Field(_) => false,
+                crate::AssignStep::Index(idx) => visit_until(idx, predicate),
+            }) || visit_until(value, predicate)
+        }
         ExprKind::Each(_, body) => visit_block_until(body, predicate),
         ExprKind::Subscript(array, index) | ExprKind::Binary(_, array, index) => {
             visit_until(array, predicate) || visit_until(index, predicate)
         }
         ExprKind::Struct { name, base, fields } => {
-            predicate(name.value.as_str(), false)
+            visit_type_words_until(&name.value, |w| predicate(w, false))
                 || base.as_deref().is_some_and(|b| visit_until(b, predicate))
                 || fields
                     .iter()
@@ -314,9 +424,14 @@ fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &
             otherwise,
         } => {
             visit_until(scrutinee, predicate)
-                || arms
-                    .iter()
-                    .any(|arm| visit_block_until(&arm.body, predicate))
+                || arms.iter().any(|arm| {
+                    arm.variants
+                        .iter()
+                        .any(|(enum_name, _)| {
+                            visit_type_words_until(&enum_name.value, |w| predicate(w, false))
+                        })
+                        || visit_block_until(&arm.body, predicate)
+                })
                 || otherwise
                     .as_ref()
                     .is_some_and(|o| visit_block_until(o, predicate))
@@ -324,14 +439,41 @@ fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &
         ExprKind::Loop {
             count,
             init,
+            more,
             until,
             body,
             ..
         } => {
             visit_until(count, predicate)
                 || visit_until(init, predicate)
+                || more.iter().any(|(_, e)| visit_until(e, predicate))
                 || until.as_deref().is_some_and(|u| visit_until(u, predicate))
                 || visit_block_until(body, predicate)
+        }
+        ExprKind::StmtLoop { count, until, body } => {
+            visit_until(count, predicate)
+                || until.as_deref().is_some_and(|u| visit_until(u, predicate))
+                || visit_block_until(body, predicate)
+        }
+        ExprKind::VariantTuple {
+            enum_name, args, ..
+        } => {
+            visit_type_words_until(&enum_name.value, |w| predicate(w, false))
+                || args.iter().any(|arg| visit_until(arg, predicate))
+        }
+        ExprKind::VariantStruct {
+            enum_name, fields, ..
+        } => {
+            visit_type_words_until(&enum_name.value, |w| predicate(w, false))
+                || fields
+                    .iter()
+                    .any(|(_, value)| visit_until(value, predicate))
+        }
+        ExprKind::Lambda { params, body } => {
+            params.iter().any(|(_, ty)| {
+                ty.as_ref()
+                    .is_some_and(|t| visit_type_words_until(&t.value, |w| predicate(w, false)))
+            }) || visit_block_until(body, predicate)
         }
     }
 }
@@ -361,8 +503,41 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
         ExprKind::Repeat(inner, n) => ExprKind::Repeat(boxed(inner, rename), n.clone()),
         ExprKind::Neg(inner) => ExprKind::Neg(boxed(inner, rename)),
         ExprKind::Not(inner) => ExprKind::Not(boxed(inner, rename)),
-        ExprKind::Break(inner) => ExprKind::Break(boxed(inner, rename)),
+        ExprKind::Break(inner) => ExprKind::Break(inner.as_ref().map(|i| boxed(i, rename))),
         ExprKind::Array(items) => ExprKind::Array(items.iter().map(|i| expr(i, rename)).collect()),
+        ExprKind::Tuple(items) => ExprKind::Tuple(items.iter().map(|i| expr(i, rename)).collect()),
+        ExprKind::VarDecl { name, ty, value } => ExprKind::VarDecl {
+            name: name.clone(),
+            ty: ty.as_ref().map(|t| Spanned {
+                value: renamed_type(&t.value, rename.ty),
+                span: t.span,
+            }),
+            value: boxed(value, rename),
+        },
+        ExprKind::Typed(value, ty) => ExprKind::Typed(
+            boxed(value, rename),
+            Spanned {
+                value: renamed_type(&ty.value, rename.ty),
+                span: ty.span,
+            },
+        ),
+        ExprKind::Assign { target, op, value } => ExprKind::Assign {
+            target: crate::AssignTarget {
+                root: target.root.clone(),
+                steps: target
+                    .steps
+                    .iter()
+                    .map(|step| match step {
+                        crate::AssignStep::Field(f) => crate::AssignStep::Field(f.clone()),
+                        crate::AssignStep::Index(idx) => {
+                            crate::AssignStep::Index(expr(idx, rename))
+                        }
+                    })
+                    .collect(),
+            },
+            op: *op,
+            value: boxed(value, rename),
+        },
         ExprKind::Each(n, body) => ExprKind::Each(n.clone(), Box::new(block(body, rename))),
         ExprKind::Subscript(array, index) => {
             ExprKind::Subscript(boxed(array, rename), boxed(index, rename))
@@ -370,7 +545,7 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
         ExprKind::Binary(op, a, b) => ExprKind::Binary(*op, boxed(a, rename), boxed(b, rename)),
         ExprKind::Struct { name, base, fields } => ExprKind::Struct {
             name: Spanned {
-                value: (rename.ty)(&name.value).unwrap_or_else(|| name.value.clone()),
+                value: renamed_type(&name.value, rename.ty),
                 span: name.span,
             },
             base: base.as_ref().map(|base| boxed(base, rename)),
@@ -407,6 +582,19 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
             arms: arms
                 .iter()
                 .map(|arm| MatchArm {
+                    variants: arm
+                        .variants
+                        .iter()
+                        .map(|(enum_name, variant)| {
+                            (
+                                Spanned {
+                                    value: renamed_type(&enum_name.value, rename.ty),
+                                    span: enum_name.span,
+                                },
+                                variant.clone(),
+                            )
+                        })
+                        .collect(),
                     body: block(&arm.body, rename),
                     ..arm.clone()
                 })
@@ -419,13 +607,65 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
             count,
             name,
             init,
+            more,
             until,
             body,
         } => ExprKind::Loop {
             count: boxed(count, rename),
             name: name.clone(),
             init: boxed(init, rename),
+            more: more
+                .iter()
+                .map(|(n, e)| (n.clone(), expr(e, rename)))
+                .collect(),
             until: until.as_ref().map(|until| boxed(until, rename)),
+            body: Box::new(block(body, rename)),
+        },
+        ExprKind::StmtLoop { count, until, body } => ExprKind::StmtLoop {
+            count: boxed(count, rename),
+            until: until.as_ref().map(|until| boxed(until, rename)),
+            body: Box::new(block(body, rename)),
+        },
+        ExprKind::VariantTuple {
+            enum_name,
+            variant,
+            args,
+        } => ExprKind::VariantTuple {
+            enum_name: Spanned {
+                value: renamed_type(&enum_name.value, rename.ty),
+                span: enum_name.span,
+            },
+            variant: variant.clone(),
+            args: args.iter().map(|arg| expr(arg, rename)).collect(),
+        },
+        ExprKind::VariantStruct {
+            enum_name,
+            variant,
+            fields,
+        } => ExprKind::VariantStruct {
+            enum_name: Spanned {
+                value: renamed_type(&enum_name.value, rename.ty),
+                span: enum_name.span,
+            },
+            variant: variant.clone(),
+            fields: fields
+                .iter()
+                .map(|(field, value)| (field.clone(), expr(value, rename)))
+                .collect(),
+        },
+        ExprKind::Lambda { params, body } => ExprKind::Lambda {
+            params: params
+                .iter()
+                .map(|(pname, pty)| {
+                    (
+                        pname.clone(),
+                        pty.as_ref().map(|t| Spanned {
+                            value: renamed_type(&t.value, rename.ty),
+                            span: t.span,
+                        }),
+                    )
+                })
+                .collect(),
             body: Box::new(block(body, rename)),
         },
         ExprKind::Float(_)
@@ -434,8 +674,12 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
         | ExprKind::Long(_)
         | ExprKind::Bool(_)
         | ExprKind::Fall => e.kind.clone(),
-        // A name a rename maps is an enum's, as in `Mat.Air`.
-        ExprKind::Name(name) => ExprKind::Name((rename.ty)(name).unwrap_or_else(|| name.clone())),
+        // A name a rename maps is an enum's, as in `Mat.Air` or `Option<Mat>.Some`.
+        ExprKind::Name(name) => ExprKind::Name(if name.contains('<') {
+            renamed_type(name, rename.ty)
+        } else {
+            (rename.ty)(name).unwrap_or_else(|| name.clone())
+        }),
     };
     Expr { kind, span: e.span }
 }

@@ -110,6 +110,12 @@ impl Kernel {
         if let Some(prefix) = &self.prefix {
             seen(prefix.combine.value.as_str(), true);
         }
+        for (_, cond) in &self.contract_requires {
+            visit(cond, &mut seen);
+        }
+        for (_, cond) in &self.contract_ensures {
+            visit(cond, &mut seen);
+        }
     }
 
     /// The declarations this Kernel reaches from its own parts
@@ -160,6 +166,17 @@ impl Kernel {
                             named.push(name);
                         }
                     });
+                    for (_, cond) in function.requires.iter().chain(&function.ensures) {
+                        visit(cond, &mut |name, call| {
+                            if call {
+                                if called_seen.insert(name) {
+                                    called.push(name);
+                                }
+                            } else if named_seen.insert(name) {
+                                named.push(name);
+                            }
+                        });
+                    }
                     for (_, ty) in &function.args {
                         visit_type_words(&ty.value, |word| {
                             if named_seen.insert(word) {
@@ -202,11 +219,22 @@ impl Kernel {
                             continue;
                         }
                         types[i] = true;
-                        visit_type_words(&self.types[i].target.value, |word| {
-                            if named_seen.insert(word) {
-                                named.push(word);
-                            }
-                        });
+                        let decl = &self.types[i];
+                        if decl.payload_enum.is_some() {
+                            decl.visit_payload_types(|ty| {
+                                visit_type_words(ty, |word| {
+                                    if named_seen.insert(word) {
+                                        named.push(word);
+                                    }
+                                });
+                            });
+                        } else if decl.variants().is_none() {
+                            visit_type_words(&decl.target.value, |word| {
+                                if named_seen.insert(word) {
+                                    named.push(word);
+                                }
+                            });
+                        }
                     }
                 }
                 // A function passed by name, as a scan's or a fold's rule.
@@ -314,6 +342,13 @@ pub(crate) fn reached_by_name<'a, 'b>(
                         pending.push(n);
                     }
                 });
+                for (_, cond) in function.requires.iter().chain(&function.ensures) {
+                    visit(cond, &mut |n, _| {
+                        if followed.insert(n) {
+                            pending.push(n);
+                        }
+                    });
+                }
                 for (_, ty) in &function.args {
                     visit_type_names(&ty.value, |n| {
                         if followed.insert(n) {
@@ -355,11 +390,21 @@ pub(crate) fn reached_by_name<'a, 'b>(
                     continue;
                 }
                 found_types[i] = true;
-                visit_type_names(&types[i].target.value, |n| {
-                    if followed.insert(n) {
-                        pending.push(n);
-                    }
-                });
+                if types[i].payload_enum.is_some() {
+                    types[i].visit_payload_types(|ty| {
+                        visit_type_names(ty, |n| {
+                            if followed.insert(n) {
+                                pending.push(n);
+                            }
+                        });
+                    });
+                } else {
+                    visit_type_names(&types[i].target.value, |n| {
+                        if followed.insert(n) {
+                            pending.push(n);
+                        }
+                    });
+                }
             }
         }
     }
@@ -397,13 +442,20 @@ impl Kernel {
             }
         }
         for decl in &self.types {
-            visit_type_words(&decl.target.value, &mut *seen);
+            if decl.payload_enum.is_some() {
+                decl.visit_payload_types(|ty| visit_type_words(ty, &mut *seen));
+            } else {
+                visit_type_words(&decl.target.value, &mut *seen);
+            }
         }
     }
 }
 
 fn visit_function_names<'a>(function: &'a FnDecl, seen: &mut impl FnMut(&'a str)) {
     visit_block(&function.body, &mut |name, _| seen(name));
+    for (_, cond) in function.requires.iter().chain(&function.ensures) {
+        visit(cond, &mut |name, _| seen(name));
+    }
     for (_, ty) in &function.args {
         visit_type_words(&ty.value, &mut *seen);
     }

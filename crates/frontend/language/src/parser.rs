@@ -2,11 +2,11 @@
 
 use crate::lexer::{Lexeme, Token, tokenize};
 use crate::{
-    Annotation, AnnotationArg, AnnotationValue, BinaryOp, BindingDecl, Block, CarryDecl, Document,
-    Expr, ExprKind, FnDecl, FramesDecl, GroupDecl, Kernel, MatchArm, MergeDecl, NodeBlock,
-    NodeDecl, NodeKind, NodeMember, NodeMemberAt, Outline, PackageDecl, ParamDecl, ParseError,
-    PortDecl, PrefixDecl, PresentDecl, RequireDecl, ScatterDecl, SourceRef, Span, Spanned,
-    Statement, StatementKind, StructDecl, TypeAlias, Use, WriteDecl,
+    Annotation, AnnotationArg, AnnotationValue, AssignStep, AssignTarget, BinaryOp, BindingDecl,
+    Block, CarryDecl, Document, Expr, ExprKind, FnDecl, FramesDecl, GroupDecl, Kernel, MatchArm,
+    MergeDecl, NodeBlock, NodeDecl, NodeKind, NodeMember, NodeMemberAt, Outline, PackageDecl,
+    ParamDecl, ParseError, PortDecl, PrefixDecl, PresentDecl, RequireDecl, ScatterDecl, SourceRef,
+    Span, Spanned, Statement, StatementKind, StructDecl, TypeAlias, Use, WriteDecl,
 };
 
 /// Parses a document: `use`, `kernel`, `input`, `output`, and `node` items.
@@ -23,8 +23,10 @@ pub fn outline(source: &str) -> Result<Outline, ParseError> {
 fn read_document(source: &str) -> Result<(Document, Outline), ParseError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser {
+        source,
         tokens,
         position: 0,
+        pending_gt: 0,
         temporaries: 0,
         depth: 0,
         read_ifs: std::collections::HashMap::new(),
@@ -207,8 +209,10 @@ pub fn parse_literal(source: &str) -> Result<Expr, ParseError> {
 fn read_literal(source: &str) -> Result<Expr, ParseError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser {
+        source,
         tokens,
         position: 0,
+        pending_gt: 0,
         temporaries: 0,
         depth: 0,
         read_ifs: std::collections::HashMap::new(),
@@ -260,9 +264,13 @@ enum ArmKind {
     Value,
 }
 
-struct Parser {
+struct Parser<'a> {
+    source: &'a str,
     tokens: Vec<Lexeme>,
     position: usize,
+    /// Unconsumed `>` characters remaining from splitting `>>` or `>>>` while
+    /// closing nested generic type argument lists.
+    pending_gt: u8,
     /// Count of hidden names `let { ... }` has made.
     temporaries: usize,
     /// Current nesting depth, at most [`MAX_NESTING`](crate::MAX_NESTING).
@@ -275,7 +283,7 @@ struct Parser {
     block: Option<NodeBlock>,
 }
 
-impl Parser {
+impl Parser<'_> {
     /// How many values one `match` range may hold: a byte's worth.
     const RANGE_LIMIT: i64 = 256;
 
@@ -607,6 +615,8 @@ impl Parser {
         let mut domain_range = None;
         self.expect_punct("{")?;
         let mut requires = None;
+        let mut contract_requires: Vec<(Spanned<String>, Expr)> = Vec::new();
+        let mut contract_ensures: Vec<(Spanned<String>, Expr)> = Vec::new();
         let mut budget: Option<Spanned<u32>> = None;
         let mut inputs = Vec::new();
         let mut params = Vec::new();
@@ -645,6 +655,38 @@ impl Parser {
                     }
                     self.next();
                     requires = Some(self.requires()?);
+                }
+                "require" => {
+                    self.next();
+                    let expr_span = self.span();
+                    let expr_start = self.start();
+                    let expr = self.expr()?;
+                    let expr_end = self.previous_end();
+                    let text = self.source[expr_start..expr_end].trim().to_owned();
+                    self.expect_punct(";")?;
+                    contract_requires.push((
+                        Spanned {
+                            value: text,
+                            span: expr_span,
+                        },
+                        expr,
+                    ));
+                }
+                "ensure" => {
+                    self.next();
+                    let expr_span = self.span();
+                    let expr_start = self.start();
+                    let expr = self.expr()?;
+                    let expr_end = self.previous_end();
+                    let text = self.source[expr_start..expr_end].trim().to_owned();
+                    self.expect_punct(";")?;
+                    contract_ensures.push((
+                        Spanned {
+                            value: text,
+                            span: expr_span,
+                        },
+                        expr,
+                    ));
                 }
                 "budget" => {
                     self.next();
@@ -866,6 +908,8 @@ impl Parser {
             scatter,
             prefix,
             group,
+            contract_requires,
+            contract_ensures,
         })
     }
 
@@ -905,7 +949,113 @@ impl Parser {
         })
     }
 
-    /// `type Name = Shape<Element>;` after the `type` keyword.
+    /// Whether a generic type argument list closes next (`>`, `>>`, `>>>`, or pending).
+    fn is_type_close(&self) -> bool {
+        self.pending_gt > 0
+            || self.is_punct(">")
+            || self.is_punct(">>")
+            || self.is_punct(">>>")
+    }
+
+    /// Consumes one closing `>` of a generic type list, splitting `>>` or `>>>`
+    /// into pending `>` characters without mutating the token stream.
+    fn expect_type_close(&mut self) -> Result<Span, ParseError> {
+        if self.pending_gt > 0 {
+            self.pending_gt -= 1;
+            return Ok(self.span());
+        }
+        match self.peek() {
+            Token::Punct(">") => Ok(self.next().1),
+            Token::Punct(">>") => {
+                let (_, span) = self.next();
+                self.pending_gt += 1;
+                Ok(span)
+            }
+            Token::Punct(">>>") => {
+                let (_, span) = self.next();
+                self.pending_gt += 2;
+                Ok(span)
+            }
+            _ => Err(self.unexpected("`>`")),
+        }
+    }
+
+    /// Parses optional `<T, U, const N>` generic parameters on `struct`, `type`, or `fn`.
+    fn generic_params(&mut self) -> Result<Vec<Spanned<String>>, ParseError> {
+        let mut generics = Vec::new();
+        if !self.eat_punct("<") {
+            return Ok(generics);
+        }
+        while !self.is_type_close() {
+            if self.is_keyword("const") {
+                let cspan = self.next().1;
+                let param = self.ident("a const parameter name")?;
+                // Accept optional `: Int` annotation after `const N`.
+                if self.eat_punct(":") {
+                    let ty = self.ident("`Int`")?;
+                    if ty.value != "Int" {
+                        return Err(ParseError {
+                            span: ty.span,
+                            message: format!(
+                                "const generic parameters have type `Int`, not `{}`",
+                                ty.value
+                            ),
+                        });
+                    }
+                }
+                generics.push(Spanned {
+                    value: format!("const {}", param.value),
+                    span: cspan,
+                });
+            } else {
+                generics.push(self.ident("a type parameter")?);
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_type_close()?;
+        if generics.is_empty() {
+            return Err(self.error("a `<>` names at least one type parameter (or `const N`)"));
+        }
+        Ok(generics)
+    }
+
+    /// Parses `<Arg0, Arg1, ...>` after `<` has been consumed; each argument
+    /// is either a positive integer literal (for `const N`) or a type name.
+    fn generic_type_args(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut args = Vec::new();
+        while !self.is_type_close() {
+            if let &Token::Int(n) = self.peek() {
+                let (_, span) = self.next();
+                if n <= 0 {
+                    return Err(ParseError {
+                        span,
+                        message: format!(
+                            "a const generic argument must be a positive integer, found {n}"
+                        ),
+                    });
+                }
+                args.push(n.to_string());
+            } else {
+                let ty = self.nested(|p| {
+                    p.deeper()?;
+                    p.type_name()
+                })?;
+                args.push(ty.value);
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_type_close()?;
+        if args.is_empty() {
+            return Err(self.error("`<>` needs at least one type or const argument"));
+        }
+        Ok(args)
+    }
+
+    /// `type Name<T> = Shape<Element>;` or `type Name<T> = enum { ... };` after `type`.
     fn type_alias(&mut self) -> Result<TypeAlias, ParseError> {
         let name = self.ident("a type name")?;
         if !name.value.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -917,28 +1067,39 @@ impl Parser {
                 ),
             });
         }
+        let generics = self.generic_params()?;
         self.expect_punct("=")?;
-        let target = if self.is_keyword("enum") {
+        let (target, payload_enum) = if self.is_keyword("enum") {
             self.enum_variants()?
         } else {
-            self.port_type()?
+            if !generics.is_empty() {
+                return Err(ParseError {
+                    span: name.span,
+                    message: "generic parameters on `type` are supported on `enum` declarations"
+                        .into(),
+                });
+            }
+            (self.port_type()?, None)
         };
         self.expect_punct(";")?;
         Ok(TypeAlias {
             name,
+            generics,
             target,
+            payload_enum,
             origin: None,
         })
     }
 
-    /// `enum { Idle, Walk, Attack }`: named values, kept as the text
-    /// `enum { Idle, Walk, Attack }`. Each variant is a name starting with
-    /// an uppercase letter, named once.
-    fn enum_variants(&mut self) -> Result<Spanned<String>, ParseError> {
+    /// `enum { Idle, Walk }` (unit-only -> `Type::Int`) or payloaded
+    /// `enum { Miss, Circle(Float), Node { id: Int; dist: Float; } }`.
+    fn enum_variants(
+        &mut self,
+    ) -> Result<(Spanned<String>, Option<Vec<crate::EnumVariantDecl>>), ParseError> {
         let span = self.span();
         self.next();
         self.expect_punct("{")?;
-        let mut variants: Vec<(String, i32)> = Vec::new();
+        let mut variants: Vec<crate::EnumVariantDecl> = Vec::new();
         while !self.is_punct("}") {
             let variant = self.ident("a variant's name")?;
             if !variant.value.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -950,18 +1111,71 @@ impl Parser {
                     ),
                 });
             }
-            if variants.iter().any(|(name, _)| *name == variant.value) {
+            if variants.iter().any(|v| v.name.value == variant.value) {
                 return Err(ParseError {
                     span: variant.span,
                     message: format!("variant `{}` is named twice", variant.value),
                 });
             }
-            // Its number as written, else one past the variant before it.
-            let (number, at) = if self.eat_punct("=") {
+            let payload = if self.eat_punct("(") {
+                let mut tys = Vec::new();
+                while !self.is_punct(")") {
+                    tys.push(self.type_name()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct(")")?;
+                if tys.is_empty() {
+                    return Err(ParseError {
+                        span: variant.span,
+                        message: format!(
+                            "tuple variant `{}` needs at least one type; omit `()` for a unit variant",
+                            variant.value
+                        ),
+                    });
+                }
+                crate::EnumPayload::Tuple(tys)
+            } else if self.eat_punct("{") {
+                let mut fields: Vec<(Spanned<String>, Spanned<String>)> = Vec::new();
+                while !self.is_punct("}") {
+                    let field = self.ident("a field name")?;
+                    if fields.iter().any(|(existing, _)| existing.value == field.value) {
+                        return Err(ParseError {
+                            span: field.span,
+                            message: format!(
+                                "field `{}` is declared twice in variant `{}`",
+                                field.value, variant.value
+                            ),
+                        });
+                    }
+                    self.expect_punct(":")?;
+                    let ty = self.type_name()?;
+                    fields.push((field, ty));
+                    if !self.eat_punct(";") && !self.eat_punct(",") && !self.is_punct("}") {
+                        return Err(self.unexpected("`;` or `,` between variant fields"));
+                    }
+                }
+                self.expect_punct("}")?;
+                if fields.is_empty() {
+                    return Err(ParseError {
+                        span: variant.span,
+                        message: format!(
+                            "struct variant `{}` needs at least one field; omit `{{}}` for a unit variant",
+                            variant.value
+                        ),
+                    });
+                }
+                crate::EnumPayload::Struct(fields)
+            } else {
+                crate::EnumPayload::Unit
+            };
+            // Its discriminant as written, else one past the variant before it.
+            let (tag, at) = if self.eat_punct("=") {
                 self.arm_value()?
             } else {
                 let after = match variants.last() {
-                    Some((_, before)) => before.checked_add(1).ok_or_else(|| ParseError {
+                    Some(prev) => prev.tag.checked_add(1).ok_or_else(|| ParseError {
                         span: variant.span,
                         message: format!(
                             "variant `{}` would be one past the largest Int; write its number",
@@ -972,16 +1186,20 @@ impl Parser {
                 };
                 (after, variant.span)
             };
-            if let Some((other, _)) = variants.iter().find(|(_, taken)| *taken == number) {
+            if let Some(other) = variants.iter().find(|v| v.tag == tag) {
                 return Err(ParseError {
                     span: at,
                     message: format!(
-                        "variant `{}` is {number}, as `{other}` is; each variant is its own number",
-                        variant.value
+                        "variant `{}` is {tag}, as `{}` is; each variant is its own number",
+                        variant.value, other.name.value
                     ),
                 });
             }
-            variants.push((variant.value, number));
+            variants.push(crate::EnumVariantDecl {
+                name: variant,
+                tag,
+                payload,
+            });
             if !self.eat_punct(",") && !self.is_punct("}") {
                 return Err(self.unexpected("`,` between variants"));
             }
@@ -993,45 +1211,132 @@ impl Parser {
                 message: "an enum names at least one variant".into(),
             });
         }
-        let written: Vec<String> = variants
+        let has_payload = variants
             .iter()
-            .map(|(name, number)| format!("{name} = {number}"))
-            .collect();
-        Ok(Spanned {
-            value: format!("enum {{ {} }}", written.join(", ")),
-            span,
-        })
+            .any(|v| !matches!(v.payload, crate::EnumPayload::Unit));
+        if has_payload {
+            let summary = TypeAlias::format_payload_enum(&variants);
+            Ok((Spanned { value: summary, span }, Some(variants)))
+        } else {
+            let written: Vec<String> = variants
+                .iter()
+                .map(|v| format!("{} = {}", v.name.value, v.tag))
+                .collect();
+            Ok((
+                Spanned {
+                    value: format!("enum {{ {} }}", written.join(", ")),
+                    span,
+                },
+                None,
+            ))
+        }
     }
 
-    /// A port type as written (`Name`, `Name<Element>`) or a value type
-    /// (any array `[T; N]`).
+    /// A port type as written (`Name`, `Rows<Element>`), a function parameter
+    /// type (`fn(T, U) -> R`), or a value type (`[T; N]`, `(A, B)`, `Pair<Int, Float>`).
     fn port_type(&mut self) -> Result<Spanned<String>, ParseError> {
-        if self.is_punct("[") {
+        if self.is_keyword("fn")
+            && matches!(
+                self.tokens.get(self.position + 1).map(|l| &l.token),
+                Some(Token::Punct("("))
+            )
+        {
+            let span = self.next().1;
+            self.expect_punct("(")?;
+            let mut params = Vec::new();
+            while !self.is_punct(")") {
+                let ty = self.nested(|p| {
+                    p.deeper()?;
+                    p.type_name()
+                })?;
+                params.push(ty.value);
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct(")")?;
+            self.expect_punct("->")?;
+            let ret = self.nested(|p| {
+                p.deeper()?;
+                p.type_name()
+            })?;
+            return Ok(Spanned {
+                value: format!("fn({}) -> {}", params.join(", "), ret.value),
+                span,
+            });
+        }
+        if self.is_punct("[") || self.is_punct("(") {
             return self.type_name();
         }
         let mut ty = self.name("a type")?;
         if self.is_punct("<") {
             self.next();
-            let element = self.type_name()?;
-            // A narrower scalar storage: `Grid<Vec4 as unorm8>`.
-            let kept = if self.is_keyword("as") {
-                self.next();
-                let encoding = self.ident("an encoding after `as`")?;
-                format!(" as {}", encoding.value)
+            if matches!(ty.value.as_str(), "Rows" | "Grid" | "Volume" | "Field") {
+                let element = self.nested(|p| {
+                    p.deeper()?;
+                    p.type_name()
+                })?;
+                // A narrower scalar storage: `Grid<Vec4 as unorm8>`.
+                let kept = if self.is_keyword("as") {
+                    self.next();
+                    let encoding = self.ident("an encoding after `as`")?;
+                    format!(" as {}", encoding.value)
+                } else {
+                    String::new()
+                };
+                self.expect_type_close()?;
+                ty.value = format!("{}<{}{kept}>", ty.value, element.value);
             } else {
-                String::new()
-            };
-            self.expect_punct(">")?;
-            ty.value = format!("{}<{}{kept}>", ty.value, element.value);
+                let args = self.generic_type_args()?;
+                ty.value = format!("{}<{}>", ty.value, args.join(", "));
+            }
         }
         Ok(ty)
     }
 
-    /// A value type, `Name` or `[Type; N]`, spelled canonically
-    /// (`[Int; 16]`).
+    /// A value type: `Name`, `Name<T, 64>`, `[Type; N]`, or tuple `(A, B, ...)`.
     fn type_name(&mut self) -> Result<Spanned<String>, ParseError> {
+        if self.is_punct("(") {
+            let span = self.next().1;
+            let first = self.nested(|p| {
+                p.deeper()?;
+                p.type_name()
+            })?;
+            if self.eat_punct(",") {
+                let mut parts = vec![first.value];
+                while !self.is_punct(")") {
+                    let elem = self.nested(|p| {
+                        p.deeper()?;
+                        p.type_name()
+                    })?;
+                    parts.push(elem.value);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct(")")?;
+                if parts.len() < 2 {
+                    return Err(ParseError {
+                        span,
+                        message: "a tuple type has at least two elements, `(A, B)`".into(),
+                    });
+                }
+                return Ok(Spanned {
+                    value: format!("({})", parts.join(", ")),
+                    span,
+                });
+            }
+            self.expect_punct(")")?;
+            return Ok(first);
+        }
         if !self.is_punct("[") {
-            return self.name("a type");
+            let mut ty = self.name("a type")?;
+            if self.is_punct("<") {
+                self.next();
+                let args = self.generic_type_args()?;
+                ty.value = format!("{}<{}>", ty.value, args.join(", "));
+            }
+            return Ok(ty);
         }
         let span = self.next().1;
         let element = self.nested(|p| {
@@ -1040,12 +1345,13 @@ impl Parser {
         })?;
         self.expect_punct(";")?;
         let count = match self.next() {
-            (Token::Int(count), _) if count > 0 => count as u32,
+            (Token::Int(count), _) if count > 0 => count.to_string(),
+            (Token::Ident(name), _) if !RESERVED.contains(&name.as_str()) => name,
             (token, span) => {
                 return Err(ParseError {
                     span,
                     message: format!(
-                        "an array type is `[Type; count]` with a positive count, found {}",
+                        "an array type is `[Type; count]` with a positive count or `const` parameter, found {}",
                         token.describe()
                     ),
                 });
@@ -1069,6 +1375,7 @@ impl Parser {
                 ),
             });
         }
+        let generics = self.generic_params()?;
         self.expect_punct("{")?;
         let mut fields = Vec::new();
         while !self.is_punct("}") {
@@ -1081,12 +1388,13 @@ impl Parser {
         self.expect_punct("}")?;
         Ok(StructDecl {
             name,
+            generics,
             fields,
             origin: None,
         })
     }
 
-    /// `Name { ..base, field: expr, ... }` after the name was consumed.
+    /// `Name { ..base, field: expr, nested.field: expr, ... }` after the name was consumed.
     fn struct_literal(&mut self, name: Spanned<String>) -> Result<Expr, ParseError> {
         let span = name.span;
         self.expect_punct("{")?;
@@ -1100,7 +1408,21 @@ impl Parser {
         }
         let mut fields = Vec::new();
         while !self.is_punct("}") {
-            let field = self.ident("a field name")?;
+            let mut field = self.ident("a field name")?;
+            while self.eat_punct(".") {
+                let sub = match self.peek() {
+                    &Token::Int(k) if k >= 0 => {
+                        let (_, s) = self.next();
+                        Spanned {
+                            value: k.to_string(),
+                            span: s,
+                        }
+                    }
+                    _ => self.ident("a nested field name")?,
+                };
+                field.value.push('.');
+                field.value.push_str(&sub.value);
+            }
             self.expect_punct(":")?;
             let value = self.expr()?;
             fields.push((field, value));
@@ -1581,26 +1903,14 @@ impl Parser {
         // Any word but a reserved one names a function, so `scatter(n,
         // seed)` reads as a call anywhere.
         let name = self.ident("a function name")?;
-        // Type parameters; each call's types lower their own instance.
-        let mut generics = Vec::new();
-        if self.eat_punct("<") {
-            while !self.is_punct(">") {
-                generics.push(self.ident("a type parameter")?);
-                if !self.eat_punct(",") {
-                    break;
-                }
-            }
-            self.expect_punct(">")?;
-            if generics.is_empty() {
-                return Err(self.error("a `<>` names at least one type parameter"));
-            }
-        }
+        // Type and const parameters; each call lowers its own instance.
+        let generics = self.generic_params()?;
         self.expect_punct("(")?;
         let mut args = Vec::new();
         while !self.is_punct(")") {
             let arg = self.ident("an argument name")?;
             self.expect_punct(":")?;
-            // A value type, or a port type for a Field parameter.
+            // A value type, function parameter type, or port type.
             let ty = self.port_type()?;
             args.push((arg, ty));
             if !self.eat_punct(",") {
@@ -1610,12 +1920,49 @@ impl Parser {
         self.expect_punct(")")?;
         self.expect_punct("->")?;
         let ret = self.type_name()?;
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        while !self.is_punct("{") {
+            if self.is_keyword("requires") {
+                self.next();
+                let cspan = self.span();
+                let cstart = self.start();
+                let expr = self.expr()?;
+                let cend = self.previous_end();
+                let text = self.source[cstart..cend].trim().to_owned();
+                requires.push((
+                    Spanned {
+                        value: text,
+                        span: cspan,
+                    },
+                    expr,
+                ));
+            } else if self.is_keyword("ensures") {
+                self.next();
+                let cspan = self.span();
+                let cstart = self.start();
+                let expr = self.expr()?;
+                let cend = self.previous_end();
+                let text = self.source[cstart..cend].trim().to_owned();
+                ensures.push((
+                    Spanned {
+                        value: text,
+                        span: cspan,
+                    },
+                    expr,
+                ));
+            } else {
+                break;
+            }
+        }
         let body = self.block()?;
         Ok(FnDecl {
             name,
             generics,
             args,
             ret,
+            requires,
+            ensures,
             body: std::sync::Arc::new(body),
             origin: None,
         })
@@ -1653,6 +2000,33 @@ impl Parser {
         matches!(token(0), Some(Token::Punct("{")))
             && matches!(token(1), Some(Token::Ident(name)) if !RESERVED.contains(&name.as_str()))
             && matches!(token(2), Some(Token::Punct(":")))
+    }
+
+    /// Whether the `{` at `pos` begins a struct literal (`{ ..base, ... }`,
+    /// `{ field: ... }`, or `{ a.b: ... }`) rather than a statement block
+    /// following an uppercase identifier (`loop N { ... }`, `if FLAG { ... }`).
+    fn at_struct_literal_at(&self, pos: usize) -> bool {
+        let token = |at: usize| self.tokens.get(at).map(|l| &l.token);
+        if !matches!(token(pos), Some(Token::Punct("{"))) {
+            return false;
+        }
+        if matches!(token(pos + 1), Some(Token::Punct(".."))) {
+            return true;
+        }
+        let mut cursor = pos + 1;
+        if !matches!(token(cursor), Some(Token::Ident(name)) if !RESERVED.contains(&name.as_str())) {
+            return false;
+        }
+        cursor += 1;
+        while matches!(token(cursor), Some(Token::Punct("."))) {
+            cursor += 1;
+            if matches!(token(cursor), Some(Token::Ident(_) | Token::Int(_))) {
+                cursor += 1;
+            } else {
+                return false;
+            }
+        }
+        matches!(token(cursor), Some(Token::Punct(":")))
     }
 
     /// `{ name: expr, ... }`, a Kernel's outputs by name.
@@ -1714,21 +2088,164 @@ impl Parser {
         Ok(())
     }
 
-    /// Whether a `match` arm names an enum's variant next: `Phase.Walk`.
+    /// Whether a `match` arm names an enum's variant next: `Phase.Walk` or `Option<Float>.Some`.
     fn is_variant(&self) -> bool {
-        matches!(self.peek(), Token::Ident(name) if name != "_")
-            && self
-                .tokens
-                .get(self.position + 1)
-                .is_some_and(|next| next.token == Token::Punct("."))
+        let Token::Ident(name) = self.peek() else {
+            return false;
+        };
+        if name == "_" {
+            return false;
+        }
+        match self.tokens.get(self.position + 1).map(|t| &t.token) {
+            Some(Token::Punct(".")) => true,
+            Some(Token::Punct("<")) => {
+                // Scan balanced `<...>` and check whether `.` immediately follows.
+                let mut depth = 0usize;
+                let mut idx = self.position + 1;
+                while let Some(lex) = self.tokens.get(idx) {
+                    match &lex.token {
+                        Token::Punct("<") => depth += 1,
+                        Token::Punct(">") => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return self
+                                    .tokens
+                                    .get(idx + 1)
+                                    .is_some_and(|t| t.token == Token::Punct("."));
+                            }
+                        }
+                        Token::Punct(">>") => {
+                            depth = depth.saturating_sub(2);
+                            if depth == 0 {
+                                return self
+                                    .tokens
+                                    .get(idx + 1)
+                                    .is_some_and(|t| t.token == Token::Punct("."));
+                            }
+                        }
+                        Token::Punct(">>>") => {
+                            depth = depth.saturating_sub(3);
+                            if depth == 0 {
+                                return self
+                                    .tokens
+                                    .get(idx + 1)
+                                    .is_some_and(|t| t.token == Token::Punct("."));
+                            }
+                        }
+                        Token::Eof | Token::Punct(";") | Token::Punct("{") | Token::Punct("=>") => {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
-    /// An enum's variant as a `match` arm names it: `Phase.Walk`.
+    /// An enum's variant as a `match` arm names it: `Phase.Walk` or `Option<Float>.Some`.
     fn variant(&mut self) -> Result<(Spanned<String>, Spanned<String>), ParseError> {
-        let name = self.name("an enum's name")?;
+        let mut name = self.name("an enum's name")?;
+        if self.eat_punct("<") {
+            let args = self.generic_type_args()?;
+            name.value = format!("{}<{}>", name.value, args.join(", "));
+        }
         self.expect_punct(".")?;
         let variant = self.ident("a variant's name")?;
         Ok((name, variant))
+    }
+
+    /// Parses one `match` arm pattern: integer values/ranges, unit variants
+    /// (`A.X | A.Y`), or a single destructured payloaded variant (`Hit.Circle(r)`
+    /// or `Hit.Node { id, dist: d }`).
+    #[allow(clippy::type_complexity)]
+    fn match_arm_pattern(
+        &mut self,
+    ) -> Result<
+        (
+            Vec<Spanned<i32>>,
+            Vec<(Spanned<String>, Spanned<String>)>,
+            crate::VariantBindings,
+        ),
+        ParseError,
+    > {
+        let mut values = Vec::new();
+        let mut variants = Vec::new();
+        let mut bindings = crate::VariantBindings::Unit;
+        loop {
+            if self.is_variant() {
+                let (enum_name, variant) = self.variant()?;
+                if self.eat_punct("(") {
+                    if !values.is_empty() || !variants.is_empty() {
+                        return Err(ParseError {
+                            span: variant.span,
+                            message: "payload bindings cannot be combined with `|` in one match arm; write separate arms".into(),
+                        });
+                    }
+                    let mut names = Vec::new();
+                    while !self.is_punct(")") {
+                        names.push(self.ident("a binding name")?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    if names.is_empty() {
+                        return Err(ParseError {
+                            span: variant.span,
+                            message: "tuple variant pattern needs at least one binding, e.g. `Variant(x)` or `Variant(_)`".into(),
+                        });
+                    }
+                    variants.push((enum_name, variant));
+                    bindings = crate::VariantBindings::Tuple(names);
+                    if self.is_punct("|") {
+                        return Err(self.error(
+                            "payload bindings cannot be combined with `|` in one match arm; write separate arms",
+                        ));
+                    }
+                    break;
+                } else if self.eat_punct("{") {
+                    if !values.is_empty() || !variants.is_empty() {
+                        return Err(ParseError {
+                            span: variant.span,
+                            message: "payload bindings cannot be combined with `|` in one match arm; write separate arms".into(),
+                        });
+                    }
+                    let mut fields = Vec::new();
+                    while !self.is_punct("}") {
+                        let field = self.ident("a field name")?;
+                        let binding = if self.eat_punct(":") {
+                            self.ident("a binding name")?
+                        } else {
+                            field.clone()
+                        };
+                        fields.push((field, binding));
+                        if !self.eat_punct(",") && !self.eat_punct(";") {
+                            break;
+                        }
+                    }
+                    self.expect_punct("}")?;
+                    variants.push((enum_name, variant));
+                    bindings = crate::VariantBindings::Struct(fields);
+                    if self.is_punct("|") {
+                        return Err(self.error(
+                            "payload bindings cannot be combined with `|` in one match arm; write separate arms",
+                        ));
+                    }
+                    break;
+                } else {
+                    variants.push((enum_name, variant));
+                }
+            } else {
+                self.arm_values(&mut values)?;
+            }
+            if !self.eat_punct("|") {
+                break;
+            }
+        }
+        Ok((values, variants, bindings))
     }
 
     /// An integer as a `match` arm writes it, `7` or `-1`.
@@ -1753,9 +2270,13 @@ impl Parser {
         }
     }
 
-    /// `let { x, y } = value;` or `let { x: left, y: top } = value;`: the
-    /// value read once, then one binding per field.
-    fn destructure(&mut self, lets: &mut Vec<(Spanned<String>, Expr)>) -> Result<(), ParseError> {
+    /// `let { x, y } = value;` / `var { x, y: top } = value;`: the value read
+    /// once, then one binding per field.
+    fn destructure(
+        &mut self,
+        lets: &mut Vec<(Spanned<String>, Expr)>,
+        mutable: bool,
+    ) -> Result<(), ParseError> {
         let span = self.expect_punct("{")?;
         let mut fields: Vec<(Spanned<String>, Spanned<String>)> = Vec::new();
         while !self.is_punct("}") {
@@ -1774,7 +2295,11 @@ impl Parser {
         if fields.is_empty() {
             return Err(ParseError {
                 span,
-                message: "a `let { }` names at least one field".into(),
+                message: if mutable {
+                    "a `var { }` names at least one field".into()
+                } else {
+                    "a `let { }` names at least one field".into()
+                },
             });
         }
         self.expect_punct("=")?;
@@ -1782,7 +2307,7 @@ impl Parser {
         self.expect_punct(";")?;
         // A non-name value is bound first, so it is read once.
         let source = match &value.kind {
-            ExprKind::Name(name) => Spanned {
+            ExprKind::Name(name) if !mutable => Spanned {
                 value: name.clone(),
                 span: value.span,
             },
@@ -1807,7 +2332,103 @@ impl Parser {
                 ),
                 span: field.span,
             };
-            lets.push((binding, read));
+            if mutable {
+                let bspan = binding.span;
+                lets.push((
+                    Spanned {
+                        value: "_".to_owned(),
+                        span: bspan,
+                    },
+                    Expr {
+                        kind: ExprKind::VarDecl {
+                            name: binding,
+                            ty: None,
+                            value: Box::new(read),
+                        },
+                        span: bspan,
+                    },
+                ));
+            } else {
+                lets.push((binding, read));
+            }
+        }
+        Ok(())
+    }
+
+    /// `let (a, b) = value;` / `var (a, b) = value;`: the tuple read once, then
+    /// one binding per element (`_` skips an element).
+    fn destructure_tuple(
+        &mut self,
+        lets: &mut Vec<(Spanned<String>, Expr)>,
+        mutable: bool,
+    ) -> Result<(), ParseError> {
+        let span = self.expect_punct("(")?;
+        let mut names: Vec<Spanned<String>> = Vec::new();
+        while !self.is_punct(")") {
+            let binding = self.ident("a binding name")?;
+            names.push(binding);
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct(")")?;
+        if names.len() < 2 {
+            return Err(ParseError {
+                span,
+                message: "tuple destructuring names at least two bindings, `(a, b)`".into(),
+            });
+        }
+        self.expect_punct("=")?;
+        let value = self.expr()?;
+        self.expect_punct(";")?;
+        let source = match &value.kind {
+            ExprKind::Name(name) if !mutable => Spanned {
+                value: name.clone(),
+                span: value.span,
+            },
+            _ => {
+                let name = Spanned {
+                    value: format!("${}", self.temporaries),
+                    span: value.span,
+                };
+                self.temporaries += 1;
+                lets.push((name.clone(), value));
+                name
+            }
+        };
+        for (index, binding) in names.into_iter().enumerate() {
+            if binding.value == "_" {
+                continue;
+            }
+            let read = Expr {
+                kind: ExprKind::Member(
+                    Box::new(Expr {
+                        kind: ExprKind::Name(source.value.clone()),
+                        span: source.span,
+                    }),
+                    index.to_string(),
+                ),
+                span: binding.span,
+            };
+            if mutable {
+                let bspan = binding.span;
+                lets.push((
+                    Spanned {
+                        value: "_".to_owned(),
+                        span: bspan,
+                    },
+                    Expr {
+                        kind: ExprKind::VarDecl {
+                            name: binding,
+                            ty: None,
+                            value: Box::new(read),
+                        },
+                        span: bspan,
+                    },
+                ));
+            } else {
+                lets.push((binding, read));
+            }
         }
         Ok(())
     }
@@ -2020,25 +2641,252 @@ impl Parser {
                     ));
                 }
             }
-            if self.is_keyword("let") {
+            // Statement-level `loop count [until cond] { ... }` (without `with`).
+            if self.is_keyword("loop") {
+                let saved = self.position;
+                let span = self.span();
+                self.next();
+                let count = self.expr()?;
+                if self.is_keyword("with") {
+                    self.position = saved;
+                } else {
+                    if let ExprKind::Int(literal) = &count.kind
+                        && *literal <= 0
+                    {
+                        return Err(ParseError {
+                            span: count.span,
+                            message: format!(
+                                "`loop` needs a positive integer bound, found {literal}"
+                            ),
+                        });
+                    }
+                    let until = if self.is_keyword("until") {
+                        self.next();
+                        Some(Box::new(self.expr()?))
+                    } else {
+                        None
+                    };
+                    let (body, body_kind) = self.effects_block()?;
+                    if body_kind == ArmKind::Value {
+                        return Err(ParseError {
+                            span,
+                            message: "a statement `loop count { ... }` mutates `var` bindings (end statements with `;`); to yield a value, write `loop count with acc = init { next }`".into(),
+                        });
+                    }
+                    lets.push((
+                        Spanned {
+                            value: "_".to_owned(),
+                            span,
+                        },
+                        Expr {
+                            kind: ExprKind::StmtLoop {
+                                count: Box::new(count),
+                                until,
+                                body: Box::new(body),
+                            },
+                            span,
+                        },
+                    ));
+                    continue;
+                }
+            }
+            // Statement-level `match` whose arms are statements (ending in `;` / `{}`) or early exits.
+            if self.is_keyword("match") {
+                let saved = self.position;
+                let span = self.span();
+                self.next();
+                let scrutinee = self.expr()?;
+                self.expect_punct("{")?;
+                let mut arms = Vec::new();
+                let mut arm_kinds = Vec::new();
+                let mut otherwise_arm: Option<(Block, ArmKind, Span)> = None;
+                let mut parsed_ok = true;
+                while !self.is_punct("}") {
+                    if self.is_keyword("_") {
+                        let uspan = self.span();
+                        self.next();
+                        self.expect_punct("=>")?;
+                        let (body, kind) = self.effects_arm_body()?;
+                        self.eat_punct(",");
+                        otherwise_arm = Some((body, kind, uspan));
+                        break;
+                    }
+                    let arm_span = self.span();
+                    let (values, variants, bindings) = self.match_arm_pattern()?;
+                    self.expect_punct("=>")?;
+                    let (body, kind) = self.effects_arm_body()?;
+                    arms.push(MatchArm {
+                        values,
+                        variants,
+                        bindings,
+                        body,
+                    });
+                    arm_kinds.push((kind, arm_span));
+                    if !self.eat_punct(",") && !self.is_punct("}") {
+                        parsed_ok = false;
+                        break;
+                    }
+                }
+                let has_fall = parsed_ok
+                    && (arm_kinds
+                        .iter()
+                        .any(|(k, _)| matches!(k, ArmKind::Fall | ArmKind::Partial))
+                        || otherwise_arm
+                            .as_ref()
+                            .is_some_and(|(_, k, _)| matches!(k, ArmKind::Fall | ArmKind::Partial)));
+                if !has_fall {
+                    self.position = saved;
+                } else {
+                    self.expect_punct("}")?;
+                    for (kind, arm_span) in &arm_kinds {
+                        if *kind == ArmKind::Value {
+                            return Err(ParseError {
+                                span: *arm_span,
+                                message: "this `match` arm gives a bare value beside statement arms; end it with `;`, or exit with `return` / `break`".into(),
+                            });
+                        }
+                    }
+                    if let Some((_, ArmKind::Value, uspan)) = &otherwise_arm {
+                        return Err(ParseError {
+                            span: *uspan,
+                            message: "this `_` arm gives a bare value beside statement arms; end it with `;`, or exit with `return` / `break`".into(),
+                        });
+                    }
+                    let all_fall = arm_kinds.iter().all(|(k, _)| *k == ArmKind::Fall)
+                        && otherwise_arm
+                            .as_ref()
+                            .is_none_or(|(_, k, _)| *k == ArmKind::Fall);
+                    let otherwise = match otherwise_arm {
+                        Some((block, ..)) => Some(Box::new(block)),
+                        None if arms.iter().all(|arm| arm.values.is_empty()) => None,
+                        None => Some(Box::new(Block {
+                            lets: Vec::new(),
+                            result: Self::fall(span),
+                        })),
+                    };
+                    let match_expr = Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(scrutinee),
+                            arms,
+                            otherwise,
+                        },
+                        span,
+                    };
+                    if all_fall {
+                        lets.push((
+                            Spanned {
+                                value: "_".to_owned(),
+                                span,
+                            },
+                            match_expr,
+                        ));
+                        continue;
+                    }
+                    let (after, after_kind) = self.block_body_with(effects)?;
+                    if after.lets.is_empty() && matches!(after.result.kind, ExprKind::Fall) {
+                        return Ok((
+                            Block {
+                                lets,
+                                result: match_expr,
+                            },
+                            ArmKind::Partial,
+                        ));
+                    }
+                    let combined_kind = match after_kind {
+                        ArmKind::Fall | ArmKind::Partial => ArmKind::Partial,
+                        ArmKind::Exit => ArmKind::Exit,
+                        ArmKind::Value => ArmKind::Value,
+                    };
+                    return Ok((
+                        Block {
+                            lets,
+                            result: Expr {
+                                kind: ExprKind::Guard {
+                                    branch: Box::new(Block {
+                                        lets: Vec::new(),
+                                        result: match_expr,
+                                    }),
+                                    after: Box::new(after),
+                                },
+                                span,
+                            },
+                        },
+                        combined_kind,
+                    ));
+                }
+            }
+            // Contextual `var name [: Type] = expr;` / `var (a, b) = expr;` / `var { x, y } = expr;`.
+            // `var` remains unreserved so existing `let var = ...;` continues to parse identically.
+            if self.is_keyword("var")
+                && matches!(
+                    self.tokens.get(self.position + 1).map(|l| &l.token),
+                    Some(Token::Ident(_) | Token::Punct("{") | Token::Punct("("))
+                )
+            {
+                self.next();
+                if self.is_punct("{") {
+                    self.destructure(&mut lets, true)?;
+                } else if self.is_punct("(") {
+                    self.destructure_tuple(&mut lets, true)?;
+                } else {
+                    let name = self.ident("a variable name")?;
+                    let ty = if self.eat_punct(":") {
+                        Some(self.type_name()?)
+                    } else {
+                        None
+                    };
+                    self.expect_punct("=")?;
+                    let value = self.expr()?;
+                    self.expect_punct(";")?;
+                    let span = name.span;
+                    lets.push((
+                        Spanned {
+                            value: "_".to_owned(),
+                            span,
+                        },
+                        Expr {
+                            kind: ExprKind::VarDecl {
+                                name,
+                                ty,
+                                value: Box::new(value),
+                            },
+                            span,
+                        },
+                    ));
+                }
+            } else if self.is_keyword("let") {
                 self.next();
                 if self.is_keyword("mut")
                     && matches!(
                         self.tokens.get(self.position + 1).map(|l| &l.token),
-                        Some(Token::Ident(_)) | Some(Token::Punct("{"))
+                        Some(Token::Ident(_) | Token::Punct("{") | Token::Punct("("))
                     )
                 {
                     return Err(self.error(
-                        "`let` bindings are immutable (there is no `mut`); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
+                        "mutable bindings use `var name = value;` (there is no `let mut`)",
                     ));
                 }
                 if self.is_punct("{") {
-                    self.destructure(&mut lets)?;
+                    self.destructure(&mut lets, false)?;
+                } else if self.is_punct("(") {
+                    self.destructure_tuple(&mut lets, false)?;
                 } else {
                     let name = self.ident("a binding name")?;
+                    let ty = if self.eat_punct(":") {
+                        Some(self.type_name()?)
+                    } else {
+                        None
+                    };
                     self.expect_punct("=")?;
-                    let value = self.expr()?;
+                    let mut value = self.expr()?;
                     self.expect_punct(";")?;
+                    if let Some(ty) = ty {
+                        let span = value.span;
+                        value = Expr {
+                            kind: ExprKind::Typed(Box::new(value), ty),
+                            span,
+                        };
+                    }
                     lets.push((name, value));
                 }
             } else if self.is_keyword("return") {
@@ -2048,18 +2896,22 @@ impl Parser {
                 self.expect_punct("}")?;
                 return Ok((Block { lets, result }, ArmKind::Exit));
             } else if self.is_keyword("break") {
-                // `break expr;` ends its block like `return` and stops
-                // the loop with that value.
+                // `break expr;` ends an expression loop; `break;` ends a statement loop.
                 let span = self.span();
                 self.next();
-                let value = self.expr()?;
-                self.expect_punct(";")?;
+                let value = if self.eat_punct(";") {
+                    None
+                } else {
+                    let expr = self.expr()?;
+                    self.expect_punct(";")?;
+                    Some(Box::new(expr))
+                };
                 self.expect_punct("}")?;
                 return Ok((
                     Block {
                         lets,
                         result: Expr {
-                            kind: ExprKind::Break(Box::new(value)),
+                            kind: ExprKind::Break(value),
                             span,
                         },
                     },
@@ -2092,20 +2944,40 @@ impl Parser {
                         {
                             return Err(hint);
                         }
-                        if self.is_punct("=")
-                            && self.position > stmt_start
-                            && matches!(
-                                self.tokens.get(self.position - 1).map(|l| &l.token),
-                                Some(Token::Punct("+" | "-" | "*" | "/"))
-                            )
-                        {
-                            return Err(self.error(
-                                "bindings are immutable (cannot reassign with `=` or compound assignment); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
-                            ));
-                        }
                         return Err(err);
                     }
                 };
+                // Assignment statement: `target = expr;` or `target op= expr;`.
+                let assign_op = match self.peek() {
+                    Token::Punct("=") => Some(None),
+                    Token::Punct("+=") => Some(Some(BinaryOp::Add)),
+                    Token::Punct("-=") => Some(Some(BinaryOp::Sub)),
+                    Token::Punct("*=") => Some(Some(BinaryOp::Mul)),
+                    Token::Punct("/=") => Some(Some(BinaryOp::Div)),
+                    _ => None,
+                };
+                if let Some(op) = assign_op {
+                    let op_span = self.span();
+                    self.next();
+                    let target = expr_to_assign_target(result)?;
+                    let value = self.expr()?;
+                    self.expect_punct(";")?;
+                    lets.push((
+                        Spanned {
+                            value: "_".to_owned(),
+                            span: op_span,
+                        },
+                        Expr {
+                            kind: ExprKind::Assign {
+                                target,
+                                op,
+                                value: Box::new(value),
+                            },
+                            span: op_span,
+                        },
+                    ));
+                    continue;
+                }
                 // An expression followed by `;` is a statement for its effect
                 // (a `put`), bound to `_`; without one it is the block's value.
                 if self.eat_punct(";") {
@@ -2119,17 +2991,11 @@ impl Parser {
                     ));
                     continue;
                 }
-                if !self.is_punct("}") {
-                    if let Some(hint) = Self::foreign_stmt_hint(stmt_word.as_deref(), stmt_span)
-                        && stmt_start < self.position
-                    {
-                        return Err(hint);
-                    }
-                    if self.is_punct("=") {
-                        return Err(self.error(
-                            "bindings are immutable (cannot reassign with `=`); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
-                        ));
-                    }
+                if !self.is_punct("}")
+                    && let Some(hint) = Self::foreign_stmt_hint(stmt_word.as_deref(), stmt_span)
+                    && stmt_start < self.position
+                {
+                    return Err(hint);
                 }
                 self.expect_punct("}")?;
                 return Ok((Block { lets, result }, ArmKind::Value));
@@ -2138,17 +3004,16 @@ impl Parser {
     }
 
     /// Targeted diagnostic when a statement fails to parse after starting with
-    /// an unfamiliar keyword from C/GLSL/Rust/JS (`for`, `while`, `const`, `var`).
+    /// an unfamiliar keyword from C/GLSL/Rust/JS (`for`, `while`, `const`).
     /// Never called on valid expressions, so these words remain unreserved.
     fn foreign_stmt_hint(word: Option<&str>, span: Span) -> Option<ParseError> {
         let message = match word? {
             "for" | "while" => {
-                "Entelechy uses bounded `loop count with acc = init [until cond] { next }` instead of `for`/`while` (read the iteration index with `index()`, exit early with `break val;`)"
+                "Entelechy uses bounded `loop count { ... }` or `loop count with acc = init [until cond] { next }` instead of `for`/`while` (read the iteration index with `index()`, exit early with `break;` / `break val;`)"
             }
             "const" => {
                 "Entelechy has no `const`; use `let name = value;` inside a block or a zero-argument `fn name() -> Type { return value; }` at top level"
             }
-            "var" => "bind values with immutable `let name = value;` (there is no `var`)",
             _ => return None,
         };
         Some(ParseError {
@@ -2193,7 +3058,7 @@ impl Parser {
         }
     }
 
-    /// An arm of a statement-level `if`: a block that may be statements alone
+    /// An arm of a statement-level `if` or `loop`: a block that may be statements alone
     /// or may exit early on some or all paths.
     fn effects_block(&mut self) -> Result<(Block, ArmKind), ParseError> {
         if self.at_record() {
@@ -2201,6 +3066,21 @@ impl Parser {
         }
         self.expect_punct("{")?;
         self.block_body_with(true)
+    }
+
+    /// An arm body inside a potentially statement-level `match`.
+    fn effects_arm_body(&mut self) -> Result<(Block, ArmKind), ParseError> {
+        if self.is_punct("{") {
+            self.effects_block()
+        } else {
+            Ok((
+                Block {
+                    lets: Vec::new(),
+                    result: self.expr()?,
+                },
+                ArmKind::Value,
+            ))
+        }
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
@@ -2401,11 +3281,84 @@ impl Parser {
         let mut expr = self.primary()?;
         loop {
             if self.eat_punct(".") {
-                let member = self.ident("a component name")?;
-                expr = Expr {
-                    span: expr.span,
-                    kind: ExprKind::Member(Box::new(expr), member.value),
+                let member = match self.peek() {
+                    &Token::Int(k) if k >= 0 => {
+                        let (_, span) = self.next();
+                        Spanned {
+                            value: k.to_string(),
+                            span,
+                        }
+                    }
+                    _ => self.ident("a component name")?,
                 };
+                // Enum variant constructor with payload:
+                // `Hit.Circle(r)` or `Hit.Node { id: 1, dist: 0.5 }`.
+                let is_enum_variant = matches!(
+                    &expr.kind,
+                    ExprKind::Name(enum_name)
+                        if enum_name
+                            .rsplit("::")
+                            .next()
+                            .is_some_and(|plain| plain.starts_with(|c: char| c.is_ascii_uppercase()))
+                ) && member
+                    .value
+                    .starts_with(|c: char| c.is_ascii_uppercase());
+                if is_enum_variant && self.eat_punct("(") {
+                    let ExprKind::Name(enum_name) = expr.kind else {
+                        unreachable!()
+                    };
+                    let mut args = Vec::new();
+                    while !self.is_punct(")") {
+                        args.push(self.expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    expr = Expr {
+                        span: expr.span,
+                        kind: ExprKind::VariantTuple {
+                            enum_name: Spanned {
+                                value: enum_name,
+                                span: expr.span,
+                            },
+                            variant: member,
+                            args,
+                        },
+                    };
+                } else if is_enum_variant && self.at_record() {
+                    let ExprKind::Name(enum_name) = expr.kind else {
+                        unreachable!()
+                    };
+                    self.expect_punct("{")?;
+                    let mut fields = Vec::new();
+                    while !self.is_punct("}") {
+                        let field = self.ident("a field name")?;
+                        self.expect_punct(":")?;
+                        let value = self.expr()?;
+                        fields.push((field, value));
+                        if !self.eat_punct(",") && !self.eat_punct(";") {
+                            break;
+                        }
+                    }
+                    self.expect_punct("}")?;
+                    expr = Expr {
+                        span: expr.span,
+                        kind: ExprKind::VariantStruct {
+                            enum_name: Spanned {
+                                value: enum_name,
+                                span: expr.span,
+                            },
+                            variant: member,
+                            fields,
+                        },
+                    };
+                } else {
+                    expr = Expr {
+                        span: expr.span,
+                        kind: ExprKind::Member(Box::new(expr), member.value),
+                    };
+                }
             } else if self.eat_punct("[") {
                 let index = self.expr()?;
                 self.expect_punct("]")?;
@@ -2503,23 +3456,13 @@ impl Parser {
                         self.expect_punct("}")?;
                         break Some(Box::new(body));
                     }
-                    let mut values = Vec::new();
-                    let mut variants = Vec::new();
-                    loop {
-                        if self.is_variant() {
-                            variants.push(self.variant()?);
-                        } else {
-                            self.arm_values(&mut values)?;
-                        }
-                        if !self.eat_punct("|") {
-                            break;
-                        }
-                    }
+                    let (values, variants, bindings) = self.match_arm_pattern()?;
                     self.expect_punct("=>")?;
                     let body = self.arm_body()?;
                     arms.push(MatchArm {
                         values,
                         variants,
+                        bindings,
                         body,
                     });
                     if !self.eat_punct(",") && !self.is_punct("}") {
@@ -2557,9 +3500,28 @@ impl Parser {
                     });
                 }
                 self.keyword("with")?;
-                let name = self.ident("a carried value name")?;
-                self.expect_punct("=")?;
-                let init = self.expr()?;
+                let (name, init, more) = if self.eat_punct("(") {
+                    let first_name = self.ident("a carried value name")?;
+                    self.expect_punct("=")?;
+                    let first_init = self.expr()?;
+                    let mut more = Vec::new();
+                    while self.eat_punct(",") {
+                        if self.is_punct(")") {
+                            break;
+                        }
+                        let next_name = self.ident("a carried value name")?;
+                        self.expect_punct("=")?;
+                        let next_init = self.expr()?;
+                        more.push((next_name, next_init));
+                    }
+                    self.expect_punct(")")?;
+                    (first_name, first_init, more)
+                } else {
+                    let name = self.ident("a carried value name")?;
+                    self.expect_punct("=")?;
+                    let init = self.expr()?;
+                    (name, init, Vec::new())
+                };
                 let until = if self.is_keyword("until") {
                     self.next();
                     Some(Box::new(self.expr()?))
@@ -2572,6 +3534,7 @@ impl Parser {
                         count: Box::new(count),
                         name,
                         init: Box::new(init),
+                        more,
                         until,
                         body: Box::new(body),
                     },
@@ -2581,19 +3544,82 @@ impl Parser {
             Token::Ident(name) if RESERVED.contains(&name.as_str()) => {
                 Err(self.unexpected("an expression"))
             }
-            // A struct built, its name plain or qualified (`noise::Ray { .. }`).
+            // A struct built (`Ray { .. }`, `Pair<Int, Float> { .. }`) or a generic
+            // enum prefix (`Option<Float>.Some(x)` / `Option<Float>.None`).
             Token::Ident(name)
                 if name
                     .rsplit("::")
                     .next()
                     .is_some_and(|plain| plain.starts_with(|c: char| c.is_ascii_uppercase()))
-                    && matches!(
-                        self.tokens.get(self.position + 1).map(|l| &l.token),
-                        Some(Token::Punct("{"))
-                    ) =>
+                    && (self.at_struct_literal_at(self.position + 1)
+                        || matches!(
+                            self.tokens.get(self.position + 1).map(|l| &l.token),
+                            Some(Token::Punct("<"))
+                        )) =>
             {
+                let saved_pos = self.position;
+                let saved_gt = self.pending_gt;
                 let (_, span) = self.next();
-                self.struct_literal(Spanned { value: name, span })
+                if self.eat_punct("<") {
+                    if let Ok(args) = self.generic_type_args()
+                        && (self.at_struct_literal_at(self.position) || self.is_punct("."))
+                    {
+                        let full = format!("{name}<{}>", args.join(", "));
+                        if self.at_struct_literal_at(self.position) {
+                            return self.struct_literal(Spanned { value: full, span });
+                        }
+                        return Ok(Expr {
+                            kind: ExprKind::Name(full),
+                            span,
+                        });
+                    }
+                    // Not a generic struct or enum prefix (e.g. `MAX < x`): backtrack cleanly.
+                    self.position = saved_pos;
+                    self.pending_gt = saved_gt;
+                    let (_, span) = self.next();
+                    Ok(Expr {
+                        kind: ExprKind::Name(name),
+                        span,
+                    })
+                } else {
+                    self.struct_literal(Spanned { value: name, span })
+                }
+            }
+            // Non-escaping compile-time lambda: `|x| expr`, `|x: Float, y| { ... }`, `|| expr`.
+            Token::Punct("|") | Token::Punct("||") => {
+                let empty = self.is_punct("||");
+                self.next();
+                let mut params = Vec::new();
+                if !empty {
+                    while !self.is_punct("|") {
+                        let pname = self.ident("a lambda parameter name")?;
+                        let pty = if self.eat_punct(":") {
+                            Some(self.type_name()?)
+                        } else {
+                            None
+                        };
+                        params.push((pname, pty));
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct("|")?;
+                }
+                let body = if self.is_punct("{") && !self.at_record() {
+                    self.block()?
+                } else {
+                    Block {
+                        lets: Vec::new(),
+                        result: self.expr()?,
+                    }
+                };
+                Ok(Expr {
+                    kind: ExprKind::Lambda {
+                        params,
+                        body: Box::new(body),
+                    },
+                    span,
+                })
             }
             Token::Ident(name) => {
                 self.next();
@@ -2620,32 +3646,65 @@ impl Parser {
             Token::Punct("{") if self.at_record() => self.record_literal(),
             Token::Punct("(") => {
                 self.next();
-                let inner = self.expr()?;
-                self.expect_punct(")")?;
-                Ok(inner)
+                let first = self.expr()?;
+                if self.eat_punct(",") {
+                    let mut items = vec![first];
+                    while !self.is_punct(")") {
+                        items.push(self.expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    if items.len() < 2 {
+                        return Err(ParseError {
+                            span,
+                            message: "a tuple has at least two elements, `(a, b)`".into(),
+                        });
+                    }
+                    Ok(Expr {
+                        kind: ExprKind::Tuple(items),
+                        span,
+                    })
+                } else {
+                    self.expect_punct(")")?;
+                    Ok(first)
+                }
             }
             Token::Punct("[") => {
                 self.next();
                 if self.is_punct("]") {
                     return Err(self.error("an array literal has at least one element"));
                 }
-                if self.is_keyword("each")
-                    && matches!(
+                let is_each = self.is_keyword("each")
+                    && (matches!(
                         self.tokens.get(self.position + 1).map(|l| &l.token),
                         Some(Token::Int(_))
-                    )
-                {
+                    ) || (matches!(
+                        self.tokens.get(self.position + 1).map(|l| &l.token),
+                        Some(Token::Ident(w)) if !RESERVED.contains(&w.as_str())
+                    ) && matches!(
+                        self.tokens.get(self.position + 2).map(|l| &l.token),
+                        Some(Token::Punct("{"))
+                    )));
+                if is_each {
                     self.next();
                     let count = match self.next() {
                         (Token::Int(count), count_span) if count > 0 => Spanned {
-                            value: count as u32,
+                            value: crate::ArrayCount::Literal(count as u32),
                             span: count_span,
                         },
+                        (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => {
+                            Spanned {
+                                value: crate::ArrayCount::Const(name),
+                                span: count_span,
+                            }
+                        }
                         (token, count_span) => {
                             return Err(ParseError {
                                 span: count_span,
                                 message: format!(
-                                    "`[each count {{ ... }}]` needs a positive integer count, found {}",
+                                    "`[each count {{ ... }}]` needs a positive integer count or `const` parameter, found {}",
                                     token.describe()
                                 ),
                             });
@@ -2662,14 +3721,20 @@ impl Parser {
                 if self.eat_punct(";") {
                     let count = match self.next() {
                         (Token::Int(count), count_span) if count > 0 => Spanned {
-                            value: count as u32,
+                            value: crate::ArrayCount::Literal(count as u32),
                             span: count_span,
                         },
+                        (Token::Ident(name), count_span) if !RESERVED.contains(&name.as_str()) => {
+                            Spanned {
+                                value: crate::ArrayCount::Const(name),
+                                span: count_span,
+                            }
+                        }
                         (token, count_span) => {
                             return Err(ParseError {
                                 span: count_span,
                                 message: format!(
-                                    "`[value; count]` needs a positive integer count, found {}",
+                                    "`[value; count]` needs a positive integer count or `const` parameter, found {}",
                                     token.describe()
                                 ),
                             });
@@ -2719,6 +3784,44 @@ fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
     Expr {
         span: left.span,
         kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
+    }
+}
+
+fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, ParseError> {
+    let mut steps = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur.kind {
+            ExprKind::Name(name) => {
+                steps.reverse();
+                return Ok(AssignTarget {
+                    root: Spanned {
+                        value: name,
+                        span: cur.span,
+                    },
+                    steps,
+                });
+            }
+            ExprKind::Member(inner, field) => {
+                steps.push(AssignStep::Field(Spanned {
+                    value: field,
+                    span: cur.span,
+                }));
+                cur = *inner;
+            }
+            ExprKind::Subscript(inner, index) => {
+                steps.push(AssignStep::Index(*index));
+                cur = *inner;
+            }
+            _ => {
+                return Err(ParseError {
+                    span: cur.span,
+                    message:
+                        "cannot assign to this expression; assign to a `var` binding, field, or index"
+                            .into(),
+                });
+            }
+        }
     }
 }
 
@@ -3447,12 +4550,7 @@ mod document_tests {
             ))
         };
         for (body, expected) in [
-            ("let mut x = 1; return x;", "immutable (there is no `mut`)"),
-            (
-                "let x = 1; x = x + 1; return x;",
-                "cannot reassign with `=`",
-            ),
-            ("let x = 1; x += 1; return x;", "cannot reassign with `=`"),
+            ("let mut x = 1; return x;", "var name = value"),
             ("for i in 0..8 { return i; }", "bounded `loop"),
             (
                 "for (int i = 0; i < 8; i = i + 1) { return i; }",
@@ -3460,7 +4558,6 @@ mod document_tests {
             ),
             ("while element() < 4 { return 1; }", "bounded `loop"),
             ("const N = 4; return N;", "has no `const`"),
-            ("var x = 1; return x;", "immutable `let"),
         ] {
             let err = block(body).unwrap_err();
             assert!(
@@ -3469,6 +4566,10 @@ mod document_tests {
                 err.message
             );
         }
+        // Contextual `var` declarations and assignments parse cleanly, while `var` remains
+        // unreserved as a regular variable name (backwards compatible with existing packages).
+        block("var x = 1; x += 2; return x;").unwrap();
+        block("let var = 1; return var;").unwrap();
         for (doc, expected) in [
             ("const PI = 3.14;", "has no `const` declaration"),
             (
@@ -3486,7 +4587,7 @@ mod document_tests {
         }
         // None of these words become reserved; valid uses keep parsing.
         parse_document(
-            "fn for(while: Int) -> Int { let mut = while + 1; let const = mut; return const; }",
+            "fn for(while: Int) -> Int { let mut = while + 1; let const = mut; let var = const; return var; }",
         )
         .unwrap();
     }

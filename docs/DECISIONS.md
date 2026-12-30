@@ -905,3 +905,46 @@ bugs and should be retired once upstream browsers fix them:
   runtime-counted loop miscomputes; `prepare_kernel` rewrites it as a loop
   carrying its array before emitting WGSL
   ([`crates/backends/gpu/src/prepare.rs`](../crates/backends/gpu/src/prepare.rs)).
+
+## Zero-new-IR language elevation and relational L3 proof check elision
+
+With the owner's explicit authorization (per *The language grows only by the
+owner's word*), Entelechy elevated both its L3 proof engine and its native
+`.ent` surface without adding a single IR opcode, runtime concept, or external
+dependency to `core`, `frontend`, `cpu`, or `conformance`:
+
+- **Relational Octagon DBM & proof-driven check elision (L3 IR).** A
+  zero-dependency integer Octagon difference-bound matrix (`2n × 2n`) with
+  interprocedural `FunctionSummary` memoization derives per-instruction
+  [`SafetyFacts`](../crates/core/ir/src/proof/mod.rs) under strict signed
+  wrapping semantics. Cranelift JIT, Wasm32 JIT, and WebGPU WGSL consume those
+  facts to elide redundant bounds clamps on `Op::At` / `Op::Part` /
+  `Op::Subscript` and redundant zero/overflow guards on integer `Div` / `Rem`
+  while preserving bit-for-bit parity with the reference CPU interpreter.
+- **Pure-frontend `.ent` elevation (zero new IR ops).** Contextual local SSA
+  `var` + assignment (`=`, `+=`, `-=`, `*=`, `/=`) and statement `loop` thread
+  mutated bindings through existing `Op::If` / `Op::Match` / `Op::Loop` /
+  `Op::Each`; tuples `(A, B)` and multi-carry loops intern anonymous structs;
+  fixed-size non-recursive payloaded `enum` ADTs pack into flat exact-type-slot
+  `StructDef` records `{ $tag: Int, ... }` (unit-only enums stay `Type::Int`);
+  generic `struct<T, const N>` / `enum<T, const N>` / `fn<T, const N>`
+  monomorphize on demand with cycle rejection; higher-order `fn(T) -> U`
+  parameters and non-escaping capturing lambdas `|x| expr` specialize away
+  completely into plain `Op::Call` with zero runtime closures; and `requires` /
+  `ensures` contracts on `fn` and `require` / `ensure` conservation/inequality
+  laws on `kernel` verify statically at compile time via Octagon + Interval +
+  E-Graph saturation with zero runtime instructions.
+
+**Why.** Preserving the existing L3 IR boundary means every elevated language
+construct automatically runs on CPU, Cranelift JIT, Wasm32 JIT, WebGPU WGSL,
+and reverse-mode AD (`grad`) with identical determinism, work budgets, and
+hot-reload safety, while relational proofs eliminate defensive overhead in
+generated native and GPU code without sacrificing safety.
+
+**Where.** [Octagon DBM](../crates/core/ir/src/proof/octagon.rs),
+[contract verifier](../crates/core/ir/src/proof/contract.rs),
+[SSA lowering](../crates/frontend/compiler/src/lower/ssa.rs),
+[generics & higher-order specialization](../crates/frontend/compiler/src/lower/generics.rs),
+[Cranelift/Wasm elision](../crates/backends/jit/src/codegen.rs), and
+[WGSL elision](../crates/backends/gpu/src/wgsl/emitter.rs).
+
