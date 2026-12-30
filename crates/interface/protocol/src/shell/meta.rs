@@ -233,13 +233,13 @@ fn hash_value(val: &Value, h: &mut impl Hasher) {
         }
         Value::DVec3(v) => {
             12u8.hash(h);
-            for x in v {
+            for x in v.iter() {
                 x.to_bits().hash(h);
             }
         }
         Value::DVec4(v) => {
             13u8.hash(h);
-            for x in v {
+            for x in v.iter() {
                 x.to_bits().hash(h);
             }
         }
