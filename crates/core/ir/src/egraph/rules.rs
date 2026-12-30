@@ -394,7 +394,9 @@ fn collect_intrinsic_rules(
             if eg.equiv(*a, *b) {
                 out.push(Action::Union(cid, *a, "minmax_same"));
             }
-            if eg.class(*a).ty == eg.class(*b).ty {
+            if (mode == RewriteMode::Algebraic || is_int_like(ty))
+                && eg.class(*a).ty == eg.class(*b).ty
+            {
                 out.push(Action::AddAndUnion(
                     cid,
                     ty,

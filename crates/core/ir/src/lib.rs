@@ -45,8 +45,8 @@ pub use fuse::{
 pub use group::group_fault;
 pub use hash::{InvalidIrHash, IrHash, Sha256, semantic_hash};
 pub use lanes::lanes;
-pub use optimize::{carried_builders, optimize, renumbered};
-pub use specialize::{selector_param_mask, specialize_params};
+pub use optimize::{carried_builders, optimize, optimize_for_cpu, renumbered};
+pub use specialize::{selector_param_mask, specialize_live_params, specialize_params};
 pub use usage::{PortUsage, input_usage};
 pub use validate::{Validated, ValidationError, linear_index_type, validate};
 

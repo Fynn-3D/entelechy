@@ -16,6 +16,11 @@ mod codegen;
 mod failure;
 mod frame;
 mod layout;
+mod pool;
+#[cfg(not(target_arch = "wasm32"))]
+mod simd;
+#[cfg(not(target_arch = "wasm32"))]
+mod tier2;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -125,6 +130,10 @@ pub struct Ctx {
 /// (`x`, and the shared `y`, `z`), its length, and where its output
 /// words go, element after element. The entry walks the run itself.
 type Entry = unsafe extern "C" fn(*mut Ctx, u32, u32, u32, u32, *mut u32);
+/// A 4-wide SPMD SIMD map entry: returns the count of elements completed
+/// (multiple of 4, <= `count`), stopping before storing if any active lane
+/// traps so scalar replay reports the exact failing coordinate.
+type SimdEntry = unsafe extern "C" fn(*mut Ctx, u32, u32, u32, u32, *mut u32) -> u32;
 /// A scan entry's: the context, the step's index, the carried words,
 /// and where the next carried words go.
 type ScanEntry = unsafe extern "C" fn(*mut Ctx, u32, *const u32, *mut u32);
@@ -135,10 +144,11 @@ type Init = unsafe extern "C" fn(*mut Ctx, *mut u32);
 type Merge = unsafe extern "C" fn(*mut Ctx, *const u32, *const u32, *mut u32);
 
 /// Shared compiled code keyed by nameless structural IR so repeated fused
-/// groups and identical Kernels compile once while any version holds them.
+/// groups, sibling graph nodes, and Tier-2 specialized variants compile once
+/// and share one hot L1i instruction footprint while any version holds them.
 type SharedSlot = OnceLock<Result<Arc<Compiled>, String>>;
 type CodeEntry = (entelechy_ir::Module, Vec<u32>, Weak<SharedSlot>);
-type CodeMemo = Mutex<HashMap<u64, Vec<CodeEntry>>>;
+pub(crate) type CodeMemo = Mutex<HashMap<u64, Vec<CodeEntry>>>;
 
 /// The JIT backend: a target ISA to compile for, and a weak table of live
 /// compiled code shared across structurally identical modules.
@@ -208,9 +218,10 @@ impl JitBackend {
 /// A module's compiled code. Its function pointers are valid while the
 /// JIT module lives, which is as long as the Kernel version.
 #[cfg(not(target_arch = "wasm32"))]
-struct Compiled {
+pub(crate) struct Compiled {
     module: Option<cranelift_jit::JITModule>,
     entry: usize,
+    entry_simd: Option<usize>,
     /// A scan's `init`.
     init: Option<usize>,
     /// A reduction's `merge`.
@@ -232,6 +243,20 @@ impl Drop for Compiled {
             // thread lets go.
             unsafe { module.free_memory() };
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Compiled {
+    fn simd_entry(&self) -> Option<usize> {
+        self.entry_simd
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Compiled {
+    fn simd_entry(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -269,14 +294,16 @@ fn check_ports(module: &Validated) -> Result<(), String> {
     Ok(())
 }
 
-/// Compiles `module` to native code and verifies its measured stack frames.
+/// Compiles an already-optimized `module` to native code and verifies its
+/// measured stack frames.
 #[cfg(not(target_arch = "wasm32"))]
-fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
+pub(crate) fn compile_raw(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
     let code = codegen::compile(module, isa)?;
     let refused = frame::refusal(module, code.frames.as_ref());
     let compiled = Compiled {
         module: Some(code.module),
         entry: code.entry,
+        entry_simd: code.entry_simd,
         init: code.init,
         merge: code.merge,
     };
@@ -285,6 +312,67 @@ fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compil
         Some(reason) => Err(reason),
         None => Ok(compiled),
     }
+}
+
+/// Compiles an already-optimized Tier-2 module through the shared structural
+/// `CodeMemo` so identical specialized sibling nodes share one executable image.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_memoized(
+    memo: &CodeMemo,
+    module: &Validated,
+    isa: &Arc<dyn TargetIsa>,
+) -> Result<Arc<Compiled>, String> {
+    let (hash, key, consts) = structural_key(module);
+    let slot = {
+        let mut map = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = map.entry(hash).or_default();
+        bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
+        if let Some(found) = bucket.iter().find_map(|(seen_key, seen_consts, weak)| {
+            (seen_key == &key && seen_consts == &consts)
+                .then(|| weak.upgrade())
+                .flatten()
+        }) {
+            found
+        } else {
+            let fresh = Arc::new(OnceLock::new());
+            bucket.push((key, consts, Arc::downgrade(&fresh)));
+            if map.len() > 256 {
+                map.retain(|_, entries| {
+                    entries.retain(|(_, _, weak)| weak.strong_count() > 0);
+                    !entries.is_empty()
+                });
+            }
+            fresh
+        }
+    };
+    let result = slot.get_or_init(|| compile_raw(module, Arc::clone(isa)).map(Arc::new));
+    match result {
+        Ok(compiled) => Ok(Arc::clone(compiled)),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// Tier-1 compiler entry: flattens helper functions with CPU-oriented
+/// inlining limits when safe, then emits native + 4-wide SIMD code.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
+    let cpu_module;
+    let target =
+        if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
+            let opt = entelechy_ir::optimize_for_cpu((**module).clone());
+            match entelechy_ir::validate(opt) {
+                Ok(validated) if frame::bound(&validated) <= frame::MAX_FRAME_BYTES => {
+                    cpu_module = validated;
+                    &cpu_module
+                }
+                _ => module,
+            }
+        } else {
+            module
+        };
+    compile_raw(target, isa)
 }
 
 /// Strips diagnostic names and defaults that machine-code generation never
@@ -399,12 +487,20 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
 }
 
 /// A prepared module, compiled on first run or when [`Backend::finish`]
-/// asks, and kept from then on.
+/// asks, and kept from then on. Hot `Mode::Map` kernels also track parameter
+/// stability and asynchronously upgrade to a Tier-2 specialized + E-Graph +
+/// 4-wide SIMD build.
 struct Lazy {
     #[cfg(not(target_arch = "wasm32"))]
     isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
     module: Mutex<Option<Validated>>,
+    /// Retained validated IR for `Mode::Map` kernels so background Tier-2 can
+    /// specialize on newly stable live parameters at any time.
+    #[cfg(not(target_arch = "wasm32"))]
+    source: Option<Arc<Validated>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tier2: Arc<tier2::Tier2State>,
     /// Per-input-port flag indicating whether the module samples that input
     /// with explicit `lod` or `grad`, precomputed once in [`Backend::prepare`]
     /// so `shared()` never rescans the IR per invocation.
@@ -414,10 +510,36 @@ struct Lazy {
 
 impl Lazy {
     fn is_built(&self) -> bool {
-        self.compiled.get().is_some_and(|slot| slot.get().is_some())
+        let tier1 = self.compiled.get().is_some_and(|slot| slot.get().is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tier1 || self.tier2.has_published()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            tier1
+        }
     }
 
-    fn built(&self) -> Result<&Compiled, ExecutionError> {
+    fn select_for_map(
+        &self,
+        params: &[entelechy_abi::Value],
+        elements: usize,
+    ) -> Result<Arc<Compiled>, ExecutionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = &self.source
+            && let Some(upgraded) = self
+                .tier2
+                .lookup_or_schedule(source, &self.isa, &self.memo, params, elements)
+        {
+            return Ok(upgraded);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (params, elements);
+        self.built_arc()
+    }
+
+    fn built_arc(&self) -> Result<Arc<Compiled>, ExecutionError> {
         let slot = self.compiled.get_or_init(|| {
             let Some(module) = self
                 .module
@@ -468,6 +590,17 @@ impl Lazy {
             slot
         });
         match slot.get() {
+            Some(Ok(compiled)) => Ok(Arc::clone(compiled)),
+            Some(Err(error)) => Err(ExecutionError::Device(error.clone())),
+            None => Err(ExecutionError::Device(
+                "kernel was left unbuilt by a failed build".into(),
+            )),
+        }
+    }
+
+    fn built(&self) -> Result<&Compiled, ExecutionError> {
+        let _ = self.built_arc()?;
+        match self.compiled.get().and_then(|s| s.get()) {
             Some(Ok(compiled)) => Ok(compiled.as_ref()),
             Some(Err(error)) => Err(ExecutionError::Device(error.clone())),
             None => Err(ExecutionError::Device(
@@ -538,6 +671,8 @@ impl Backend for JitBackend {
         let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
         check_ports(&laned)?;
         let mipmapped_inputs = collect_mipmapped_inputs(&laned);
+        let source = (laned.manifest.mode == Mode::Map).then(|| Arc::new(laned.clone()));
+        let tier2 = Arc::new(tier2::Tier2State::new());
         if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
             let compiled = compile_checked(&laned, self.isa.clone())?;
             let slot = Arc::new(OnceLock::new());
@@ -548,6 +683,8 @@ impl Backend for JitBackend {
                 isa: self.isa.clone(),
                 memo: Arc::clone(&self.memo),
                 module: Mutex::new(None),
+                source,
+                tier2,
                 mipmapped_inputs,
                 compiled: cell,
             }));
@@ -556,6 +693,8 @@ impl Backend for JitBackend {
             isa: self.isa.clone(),
             memo: Arc::clone(&self.memo),
             module: Mutex::new(Some(laned)),
+            source,
+            tier2,
             mipmapped_inputs,
             compiled: OnceLock::new(),
         }))
@@ -608,19 +747,32 @@ impl Backend for JitBackend {
                 "kernel was prepared by a different backend".into(),
             ));
         };
-        let compiled = lazy.built()?;
         let mipmapped = &lazy.mipmapped_inputs;
         check_invocation(module, invocation, scope)?;
+        if module.manifest.mode == Mode::Map {
+            let compiled = lazy.select_for_map(&invocation.params, invocation.domain.count())?;
+            return run(
+                compiled.entry,
+                compiled.simd_entry(),
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                None,
+            );
+        }
+        let compiled = lazy.built()?;
         match module.manifest.mode {
             Mode::Group { size } => run(
                 compiled.entry,
+                None,
                 module,
                 mipmapped,
                 invocation,
                 scope,
                 Some(size),
             ),
-            Mode::Map => run(compiled.entry, module, mipmapped, invocation, scope, None),
+            Mode::Map => unreachable!("handled above"),
             Mode::Scan => {
                 let init = compiled.init.expect("a scan compiles its init");
                 run_scan(compiled.entry, init, module, mipmapped, invocation, scope)
@@ -757,7 +909,12 @@ fn shared(
 ) -> Result<Shared, ExecutionError> {
     let mut views = Vec::with_capacity(invocation.inputs.len());
     let mut memories = Vec::new();
-    let mut schemas = Vec::with_capacity(invocation.inputs.len());
+    let narrow_count = invocation
+        .inputs
+        .iter()
+        .filter(|h| !scope.schema(**h).map_or(true, |s| s.is_wide()))
+        .count();
+    let mut schemas = Vec::with_capacity(narrow_count);
     for (index, handle) in invocation.inputs.iter().enumerate() {
         let port = &module.manifest.inputs[index];
         let extent = scope.size(*handle)?;
@@ -873,12 +1030,13 @@ fn shared(
 /// words per element, in element order (rows of every layer in turn).
 fn compute(
     entry: Entry,
+    entry_simd: Option<SimdEntry>,
     shared: &Shared,
     domain: Domain,
     stride: usize,
 ) -> Result<Vec<u32>, ExecutionError> {
     let mut results = vec![0u32; domain.count() * stride];
-    compute_into(entry, shared, domain, stride, &mut results)?;
+    compute_map_into(entry, entry_simd, shared, domain, stride, &mut results)?;
     Ok(results)
 }
 
@@ -891,7 +1049,7 @@ fn compute_emitting(
     stride: usize,
 ) -> Result<(Vec<u32>, Vec<Emitted>), ExecutionError> {
     let mut results = vec![0u32; domain.count() * stride];
-    let emitted = compute_into(entry, shared, domain, stride, &mut results)?;
+    let emitted = compute_into(entry, None, shared, domain, stride, &mut results)?;
     Ok((results, emitted))
 }
 
@@ -1004,7 +1162,7 @@ fn compute_group_into(
     let stride: usize = strides.iter().sum();
     let count = domain.count();
     let groups = count.div_ceil(size);
-    let threads = entelechy_rules::workers(count);
+    let threads = pool::jit_workers(count, 512);
     let per_thread = groups.div_ceil(threads).max(1);
     let run_groups = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
         let mut ctx = fresh(&shared.template);
@@ -1033,20 +1191,10 @@ fn compute_group_into(
     if threads == 1 || stride == 0 {
         return run_groups(0, results);
     }
-    let outcomes: Vec<Result<(), ExecutionError>> = std::thread::scope(|s| {
-        let handles: Vec<_> = results
-            .chunks_mut(chunk_len)
-            .enumerate()
-            .map(|(index, chunk)| {
-                let run_groups = &run_groups;
-                s.spawn(move || run_groups(index * per_thread, chunk))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("group worker panicked"))
-            .collect()
-    });
+    let outcomes: Vec<Result<(), ExecutionError>> =
+        pool::parallel_chunks_mut(results, chunk_len, threads, |index, chunk| {
+            run_groups(index * per_thread, chunk)
+        });
     outcomes.into_iter().collect()
 }
 
@@ -1075,9 +1223,100 @@ fn lay_lanes(lanes: &[u32], strides: &[usize], size: usize, out: &mut [u32]) {
     }
 }
 
+/// Fast zero-alloc map execution into caller-owned output words with L1-cache-
+/// aware 2D strip tiling and 4-wide SPMD SIMD dispatch.
+fn compute_map_into(
+    entry: Entry,
+    entry_simd: Option<SimdEntry>,
+    shared: &Shared,
+    domain: Domain,
+    stride: usize,
+    results: &mut [u32],
+) -> Result<(), ExecutionError> {
+    let width = domain.width() as usize;
+    let height = domain.height();
+    let rows = height as usize * domain.depth() as usize;
+    let element_count = width * rows;
+    let threads = pool::jit_workers(element_count, 512);
+    let run_elements = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
+        let mut ctx = fresh(&shared.template);
+        let elements = chunk.len() / stride.max(1);
+        let mut done = 0usize;
+        while done < elements {
+            let element = first + done;
+            let x = (element % width.max(1)) as u32;
+            let row = (element / width.max(1)) as u32;
+            let (y, z) = (row % height, row / height);
+            let run = (width.max(1) - x as usize).min(elements - done);
+            let mut simd_done = 0usize;
+            if let Some(simd_fn) = entry_simd
+                && run >= 4
+            {
+                simd_done = unsafe {
+                    simd_fn(
+                        &mut ctx,
+                        x,
+                        y,
+                        z,
+                        run as u32,
+                        chunk[done * stride.max(1)..].as_mut_ptr(),
+                    )
+                } as usize;
+            }
+            if simd_done < run {
+                unsafe {
+                    entry(
+                        &mut ctx,
+                        x + simd_done as u32,
+                        y,
+                        z,
+                        (run - simd_done) as u32,
+                        chunk[(done + simd_done) * stride.max(1)..].as_mut_ptr(),
+                    )
+                };
+                if ctx.error != 0 {
+                    return Err(failure::failure(
+                        ctx.error,
+                        ctx.error_at,
+                        z * height + y,
+                        shared,
+                    ));
+                }
+            }
+            hand_left(&mut ctx, shared, entelechy_rules::Run::LEFT_HANDED)?;
+            done += run;
+        }
+        hand_left(&mut ctx, shared, 1)
+    };
+    if threads == 1 || stride == 0 {
+        return run_elements(0, results);
+    }
+    // Target ~48 KiB per 2D horizontal strip tile (rounded up to whole rows)
+    // so 3-row stencil windows stay L1D-warm with clean row alignment and no
+    // tiny uneven tail strips.
+    let target_l1_elems = (48 * 1024) / (stride * 4).max(4);
+    let min_tasks = (threads * 4).min(element_count.div_ceil(256)).max(threads);
+    let mut per_task = element_count
+        .div_ceil(min_tasks)
+        .min(target_l1_elems.max(256))
+        .max(1);
+    if width > 0 && rows > 1 && per_task >= width {
+        per_task = per_task.div_ceil(width) * width;
+    } else {
+        per_task = per_task.next_multiple_of(4);
+    }
+    let chunk_len = per_task * stride;
+    let outcomes: Vec<Result<(), ExecutionError>> =
+        pool::parallel_chunks_mut(results, chunk_len, threads, |index, chunk| {
+            run_elements(index * per_task, chunk)
+        });
+    outcomes.into_iter().collect()
+}
+
 /// The same, into words the caller owns, such as a new Field's.
 fn compute_into(
     entry: Entry,
+    entry_simd: Option<SimdEntry>,
     shared: &Shared,
     domain: Domain,
     stride: usize,
@@ -1087,9 +1326,9 @@ fn compute_into(
     let height = domain.height();
     let rows = height as usize * domain.depth() as usize;
     let element_count = width * rows;
-    // Split by elements: a `Rows` domain is one long row.
-    let threads = entelechy_rules::workers(element_count);
-    let per_thread = element_count.div_ceil(threads).max(1);
+    // Split by elements using the resident work-stealing pool with fine-grained
+    // chunks so uneven workloads (raymarching sky vs geometry) balance evenly.
+    let threads = pool::jit_workers(element_count, 512);
     // One call per run of elements sharing a row.
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<Emitted, ExecutionError> {
         let mut ctx = fresh(&shared.template);
@@ -1103,26 +1342,43 @@ fn compute_into(
             let row = (element / width.max(1)) as u32;
             let (y, z) = (row % height, row / height);
             let run = (width.max(1) - x as usize).min(elements - done);
-            // The entry writes exactly `stride` words an element at
-            // `out`, element after element, reads the inputs through the
-            // views, and writes nothing else.
-            unsafe {
-                entry(
-                    &mut ctx,
-                    x,
-                    y,
-                    z,
-                    run as u32,
-                    chunk[done * stride.max(1)..].as_mut_ptr(),
-                )
-            };
-            if ctx.error != 0 {
-                return Err(failure::failure(
-                    ctx.error,
-                    ctx.error_at,
-                    z * height + y,
-                    shared,
-                ));
+            let mut simd_done = 0usize;
+            if let Some(simd_fn) = entry_simd
+                && run >= 4
+            {
+                simd_done = unsafe {
+                    simd_fn(
+                        &mut ctx,
+                        x,
+                        y,
+                        z,
+                        run as u32,
+                        chunk[done * stride.max(1)..].as_mut_ptr(),
+                    )
+                } as usize;
+            }
+            if simd_done < run {
+                // The entry writes exactly `stride` words an element at
+                // `out`, element after element, reads the inputs through the
+                // views, and writes nothing else.
+                unsafe {
+                    entry(
+                        &mut ctx,
+                        x + simd_done as u32,
+                        y,
+                        z,
+                        (run - simd_done) as u32,
+                        chunk[(done + simd_done) * stride.max(1)..].as_mut_ptr(),
+                    )
+                };
+                if ctx.error != 0 {
+                    return Err(failure::failure(
+                        ctx.error,
+                        ctx.error_at,
+                        z * height + y,
+                        shared,
+                    ));
+                }
             }
             hand_left(&mut ctx, shared, entelechy_rules::Run::LEFT_HANDED)?;
             done += run;
@@ -1130,33 +1386,29 @@ fn compute_into(
         hand_left(&mut ctx, shared, 1)?;
         Ok((first, first + elements, emitted))
     };
-    if threads == 1 {
+    if threads == 1 || stride == 0 {
         return Ok(vec![run_elements(0, results)?]);
     }
-    {
-        let chunk_len = per_thread * stride.max(1);
-        let outcomes: Vec<Result<Emitted, ExecutionError>> = std::thread::scope(|s| {
-            let handles: Vec<_> = results
-                .chunks_mut(chunk_len)
-                .enumerate()
-                .map(|(index, chunk)| {
-                    let run_elements = &run_elements;
-                    s.spawn(move || run_elements(index * per_thread, chunk))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("element worker panicked"))
-                .collect()
-        });
-        outcomes.into_iter().collect()
+    let tasks = (threads * 4).min(element_count.div_ceil(256)).max(threads);
+    let mut per_task = element_count.div_ceil(tasks).max(1);
+    if width > 0 && rows > 1 && per_task >= width {
+        per_task = per_task.div_ceil(width) * width;
+    } else {
+        per_task = per_task.next_multiple_of(4);
     }
+    let chunk_len = per_task * stride;
+    let outcomes: Vec<Result<Emitted, ExecutionError>> =
+        pool::parallel_chunks_mut(results, chunk_len, threads, |index, chunk| {
+            run_elements(index * per_task, chunk)
+        });
+    outcomes.into_iter().collect()
 }
 
 /// A map: the entry over the invocation's domain, its words split into
 /// the outputs.
 fn run(
     entry: usize,
+    entry_simd: Option<usize>,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -1164,6 +1416,8 @@ fn run(
     group: Option<u32>,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
+    let entry_simd: Option<SimdEntry> =
+        entry_simd.map(|addr| unsafe { std::mem::transmute::<usize, SimdEntry>(addr) });
     let domain = invocation.domain;
     let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
     let strides: Vec<usize> = module
@@ -1188,7 +1442,7 @@ fn run(
                 Some(size) => {
                     compute_group_into(entry, &shared, domain, &strides, size as usize, words)
                 }
-                None => compute_into(entry, &shared, domain, stride, words).map(|_| ()),
+                None => compute_map_into(entry, entry_simd, &shared, domain, stride, words),
             })
             .and_then(|_| shared.run.outcome());
         return match outcome {
@@ -1213,7 +1467,7 @@ fn run(
             )?;
             results
         }
-        None => compute(entry, &shared, domain, stride)?,
+        None => compute(entry, entry_simd, &shared, domain, stride)?,
     };
     shared.run.outcome()?;
     let mut outputs = Vec::with_capacity(module.manifest.outputs.len());
@@ -1265,7 +1519,7 @@ fn run_reduce(
     {
         return Err(shared.held.over());
     }
-    let mut level = compute(entry, &shared, domain, stride)?;
+    let mut level = compute(entry, None, &shared, domain, stride)?;
     let mut count = count;
     // The tree is fixed, level by level; a level's pairs are split among
     // workers, and the reported failure is the earliest pair's.
@@ -1291,22 +1545,12 @@ fn run_reduce(
             hand_left(&mut ctx, &shared, 1).map_err(|error| (first, error))
         };
         let merged = &mut next[..pairs * stride];
+        let reduce_threads = pool::jit_workers(pairs, 512);
         let outcomes: Vec<Result<(), (usize, ExecutionError)>> = if per >= pairs {
             vec![merge_run(0, merged)]
         } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = merged
-                    .chunks_mut(per * stride)
-                    .enumerate()
-                    .map(|(run, outs)| {
-                        let merge_run = &merge_run;
-                        s.spawn(move || merge_run(run * per, outs))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("reduce worker panicked"))
-                    .collect()
+            pool::parallel_chunks_mut(merged, per * stride, reduce_threads, |run, outs| {
+                merge_run(run * per, outs)
             })
         };
         if let Some((_, error)) = outcomes
@@ -1353,7 +1597,7 @@ fn run_prefix(
     {
         return Err(shared.held.over());
     }
-    let mut values = compute(entry, &shared, domain, stride)?;
+    let mut values = compute(entry, None, &shared, domain, stride)?;
     shared.run.outcome()?;
     drop(shared);
     let scalars = port.ty.schema.scalars();
@@ -1416,30 +1660,20 @@ fn fold_prefix<E: Send>(
         }
         Ok(())
     };
-    let per = count.div_ceil(entelechy_rules::workers(count)).max(1);
+    let prefix_threads = pool::jit_workers(count, 1024);
+    let per = count.div_ceil(prefix_threads).max(1);
     if count <= 1 || per >= count {
         return walk(values, None, 0);
     }
     // Each run's total, from its own first element.
-    let totals: Vec<Result<Vec<u32>, E>> = std::thread::scope(|s| {
-        let handles: Vec<_> = values
-            .chunks(per * stride)
-            .map(|run| {
-                let combine = &combine;
-                s.spawn(move || {
-                    let mut total = run[..stride].to_vec();
-                    for value in run.chunks_exact(stride).skip(1) {
-                        combine(&mut total, value)?;
-                    }
-                    Ok(total)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("prefix worker panicked"))
-            .collect()
-    });
+    let totals: Vec<Result<Vec<u32>, E>> =
+        pool::parallel_chunks(values, per * stride, prefix_threads, |_, run| {
+            let mut total = run[..stride].to_vec();
+            for value in run.chunks_exact(stride).skip(1) {
+                combine(&mut total, value)?;
+            }
+            Ok(total)
+        });
     // Where each run after the first starts: the totals before it.
     let mut starts: Vec<Vec<u32>> = Vec::with_capacity(totals.len());
     let mut running: Option<Vec<u32>> = None;
@@ -1458,21 +1692,11 @@ fn fold_prefix<E: Send>(
         });
         starts.push(running.clone().expect("set above"));
     }
-    let outcomes: Vec<Result<(), (usize, E)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = values
-            .chunks_mut(per * stride)
-            .enumerate()
-            .map(|(run, slice)| {
-                let walk = &walk;
-                let start = run.checked_sub(1).map(|before| &starts[before][..]);
-                s.spawn(move || walk(slice, start, run * per))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("prefix worker panicked"))
-            .collect()
-    });
+    let outcomes: Vec<Result<(), (usize, E)>> =
+        pool::parallel_chunks_mut(values, per * stride, prefix_threads, |run, slice| {
+            let start = run.checked_sub(1).map(|before| &starts[before][..]);
+            walk(slice, start, run * per)
+        });
     // With the walk's starts, every run folds the walk's words up to its
     // first failure; the earliest is the walk's.
     match outcomes
@@ -1609,19 +1833,7 @@ fn run_scatter(
     let sorted: Vec<Vec<Vec<u32>>> = if runs.len() == 1 {
         vec![sort(&runs[0])]
     } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = runs
-                .iter()
-                .map(|run| {
-                    let sort = &sort;
-                    s.spawn(move || sort(run))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("scatter worker panicked"))
-                .collect()
-        })
+        pool::parallel_for(runs.len(), entelechy_rules::cores(), |idx| sort(&runs[idx]))
     };
     let apply = |part: usize, slice: &mut [u32]| -> Result<(), (usize, ArithmeticError)> {
         // A sum is each element's whole total; the failure is the first
@@ -1651,20 +1863,10 @@ fn run_scatter(
         }
         Ok(())
     };
-    let outcomes: Vec<Result<(), (usize, ArithmeticError)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = words
-            .chunks_mut(span * stride)
-            .enumerate()
-            .map(|(part, slice)| {
-                let apply = &apply;
-                s.spawn(move || apply(part, slice))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("scatter worker panicked"))
-            .collect()
-    });
+    let outcomes: Vec<Result<(), (usize, ArithmeticError)>> =
+        pool::parallel_chunks_mut(&mut words, span * stride, parts, |part, slice| {
+            apply(part, slice)
+        });
     // The failure is the one the sequential order meets first: the
     // earliest source element's, or under a sum the target's.
     let failure = outcomes
@@ -2217,6 +2419,114 @@ extern "C" fn entelechy_jit_half(h: u32) -> u32 {
     entelechy_abi::encoding::f16_to_f32(h)
 }
 
+/// 4-lane batched unary transcendental helper matching `entelechy-cpu`
+/// bit-for-bit with 4× fewer ABI transitions.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn entelechy_jit_unary4f(op: u32, input: *const f32, output: *mut f32) {
+    let inp = unsafe { &*(input as *const [f32; 4]) };
+    let out = unsafe { &mut *(output as *mut [f32; 4]) };
+    match op as i64 {
+        simd::UNARY4_SIN => {
+            for k in 0..4 {
+                out[k] = inp[k].sin();
+            }
+        }
+        simd::UNARY4_COS => {
+            for k in 0..4 {
+                out[k] = inp[k].cos();
+            }
+        }
+        simd::UNARY4_TAN => {
+            for k in 0..4 {
+                out[k] = inp[k].tan();
+            }
+        }
+        simd::UNARY4_ASIN => {
+            for k in 0..4 {
+                out[k] = inp[k].asin();
+            }
+        }
+        simd::UNARY4_ACOS => {
+            for k in 0..4 {
+                out[k] = inp[k].acos();
+            }
+        }
+        simd::UNARY4_ATAN => {
+            for k in 0..4 {
+                out[k] = inp[k].atan();
+            }
+        }
+        simd::UNARY4_EXP => {
+            for k in 0..4 {
+                out[k] = inp[k].exp();
+            }
+        }
+        simd::UNARY4_LOG => {
+            for k in 0..4 {
+                out[k] = inp[k].ln();
+            }
+        }
+        simd::UNARY4_EXP2 => {
+            for k in 0..4 {
+                out[k] = inp[k].exp2();
+            }
+        }
+        simd::UNARY4_LOG2 => {
+            for k in 0..4 {
+                out[k] = inp[k].log2();
+            }
+        }
+        simd::UNARY4_SINH => {
+            for k in 0..4 {
+                out[k] = inp[k].sinh();
+            }
+        }
+        simd::UNARY4_COSH => {
+            for k in 0..4 {
+                out[k] = inp[k].cosh();
+            }
+        }
+        simd::UNARY4_TANH => {
+            for k in 0..4 {
+                out[k] = inp[k].tanh();
+            }
+        }
+        _ => *out = [0.0; 4],
+    }
+}
+
+/// 4-lane batched binary transcendental helper matching `entelechy-cpu`
+/// bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn entelechy_jit_binary4f(
+    op: u32,
+    a: *const f32,
+    b: *const f32,
+    output: *mut f32,
+) {
+    let va = unsafe { &*(a as *const [f32; 4]) };
+    let vb = unsafe { &*(b as *const [f32; 4]) };
+    let out = unsafe { &mut *(output as *mut [f32; 4]) };
+    match op as i64 {
+        simd::BINARY4_POW => {
+            for k in 0..4 {
+                out[k] = va[k].powf(vb[k]);
+            }
+        }
+        simd::BINARY4_ATAN2 => {
+            for k in 0..4 {
+                out[k] = va[k].atan2(vb[k]);
+            }
+        }
+        simd::BINARY4_FMOD => {
+            for k in 0..4 {
+                out[k] = va[k] % vb[k];
+            }
+        }
+        _ => *out = [0.0; 4],
+    }
+}
+
 /// The helpers by symbol name, for the JIT to import.
 pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
     vec![
@@ -2257,6 +2567,13 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
         ("entelechy_jit_atan2f", entelechy_jit_atan2f as *const u8),
         ("entelechy_jit_fmodf", entelechy_jit_fmodf as *const u8),
         ("entelechy_jit_half", entelechy_jit_half as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_unary4f", entelechy_jit_unary4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        (
+            "entelechy_jit_binary4f",
+            entelechy_jit_binary4f as *const u8,
+        ),
         ("entelechy_jit_sin", entelechy_jit_sin as *const u8),
         ("entelechy_jit_cos", entelechy_jit_cos as *const u8),
         ("entelechy_jit_tan", entelechy_jit_tan as *const u8),
@@ -2409,6 +2726,159 @@ mod tests {
             .downcast_ref::<Lazy>()
             .expect("jit lazy prepared");
         assert_eq!(lazy.mipmapped_inputs.as_ref(), &[false, false, true, true]);
+    }
+
+    #[test]
+    fn tier2_live_param_specialization_and_dynamic_retarget_match_cpu_bit_for_bit() {
+        let jit = JitBackend::new().expect("jit");
+        let module = valid(
+            "kernel test.tier2_spec@1 {
+                requires { field.read; field.write; }
+                input src: Grid<Float>;
+                param mode: Int = 0;
+                param gain: Float = 1.5;
+                output out: Grid<Float>;
+                compute {
+                    let c = coord();
+                    let a = sample(src);
+                    let r = at(src, c + vec2(1.0, 0.0));
+                    let l = at(src, c - vec2(1.0, 0.0));
+                    let u = at(src, c + vec2(0.0, 1.0));
+                    let d = at(src, c - vec2(0.0, 1.0));
+                    return if mode == 0 {
+                        (a + r + l + u + d) * (0.2 * gain)
+                    } else {
+                        (r - l) * gain + (u - d) * (gain * 0.5)
+                    };
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let domain = Domain::Grid(64, 64);
+        let schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]);
+        let input_vals: Vec<u32> = (0..64 * 64)
+            .map(|i| (((i * 17 + 3) % 97) as f32 * 0.01).to_bits())
+            .collect();
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+
+        let run_both = |mode: i32, gain: f32| -> (Vec<u32>, Vec<u32>) {
+            let mut host = entelechy_abi::Host::new(1 << 22);
+            let h_in = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        schema.clone(),
+                        domain,
+                        input_vals.clone(),
+                    )
+                    .expect("field data"),
+                )
+                .expect("adopt");
+            let inv = Invocation {
+                inputs: vec![h_in],
+                params: vec![
+                    entelechy_abi::Value::Int(mode),
+                    entelechy_abi::Value::Float(gain),
+                ],
+                context: entelechy_abi::Context::default(),
+                domain,
+            };
+            let j_out = {
+                let mut scope = Scope::new(&mut host, all_caps);
+                jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                    .expect("jit run")[0]
+            };
+            let c_out = {
+                let mut scope = Scope::new(&mut host, all_caps);
+                entelechy_cpu::CpuBackend
+                    .execute(&module, &inv, &mut scope)
+                    .expect("cpu run")[0]
+            };
+            let jw = host.data(j_out).expect("j vals").storage().to_vec();
+            let cw = host.data(c_out).expect("c vals").storage().to_vec();
+            (jw, cw)
+        };
+
+        // Run several frames with stable params so async/sync Tier-2 triggers
+        // and specializes, verifying exact bit-for-bit parity throughout.
+        for _ in 0..8 {
+            let (jw, cw) = run_both(0, 1.5);
+            assert_eq!(jw, cw);
+        }
+        // Poll briefly for background Tier-2 publish in async mode.
+        let lazy = jit_prep.as_any().downcast_ref::<Lazy>().expect("lazy");
+        for _ in 0..40 {
+            if lazy.tier2.has_published() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            tier2::tier2_mode() == tier2::Tier2Mode::Off || lazy.tier2.has_published(),
+            "Tier-2 should publish for hot Grid<64,64>"
+        );
+        let (jw_after, cw_after) = run_both(0, 1.5);
+        assert_eq!(jw_after, cw_after);
+
+        // Now change parameters mid-flight (slider drag / mode switch) and
+        // verify instant zero-stutter fallback + re-specialization parity.
+        for _ in 0..6 {
+            let (jw, cw) = run_both(1, 2.25);
+            assert_eq!(jw, cw);
+        }
+        // Switching back to original params hits the cached Tier-2 variant.
+        let (jw_back, cw_back) = run_both(0, 1.5);
+        assert_eq!(jw_back, cw_back);
+    }
+
+    #[test]
+    fn simd_4wide_trap_replay_reports_exact_failing_lane() {
+        let jit = JitBackend::new().expect("jit");
+        let module = valid(
+            "kernel test.simd_trap@1 {
+                requires { field.write; }
+                output out: Grid<Int>;
+                compute {
+                    let c = coord();
+                    let ix = int(c.x);
+                    let iy = int(c.y);
+                    // Trigger overflow specifically at lane 1 of quad x=12..15 on row y=2.
+                    let big = if ix == 13 && iy == 2 { 2147483647 } else { 10 };
+                    return big + 1;
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let domain = Domain::Grid(32, 8);
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let inv = Invocation {
+            inputs: vec![],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain,
+        };
+        let j_err = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                .expect_err("jit must fail")
+        };
+        let c_err = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            entelechy_cpu::CpuBackend
+                .execute(&module, &inv, &mut scope)
+                .expect_err("cpu must fail")
+        };
+        assert_eq!(j_err, c_err);
+        assert_eq!(
+            j_err,
+            ExecutionError::Arithmetic {
+                x: 13,
+                y: 2,
+                error: ArithmeticError::Overflow
+            }
+        );
     }
 }
 

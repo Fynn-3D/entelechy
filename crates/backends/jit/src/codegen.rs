@@ -35,32 +35,36 @@ const EXHAUSTED: i64 = failure::EXHAUSTED as i64;
 const OVERRUN: i64 = failure::OVERRUN as i64;
 
 /// The imported helpers, by function id.
-struct Imports {
-    linear: FuncId,
-    filtered: FuncId,
-    key: FuncId,
-    typed: FuncId,
-    button: FuncId,
-    put: FuncId,
-    put_rows: FuncId,
-    emit: FuncId,
-    unary: Vec<(Intrinsic, FuncId)>,
-    powf: FuncId,
-    atan2f: FuncId,
-    fmodf: FuncId,
-    half: FuncId,
+pub(crate) struct Imports {
+    pub(crate) linear: FuncId,
+    pub(crate) filtered: FuncId,
+    pub(crate) key: FuncId,
+    pub(crate) typed: FuncId,
+    pub(crate) button: FuncId,
+    pub(crate) put: FuncId,
+    pub(crate) put_rows: FuncId,
+    pub(crate) emit: FuncId,
+    pub(crate) unary: Vec<(Intrinsic, FuncId)>,
+    pub(crate) powf: FuncId,
+    pub(crate) atan2f: FuncId,
+    pub(crate) fmodf: FuncId,
+    pub(crate) half: FuncId,
+    pub(crate) unary4f: FuncId,
+    pub(crate) binary4f: FuncId,
     /// The same math on doubles.
-    unary64: Vec<(Intrinsic, FuncId)>,
-    pow: FuncId,
-    atan2: FuncId,
-    fmod: FuncId,
+    pub(crate) unary64: Vec<(Intrinsic, FuncId)>,
+    pub(crate) pow: FuncId,
+    pub(crate) atan2: FuncId,
+    pub(crate) fmod: FuncId,
 }
 
 /// A module's native code: the JIT module holding it, the entry's
-/// address, a scan's `init`, and a reduction's `merge`.
+/// address, an optional 4-wide SPMD SIMD entry, a scan's `init`, and a
+/// reduction's `merge`.
 pub struct Code {
     pub module: JITModule,
     pub entry: usize,
+    pub entry_simd: Option<usize>,
     pub init: Option<usize>,
     pub merge: Option<usize>,
     /// Each function's frame as compiled; `None` when the compiler did
@@ -71,7 +75,7 @@ pub struct Code {
 /// The bytes of stack the function just defined in `context` takes as
 /// compiled: its frame below the frame pointer, and the frame pointer and
 /// return address it saves.
-fn frame_bytes(context: &cranelift_codegen::Context) -> Option<usize> {
+pub(crate) fn frame_bytes(context: &cranelift_codegen::Context) -> Option<usize> {
     let layout = context.compiled_code()?.buffer.frame_layout()?;
     Some(layout.frame_to_fp_offset as usize + 16)
 }
@@ -148,7 +152,7 @@ fn estimate_reserve(module: &Module) -> usize {
     aligned.min(MODULE_RESERVE)
 }
 
-enum CompileFailure {
+pub(crate) enum CompileFailure {
     Exhausted(String),
     Fatal(String),
 }
@@ -236,6 +240,8 @@ fn compile_once(
     let binary_sig = sig(&[f, f], &[f]);
     let unary64_sig = sig(&[types::F64], &[types::F64]);
     let binary64_sig = sig(&[types::F64, types::F64], &[types::F64]);
+    let unary4_sig = sig(&[i, ptr, ptr], &[]);
+    let binary4_sig = sig(&[i, ptr, ptr, ptr], &[]);
     let imports = Imports {
         linear: declare(&mut jit, "entelechy_jit_linear", &linear_sig)?,
         filtered: declare(&mut jit, "entelechy_jit_filtered", &filtered_sig)?,
@@ -267,6 +273,8 @@ fn compile_once(
         atan2f: declare(&mut jit, "entelechy_jit_atan2f", &binary_sig)?,
         fmodf: declare(&mut jit, "entelechy_jit_fmodf", &binary_sig)?,
         half: declare(&mut jit, "entelechy_jit_half", &sig(&[i], &[i]))?,
+        unary4f: declare(&mut jit, "entelechy_jit_unary4f", &unary4_sig)?,
+        binary4f: declare(&mut jit, "entelechy_jit_binary4f", &binary4_sig)?,
         unary64: [
             (Intrinsic::Sin, "entelechy_jit_sin"),
             (Intrinsic::Cos, "entelechy_jit_cos"),
@@ -442,9 +450,21 @@ fn compile_once(
         .map_err(|error| map_module_err("entry", error))?;
     let entry_bytes = frame_bytes(&context);
     jit.clear_context(&mut context);
+    let entry_simd_id = crate::simd::compile_into_module(
+        module,
+        &safety,
+        &mut jit,
+        &mut context,
+        &mut fbc,
+        &imports,
+        ptr,
+        max_stride,
+        entry_bytes,
+    )?;
     jit.finalize_definitions()
         .map_err(|error| map_module_err("finalize", error))?;
     let entry = jit.get_finalized_function(entry_id) as usize;
+    let entry_simd = entry_simd_id.map(|id| jit.get_finalized_function(id) as usize);
     let init = init_id.map(|id| jit.get_finalized_function(id) as usize);
     let merge = merge_id.map(|id| jit.get_finalized_function(id) as usize);
     let frames = (|| {
@@ -458,6 +478,7 @@ fn compile_once(
     Ok(Code {
         module: jit,
         entry,
+        entry_simd,
         init,
         merge,
         frames,
@@ -465,7 +486,7 @@ fn compile_once(
 }
 /// The Cranelift type of each scalar of a value of `ty`, in layout
 /// order ([`layout::lanes`]).
-fn word_types(module: &Module, ty: Type) -> Vec<types::Type> {
+pub(crate) fn word_types(module: &Module, ty: Type) -> Vec<types::Type> {
     layout::lanes(module, ty)
         .into_iter()
         .map(|lane| match lane {
@@ -573,6 +594,14 @@ struct Fx<'a, 'b> {
     /// bytes, last `x`, and the run's row start. A read is then a clamp,
     /// a multiply and an add.
     settled_views: Vec<Option<ViewOnce>>,
+    /// Run-invariant context values hoisted before `map_run`'s element loop.
+    hoisted_ctx: Option<HoistedCtx>,
+    /// Run-invariant `Op::Param(index)` values hoisted before `map_run`'s loop.
+    hoisted_params: HashMap<u32, Vec<Value>>,
+    /// Whether any instruction lowered into the current `map_run` body may
+    /// record a failure into `ctx.error`. When false, the hot per-element loop
+    /// skips the per-element error load and branch completely.
+    may_fail: bool,
     scratch: StackSlot,
     flags: MemFlags,
     /// Memory flags for the context and views, which are read-only during
@@ -595,6 +624,21 @@ struct Fx<'a, 'b> {
     running: Option<Value>,
     /// First data-table allocation failure seen while lowering a function.
     failed: Option<CompileFailure>,
+}
+
+/// Run-invariant context scalars loaded once before `map_run`'s element loop.
+#[derive(Clone, Copy)]
+struct HoistedCtx {
+    views: Value,
+    width: Value,
+    height: Value,
+    depth: Value,
+    time: Value,
+    clock: Value,
+    rate: Value,
+    window_x: Value,
+    window_y: Value,
+    scale: Value,
 }
 
 /// A group's lanes in stack slots, lane after lane: each lane's work and
@@ -704,6 +748,9 @@ impl<'a, 'b> Fx<'a, 'b> {
             atan2,
             fmod,
             settled_views: Vec::new(),
+            hoisted_ctx: None,
+            hoisted_params: HashMap::new(),
+            may_fail: false,
             scratch,
             flags: MemFlags::trusted(),
             settled: MemFlags::trusted().with_readonly(),
@@ -1187,14 +1234,18 @@ impl<'a, 'b> Fx<'a, 'b> {
         };
         if group.is_none() {
             self.settle_views(y, z);
+            self.hoist_map_invariants(&function.body);
+        } else {
+            self.may_fail = true;
+        }
+        if self.work.is_some() {
+            self.may_fail = true;
         }
         let header = self.b.create_block();
         let body_block = self.b.create_block();
-        let failed = self.b.create_block();
         let exit = self.b.create_block();
         self.b.append_block_param(header, types::I32);
         self.b.append_block_param(header, self.ptr);
-        self.b.append_block_param(failed, types::I32);
         // Where each input's first element is, for the run's first `x`.
         let mut first: Vec<BlockArg> = vec![self.i32c(0).into(), out0.into()];
         let settled = self.settled_views.clone();
@@ -1263,12 +1314,8 @@ impl<'a, 'b> Fx<'a, 'b> {
                 .store(self.flags, left, self.ctx, offsets::LEFT);
         }
         // A failure stops the run at the failing element, which the
-        // caller names.
-        let error = self
-            .b
-            .ins()
-            .load(types::I32, self.flags, self.ctx, offsets::ERROR);
-        let stop = self.b.ins().icmp_imm(IntCC::NotEqual, error, 0);
+        // caller names. When no instruction in the body can fail, skip the
+        // per-element `ctx.error` load and branch completely.
         let next = self.b.ins().iadd_imm(taken, 1);
         let step = self.b.ins().iadd_imm(out, i64::from(offset));
         // Every input steps one element and stops at its row's end, the
@@ -1282,18 +1329,30 @@ impl<'a, 'b> Fx<'a, 'b> {
             let held = self.b.ins().umin(moved, view.end);
             again.push(held.into());
         }
-        self.b.ins().brif(stop, failed, &[x.into()], header, &again);
-        self.b.seal_block(header);
-        self.b.switch_to_block(failed);
-        self.b.seal_block(failed);
-        // A group's failure names its element where its lanes met.
-        if group.is_none() {
-            let at = self.b.block_params(failed)[0];
-            self.b
+        if self.may_fail {
+            let failed = self.b.create_block();
+            self.b.append_block_param(failed, types::I32);
+            let error = self
+                .b
                 .ins()
-                .store(self.flags, at, self.ctx, offsets::ERROR_AT);
+                .load(types::I32, self.flags, self.ctx, offsets::ERROR);
+            let stop = self.b.ins().icmp_imm(IntCC::NotEqual, error, 0);
+            self.b.ins().brif(stop, failed, &[x.into()], header, &again);
+            self.b.seal_block(header);
+            self.b.switch_to_block(failed);
+            self.b.seal_block(failed);
+            // A group's failure names its element where its lanes met.
+            if group.is_none() {
+                let at = self.b.block_params(failed)[0];
+                self.b
+                    .ins()
+                    .store(self.flags, at, self.ctx, offsets::ERROR_AT);
+            }
+            self.b.ins().jump(exit, &[]);
+        } else {
+            self.b.ins().jump(header, &again);
+            self.b.seal_block(header);
         }
-        self.b.ins().jump(exit, &[]);
         self.b.switch_to_block(exit);
         self.b.seal_block(exit);
         self.b.ins().return_(&[]);
@@ -1446,6 +1505,7 @@ impl<'a, 'b> Fx<'a, 'b> {
 
     /// Records the first integer failure when `cond` holds.
     fn fail_if(&mut self, cond: Value, code: i64) {
+        self.may_fail = true;
         let current = self
             .b
             .ins()
@@ -1604,18 +1664,113 @@ impl<'a, 'b> Fx<'a, 'b> {
     /// every layer in turn.
     fn element_index(&mut self) -> Value {
         let (x, y, z, _) = self.coords.expect("entry point");
-        let w = self
-            .b
-            .ins()
-            .load(types::I32, self.settled, self.ctx, offsets::WIDTH);
-        let h = self
-            .b
-            .ins()
-            .load(types::I32, self.settled, self.ctx, offsets::HEIGHT);
+        let (w, h) = match self.hoisted_ctx {
+            Some(c) => (c.width, c.height),
+            None => (
+                self.b
+                    .ins()
+                    .load(types::I32, self.settled, self.ctx, offsets::WIDTH),
+                self.b
+                    .ins()
+                    .load(types::I32, self.settled, self.ctx, offsets::HEIGHT),
+            ),
+        };
         let zh = self.b.ins().imul(z, h);
         let row = self.b.ins().iadd(zh, y);
         let base = self.b.ins().imul(row, w);
         self.b.ins().iadd(base, x)
+    }
+
+    /// Loads run-invariant context fields and referenced `Op::Param` scalars
+    /// once before `map_run`'s element loop.
+    fn hoist_map_invariants(&mut self, body: &[Instruction]) {
+        fn collect_params(body: &[Instruction], used: &mut Vec<(u32, Type)>) {
+            for inst in body {
+                if let Op::Param(index) = inst.op
+                    && !used.iter().any(|(i, _)| *i == index)
+                {
+                    used.push((index, inst.ty));
+                }
+                inst.op
+                    .for_each_block(|block| collect_params(&block.body, used));
+            }
+        }
+        let views = self
+            .b
+            .ins()
+            .load(self.ptr, self.settled, self.ctx, offsets::VIEWS);
+        let width = self
+            .b
+            .ins()
+            .load(types::I32, self.settled, self.ctx, offsets::WIDTH);
+        let height = self
+            .b
+            .ins()
+            .load(types::I32, self.settled, self.ctx, offsets::HEIGHT);
+        let depth = self
+            .b
+            .ins()
+            .load(types::I32, self.settled, self.ctx, offsets::DEPTH);
+        let time = self
+            .b
+            .ins()
+            .load(types::F32, self.settled, self.ctx, offsets::TIME);
+        let clock = self
+            .b
+            .ins()
+            .load(types::F64, self.settled, self.ctx, offsets::CLOCK);
+        let rate = self
+            .b
+            .ins()
+            .load(types::F32, self.settled, self.ctx, offsets::RATE);
+        let window_x = self
+            .b
+            .ins()
+            .load(types::F32, self.settled, self.ctx, offsets::WINDOW);
+        let window_y = self
+            .b
+            .ins()
+            .load(types::F32, self.settled, self.ctx, offsets::WINDOW + 4);
+        let scale = self
+            .b
+            .ins()
+            .load(types::F32, self.settled, self.ctx, offsets::SCALE);
+        self.hoisted_ctx = Some(HoistedCtx {
+            views,
+            width,
+            height,
+            depth,
+            time,
+            clock,
+            rate,
+            window_x,
+            window_y,
+            scale,
+        });
+
+        let mut used_params = Vec::new();
+        collect_params(body, &mut used_params);
+        if used_params.is_empty() {
+            return;
+        }
+        let base = self
+            .b
+            .ins()
+            .load(self.ptr, self.settled, self.ctx, offsets::PARAMS);
+        for (index, ty) in used_params {
+            let tys = word_types(self.module, ty);
+            // Only hoist compact parameters (<= 16 words) into registers to
+            // avoid inflating register pressure on huge struct parameters.
+            if tys.len() > 16 {
+                continue;
+            }
+            let offset: usize = self.module.manifest.params[..index as usize]
+                .iter()
+                .map(|p| byte_size(&word_types(self.module, p.ty)) as usize)
+                .sum();
+            let vals = self.loads(&tys, self.settled, base, offset as i32);
+            self.hoisted_params.insert(index, vals);
+        }
     }
 
     fn scratch_addr(&mut self) -> Value {
@@ -2111,10 +2266,13 @@ impl<'a, 'b> Fx<'a, 'b> {
 
     /// The address of an input's view.
     fn view(&mut self, input: u32) -> Value {
-        let views = self
-            .b
-            .ins()
-            .load(self.ptr, self.settled, self.ctx, offsets::VIEWS);
+        let views = match self.hoisted_ctx {
+            Some(c) => c.views,
+            None => self
+                .b
+                .ins()
+                .load(self.ptr, self.settled, self.ctx, offsets::VIEWS),
+        };
         self.b
             .ins()
             .iadd_imm(views, offsets::VIEW_SIZE * input as i64)
@@ -2148,6 +2306,9 @@ impl<'a, 'b> Fx<'a, 'b> {
                     .collect()
             }
             Op::Param(index) => {
+                if let Some(vals) = self.hoisted_params.get(index) {
+                    return vals.clone();
+                }
                 let offset: usize = self.module.manifest.params[..*index as usize]
                     .iter()
                     .map(|p| byte_size(&word_types(self.module, p.ty)) as usize)
@@ -2157,7 +2318,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                     .ins()
                     .load(self.ptr, self.settled, self.ctx, offsets::PARAMS);
                 let tys = word_types(self.module, ty);
-                self.loads(&tys, self.flags, base, offset as i32)
+                self.loads(&tys, self.settled, base, offset as i32)
             }
             Op::Arg(index) => self.args[*index as usize].clone(),
             Op::Unary(UnaryOp::Neg, a) => {
@@ -2274,6 +2435,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 self.loads(&tys, flags, address, 0)
             }
             Op::Call(callee, args) => {
+                self.may_fail = true;
                 // The callee writes its result's words to a slot of ours.
                 let tys = word_types(self.module, ty);
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(
@@ -2582,18 +2744,20 @@ impl<'a, 'b> Fx<'a, 'b> {
                 words
             }
             Op::Domain => {
-                let w = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, self.ctx, offsets::WIDTH);
-                let h = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, self.ctx, offsets::HEIGHT);
-                let d = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, self.ctx, offsets::DEPTH);
+                let (w, h, d) = match self.hoisted_ctx {
+                    Some(c) => (c.width, c.height, c.depth),
+                    None => (
+                        self.b
+                            .ins()
+                            .load(types::I32, self.settled, self.ctx, offsets::WIDTH),
+                        self.b
+                            .ins()
+                            .load(types::I32, self.settled, self.ctx, offsets::HEIGHT),
+                        self.b
+                            .ins()
+                            .load(types::I32, self.settled, self.ctx, offsets::DEPTH),
+                    ),
+                };
                 match ty {
                     Type::Int => vec![w],
                     Type::Vec2 => vec![self.u32_to_f32(w), self.u32_to_f32(h)],
@@ -2601,23 +2765,29 @@ impl<'a, 'b> Fx<'a, 'b> {
                 }
             }
             Op::Element => vec![self.element_index()],
-            Op::Time => vec![
-                self.b
+            Op::Time => vec![match self.hoisted_ctx {
+                Some(c) => c.time,
+                None => self
+                    .b
                     .ins()
                     .load(types::F32, self.settled, self.ctx, offsets::TIME),
-            ],
+            }],
             Op::Clock => {
-                vec![
-                    self.b
+                vec![match self.hoisted_ctx {
+                    Some(c) => c.clock,
+                    None => self
+                        .b
                         .ins()
                         .load(types::F64, self.settled, self.ctx, offsets::CLOCK),
-                ]
+                }]
             }
-            Op::Rate => vec![
-                self.b
+            Op::Rate => vec![match self.hoisted_ctx {
+                Some(c) => c.rate,
+                None => self
+                    .b
                     .ins()
                     .load(types::F32, self.settled, self.ctx, offsets::RATE),
-            ],
+            }],
             Op::Queued => {
                 vec![
                     self.b
@@ -2668,20 +2838,25 @@ impl<'a, 'b> Fx<'a, 'b> {
                     .ins()
                     .load(types::I32, self.settled, self.ctx, offsets::PADS),
             ],
-            Op::Window => vec![
-                self.b
-                    .ins()
-                    .load(types::F32, self.settled, self.ctx, offsets::WINDOW),
-                self.b
-                    .ins()
-                    .load(types::F32, self.settled, self.ctx, offsets::WINDOW + 4),
-            ],
-            Op::Scale => {
-                vec![
+            Op::Window => match self.hoisted_ctx {
+                Some(c) => vec![c.window_x, c.window_y],
+                None => vec![
                     self.b
                         .ins()
+                        .load(types::F32, self.settled, self.ctx, offsets::WINDOW),
+                    self.b
+                        .ins()
+                        .load(types::F32, self.settled, self.ctx, offsets::WINDOW + 4),
+                ],
+            },
+            Op::Scale => {
+                vec![match self.hoisted_ctx {
+                    Some(c) => c.scale,
+                    None => self
+                        .b
+                        .ins()
                         .load(types::F32, self.settled, self.ctx, offsets::SCALE),
-                ]
+                }]
             }
             Op::PointerDown => {
                 let zero = self.i32c(0);
@@ -2866,6 +3041,7 @@ impl<'a, 'b> Fx<'a, 'b> {
             }
             Op::Look => vec![self.look()],
             Op::Emit(pair) => {
+                self.may_fail = true;
                 // The pair's words go to the scratch slot; the helper keeps
                 // them after the element's index, so the caller orders them
                 // before the element's returned pair.

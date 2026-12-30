@@ -66,6 +66,41 @@ const INLINE_BIG_LIMIT: usize = 224;
 /// The most instructions a caller grows to by writing out non-tiny calls,
 /// keeping compound shaders from exploding quadratically in driver compilers.
 const INLINE_CALLER_LIMIT: usize = 640;
+
+/// Inlining limits parameterized by target class.
+#[derive(Clone, Copy)]
+pub(super) struct InlineLimits {
+    pub(super) tiny: usize,
+    pub(super) limit: usize,
+    pub(super) dup_limit: usize,
+    pub(super) big_arg_words: usize,
+    pub(super) big_limit: usize,
+    pub(super) caller_limit: usize,
+}
+
+impl InlineLimits {
+    /// Conservative shader-safe defaults keeping WGSL/HLSL compilation bounded.
+    const DEFAULT: Self = Self {
+        tiny: TINY_INLINE_LIMIT,
+        limit: INLINE_LIMIT,
+        dup_limit: INLINE_DUP_LIMIT,
+        big_arg_words: BIG_ARG_WORDS,
+        big_limit: INLINE_BIG_LIMIT,
+        caller_limit: INLINE_CALLER_LIMIT,
+    };
+
+    /// Aggressive CPU/JIT limits: native Cranelift compiles linearly without
+    /// GPU shader-driver explosion, so flattening helper functions eliminates
+    /// call-stack marshaling and unlocks cross-call CSE, LICM, and SPMD SIMD.
+    const CPU: Self = Self {
+        tiny: 24,
+        limit: 320,
+        dup_limit: 512,
+        big_arg_words: 16,
+        big_limit: 512,
+        caller_limit: 2_400,
+    };
+}
 /// An `each` builder whose elements together hold at most this many
 /// instructions, nested blocks counted, is written out element by
 /// element; a longer one runs as a builder's loop (or, for a backend that
@@ -75,6 +110,17 @@ const UNROLL_LIMIT: usize = 512;
 /// Optimizes every function of a module. The result computes the same
 /// words and validates whenever the input does.
 pub fn optimize(module: Module) -> Module {
+    optimize_with(module, InlineLimits::DEFAULT)
+}
+
+/// Optimizes a module with higher CPU/JIT inlining budgets so helper calls
+/// flatten into straight-line IR for native Cranelift codegen and SPMD SIMD.
+/// Every rewrite remains bit-exact and preserves work accounting (`Spend`/`Look`).
+pub fn optimize_for_cpu(module: Module) -> Module {
+    optimize_with(module, InlineLimits::CPU)
+}
+
+fn optimize_with(module: Module, limits: InlineLimits) -> Module {
     let memories: Vec<bool> = module
         .manifest
         .inputs
@@ -137,23 +183,43 @@ pub fn optimize(module: Module) -> Module {
     let mut inlinable: Vec<bool> = Vec::with_capacity(functions.len());
     let mut inlined_sizes: Vec<usize> = Vec::with_capacity(functions.len());
     for (idx, function) in functions.into_iter().enumerate() {
-        let flattened = inline_calls(function, &inlined, &inlinable, &inlined_sizes);
+        let flattened = inline_calls(function, &inlined, &inlinable, &inlined_sizes, limits);
         let optimized = ctx.function_owned(flattened);
         let module_calls = module_call_counts[idx];
         let body_size = size(&optimized.body);
-        let allow_dup = body_size <= TINY_INLINE_LIMIT
+        let allow_dup = body_size <= limits.tiny
             || module_calls <= 1
-            || module_calls.saturating_sub(1).saturating_mul(body_size) <= INLINE_DUP_LIMIT;
-        let can_inline = allow_dup && writes_out(&optimized, body_size, &module.structs);
+            || module_calls.saturating_sub(1).saturating_mul(body_size) <= limits.dup_limit;
+        let can_inline = allow_dup && writes_out(&optimized, body_size, &module.structs, limits);
         inlinable.push(can_inline);
         inlined_sizes.push(if can_inline { body_size } else { usize::MAX });
         inlined.push(optimized);
     }
-    let entry = ctx.function_owned(inline_calls(entry, &inlined, &inlinable, &inlined_sizes));
-    let merge =
-        merge.map(|f| ctx.function_owned(inline_calls(f, &inlined, &inlinable, &inlined_sizes)));
-    let init =
-        init.map(|f| ctx.function_owned(inline_calls(f, &inlined, &inlinable, &inlined_sizes)));
+    let entry = ctx.function_owned(inline_calls(
+        entry,
+        &inlined,
+        &inlinable,
+        &inlined_sizes,
+        limits,
+    ));
+    let merge = merge.map(|f| {
+        ctx.function_owned(inline_calls(
+            f,
+            &inlined,
+            &inlinable,
+            &inlined_sizes,
+            limits,
+        ))
+    });
+    let init = init.map(|f| {
+        ctx.function_owned(inline_calls(
+            f,
+            &inlined,
+            &inlinable,
+            &inlined_sizes,
+            limits,
+        ))
+    });
     let post_writers = crate::validate::writers(&inlined);
     let post_ctx = Ctx {
         structs: &module.structs,

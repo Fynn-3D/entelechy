@@ -2199,6 +2199,97 @@ pub fn specialize_params(module: &crate::Module, fixed: &[(u32, Value)]) -> Opti
     Some(crate::optimize::optimize(specialized))
 }
 
+/// Specializes `module` for live JIT execution by substituting any fixed
+/// scalar, vector, or matrix parameter values into `Op::Param(idx)` sites
+/// (including inside accounted modules) and running CPU-oriented optimization
+/// so constant arithmetic, loop bounds, and dead branches fold away.
+///
+/// Keeps `module.manifest` verbatim so ABI and `Invocation` bindings stay
+/// unchanged. Returns `None` if no referenced parameter matched `fixed`.
+pub fn specialize_live_params(
+    module: &crate::Module,
+    fixed: &[(u32, Value)],
+) -> Option<crate::Module> {
+    fn matches_param_ty(ty: Type, val: &Value) -> bool {
+        matches!(
+            (ty, val),
+            (Type::Float, Value::Float(_))
+                | (Type::Int, Value::Int(_))
+                | (Type::Bool, Value::Bool(_))
+                | (Type::Double, Value::Double(_))
+                | (Type::Long, Value::Long(_))
+                | (Type::Vec2, Value::Vec2(_))
+                | (Type::Vec3, Value::Vec3(_))
+                | (Type::Vec4, Value::Vec4(_))
+                | (Type::IVec2, Value::IVec2(_))
+                | (Type::IVec3, Value::IVec3(_))
+                | (Type::IVec4, Value::IVec4(_))
+                | (Type::DVec2, Value::DVec2(_))
+                | (Type::DVec3, Value::DVec3(_))
+                | (Type::DVec4, Value::DVec4(_))
+                | (Type::LVec2, Value::LVec2(_))
+                | (Type::LVec3, Value::LVec3(_))
+                | (Type::Mat2, Value::Mat2(_))
+                | (Type::Mat3, Value::Mat3(_))
+                | (Type::Mat4, Value::Mat4(_))
+                | (Type::DMat2, Value::DMat2(_))
+                | (Type::DMat3, Value::DMat3(_))
+                | (Type::DMat4, Value::DMat4(_))
+        )
+    }
+
+    fn substitute_body(body: &mut [Instruction], table: &HashMap<u32, Value>) -> bool {
+        let mut replaced = false;
+        for inst in body {
+            if let Op::Param(p) = inst.op
+                && let Some(val) = table.get(&p)
+            {
+                inst.op = Op::Const(val.clone());
+                replaced = true;
+            } else {
+                inst.op.for_each_block_mut(|block| {
+                    if substitute_body(&mut block.body, table) {
+                        replaced = true;
+                    }
+                });
+            }
+        }
+        replaced
+    }
+
+    if fixed.is_empty() || module.manifest.params.is_empty() {
+        return None;
+    }
+    let mut table = HashMap::new();
+    for (idx, val) in fixed {
+        let Some(param) = module.manifest.params.get(*idx as usize) else {
+            continue;
+        };
+        if matches_param_ty(param.ty, val) {
+            table.insert(*idx, val.clone());
+        }
+    }
+    if table.is_empty() {
+        return None;
+    }
+    let mut specialized = module.clone();
+    let mut any = false;
+    for function in &mut specialized.functions {
+        any |= substitute_body(&mut function.body, &table);
+    }
+    any |= substitute_body(&mut specialized.entry.body, &table);
+    if let Some(merge) = &mut specialized.merge {
+        any |= substitute_body(&mut merge.body, &table);
+    }
+    if let Some(init) = &mut specialized.init {
+        any |= substitute_body(&mut init.body, &table);
+    }
+    if !any {
+        return None;
+    }
+    Some(crate::optimize::optimize_for_cpu(specialized))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

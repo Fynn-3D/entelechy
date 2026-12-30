@@ -4,10 +4,7 @@ use std::collections::HashMap;
 
 use crate::{BinaryOp, Block, Function, Instruction, Op, StructDef, Type, Value, ValueId};
 
-use super::{
-    BIG_ARG_WORDS, INLINE_BIG_LIMIT, INLINE_CALLER_LIMIT, INLINE_LIMIT, TINY_INLINE_LIMIT,
-    UNROLL_LIMIT, highest, rename, size,
-};
+use super::{InlineLimits, UNROLL_LIMIT, highest, rename, size};
 
 /// `body` with each short `each` builder written out, innermost first:
 /// its body once per element under fresh ids, the body's own `Index`
@@ -342,7 +339,12 @@ fn copied(
 
 /// Whether a call to `callee` is written out where it is made: it gives
 /// one value and is short, or takes a wide argument and is not long.
-pub(super) fn writes_out(callee: &Function, body_size: usize, structs: &[StructDef]) -> bool {
+pub(super) fn writes_out(
+    callee: &Function,
+    body_size: usize,
+    structs: &[StructDef],
+    limits: InlineLimits,
+) -> bool {
     if callee.results.len() != 1 {
         return false;
     }
@@ -352,7 +354,7 @@ pub(super) fn writes_out(callee: &Function, body_size: usize, structs: &[StructD
         .map(|ty| crate::words(structs, *ty))
         .max()
         .unwrap_or(0);
-    body_size <= INLINE_LIMIT || (widest >= BIG_ARG_WORDS && body_size <= INLINE_BIG_LIMIT)
+    body_size <= limits.limit || (widest >= limits.big_arg_words && body_size <= limits.big_limit)
 }
 
 fn count_calls(body: &[Instruction], counts: &mut HashMap<u32, usize>) {
@@ -391,6 +393,7 @@ pub(super) fn inline_calls(
     functions: &[Function],
     inlinable: &[bool],
     sizes: &[usize],
+    limits: InlineLimits,
 ) -> Function {
     if !inlinable.iter().any(|yes| *yes) {
         return function;
@@ -407,6 +410,7 @@ pub(super) fn inline_calls(
         functions,
         inlinable,
         sizes,
+        limits,
         call_counts: &call_counts,
         grown: size(&function.body),
         alias: HashMap::new(),
@@ -435,6 +439,7 @@ struct Inline<'a> {
     functions: &'a [Function],
     inlinable: &'a [bool],
     sizes: &'a [usize],
+    limits: InlineLimits,
     call_counts: &'a HashMap<u32, usize>,
     grown: usize,
     /// Values standing for others: a call's value for what the body
@@ -451,15 +456,17 @@ impl Inline<'_> {
             return false;
         }
         let callee_size = self.sizes.get(idx).copied().unwrap_or(usize::MAX);
-        if callee_size <= TINY_INLINE_LIMIT {
+        if callee_size <= self.limits.tiny {
             return true;
         }
         let calls = self.call_counts.get(&callee).copied().unwrap_or(1);
-        if callee_size > INLINE_LIMIT && calls.saturating_mul(callee_size) > INLINE_BIG_LIMIT {
+        if callee_size > self.limits.limit
+            && calls.saturating_mul(callee_size) > self.limits.big_limit
+        {
             return false;
         }
         let next_size = self.grown.saturating_add(callee_size.saturating_sub(1));
-        if next_size > INLINE_CALLER_LIMIT {
+        if next_size > self.limits.caller_limit {
             return false;
         }
         self.grown = next_size;

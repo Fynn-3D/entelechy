@@ -204,9 +204,17 @@ pub fn optimize_with_egraph(
     out.entry = crate::renumbered(out.entry);
     out.merge = out.merge.map(crate::renumbered);
     out.init = out.init.map(crate::renumbered);
-    // Re-run standard IR optimization after E-Graph lowering so compiler passes
-    // such as `Part` field-read narrowing, CSE, and DCE polish the rewritten IR.
-    let out = crate::optimize(out);
+    // Re-run standard IR optimization after Algebraic E-Graph lowering so
+    // compiler passes such as `Part` field-read narrowing, CSE, and DCE polish
+    // the rewritten IR. In `RewriteMode::Exact`, `optimize_function` already
+    // preserves `Op::Part` and anchors potentially-trapping integer ops in
+    // exact order, so skipping `optimize()` prevents DCE from sweeping an
+    // anchored trap whose value was simplified away.
+    let out = if mode == RewriteMode::Algebraic {
+        crate::optimize(out)
+    } else {
+        out
+    };
     let instructions_after = count_module_instructions(&out);
     let validated = validate(out)?;
     Ok(EGraphOptimizeResult {
@@ -587,7 +595,7 @@ pub(crate) fn lift_function(
     args_override: Option<&[Id]>,
     start_opaque: u32,
 ) -> LiftedFunction {
-    lift_function_with_opaques(
+    lift_function_inner(
         eg,
         function,
         structs,
@@ -596,6 +604,7 @@ pub(crate) fn lift_function(
         args_override,
         start_opaque,
         None,
+        false,
     )
 }
 
@@ -608,7 +617,32 @@ fn lift_function_with_opaques(
     inputs: &[crate::Port],
     args_override: Option<&[Id]>,
     start_opaque: u32,
+    opaque_table: Option<&mut opaque::OpaqueTable>,
+) -> LiftedFunction {
+    lift_function_inner(
+        eg,
+        function,
+        structs,
+        functions,
+        inputs,
+        args_override,
+        start_opaque,
+        opaque_table,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_function_inner(
+    eg: &mut EGraph,
+    function: &Function,
+    structs: &[StructDef],
+    functions: &[Function],
+    inputs: &[crate::Port],
+    args_override: Option<&[Id]>,
+    start_opaque: u32,
     mut opaque_table: Option<&mut opaque::OpaqueTable>,
+    anchor_failing: bool,
 ) -> LiftedFunction {
     let mut value_ids: HashMap<ValueId, Id> = HashMap::new();
     let mut opaques = Vec::new();
@@ -626,6 +660,7 @@ fn lift_function_with_opaques(
             &mut opaques,
             &mut next_opaque,
             opaque_table.as_deref_mut(),
+            anchor_failing,
         );
         value_ids.insert(inst.id, id);
     }
@@ -652,126 +687,138 @@ fn lift_instruction(
     opaques: &mut Vec<OpaqueAnchor>,
     next_opaque: &mut u32,
     mut opaque_table: Option<&mut opaque::OpaqueTable>,
+    anchor_failing: bool,
 ) -> Id {
     let ty = inst.ty;
-    match &inst.op {
-        Op::Const(val) => {
-            if let Some(id) = lift_const_value(eg, ty, val, structs) {
-                return id;
-            }
-        }
-        Op::Param(i) => return eg.add(ty, ENode::Param(*i)),
-        Op::Arg(i) => {
-            if let Some(args) = args_override
-                && let Some(&override_id) = args.get(*i as usize)
-            {
-                return override_id;
-            }
-            return eg.add(ty, ENode::Arg(*i));
-        }
-        Op::Sample(i) => return eg.add(ty, ENode::Sample(*i)),
-        Op::Count(i) => return eg.add(ty, ENode::Count(*i)),
-        Op::Size(i) => return eg.add(ty, ENode::Size(*i)),
-        Op::Coord => return eg.add(ty, ENode::Coord),
-        Op::Domain => return eg.add(ty, ENode::Domain),
-        Op::Element => return eg.add(ty, ENode::Element),
-        Op::Time => return eg.add(ty, ENode::Time),
-        Op::Clock => return eg.add(ty, ENode::Clock),
-        Op::Lane => return eg.add(ty, ENode::Lane),
-        Op::Unary(op, a) => {
-            if let Some(&ea) = value_ids.get(a) {
-                return eg.add(ty, ENode::Unary(*op, ea));
-            }
-        }
-        Op::Binary(op, a, b) => {
-            if let (Some(&ea), Some(&eb)) = (value_ids.get(a), value_ids.get(b)) {
-                return eg.add(ty, ENode::Binary(*op, ea, eb));
-            }
-        }
-        Op::Intrinsic(intr, args) => {
-            let lifted: Option<Vec<Id>> = args.iter().map(|a| value_ids.get(a).copied()).collect();
-            if let Some(lifted) = lifted {
-                return eg.add(ty, ENode::Intrinsic(*intr, lifted));
-            }
-        }
-        Op::Construct(parts) => {
-            let lifted: Option<Vec<Id>> = parts.iter().map(|p| value_ids.get(p).copied()).collect();
-            if let Some(lifted) = lifted {
-                return eg.add(ty, ENode::Construct(lifted));
-            }
-        }
-        Op::Extract(src, idx) => {
-            if let Some(&es) = value_ids.get(src) {
-                return eg.add(ty, ENode::Extract(es, *idx));
-            }
-        }
-        Op::Part {
-            input,
-            at: None,
-            path,
-        } if path.iter().all(|s| matches!(s, crate::Step::Field(_))) => {
-            // Lift static field projections of `sample(input)` identically to
-            // `Extract(..., k)` so `optimize()`'s `Part`-narrowing stays 100%
-            // transparent to equivalence and conservation proofs!
-            if let Some(port) = inputs.get(*input as usize) {
-                let mut cur_ty = port.ty.element;
-                let mut cur_id = eg.add(cur_ty, ENode::Sample(*input));
-                let mut ok = true;
-                for step in path {
-                    let crate::Step::Field(k) = step else {
-                        ok = false;
-                        break;
-                    };
-                    let Some((_, next_ty)) = crate::part_at(structs, cur_ty, *k as usize) else {
-                        ok = false;
-                        break;
-                    };
-                    cur_id = eg.add(next_ty, ENode::Extract(cur_id, *k));
-                    cur_ty = next_ty;
-                }
-                if ok && cur_ty == ty {
-                    return cur_id;
+    // When rewriting executable IR (`optimize_function`), anchor any
+    // potentially-trapping integer arithmetic (`can_fail`: checked signed
+    // Add/Sub/Mul/Div/Rem/Neg and Udiv/Urem) as an ordered opaque leaf so
+    // E-Graph extraction never drops dead trapping statements, reorders traps,
+    // or reassociates checked integer overflow across operand boundaries.
+    let must_anchor = anchor_failing && crate::optimize::can_fail(ty, &inst.op);
+    if !must_anchor {
+        match &inst.op {
+            Op::Const(val) => {
+                if let Some(id) = lift_const_value(eg, ty, val, structs) {
+                    return id;
                 }
             }
-        }
-        Op::If {
-            condition,
-            then,
-            otherwise,
-        } => {
-            if let Some(table) = opaque_table.as_deref_mut()
-                && let Some(&cond_id) = value_ids.get(condition)
-                && opaque::is_block_pure(then, functions)
-                && opaque::is_block_pure(otherwise, functions)
-            {
-                let then_id = lift_block_for_proof(
-                    eg,
-                    then,
-                    structs,
-                    functions,
-                    inputs,
-                    args_override,
-                    value_ids,
-                    opaques,
-                    next_opaque,
-                    table,
-                );
-                let else_id = lift_block_for_proof(
-                    eg,
-                    otherwise,
-                    structs,
-                    functions,
-                    inputs,
-                    args_override,
-                    value_ids,
-                    opaques,
-                    next_opaque,
-                    table,
-                );
-                return eg.add(ty, ENode::If(cond_id, then_id, else_id));
+            Op::Param(i) => return eg.add(ty, ENode::Param(*i)),
+            Op::Arg(i) => {
+                if let Some(args) = args_override
+                    && let Some(&override_id) = args.get(*i as usize)
+                {
+                    return override_id;
+                }
+                return eg.add(ty, ENode::Arg(*i));
             }
+            Op::Sample(i) => return eg.add(ty, ENode::Sample(*i)),
+            Op::Count(i) => return eg.add(ty, ENode::Count(*i)),
+            Op::Size(i) => return eg.add(ty, ENode::Size(*i)),
+            Op::Coord => return eg.add(ty, ENode::Coord),
+            Op::Domain => return eg.add(ty, ENode::Domain),
+            Op::Element => return eg.add(ty, ENode::Element),
+            Op::Time => return eg.add(ty, ENode::Time),
+            Op::Clock => return eg.add(ty, ENode::Clock),
+            Op::Lane => return eg.add(ty, ENode::Lane),
+            Op::Unary(op, a) => {
+                if let Some(&ea) = value_ids.get(a) {
+                    return eg.add(ty, ENode::Unary(*op, ea));
+                }
+            }
+            Op::Binary(op, a, b) => {
+                if let (Some(&ea), Some(&eb)) = (value_ids.get(a), value_ids.get(b)) {
+                    return eg.add(ty, ENode::Binary(*op, ea, eb));
+                }
+            }
+            Op::Intrinsic(intr, args) => {
+                let lifted: Option<Vec<Id>> =
+                    args.iter().map(|a| value_ids.get(a).copied()).collect();
+                if let Some(lifted) = lifted {
+                    return eg.add(ty, ENode::Intrinsic(*intr, lifted));
+                }
+            }
+            Op::Construct(parts) => {
+                let lifted: Option<Vec<Id>> =
+                    parts.iter().map(|p| value_ids.get(p).copied()).collect();
+                if let Some(lifted) = lifted {
+                    return eg.add(ty, ENode::Construct(lifted));
+                }
+            }
+            Op::Extract(src, idx) => {
+                if let Some(&es) = value_ids.get(src) {
+                    return eg.add(ty, ENode::Extract(es, *idx));
+                }
+            }
+            Op::Part {
+                input,
+                at: None,
+                path,
+            } if !anchor_failing && path.iter().all(|s| matches!(s, crate::Step::Field(_))) => {
+                // Lift static field projections of `sample(input)` identically to
+                // `Extract(..., k)` so `optimize()`'s `Part`-narrowing stays 100%
+                // transparent to equivalence and conservation proofs!
+                if let Some(port) = inputs.get(*input as usize) {
+                    let mut cur_ty = port.ty.element;
+                    let mut cur_id = eg.add(cur_ty, ENode::Sample(*input));
+                    let mut ok = true;
+                    for step in path {
+                        let crate::Step::Field(k) = step else {
+                            ok = false;
+                            break;
+                        };
+                        let Some((_, next_ty)) = crate::part_at(structs, cur_ty, *k as usize)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        cur_id = eg.add(next_ty, ENode::Extract(cur_id, *k));
+                        cur_ty = next_ty;
+                    }
+                    if ok && cur_ty == ty {
+                        return cur_id;
+                    }
+                }
+            }
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                if let Some(table) = opaque_table.as_deref_mut()
+                    && let Some(&cond_id) = value_ids.get(condition)
+                    && opaque::is_block_pure(then, functions)
+                    && opaque::is_block_pure(otherwise, functions)
+                {
+                    let then_id = lift_block_for_proof(
+                        eg,
+                        then,
+                        structs,
+                        functions,
+                        inputs,
+                        args_override,
+                        value_ids,
+                        opaques,
+                        next_opaque,
+                        table,
+                    );
+                    let else_id = lift_block_for_proof(
+                        eg,
+                        otherwise,
+                        structs,
+                        functions,
+                        inputs,
+                        args_override,
+                        value_ids,
+                        opaques,
+                        next_opaque,
+                        table,
+                    );
+                    return eg.add(ty, ENode::If(cond_id, then_id, else_id));
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     // Anything side-effecting, control-flow (`If`/`Match`/`Loop`/`Each`),
@@ -828,6 +875,7 @@ fn lift_block_for_proof(
             opaques,
             next_opaque,
             Some(table),
+            false,
         );
         scope.insert(inst.id, id);
     }
@@ -925,19 +973,22 @@ fn optimize_function(
         );
     }
 
+    let exact = mode == RewriteMode::Exact;
     let mut eg = EGraph::new();
-    let lifted = lift_function(&mut eg, func, structs, inputs, None, 0);
+    let lifted = lift_function_inner(&mut eg, func, structs, &[], inputs, None, 0, None, exact);
 
     // Collect every pure root whose value must be lowered (opaque operands +
-    // function results) so baseline and post-saturation DAG costs are compared
-    // identically with shared subexpressions charged once.
+    // function results + debug bindings in Exact mode) so baseline and
+    // post-saturation DAG costs are compared identically with shared
+    // subexpressions charged once.
     let mut roots: Vec<Id> = Vec::with_capacity(
         lifted.results.len()
             + lifted
                 .opaques
                 .iter()
                 .map(|a| a.operand_classes.len())
-                .sum::<usize>(),
+                .sum::<usize>()
+            + if exact { func.bindings.len() } else { 0 },
     );
     for anchor in &lifted.opaques {
         for &op_cid in anchor.operand_classes.values() {
@@ -945,6 +996,13 @@ fn optimize_function(
         }
     }
     roots.extend_from_slice(&lifted.results);
+    if exact {
+        for (orig_vid, _) in &func.bindings {
+            if let Some(&cid) = lifted.value_ids.get(orig_vid) {
+                roots.push(cid);
+            }
+        }
+    }
 
     let best_before = eg.best_choices();
     let cost_before = eg.dag_cost(&best_before, &roots);
@@ -1016,12 +1074,29 @@ fn optimize_function(
         new_results.push(vid);
     }
 
-    // Remap debug bindings that survived into lowered e-classes.
+    // Remap debug bindings that survived into lowered e-classes (in Exact
+    // mode, also lower any binding e-class that was a root so trace names stay
+    // intact).
     let mut new_bindings = Vec::new();
     for (orig_vid, name) in &func.bindings {
         if let Some(&cid) = lifted.value_ids.get(orig_vid) {
             let root = eg.find(cid);
-            if let Some(&mapped) = lowered_eclass.get(&root) {
+            let mapped = if let Some(&existing) = lowered_eclass.get(&root) {
+                Some(existing)
+            } else if exact {
+                Some(lower_eclass_with_best(
+                    &eg,
+                    &best_after,
+                    cid,
+                    &opaque_vids,
+                    &mut lowered_eclass,
+                    &mut new_body,
+                    &mut next_vid,
+                ))
+            } else {
+                None
+            };
+            if let Some(mapped) = mapped {
                 new_bindings.push((mapped, name.clone()));
             }
         }
@@ -2000,6 +2075,88 @@ mod tests {
             matches!(cert.invariants[0].verdict, ProofVerdict::Unknown { .. }),
             "equality invariant involving unshared opaque must be Unknown, not Disproved: {:?}",
             cert.invariants[0]
+        );
+    }
+
+    #[test]
+    fn egraph_exact_optimize_preserves_dead_trapping_integer_ops() {
+        let mut requires = Capabilities::default();
+        requires.insert(Capability::FieldWrite);
+        let module = validate(Module {
+            manifest: Manifest {
+                id: "test.dead_div@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "n".into(),
+                    ty: Type::Int,
+                    default: Value::Int(0),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Int,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Int]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(1)),
+                    },
+                    // Dead integer division by param `n` — MUST NOT be dropped!
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Int,
+                        op: Op::Binary(BinaryOp::Div, ValueId(1), ValueId(0)),
+                    },
+                    // Redundant pure expression whose cost drops (`abs(abs(n)) -> abs(n)`),
+                    // forcing `optimize_function` to actually emit rewritten IR.
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Int,
+                        op: Op::Intrinsic(Intrinsic::Abs, vec![ValueId(0)]),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Int,
+                        op: Op::Intrinsic(Intrinsic::Abs, vec![ValueId(3)]),
+                    },
+                ],
+                results: vec![ValueId(4)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+
+        let res = optimize_with_egraph(&module, RewriteMode::Exact, SaturateLimits::default())
+            .expect("exact egraph optimize");
+        assert!(
+            res.module
+                .entry
+                .body
+                .iter()
+                .any(|i| matches!(i.op, Op::Binary(BinaryOp::Div, _, _))),
+            "dead trapping integer division must survive Exact E-Graph optimization: {:?}",
+            res.module.entry.body
         );
     }
 }
