@@ -238,6 +238,239 @@ pub(crate) fn pack_rows_for_table(table: &TableElement, rows: &[Row]) -> Result<
     Ok(wide)
 }
 
+fn json_clean_f32(v: f32) -> serde_json::Value {
+    if !v.is_finite() {
+        return serde_json::json!(0.0);
+    }
+    // Format at `f32` precision first so `0.42_f32` emits `0.42` instead of `0.41999998688697815`.
+    let clean = format!("{v}").parse::<f64>().unwrap_or(0.0);
+    serde_json::Number::from_f64(clean)
+        .map_or_else(|| serde_json::json!(0.0), serde_json::Value::Number)
+}
+
+/// Decodes native structured `Rows<Struct>` protocol request rows emitted
+/// `to protocol` directly into canonical Creation Protocol JSON lines,
+/// eliminating JSON template assembly inside `.ent` Kernels.
+///
+/// This is the exact symmetric dual of [`pack_rows_for_table`]: it reads any
+/// Shell-defined struct by standard Creation Protocol field names (`id`, `op`,
+/// `raw`, `name`, `node`, `member`, `kernel`, `text`, `value_kind`, `value`,
+/// `vec.{x,y,z,w}`, `enabled`, `clear`, `list`, plus any extra non-empty string
+/// or true bool fields) and ignores absent columns. Inactive rows (`op == ""`
+/// and `raw == ""`) are skipped.
+pub(crate) fn decode_protocol_requests(data: &FieldData, names: &[String]) -> Vec<String> {
+    let scalars = data.schema().scalars();
+    if names.len() != scalars.len() {
+        return Vec::new();
+    }
+    let row_count = data.domain().count();
+    let mut out = Vec::new();
+
+    for row_idx in 0..row_count {
+        let Ok(words) = data.element(row_idx as u32) else {
+            continue;
+        };
+        let mut word_at = 0usize;
+        let mut str_runs: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
+        let mut str_order: Vec<&str> = Vec::new();
+        let mut ints: HashMap<&str, i32> = HashMap::new();
+        let mut floats: HashMap<&str, f32> = HashMap::new();
+        let mut bools: HashMap<&str, bool> = HashMap::new();
+        let mut bool_order: Vec<&str> = Vec::new();
+
+        for (col, &scalar) in names.iter().zip(scalars.iter()) {
+            let w_needed = match scalar {
+                Scalar::Long | Scalar::Double => 2,
+                Scalar::Bool | Scalar::Int | Scalar::Float => 1,
+            };
+            if word_at + w_needed > words.len() {
+                break;
+            }
+            let (field, char_idx) = parse_col_name(col);
+            match (scalar, char_idx) {
+                (Scalar::Int, Some(ci)) => {
+                    if !str_runs.contains_key(field) {
+                        str_order.push(field);
+                    }
+                    str_runs
+                        .entry(field)
+                        .or_default()
+                        .push((ci, words[word_at]));
+                }
+                (Scalar::Int, None) => {
+                    ints.insert(field, words[word_at] as i32);
+                }
+                (Scalar::Float, None) => {
+                    floats.insert(field, f32::from_bits(words[word_at]));
+                }
+                (Scalar::Bool, None) => {
+                    bool_order.push(field);
+                    bools.insert(field, words[word_at] != 0);
+                }
+                (Scalar::Long, None) => {
+                    let lo = u64::from(words[word_at]);
+                    let hi = u64::from(words[word_at + 1]);
+                    ints.insert(field, ((hi << 32) | lo) as i32);
+                }
+                (Scalar::Double, None) => {
+                    let lo = u64::from(words[word_at]);
+                    let hi = u64::from(words[word_at + 1]);
+                    floats.insert(field, f64::from_bits((hi << 32) | lo) as f32);
+                }
+                _ => {}
+            }
+            word_at += w_needed;
+        }
+
+        let mut strings: HashMap<&str, String> = HashMap::with_capacity(str_runs.len());
+        for (field, mut chars) in str_runs {
+            chars.sort_unstable_by_key(|(idx, _)| *idx);
+            let s: String = chars
+                .into_iter()
+                .take_while(|(_, w)| *w != 0)
+                .filter_map(|(_, w)| char::from_u32(w))
+                .collect();
+            strings.insert(field, s);
+        }
+
+        let id = ints.get("id").copied().unwrap_or(0);
+        let raw = strings.get("raw").map(|s| s.trim()).unwrap_or("");
+        if !raw.is_empty() {
+            if raw.starts_with('{') {
+                if let Ok(serde_json::Value::Object(parsed)) =
+                    serde_json::from_str::<serde_json::Value>(raw)
+                {
+                    if !parsed.contains_key("id") && id > 0 {
+                        let mut map = serde_json::Map::with_capacity(parsed.len() + 1);
+                        map.insert("id".to_owned(), serde_json::json!(id));
+                        for (k, v) in parsed {
+                            map.insert(k, v);
+                        }
+                        out.push(serde_json::Value::Object(map).to_string());
+                    } else {
+                        out.push(raw.to_owned());
+                    }
+                } else {
+                    out.push(raw.to_owned());
+                }
+            } else {
+                let mut map = serde_json::Map::with_capacity(2);
+                if id != 0 || ints.contains_key("id") {
+                    map.insert("id".to_owned(), serde_json::json!(id));
+                }
+                map.insert("op".to_owned(), serde_json::Value::String(raw.to_owned()));
+                out.push(serde_json::Value::Object(map).to_string());
+            }
+            continue;
+        }
+
+        let op = strings.get("op").map(|s| s.trim()).unwrap_or("");
+        if op.is_empty() {
+            continue;
+        }
+
+        let mut map = serde_json::Map::with_capacity(6);
+        if id != 0 || ints.contains_key("id") {
+            map.insert("id".to_owned(), serde_json::json!(id));
+        }
+        map.insert("op".to_owned(), serde_json::Value::String(op.to_owned()));
+
+        match op {
+            "compose" => {
+                let mut edit = serde_json::Map::with_capacity(3);
+                if let Some(node) = strings.get("node").filter(|s| !s.is_empty()) {
+                    edit.insert("node".to_owned(), serde_json::Value::String(node.clone()));
+                }
+                if let Some(member) = strings.get("member").filter(|s| !s.is_empty()) {
+                    edit.insert(
+                        "member".to_owned(),
+                        serde_json::Value::String(member.clone()),
+                    );
+                }
+                if bools.get("clear").copied().unwrap_or(false) {
+                    edit.insert("text".to_owned(), serde_json::Value::Null);
+                } else {
+                    let text = strings.get("text").cloned().unwrap_or_default();
+                    edit.insert("text".to_owned(), serde_json::Value::String(text));
+                }
+                map.insert(
+                    "edits".to_owned(),
+                    serde_json::Value::Array(vec![serde_json::Value::Object(edit)]),
+                );
+            }
+            "param" => {
+                if let Some(name) = strings.get("name").filter(|s| !s.is_empty()) {
+                    map.insert("name".to_owned(), serde_json::Value::String(name.clone()));
+                }
+                let vk = ints.get("value_kind").copied().unwrap_or_else(|| {
+                    if floats.contains_key("value") {
+                        0
+                    } else if bools.contains_key("enabled") {
+                        2
+                    } else {
+                        0
+                    }
+                });
+                let val_f = floats.get("value").copied().unwrap_or(0.0);
+                let vx = floats.get("vec.x").copied().unwrap_or(0.0);
+                let vy = floats.get("vec.y").copied().unwrap_or(0.0);
+                let vz = floats.get("vec.z").copied().unwrap_or(0.0);
+                let vw = floats.get("vec.w").copied().unwrap_or(1.0);
+                let jval = match vk {
+                    1 => serde_json::json!(val_f.round() as i64),
+                    2 => {
+                        let b = bools.get("enabled").copied().unwrap_or(val_f > 0.5);
+                        serde_json::Value::Bool(b)
+                    }
+                    3 => serde_json::Value::Array(vec![json_clean_f32(vx), json_clean_f32(vy)]),
+                    4 => serde_json::Value::Array(vec![
+                        json_clean_f32(vx),
+                        json_clean_f32(vy),
+                        json_clean_f32(vz),
+                    ]),
+                    5 => serde_json::Value::Array(vec![
+                        json_clean_f32(vx),
+                        json_clean_f32(vy),
+                        json_clean_f32(vz),
+                        json_clean_f32(vw),
+                    ]),
+                    _ => json_clean_f32(val_f),
+                };
+                map.insert("value".to_owned(), jval);
+            }
+            _ => {
+                for &field in &str_order {
+                    if field == "op" || field == "raw" {
+                        continue;
+                    }
+                    if let Some(s) = strings.get(field).filter(|s| !s.is_empty()) {
+                        map.insert(field.to_owned(), serde_json::Value::String(s.clone()));
+                    }
+                }
+                if op == "thumbs" {
+                    let on = bools
+                        .get("enabled")
+                        .copied()
+                        .unwrap_or_else(|| floats.get("value").copied().unwrap_or(0.0) > 0.5);
+                    map.insert("enabled".to_owned(), serde_json::Value::Bool(on));
+                }
+                for &field in &bool_order {
+                    if field == "clear" || field == "enabled" {
+                        continue;
+                    }
+                    if bools.get(field).copied().unwrap_or(false) {
+                        map.insert(field.to_owned(), serde_json::Value::Bool(true));
+                    }
+                }
+            }
+        }
+
+        out.push(serde_json::Value::Object(map).to_string());
+    }
+
+    out
+}
+
 /// Builds a neutral 1x1 black `Image` when thumbnail previews are disabled (`0.00 ms` steady-state).
 pub(crate) fn empty_thumbs_image() -> Image {
     Image::from_pixels(1, 1, vec![[0.0, 0.0, 0.0, 1.0]]).expect("1x1 fallback image")

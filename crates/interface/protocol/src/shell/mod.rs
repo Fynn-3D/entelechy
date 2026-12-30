@@ -25,14 +25,19 @@ use entelechy_kernel::{
     Context, Handle,
     clock::{self, Moment},
 };
-use entelechy_session::{Change, Kept, Origin, Session, ShellRoute, Store, TableElement, Warm};
+use entelechy_session::{
+    Change, Kept, Origin, ProtocolOutput, Session, ShellRoute, Store, TableElement, Warm,
+};
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
 use self::dispatch::{
     ComposeDragKey, UndoEntry, execute_protocol_line_with_state, extract_reply_error,
 };
-use self::fields::{Row, SEED_PNG_1X1, ThumbAtlasState, empty_thumbs_image, pack_rows_for_table};
+use self::fields::{
+    Row, SEED_PNG_1X1, ThumbAtlasState, decode_protocol_requests, empty_thumbs_image,
+    pack_rows_for_table,
+};
 use self::meta::{CachedGraphMeta, GraphStamp, params_signature};
 use self::project::{
     StatusSnapshot, WorldTable, build_edges_rows, build_kernels_rows, build_nodes_rows,
@@ -545,60 +550,67 @@ impl ShellBridge {
         // 5. Read `to stage` input/viewport routing for the next frame.
         self.route = self.session.stage_route_of(&report).unwrap_or_default();
 
-        // 6. Execute any newly changed `to protocol` JSON request line(s).
+        // 6. Execute any newly changed `to protocol` request(s) (typed `Rows<Struct>` or legacy `Rows<Int>` text).
         let mut mutated = false;
         let mut fast_param_only = true;
-        if let Some(raw_cmd) = self.session.protocol_request_of(&report) {
-            let trimmed = raw_cmd.trim();
-            if trimmed.is_empty() {
+        if let Some(proto_out) = self.session.protocol_output_of(&report) {
+            let lines: Vec<String> = match proto_out {
+                ProtocolOutput::Text(raw) => raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                ProtocolOutput::Table { data, names } => decode_protocol_requests(&data, &names),
+            };
+            if lines.is_empty() {
                 self.last_cmd = None;
-            } else if self.last_cmd.as_deref() != Some(trimmed) {
-                self.last_cmd = Some(trimmed.to_owned());
-                let mut last_reply = String::new();
-                for line in trimmed.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
+            } else {
+                let joined = lines.join("\n");
+                if self.last_cmd.as_deref() != Some(joined.as_str()) {
+                    self.last_cmd = Some(joined);
+                    let mut last_reply = String::new();
+                    for line in &lines {
+                        let op_name = crate::parse_request(line)
+                            .ok()
+                            .and_then(|(_, req)| {
+                                req.get("op").and_then(Json::as_str).map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "raw".to_owned());
+                        if op_name != "param" {
+                            fast_param_only = false;
+                        }
+                        let t0 = clock::now();
+                        let reply = execute_protocol_line_with_state(
+                            target,
+                            target_play.as_deref_mut(),
+                            target_view,
+                            target_picture,
+                            line,
+                            &mut self.undo_stack,
+                            &mut self.redo_stack,
+                            &mut self.thumbs_enabled,
+                            Some(&mut self.last_compose_drag),
+                        );
+                        let ms = clock::since(t0).as_secs_f32() * 1000.0;
+                        self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
+                        last_reply = reply;
+                        mutated = true;
                     }
-                    let op_name = crate::parse_request(line)
-                        .ok()
-                        .and_then(|(_, req)| {
-                            req.get("op").and_then(Json::as_str).map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| "raw".to_owned());
-                    if op_name != "param" {
-                        fast_param_only = false;
+                    if !last_reply.is_empty() {
+                        self.last_proto_error = extract_reply_error(&last_reply);
+                        let _ = self.session.feed_protocol_reply(&last_reply);
                     }
-                    let t0 = clock::now();
-                    let reply = execute_protocol_line_with_state(
-                        target,
-                        target_play.as_deref_mut(),
-                        target_view,
-                        target_picture,
-                        line,
-                        &mut self.undo_stack,
-                        &mut self.redo_stack,
-                        &mut self.thumbs_enabled,
-                        Some(&mut self.last_compose_drag),
-                    );
-                    let ms = clock::since(t0).as_secs_f32() * 1000.0;
-                    self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
-                    last_reply = reply;
-                    mutated = true;
-                }
-                if !last_reply.is_empty() {
-                    self.last_proto_error = extract_reply_error(&last_reply);
-                    let _ = self.session.feed_protocol_reply(&last_reply);
-                }
-                if mutated {
-                    // Refresh projected Typed Fields promptly on the next step,
-                    // without forcing 60 Hz thumbnail readbacks or full timing
-                    // repacks during continuous scalar/color slider drags.
-                    self.last_param_sig = 0;
-                    self.last_dirty = None;
-                    if !fast_param_only {
-                        self.last_status_tick = None;
-                        self.last_thumb_tick = None;
+                    if mutated {
+                        // Refresh projected Typed Fields promptly on the next step,
+                        // without forcing 60 Hz thumbnail readbacks or full timing
+                        // repacks during continuous scalar/color slider drags.
+                        self.last_param_sig = 0;
+                        self.last_dirty = None;
+                        if !fast_param_only {
+                            self.last_status_tick = None;
+                            self.last_thumb_tick = None;
+                        }
                     }
                 }
             }

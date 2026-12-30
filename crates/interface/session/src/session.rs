@@ -2460,18 +2460,73 @@ impl Session {
     }
 
     /// Reads the Shell's Creation Protocol request text emitted `to protocol`
-    /// in `report` (characters up to the first `0`), if declared.
+    /// in `report` (characters up to the first `0`), if declared as `Rows<Int>`.
     pub fn protocol_request_of(&mut self, report: &Report) -> Option<String> {
+        match self.protocol_output_of(report)? {
+            crate::ProtocolOutput::Text(text) => Some(text),
+            crate::ProtocolOutput::Table { .. } => None,
+        }
+    }
+
+    /// Reads whatever a Shell emitted `to protocol` in `report`: either legacy
+    /// UTF-8 JSON text (`Rows<Int>`) or native structured request row(s)
+    /// (`Rows<Struct>`) together with their compiled column names.
+    pub fn protocol_output_of(&mut self, report: &Report) -> Option<crate::ProtocolOutput> {
+        let output_name = self
+            .world
+            .backing
+            .presented_output(crate::devices::PROTOCOL)?
+            .to_owned();
         let handle = self.presented(report, crate::devices::PROTOCOL)?;
         self.runtime.materialize(handle).ok()?;
-        let data = self.runtime.host().data(handle).ok()?;
-        Some(
-            data.values()
+        let data = self.runtime.host().data(handle).ok()?.clone();
+        if data.schema().scalars() == [entelechy_kernel::Scalar::Int] {
+            let text: String = data
+                .values()
                 .iter()
                 .take_while(|&&word| word != 0)
                 .filter_map(|&word| char::from_u32(word))
-                .collect(),
-        )
+                .collect();
+            return Some(crate::ProtocolOutput::Text(text));
+        }
+        let graph = self.world.backing.graph()?;
+        let src = graph
+            .outputs
+            .iter()
+            .find(|(name, _)| name == &output_name)
+            .map(|(_, src)| src)?;
+        let names = match src {
+            entelechy_graph::Source::Node { node, port } => {
+                let gnode = graph.nodes.iter().find(|n| &n.id == node)?;
+                let version = self.runtime.kernel(&gnode.kernel)?;
+                let declared = version
+                    .manifest()
+                    .outputs
+                    .iter()
+                    .find(|p| &p.name == port)?;
+                let native;
+                let structs: &[entelechy_ir::StructDef] = match (version.module(), version.native())
+                {
+                    (Some(module), _) => &module.structs,
+                    (None, Some(op)) => {
+                        native = op.structs();
+                        &native
+                    }
+                    (None, None) => &[],
+                };
+                entelechy_ir::number_names(declared.element(), structs)?
+            }
+            #[cfg(feature = "documents")]
+            entelechy_graph::Source::External(inp) => {
+                crate::observe::input_element_names(Some(graph), &self.runtime, handle, inp).ok()?
+            }
+            #[cfg(not(feature = "documents"))]
+            entelechy_graph::Source::External(_) => return None,
+        };
+        if names.len() != data.schema().scalars().len() || names.iter().all(|n| n.is_empty()) {
+            return None;
+        }
+        Some(crate::ProtocolOutput::Table { data, names })
     }
 
     /// Shared handle to the currently loaded graph, for identity checks.

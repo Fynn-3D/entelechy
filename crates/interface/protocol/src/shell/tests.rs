@@ -1973,3 +1973,276 @@ fn respond_line_with_play_handles_window_pause_and_preview_uniformly() {
     assert_eq!(v3["ok"]["preview"], Json::Null, "{r3}");
     assert!(play.preview_node().is_none());
 }
+
+#[test]
+fn shell_emits_typed_struct_protocol_requests_without_json_templates() {
+    use entelechy_kernel::Value;
+    const TYPED_TARGET: &str = r#"
+param gain: Float = 0.25;
+param tint: Vec4 = vec4(0.1, 0.2, 0.3, 1.0);
+
+kernel demo.fill@1 {
+    requires { field.write; }
+    param gain: Float = 0.25;
+    param tint: Vec4 = vec4(0.1, 0.2, 0.3, 1.0);
+    output result: Image;
+    compute {
+        return vec4(gain * tint.x, tint.y, tint.z, tint.w);
+    }
+}
+
+node main: demo.fill@1 {
+    gain = gain;
+    tint = tint;
+    domain = vec2(4, 4);
+}
+output result <- main.result;
+"#;
+
+    const TYPED_SHELL: &str = r#"
+struct ProtoCmd {
+    id: Int;
+    op: [Int; 16];
+    name: [Int; 24];
+    node: [Int; 20];
+    member: [Int; 24];
+    text: [Int; 64];
+    raw: [Int; 32];
+    value_kind: Int;
+    value: Float;
+    vec: Vec4;
+    enabled: Bool;
+    clear: Bool;
+    list: Bool;
+}
+
+input world: Image = stage;
+input reply: Rows<Int> = protocol;
+
+kernel shell.typed_cmd@1 {
+    requires { field.read; field.write; }
+    param step: Int = 0;
+    output result: Rows<ProtoCmd>;
+    compute {
+        let z16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let z20 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let z24 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let z32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let z64 = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ];
+        let base = ProtoCmd {
+            id: 0, op: z16, name: z24, node: z20, member: z24, text: z64, raw: z32,
+            value_kind: 0, value: 0.0, vec: vec4(0.0, 0.0, 0.0, 1.0),
+            enabled: false, clear: false, list: false
+        };
+        if step == 1 {
+            // param gain = 0.75
+            let op_p = [112, 97, 114, 97, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let nm_g = [103, 97, 105, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            return ProtoCmd { ..base, id: 1, op: op_p, name: nm_g, value_kind: 0, value: 0.75 };
+        }
+        if step == 2 {
+            // param tint = [0.9, 0.5, 0.25, 0.8]
+            let op_p = [112, 97, 114, 97, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let nm_t = [116, 105, 110, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            return ProtoCmd { ..base, id: 2, op: op_p, name: nm_t, value_kind: 5, vec: vec4(0.9, 0.5, 0.25, 0.8) };
+        }
+        if step == 3 {
+            // thumbs enabled = true
+            let op_t = [116, 104, 117, 109, 98, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            return ProtoCmd { ..base, id: 3, op: op_t, enabled: true };
+        }
+        if step == 4 {
+            // raw shorthand op: "status"
+            let raw_s = [115, 116, 97, 116, 117, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            return ProtoCmd { ..base, id: 4, raw: raw_s };
+        }
+        if step == 5 {
+            // compose node-local param edit: main.gain = 0.5;
+            let op_c = [99, 111, 109, 112, 111, 115, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let nd_m = [109, 97, 105, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mb_g = [103, 97, 105, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let tx_g = [
+                103, 97, 105, 110, 32, 61, 32, 48, 46, 53, 59, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ];
+            return ProtoCmd { ..base, id: 5, op: op_c, node: nd_m, member: mb_g, text: tx_g };
+        }
+        return base;
+    }
+}
+
+kernel shell.pass@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+param step: Int = 0;
+node cmd: shell.typed_cmd@1 { step = step; domain = 1; }
+node view: shell.pass@1 { world <- world; domain = vec2(4, 4); }
+output result <- view.result;
+output proto_cmd <- cmd.result to protocol;
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let target_store = make_memory_scene("/typed_target/scene.esn", TYPED_TARGET);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/typed_target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+    let ctx = Context {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        ..Context::default()
+    };
+    let target_report = target.evaluate(&ctx).expect("eval target");
+    let target_pic = target.picture_of(&target_report).expect("pic");
+
+    let shell_store = make_memory_scene("/typed_shell/scene.esn", TYPED_SHELL);
+    let mut bridge = ShellBridge::open_on_warm(
+        &warm,
+        shell_store,
+        Path::new("/typed_shell/scene.esn"),
+        None,
+    )
+    .expect("open typed shell");
+    let view = View {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    // Step 0: inactive row -> zero mutation.
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(!mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 0 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 0 inactive"),
+    }
+
+    // Step 1: typed float `param` -> gain = 0.75.
+    bridge
+        .session
+        .set_param("step", Value::Int(1))
+        .expect("step 1");
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 1 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 1 inactive"),
+    }
+    assert_eq!(target.params().get("gain"), Some(&Value::Float(0.75)));
+
+    // Step 2: typed Vec4 `param` -> tint = [0.9, 0.5, 0.25, 0.8] with clean decimals!
+    bridge
+        .session
+        .set_param("step", Value::Int(2))
+        .expect("step 2");
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 2 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 2 inactive"),
+    }
+    assert_eq!(
+        target.params().get("tint"),
+        Some(&Value::Vec4([0.9, 0.5, 0.25, 0.8]))
+    );
+    let latest_req = bridge.proto_log.back().expect("logged param").req.as_str();
+    assert!(
+        latest_req.contains("[0.9,0.5,0.25,0.8]"),
+        "expected clean f32 decimals in wire req, got: {latest_req}"
+    );
+
+    // Step 3: typed `thumbs` toggle -> enabled = true.
+    bridge
+        .session
+        .set_param("step", Value::Int(3))
+        .expect("step 3");
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 3 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 3 inactive"),
+    }
+    assert!(bridge.thumbs_enabled);
+
+    // Step 4: typed `raw` shorthand `"status"` -> wrapped with `"id":4,"op":"status"`.
+    bridge
+        .session
+        .set_param("step", Value::Int(4))
+        .expect("step 4");
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 4 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 4 inactive"),
+    }
+    let last = bridge.proto_log.back().expect("logged raw status");
+    assert_eq!(last.op, "status");
+    assert!(last.ok, "raw status should succeed: {}", last.rep);
+
+    // Step 5: typed `compose` member edit -> updates node `main.gain = 0.5;` cleanly!
+    bridge
+        .session
+        .set_param("step", Value::Int(5))
+        .expect("step 5");
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { mutated, .. } => assert!(mutated),
+        ShellStepOutcome::Fallback { new_error } => panic!("step 5 fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("step 5 inactive"),
+    }
+    let last_c = bridge.proto_log.back().expect("logged compose");
+    assert_eq!(last_c.op, "compose");
+    assert!(last_c.ok, "typed compose should succeed: {}", last_c.rep);
+    assert!(target.is_dirty());
+}

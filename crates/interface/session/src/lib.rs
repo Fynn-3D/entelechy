@@ -28,6 +28,23 @@ mod devices;
 mod memory;
 pub mod multiverse;
 pub use devices::ShellRoute;
+
+/// What a Shell emitted `to protocol` in a frame report: either UTF-8 JSON
+/// request text (`Rows<Int>`) or native structured request row(s) (`Rows<Struct>`)
+/// paired with their compiled field names.
+#[derive(Clone, Debug)]
+pub enum ProtocolOutput {
+    /// Raw UTF-8 JSON request line(s) encoded as `Rows<Int>` up to the first `0`.
+    Text(String),
+    /// Native structured request row(s) (`Rows<Struct>`), avoiding JSON
+    /// serialization inside `.ent` Kernels.
+    Table {
+        /// Materialized row storage.
+        data: entelechy_kernel::FieldData,
+        /// Flattened field names matching `data.schema()` in layout order.
+        names: Vec<String>,
+    },
+}
 pub use multiverse::stage as multiverse_stage;
 #[cfg(feature = "documents")]
 mod observe;

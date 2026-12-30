@@ -40,6 +40,12 @@ fn text(shape: Shape, schema: &Schema) -> bool {
     shape == Shape::Rows && schema.scalars() == [Scalar::Int]
 }
 
+/// Creation Protocol request output: either UTF-8 JSON request text (`Rows<Int>`)
+/// or structured typed request row(s) (`Rows<Struct>` with at least two scalar fields).
+fn protocol_request(shape: Shape, schema: &Schema) -> bool {
+    shape == Shape::Rows && (schema.scalars() == [Scalar::Int] || schema.scalars().len() >= 2)
+}
+
 /// The system clipboard: text, put on it after a commit that changed it,
 /// and read from it when it changes.
 pub const CLIPBOARD: &str = "clipboard";
@@ -135,8 +141,8 @@ pub const DEVICES: [Device; 7] = [
         name: PROTOCOL,
         every_frame: false,
         takes: Some(Port {
-            says: "JSON request text, a `Rows<Int>` of characters to the first 0",
-            fits: text,
+            says: "JSON request text (`Rows<Int>`) or typed Creation Protocol request row(s) (`Rows<Struct>`)",
+            fits: protocol_request,
         }),
         gives: Some(Port {
             says: "JSON reply text, a `Rows<Int>` of characters and a 0 after the last",
@@ -254,7 +260,12 @@ mod tests {
         assert_eq!(fault(STAGE, Shape::Rows, &schema(&[float])), None);
         assert!(fault(STAGE, Shape::Grid, &schema(&[float; 4])).is_some());
         assert_eq!(fault(PROTOCOL, Shape::Rows, &schema(&[Scalar::Int])), None);
+        assert_eq!(
+            fault(PROTOCOL, Shape::Rows, &schema(&[Scalar::Int, Scalar::Int])),
+            None
+        );
         assert!(fault(PROTOCOL, Shape::Rows, &schema(&[float])).is_some());
+        assert!(fault(PROTOCOL, Shape::Grid, &schema(&[Scalar::Int, Scalar::Int])).is_some());
         assert!(
             fault(PROGRESS, Shape::Rows, &schema(&[Scalar::Int]))
                 .unwrap()

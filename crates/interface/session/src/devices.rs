@@ -48,7 +48,11 @@ pub(crate) fn every_frame(device: &str) -> bool {
 /// `schema`.
 pub(crate) fn fits_output(device: &str, shape: Shape, schema: &Schema) -> bool {
     match device {
-        CLIPBOARD | PROTOCOL => shape == Shape::Rows && schema.scalars() == [Scalar::Int],
+        CLIPBOARD => shape == Shape::Rows && schema.scalars() == [Scalar::Int],
+        PROTOCOL => {
+            shape == Shape::Rows
+                && (schema.scalars() == [Scalar::Int] || schema.scalars().len() >= 2)
+        }
         SOUND => {
             shape == Shape::Rows
                 && (1..=2).contains(&schema.scalars().len())
