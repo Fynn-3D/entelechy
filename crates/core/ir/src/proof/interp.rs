@@ -8,6 +8,9 @@ use crate::{
 };
 
 use super::additive::{apply_additive_bounds, extract_additive_loop_bounds, intervals_equal};
+use super::contract::{
+    FnContractSpec, apply_verified_ensures_to_result, apply_verified_requires_to_args,
+};
 use super::interval::{AbsBool, AbsScalar, AbsVal, Interval};
 use super::octagon::{OctVar, Octagon};
 use super::{FunctionSafety, ProofAssumptions, SafetyFacts};
@@ -30,6 +33,8 @@ struct ScopeSafety {
     unsafe_sub: BTreeSet<ValueId>,
     safe_at: BTreeSet<ValueId>,
     unsafe_at: BTreeSet<ValueId>,
+    safe_ovf: BTreeSet<ValueId>,
+    unsafe_ovf: BTreeSet<ValueId>,
 }
 
 impl ScopeSafety {
@@ -46,6 +51,11 @@ impl ScopeSafety {
                 .copied()
                 .collect(),
             in_bounds_rows_at: self.safe_at.difference(&self.unsafe_at).copied().collect(),
+            no_overflow_int: self
+                .safe_ovf
+                .difference(&self.unsafe_ovf)
+                .copied()
+                .collect(),
         }
     }
 }
@@ -109,6 +119,7 @@ pub(super) struct IntervalInterp<'a> {
     safety: HashMap<FnScope, ScopeSafety>,
     summaries: HashMap<usize, Vec<FnSummaryEntry>>,
     widened_summaries: HashMap<usize, WidenedSummaryEntry>,
+    verified_contracts: HashMap<usize, Vec<FnContractSpec>>,
 }
 
 impl<'a> IntervalInterp<'a> {
@@ -131,6 +142,7 @@ impl<'a> IntervalInterp<'a> {
             safety: HashMap::new(),
             summaries: HashMap::new(),
             widened_summaries: HashMap::new(),
+            verified_contracts: HashMap::new(),
         }
     }
 
@@ -141,6 +153,16 @@ impl<'a> IntervalInterp<'a> {
 
     pub(super) fn with_record_calls(mut self) -> Self {
         self.record_calls = true;
+        self
+    }
+
+    pub(super) fn with_verified_contracts(mut self, specs: &[FnContractSpec]) -> Self {
+        for spec in specs {
+            self.verified_contracts
+                .entry(spec.fn_index)
+                .or_default()
+                .push(spec.clone());
+        }
         self
     }
 
@@ -204,6 +226,15 @@ impl<'a> IntervalInterp<'a> {
             entry.safe_at.insert(id);
         } else {
             entry.unsafe_at.insert(id);
+        }
+    }
+
+    fn record_overflow_safety(&mut self, id: ValueId, safe: bool) {
+        let entry = self.safety.entry(self.scope).or_default();
+        if safe {
+            entry.safe_ovf.insert(id);
+        } else {
+            entry.unsafe_ovf.insert(id);
         }
     }
 
@@ -418,6 +449,27 @@ impl<'a> IntervalInterp<'a> {
             oct.add_ge(OctVar::Count(i as u32), 0);
             oct.add_le(OctVar::Count(i as u32), i64::from(i32::MAX));
         }
+
+        // When executing a helper function that has statically verified
+        // `requires` contracts, tighten its incoming arguments and relational
+        // context with those preconditions so even widened summaries retain
+        // contract-proved bounds for check elision.
+        let mut effective_args: Vec<AbsVal> = args.to_vec();
+        let mut effective_rel = rel.clone();
+        if let FnScope::Helper(fn_idx) = scope
+            && let Some(specs) = self.verified_contracts.get(&fn_idx)
+        {
+            for spec in specs {
+                apply_verified_requires_to_args(
+                    func,
+                    spec,
+                    &mut effective_args,
+                    &mut effective_rel,
+                );
+            }
+        }
+        let args = effective_args.as_slice();
+        let rel = &effective_rel;
 
         // Pre-scan `Op::Arg` definitions so interprocedural relational facts and
         // caller-proved bounds can be attached before any instruction runs.
@@ -646,6 +698,7 @@ impl<'a> IntervalInterp<'a> {
                     let a_const = ai.is_finite() && ai.lo == ai.hi;
                     let (alo, _) = oct_and_iv_bounds(oct, OctVar::Value(*a), ai);
                     let no_overflow = alo.is_some_and(|lo| lo > i64::from(i32::MIN));
+                    self.record_overflow_safety(inst.id, no_overflow);
                     if !self.strict_wrapping || no_overflow {
                         if !a_const && oct.contains(OctVar::Value(*a)) {
                             oct.set_neg_offset(OctVar::Value(inst.id), OctVar::Value(*a), 0);
@@ -654,27 +707,39 @@ impl<'a> IntervalInterp<'a> {
                     } else {
                         AbsVal::scalar(Interval::i32_range())
                     }
-                } else if self.strict_wrapping && inst.ty.is_int_kind() {
-                    let safe_neg = |s: AbsScalar| {
-                        let neg = s.neg();
-                        let fits = if inst.ty.is_64bit() {
-                            neg.iv.is_finite()
-                                && neg.iv.lo >= -9007199254740991.0
-                                && neg.iv.hi <= 9007199254740991.0
+                } else if inst.ty.is_int_kind() {
+                    let expected_lanes = inst.ty.lanes().map_or(1, |(n, _)| usize::from(n));
+                    let mut lanes_checked = 0usize;
+                    let mut all_safe = true;
+                    let is_64 = inst.ty.is_64bit();
+                    let strict = self.strict_wrapping;
+                    let res = va.map_abs(&mut |s| {
+                        lanes_checked += 1;
+                        let fits = if is_64 {
+                            s.iv.is_finite()
+                                && s.iv.lo >= -9_007_199_254_740_991.0
+                                && s.iv.hi <= 9_007_199_254_740_991.0
                         } else {
-                            neg.iv.is_finite()
-                                && neg.iv.lo >= f64::from(i32::MIN)
-                                && neg.iv.hi <= f64::from(i32::MAX)
+                            s.iv.is_finite()
+                                && s.iv.lo > f64::from(i32::MIN)
+                                && s.iv.hi <= f64::from(i32::MAX)
                         };
-                        if fits {
-                            neg
-                        } else if inst.ty.is_64bit() {
+                        if !fits {
+                            all_safe = false;
+                        }
+                        if !strict || fits {
+                            s.neg()
+                        } else if is_64 {
                             AbsScalar::from_interval(Interval::i64_range())
                         } else {
                             AbsScalar::from_interval(Interval::i32_range())
                         }
-                    };
-                    va.map_abs(&mut |s| safe_neg(s))
+                    });
+                    self.record_overflow_safety(
+                        inst.id,
+                        all_safe && lanes_checked == expected_lanes,
+                    );
+                    res
                 } else {
                     va.map_abs(&mut |s| s.neg())
                 }
@@ -788,6 +853,9 @@ impl<'a> IntervalInterp<'a> {
                         BinaryOp::Sub => {
                             if inst.ty == Type::Int {
                                 oct.set_const(OctVar::Value(inst.id), 0);
+                            }
+                            if inst.ty.is_int_kind() {
+                                self.record_overflow_safety(inst.id, true);
                             }
                             return va.map_scalars(&mut |x| {
                                 if x.is_finite() {
@@ -995,31 +1063,27 @@ impl<'a> IntervalInterp<'a> {
                 rel: rel.clone(),
             });
         }
-        if !self.record_calls
+        let mut ret = if !self.record_calls
             && let Some(cached) = self.summaries.get(&callee_idx).and_then(|list| {
                 list.iter()
                     .find(|e| e.rel == rel && abs_slice_exact_eq(&e.args, &cv))
                     .map(|e| e.results.clone())
-            })
-        {
+            }) {
             self.fn_summary_hits += 1;
-            return cached
+            cached
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
-        }
-        if !self.record_calls
+                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
+        } else if !self.record_calls
             && let Some(wide) = self.widened_summaries.get(&callee_idx)
             && abs_slice_subsumes(&wide.args, &cv)
         {
             self.fn_summary_hits += 1;
-            return wide
-                .results
+            wide.results
                 .first()
                 .cloned()
-                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
-        }
-        if let Some(func) = self.module.functions.get(callee_idx) {
+                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
+        } else if let Some(func) = self.module.functions.get(callee_idx) {
             let per_fn_saturated = self
                 .summaries
                 .get(&callee_idx)
@@ -1065,27 +1129,33 @@ impl<'a> IntervalInterp<'a> {
                         steps: next_steps,
                     },
                 );
-                return res
-                    .into_iter()
+                res.into_iter()
                     .next()
-                    .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()));
+                    .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
+            } else {
+                self.total_call_evals += 1;
+                let res = self.eval_function_in(FnScope::Helper(callee_idx), func, &cv, &rel);
+                let list = self.summaries.entry(callee_idx).or_default();
+                if list.len() < MAX_SUMMARIES_PER_FN {
+                    list.push(FnSummaryEntry {
+                        args: cv,
+                        rel,
+                        results: res.clone(),
+                    });
+                }
+                res.into_iter()
+                    .next()
+                    .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
             }
-            self.total_call_evals += 1;
-            let res = self.eval_function_in(FnScope::Helper(callee_idx), func, &cv, &rel);
-            let list = self.summaries.entry(callee_idx).or_default();
-            if list.len() < MAX_SUMMARIES_PER_FN {
-                list.push(FnSummaryEntry {
-                    args: cv,
-                    rel,
-                    results: res.clone(),
-                });
-            }
-            res.into_iter()
-                .next()
-                .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
         } else {
             self.abstract_of_type(inst.ty, Interval::top())
+        };
+        if let Some(specs) = self.verified_contracts.get(&callee_idx) {
+            for spec in specs {
+                apply_verified_ensures_to_result(inst.ty, spec, &mut ret);
+            }
         }
+        ret
     }
 
     #[inline(never)]
@@ -1504,20 +1574,80 @@ impl<'a> IntervalInterp<'a> {
             }
         };
         match op {
-            BinaryOp::Add => a.zip_scalars(b, &mut |x, y| bound_int(x.add(y))),
-            BinaryOp::Sub => a.zip_scalars(b, &mut |x, y| bound_int(x.sub(y))),
-            BinaryOp::Mul => a.zip_abs(b, &mut |x, y| {
-                let mut m = x.mul(y);
-                let orig = m.iv;
-                m.iv = bound_int(orig);
-                if strict && ty.is_int_kind() && (m.iv.lo != orig.lo || m.iv.hi != orig.hi) {
-                    m.nonzero = false;
-                    m.min_abs = 0.0;
-                } else if m.iv.contains_zero() && !m.nonzero {
-                    m.min_abs = 0.0;
+            BinaryOp::Add | BinaryOp::Sub => {
+                let is_int = ty.is_int_kind();
+                let is_64 = ty.is_64bit();
+                let expected_lanes = ty.lanes().map_or(1, |(n, _)| usize::from(n));
+                let mut lanes_checked = 0usize;
+                let mut all_safe = is_int;
+                let (a_tight, b_tight) = if ty == Type::Int {
+                    (
+                        tighten_scalar_int_with_oct(oct, a_id, a.as_interval()),
+                        tighten_scalar_int_with_oct(oct, b_id, b.as_interval()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let res = a.zip_scalars(b, &mut |x, y| {
+                    lanes_checked += 1;
+                    let xe = a_tight.unwrap_or(x);
+                    let ye = b_tight.unwrap_or(y);
+                    if is_int {
+                        let lane_ok = (ty == Type::Int && affine_no_overflow)
+                            || int_binop_no_overflow(op, is_64, xe, ye);
+                        if !lane_ok {
+                            all_safe = false;
+                        }
+                    }
+                    let raw = if op == BinaryOp::Add {
+                        xe.add(ye)
+                    } else {
+                        xe.sub(ye)
+                    };
+                    bound_int(raw)
+                });
+                if is_int {
+                    self.record_overflow_safety(id, all_safe && lanes_checked == expected_lanes);
                 }
-                m
-            }),
+                res
+            }
+            BinaryOp::Mul => {
+                let is_int = ty.is_int_kind();
+                let is_64 = ty.is_64bit();
+                let expected_lanes = ty.lanes().map_or(1, |(n, _)| usize::from(n));
+                let mut lanes_checked = 0usize;
+                let mut all_safe = is_int;
+                let (a_tight, b_tight) = if ty == Type::Int {
+                    (
+                        tighten_scalar_int_with_oct(oct, a_id, a.as_interval()),
+                        tighten_scalar_int_with_oct(oct, b_id, b.as_interval()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let res = a.zip_abs(b, &mut |x, y| {
+                    lanes_checked += 1;
+                    let xe = a_tight.unwrap_or(x.iv);
+                    let ye = b_tight.unwrap_or(y.iv);
+                    if is_int && !int_binop_no_overflow(BinaryOp::Mul, is_64, xe, ye) {
+                        all_safe = false;
+                    }
+                    let mut m = AbsScalar { iv: xe, ..x }.mul(AbsScalar { iv: ye, ..y });
+                    let orig = m.iv;
+                    m.iv = bound_int(orig);
+                    if strict && is_int && (m.iv.lo != orig.lo || m.iv.hi != orig.hi) {
+                        m.nonzero = false;
+                        m.min_abs = 0.0;
+                    } else if m.iv.contains_zero() && !m.nonzero {
+                        m.min_abs = 0.0;
+                    }
+                    m
+                });
+                if is_int {
+                    self.record_overflow_safety(id, all_safe && lanes_checked == expected_lanes);
+                }
+                res
+            }
             BinaryOp::Div | BinaryOp::Rem => {
                 self.div_sites_checked += 1;
                 let oct_nonzero = ty == Type::Int && oct.proves_nonzero(OctVar::Value(b_id));
@@ -1577,47 +1707,135 @@ impl<'a> IntervalInterp<'a> {
                 let _ = a_id;
                 res
             }
-            BinaryOp::BitAnd => a.zip_scalars(b, &mut |x, y| {
-                let x_nn = x.is_finite() && x.lo >= 0.0;
-                let y_nn = y.is_finite() && y.lo >= 0.0;
-                match (x_nn, y_nn) {
-                    (true, true) => Interval::range(0.0, x.hi.min(y.hi)),
-                    (true, false) => Interval::range(0.0, x.hi),
-                    (false, true) => Interval::range(0.0, y.hi),
-                    (false, false) => Interval::any_finite(),
-                }
-            }),
-            BinaryOp::Shl => a.zip_scalars(b, &mut |x, y| {
-                if x.is_finite() && y.is_finite() && x.lo >= 0.0 && y.lo >= 0.0 && y.hi <= 30.0 {
-                    let lo = x.lo.trunc() * (1u64 << (y.lo.trunc() as u32)) as f64;
-                    let hi = x.hi.trunc() * (1u64 << (y.hi.trunc() as u32)) as f64;
-                    if hi <= i32::MAX as f64 {
-                        return Interval::range(lo, hi);
+            BinaryOp::BitAnd => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    let x_nn = x.is_finite() && x.lo >= 0.0;
+                    let y_nn = y.is_finite() && y.lo >= 0.0;
+                    let clamp_hi = |h: f64| {
+                        if ty.scalar() == Some(Type::Int) {
+                            h.min(f64::from(i32::MAX))
+                        } else {
+                            h
+                        }
+                    };
+                    match (x_nn, y_nn) {
+                        (true, true) => Interval::range(0.0, clamp_hi(x.hi.min(y.hi))),
+                        (true, false) => Interval::range(0.0, clamp_hi(x.hi)),
+                        (false, true) => Interval::range(0.0, clamp_hi(y.hi)),
+                        (false, false) => int_fallback,
                     }
-                }
-                Interval::any_finite()
-            }),
-            BinaryOp::Shr => a.zip_scalars(b, &mut |x, y| {
-                if x.is_finite()
-                    && y.is_finite()
-                    && x.lo >= 0.0
-                    && x.hi <= i32::MAX as f64
-                    && y.lo >= 0.0
-                    && y.hi <= 31.0
-                {
-                    let lo = ((x.lo.trunc() as i64) >> (y.hi.trunc() as u32)) as f64;
-                    let hi = ((x.hi.trunc() as i64) >> (y.lo.trunc() as u32)) as f64;
-                    return Interval::range(lo, hi);
-                }
-                Interval::any_finite()
-            }),
-            BinaryOp::Ushr => a.zip_scalars(b, &mut |_, y| {
-                if y.is_finite() && y.lo >= 1.0 && y.hi <= 31.0 {
-                    Interval::range(0.0, f64::from(u32::MAX >> (y.lo.trunc() as u32)))
-                } else {
-                    Interval::any_finite()
-                }
-            }),
+                })
+            }
+            BinaryOp::BitOr => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    if ty.scalar() == Some(Type::Int)
+                        && x.is_finite()
+                        && y.is_finite()
+                        && x.lo >= 0.0
+                        && y.lo >= 0.0
+                        && x.hi <= f64::from(i32::MAX)
+                        && y.hi <= f64::from(i32::MAX)
+                    {
+                        let xm = x.hi.trunc() as u32;
+                        let ym = y.hi.trunc() as u32;
+                        let combined = xm | ym;
+                        let hi = if combined == 0 {
+                            0u32
+                        } else {
+                            u32::MAX >> combined.leading_zeros()
+                        };
+                        let lo = x.lo.trunc().max(y.lo.trunc());
+                        Interval::range(lo, f64::from(hi))
+                    } else {
+                        int_fallback
+                    }
+                })
+            }
+            BinaryOp::BitXor => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    if ty.scalar() == Some(Type::Int)
+                        && x.is_finite()
+                        && y.is_finite()
+                        && x.lo >= 0.0
+                        && y.lo >= 0.0
+                        && x.hi <= f64::from(i32::MAX)
+                        && y.hi <= f64::from(i32::MAX)
+                    {
+                        let xm = x.hi.trunc() as u32;
+                        let ym = y.hi.trunc() as u32;
+                        let combined = xm | ym;
+                        let hi = if combined == 0 {
+                            0u32
+                        } else {
+                            u32::MAX >> combined.leading_zeros()
+                        };
+                        Interval::range(0.0, f64::from(hi))
+                    } else {
+                        int_fallback
+                    }
+                })
+            }
+            BinaryOp::Shl => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    if x.is_finite() && y.is_finite() && x.lo >= 0.0 && y.lo >= 0.0 && y.hi <= 30.0
+                    {
+                        let lo = x.lo.trunc() * (1u64 << (y.lo.trunc() as u32)) as f64;
+                        let hi = x.hi.trunc() * (1u64 << (y.hi.trunc() as u32)) as f64;
+                        if hi <= i32::MAX as f64 {
+                            return Interval::range(lo, hi);
+                        }
+                    }
+                    int_fallback
+                })
+            }
+            BinaryOp::Shr => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    if ty.scalar() == Some(Type::Int)
+                        && x.is_finite()
+                        && y.is_finite()
+                        && x.lo >= f64::from(i32::MIN)
+                        && x.hi <= f64::from(i32::MAX)
+                        && y.lo >= 0.0
+                        && y.hi <= 31.0
+                    {
+                        let xlo = x.lo.trunc() as i32;
+                        let xhi = x.hi.trunc() as i32;
+                        let ylo = y.lo.trunc() as u32;
+                        let yhi = y.hi.trunc() as u32;
+                        let lo = (xlo >> ylo).min(xlo >> yhi);
+                        let hi = (xhi >> ylo).max(xhi >> yhi);
+                        return Interval::range(f64::from(lo), f64::from(hi));
+                    }
+                    int_fallback
+                })
+            }
+            BinaryOp::Ushr => {
+                let int_fallback = int_range_for(ty);
+                a.zip_scalars(b, &mut |x, y| {
+                    if ty.scalar() == Some(Type::Int)
+                        && y.is_finite()
+                        && y.lo >= 0.0
+                        && y.hi <= 31.0
+                    {
+                        let ylo = y.lo.trunc() as u32;
+                        let yhi = y.hi.trunc() as u32;
+                        if x.is_finite() && x.lo >= 0.0 && x.hi <= f64::from(i32::MAX) {
+                            let xlo = x.lo.trunc() as u32;
+                            let xhi = x.hi.trunc() as u32;
+                            return Interval::range(f64::from(xlo >> yhi), f64::from(xhi >> ylo));
+                        }
+                        if ylo >= 1 {
+                            return Interval::range(0.0, f64::from(u32::MAX >> ylo));
+                        }
+                    }
+                    int_fallback
+                })
+            }
             BinaryOp::Less => {
                 let (x, y) = (a.as_interval(), b.as_interval());
                 AbsVal::Bool(if x.is_finite() && y.is_finite() {
@@ -1673,7 +1891,6 @@ impl<'a> IntervalInterp<'a> {
             ),
             BinaryOp::And => AbsVal::Bool(a.as_bool().and(b.as_bool())),
             BinaryOp::Or => AbsVal::Bool(a.as_bool().or(b.as_bool())),
-            _ => a.zip_scalars(b, &mut |_, _| Interval::any_finite()),
         }
     }
 
@@ -2758,6 +2975,75 @@ fn oct_and_iv_bounds(oct: &mut Octagon, var: OctVar, iv: Interval) -> (Option<i6
         (a, b) => a.or(b),
     };
     (lo, hi)
+}
+
+fn tighten_scalar_int_with_oct(oct: &mut Octagon, id: ValueId, iv: Interval) -> Option<Interval> {
+    let var = OctVar::Value(id);
+    if !oct.contains(var) {
+        return None;
+    }
+    let (lo, hi) = oct_and_iv_bounds(oct, var, iv);
+    match (lo, hi) {
+        (Some(l), Some(h)) if l <= h && l >= i64::from(i32::MIN) && h <= i64::from(i32::MAX) => {
+            Some(Interval::range(l as f64, h as f64))
+        }
+        _ => None,
+    }
+}
+
+fn int_range_for(ty: Type) -> Interval {
+    match ty.scalar() {
+        Some(Type::Int) => Interval::i32_range(),
+        Some(Type::Long) => Interval::i64_range(),
+        _ => Interval::any_finite(),
+    }
+}
+
+/// Proves via exact 128-bit integer interval arithmetic that signed integer
+/// `op(x, y)` (`Add`, `Sub`, or `Mul`) cannot overflow the signed machine width.
+fn int_binop_no_overflow(op: BinaryOp, is_64: bool, x: Interval, y: Interval) -> bool {
+    const SAFE_F64_INT: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let (in_min, in_max, out_min, out_max) = if is_64 {
+        (
+            -SAFE_F64_INT,
+            SAFE_F64_INT,
+            i128::from(i64::MIN),
+            i128::from(i64::MAX),
+        )
+    } else {
+        (
+            f64::from(i32::MIN),
+            f64::from(i32::MAX),
+            i128::from(i32::MIN),
+            i128::from(i32::MAX),
+        )
+    };
+    if x.lo < in_min || x.hi > in_max || y.lo < in_min || y.hi > in_max {
+        return false;
+    }
+    let xlo = x.lo.floor() as i128;
+    let xhi = x.hi.ceil() as i128;
+    let ylo = y.lo.floor() as i128;
+    let yhi = y.hi.ceil() as i128;
+    if xlo > xhi || ylo > yhi {
+        return false;
+    }
+    let (rlo, rhi) = match op {
+        BinaryOp::Add => (xlo + ylo, xhi + yhi),
+        BinaryOp::Sub => (xlo - yhi, xhi - ylo),
+        BinaryOp::Mul => {
+            let p1 = xlo * ylo;
+            let p2 = xlo * yhi;
+            let p3 = xhi * ylo;
+            let p4 = xhi * yhi;
+            (p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4))
+        }
+        _ => return false,
+    };
+    rlo >= out_min && rhi <= out_max
 }
 
 /// Sound meet (intersection) of two abstract values describing the same pure

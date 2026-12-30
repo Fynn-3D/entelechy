@@ -35,7 +35,7 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use entelechy_abi::{Domain, Handle, Invocation, Scope};
 use entelechy_ir::{Combine, Mode, Validated};
-use entelechy_rules::{ArithmeticError, ExecutionError, check_invocation};
+use entelechy_rules::{ArithmeticError, CompileNote, ExecutionError, check_invocation};
 use entelechy_rules::{Backend, NativeOp, Prepared};
 
 /// One input as the compiled code sees it: its memory and its extent.
@@ -158,12 +158,56 @@ type SharedSlot = OnceLock<Result<Arc<Compiled>, String>>;
 type CodeEntry = (entelechy_ir::Module, Vec<u32>, Weak<SharedSlot>);
 pub(crate) type CodeMemo = Mutex<HashMap<u64, Vec<CodeEntry>>>;
 
+/// Bounded per-backend compilation diagnostic ledger keyed by `(kernel_id, tier)`.
+pub(crate) type NoteLog = Mutex<HashMap<(String, String), CompileNote>>;
+
+/// Kernel-agnostic compilation summary stored on [`Compiled`] so structurally
+/// deduplicated modules in [`CodeMemo`] stamp accurate notes per Kernel id.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct CompileReport {
+    pub(crate) path_suffix: &'static str,
+    pub(crate) loss: Option<String>,
+    pub(crate) pass: String,
+    pub(crate) reason: String,
+    pub(crate) elided_checks: usize,
+    pub(crate) const_match_tables: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn record_compile_note(
+    notes: &NoteLog,
+    kernel_id: &str,
+    tier: &str,
+    report: &CompileReport,
+) {
+    let mut map = notes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= 512 && !map.contains_key(&(kernel_id.to_owned(), tier.to_owned())) {
+        return;
+    }
+    map.insert(
+        (kernel_id.to_owned(), tier.to_owned()),
+        CompileNote {
+            kernel: kernel_id.to_owned(),
+            path: format!("{tier}.{}", report.path_suffix),
+            loss: report.loss.clone(),
+            pass: report.pass.clone(),
+            reason: report.reason.clone(),
+            elided_checks: report.elided_checks,
+            const_match_tables: report.const_match_tables,
+        },
+    );
+}
+
 /// The JIT backend: a target ISA to compile for, and a weak table of live
 /// compiled code shared across structurally identical modules.
 pub struct JitBackend {
     #[cfg(not(target_arch = "wasm32"))]
     isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
+    notes: Arc<NoteLog>,
 }
 
 impl std::fmt::Debug for JitBackend {
@@ -179,6 +223,7 @@ impl JitBackend {
         if cfg!(feature = "wasm-host") {
             Ok(Self {
                 memo: Arc::default(),
+                notes: Arc::default(),
             })
         } else {
             Err("the JIT makes code the host loads, and this build has no such host".into())
@@ -214,6 +259,7 @@ impl JitBackend {
         Ok(Self {
             isa,
             memo: Arc::default(),
+            notes: Arc::default(),
         })
     }
 
@@ -234,6 +280,8 @@ pub(crate) struct Compiled {
     init: Option<usize>,
     /// A reduction's `merge`.
     merge: Option<usize>,
+    /// Structured compilation diagnostic report (`--jit-notes` / `status`).
+    pub(crate) report: CompileReport,
 }
 
 // The module is read-only after `prepare`; its code is called from any
@@ -303,23 +351,79 @@ fn check_ports(module: &Validated) -> Result<(), String> {
 }
 
 /// Compiles an already-optimized `module` to native code and verifies its
-/// measured stack frames.
+/// measured stack frames. When 4-wide SIMD fails strictly due to `Outgrown`
+/// (frame size or NEON register-spill bloat) and a conservative un-inlined
+/// `fallback` module is available, retries once conservatively to rescue SIMD.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn compile_raw(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
-    let code = codegen::compile(module, isa)?;
+pub(crate) fn compile_raw(
+    module: &Validated,
+    conservative: Option<&Validated>,
+    isa: Arc<dyn TargetIsa>,
+) -> Result<Compiled, String> {
+    let code = codegen::compile(module, isa.clone())?;
     let refused = frame::refusal(module, code.frames.as_ref());
-    let compiled = Compiled {
-        module: Some(code.module),
-        entry: code.entry,
-        entry_simd: code.entry_simd,
-        init: code.init,
-        merge: code.merge,
-    };
-    // Refused, the code compiled is let go with `compiled`.
-    match refused {
-        Some(reason) => Err(reason),
-        None => Ok(compiled),
+    if let Some(reason) = refused {
+        drop(code);
+        return Err(reason);
     }
+
+    // Adaptive outgrown retry: if aggressive inlining bloated the
+    // 4-wide SIMD frame past budget, try the un-inlined conservative module
+    // once before conceding to scalar.
+    let mut final_code = code;
+    let mut rescued_reason: Option<String> = None;
+    let mut retry_note: Option<String> = None;
+    if final_code.entry_simd.is_none()
+        && final_code.simd_outcome.outgrown
+        && let Some(cons) = conservative
+        && let Ok(retry) = codegen::compile(cons, isa)
+    {
+        if retry.entry_simd.is_some() && frame::refusal(cons, retry.frames.as_ref()).is_none() {
+            rescued_reason = Some(format!(
+                "rescued 4-wide SIMD via conservative un-inlined retry after: {}",
+                final_code.simd_outcome.reason
+            ));
+            final_code = retry;
+        } else {
+            retry_note = Some(format!(
+                "{} (conservative retry also remained scalar: {})",
+                final_code.simd_outcome.reason, retry.simd_outcome.reason
+            ));
+        }
+    }
+
+    let report = if let Some(rescued) = rescued_reason {
+        CompileReport {
+            path_suffix: "simd_4wide",
+            loss: Some("simd_outgrown_retry".to_owned()),
+            pass: "simd.budget".to_owned(),
+            reason: rescued,
+            elided_checks: final_code.elided_checks,
+            const_match_tables: final_code.const_match_tables,
+        }
+    } else {
+        CompileReport {
+            path_suffix: if final_code.entry_simd.is_some() {
+                "simd_4wide"
+            } else {
+                "scalar"
+            },
+            loss: final_code.simd_outcome.loss.map(str::to_owned),
+            pass: final_code.simd_outcome.pass.to_owned(),
+            reason: retry_note.unwrap_or_else(|| final_code.simd_outcome.reason.clone()),
+            elided_checks: final_code.elided_checks,
+            const_match_tables: final_code.const_match_tables,
+        }
+    };
+
+    Ok(Compiled {
+        module: Some(final_code.module),
+        entry: final_code.entry,
+        entry_simd: final_code.entry_simd,
+        init: final_code.init,
+        merge: final_code.merge,
+        report,
+    })
 }
 
 /// Compiles an already-optimized Tier-2 module through the shared structural
@@ -328,6 +432,7 @@ pub(crate) fn compile_raw(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result
 pub(crate) fn compile_memoized(
     memo: &CodeMemo,
     module: &Validated,
+    conservative: Option<&Validated>,
     isa: &Arc<dyn TargetIsa>,
 ) -> Result<Arc<Compiled>, String> {
     let (hash, key, consts) = structural_key(module);
@@ -355,7 +460,8 @@ pub(crate) fn compile_memoized(
             fresh
         }
     };
-    let result = slot.get_or_init(|| compile_raw(module, Arc::clone(isa)).map(Arc::new));
+    let result =
+        slot.get_or_init(|| compile_raw(module, conservative, Arc::clone(isa)).map(Arc::new));
     match result {
         Ok(compiled) => Ok(Arc::clone(compiled)),
         Err(error) => Err(error.clone()),
@@ -363,24 +469,25 @@ pub(crate) fn compile_memoized(
 }
 
 /// Tier-1 compiler entry: flattens helper functions with CPU-oriented
-/// inlining limits when safe, then emits native + 4-wide SIMD code.
+/// inlining limits when safe, then emits native + 4-wide SIMD code (with
+/// conservative `Outgrown` retry when aggressive inlining bloats SIMD spills).
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
     let cpu_module;
-    let target =
+    let (target, conservative) =
         if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
             let opt = entelechy_ir::optimize_for_cpu((**module).clone());
             match entelechy_ir::validate(opt) {
                 Ok(validated) if frame::bound(&validated) <= frame::MAX_FRAME_BYTES => {
                     cpu_module = validated;
-                    &cpu_module
+                    (&cpu_module, Some(module))
                 }
-                _ => module,
+                _ => (module, None),
             }
         } else {
-            module
+            (module, None)
         };
-    compile_raw(target, isa)
+    compile_raw(target, conservative, isa)
 }
 
 /// Strips diagnostic names and defaults that machine-code generation never
@@ -500,8 +607,12 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
 /// 4-wide SIMD build.
 struct Lazy {
     #[cfg(not(target_arch = "wasm32"))]
+    kernel_id: String,
+    #[cfg(not(target_arch = "wasm32"))]
     isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
+    #[cfg(not(target_arch = "wasm32"))]
+    notes: Arc<NoteLog>,
     module: Mutex<Option<Validated>>,
     /// Retained validated IR for `Mode::Map` kernels so background Tier-2 can
     /// specialize on newly stable live parameters at any time.
@@ -536,9 +647,15 @@ impl Lazy {
     ) -> Result<Arc<Compiled>, ExecutionError> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(source) = &self.source
-            && let Some(upgraded) = self
-                .tier2
-                .lookup_or_schedule(source, &self.isa, &self.memo, params, elements)
+            && let Some(upgraded) = self.tier2.lookup_or_schedule(
+                source,
+                &self.isa,
+                &self.memo,
+                &self.notes,
+                &self.kernel_id,
+                params,
+                elements,
+            )
         {
             return Ok(upgraded);
         }
@@ -595,6 +712,10 @@ impl Lazy {
                     wasm::compile(&module).map(Arc::new)
                 }
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(Ok(compiled)) = slot.get() {
+                record_compile_note(&self.notes, &self.kernel_id, "tier1", &compiled.report);
+            }
             slot
         });
         match slot.get() {
@@ -639,6 +760,18 @@ impl Backend for JitBackend {
         true
     }
 
+    fn compile_notes(&self) -> Vec<CompileNote> {
+        let mut out: Vec<CompileNote> = self
+            .notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.kernel.cmp(&b.kernel).then_with(|| a.path.cmp(&b.path)));
+        out
+    }
+
     /// A module whose estimated frames fit is taken unseen; one whose
     /// estimate passes the bound is compiled, and its frames as compiled
     /// decide.
@@ -678,18 +811,22 @@ impl Backend for JitBackend {
         // A group's entry runs its lanes ([`entelechy_ir::lanes`]).
         let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
         check_ports(&laned)?;
+        let kernel_id = laned.manifest.id.to_string();
         let mipmapped_inputs = collect_mipmapped_inputs(&laned);
         let source = (laned.manifest.mode == Mode::Map).then(|| Arc::new(laned.clone()));
         let tier2 = Arc::new(tier2::Tier2State::new());
         if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
             let compiled = compile_checked(&laned, self.isa.clone())?;
+            record_compile_note(&self.notes, &kernel_id, "tier1", &compiled.report);
             let slot = Arc::new(OnceLock::new());
             let _ = slot.set(Ok(Arc::new(compiled)));
             let cell = OnceLock::new();
             let _ = cell.set(slot);
             return Ok(Box::new(Lazy {
+                kernel_id,
                 isa: self.isa.clone(),
                 memo: Arc::clone(&self.memo),
+                notes: Arc::clone(&self.notes),
                 module: Mutex::new(None),
                 source,
                 tier2,
@@ -698,8 +835,10 @@ impl Backend for JitBackend {
             }));
         }
         Ok(Box::new(Lazy {
+            kernel_id,
             isa: self.isa.clone(),
             memo: Arc::clone(&self.memo),
+            notes: Arc::clone(&self.notes),
             module: Mutex::new(Some(laned)),
             source,
             tier2,
@@ -3237,6 +3376,109 @@ mod tests {
         };
 
         assert_eq!(run_frames(true), run_frames(false));
+    }
+
+    #[test]
+    fn const_match_tables_no_overflow_int_and_compile_notes_match_cpu() {
+        let jit = JitBackend::new().expect("jit");
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+
+        // 1. Dense pure-constant `match` (both 1-word Int and 4-word Vec4) +
+        //    masked bitwise arithmetic (`no_overflow_int`) running on 4-wide SIMD
+        //    AND scalar tail (width 13 = 3 quads + 1 scalar tail), including
+        //    negative / out-of-range / `i32::MIN` scrutinees.
+        let module = valid(
+            "kernel demo.lut_ovf@1 {
+                requires { field.read; field.write; }
+                input ops: Rows<Int>;
+                output color: Rows<Vec4>;
+                compute {
+                    let raw = sample(ops);
+                    let cycles = match raw {
+                        -2 => 11,
+                        -1 => 22,
+                        0 => 4,
+                        1 => 7,
+                        2 | 3 => 12,
+                        5 => 16,
+                        _ => 99,
+                    };
+                    let pal = match raw & 7 {
+                        0 => vec4(0.1, 0.2, 0.3, 1.0),
+                        1 => vec4(0.4, 0.5, 0.6, 1.0),
+                        2 => vec4(0.7, 0.8, 0.9, 1.0),
+                        3 => vec4(1.0, 0.0, 0.5, 1.0),
+                        _ => vec4(0.0, 0.0, 0.0, 1.0),
+                    };
+                    let lo = raw & 255;
+                    let hi = (raw >>> 8) & 255;
+                    let packed = (hi << 8) | lo;
+                    let prod = packed * 3 - lo + (cycles & 255);
+                    return pal + vec4(float(prod), float(-lo), 0.0, 0.0);
+                }
+            }",
+        );
+        let prep = jit.prepare(&module).expect("prepare");
+        let inputs_raw: Vec<i32> = vec![i32::MIN, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 1024, i32::MAX];
+        let words: Vec<u32> = inputs_raw.iter().map(|&v| v as u32).collect();
+
+        let run_one = |use_jit: bool| -> Vec<u32> {
+            let mut host = entelechy_abi::Host::new(1 << 20);
+            let h_in = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                        Domain::Rows(words.len() as u32),
+                        words.clone(),
+                    )
+                    .expect("field"),
+                )
+                .expect("adopt");
+            let inv = Invocation {
+                inputs: vec![h_in],
+                params: vec![],
+                context: entelechy_abi::Context::default(),
+                domain: Domain::Rows(words.len() as u32),
+            };
+            let outs = {
+                let mut scope = Scope::new(&mut host, all_caps);
+                if use_jit {
+                    jit.execute(prep.as_ref(), &module, &inv, &mut scope)
+                        .expect("jit run")
+                } else {
+                    entelechy_cpu::CpuBackend
+                        .execute(&module, &inv, &mut scope)
+                        .expect("cpu run")
+                }
+            };
+            host.data(outs[0]).expect("out").storage().to_vec()
+        };
+
+        assert_eq!(run_one(true), run_one(false));
+
+        // 2. Verify structured `CompileNote` reports 4-wide SIMD, elided checks,
+        //    and lowered pure-constant match tables.
+        let notes = jit.compile_notes();
+        let note = notes
+            .iter()
+            .find(|n| n.kernel == "demo.lut_ovf@1")
+            .expect("compile note recorded for demo.lut_ovf@1");
+        assert_eq!(note.path, "tier1.simd_4wide");
+        assert!(
+            note.loss.is_none(),
+            "expected clean SIMD path, got {note:?}"
+        );
+        assert!(
+            note.elided_checks >= 3,
+            "expected no_overflow_int elisions, got {}",
+            note.elided_checks
+        );
+        assert!(
+            note.const_match_tables >= 2,
+            "expected both pure-constant matches lowered to lookup tables, got {}",
+            note.const_match_tables
+        );
     }
 }
 

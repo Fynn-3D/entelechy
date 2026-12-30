@@ -21,7 +21,7 @@ use entelechy_abi::Value;
 use entelechy_ir::egraph::{RewriteMode, SaturateLimits, optimize_with_egraph};
 use entelechy_ir::{Mode, Validated};
 
-use crate::{CodeMemo, Compiled, compile_memoized, frame};
+use crate::{CodeMemo, Compiled, NoteLog, compile_memoized, frame, record_compile_note};
 
 /// Maximum distinct specialized parameter snapshots retained per kernel.
 const MAX_SPEC_VARIANTS: usize = 4;
@@ -216,11 +216,14 @@ impl Tier2State {
     /// Fast lookup of a ready Tier-2 build matching `params`, plus
     /// lightweight hotness tracking that triggers background Tier-2
     /// upgrade once a `Map` kernel proves hot and parameter-stable.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lookup_or_schedule(
         self: &Arc<Self>,
         source: &Arc<Validated>,
         isa: &Arc<dyn TargetIsa>,
         memo: &Arc<CodeMemo>,
+        notes: &Arc<NoteLog>,
+        kernel_id: &str,
         params: &[Value],
         elements: usize,
     ) -> Option<Arc<Compiled>> {
@@ -313,6 +316,7 @@ impl Tier2State {
 
         if mode == Tier2Mode::Sync {
             if let Some(compiled) = build_tier2(source, isa, memo, &fixed) {
+                record_compile_note(notes, kernel_id, "tier2", &compiled.report);
                 self.publish(key, Arc::clone(&compiled));
                 return Some(compiled);
             }
@@ -324,6 +328,8 @@ impl Tier2State {
             source: Arc::clone(source),
             isa: Arc::clone(isa),
             memo: Arc::clone(memo),
+            notes: Arc::clone(notes),
+            kernel_id: kernel_id.to_owned(),
             fixed,
             key,
         });
@@ -348,6 +354,8 @@ struct Tier2Job {
     source: Arc<Validated>,
     isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
+    notes: Arc<NoteLog>,
+    kernel_id: String,
     fixed: Vec<(u32, Value)>,
     key: Option<(u64, Box<[u32]>)>,
 }
@@ -386,6 +394,7 @@ fn background_queue() -> &'static Arc<CompilerQueue> {
                         && let Some(compiled) =
                             build_tier2(&job.source, &job.isa, &job.memo, &job.fixed)
                     {
+                        record_compile_note(&job.notes, &job.kernel_id, "tier2", &compiled.report);
                         job.state.publish(job.key, compiled);
                     }
                 }
@@ -462,5 +471,8 @@ fn build_tier2(
 
     // Step 4: Octagon proof elision + Cranelift + 4-wide SPMD SIMD codegen,
     // deduplicated in `CodeMemo` so identical sibling graph nodes share L1i.
-    compile_memoized(memo, &current, isa).ok()
+    // Pass `source` as conservative un-inlined fallback when `current` dropped
+    // helper boundaries via aggressive inlining.
+    let conservative = (current.functions.len() < source.functions.len()).then_some(source);
+    compile_memoized(memo, &current, conservative, isa).ok()
 }

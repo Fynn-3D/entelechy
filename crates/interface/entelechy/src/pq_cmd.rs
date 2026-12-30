@@ -399,10 +399,20 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             (None, None)
         };
         let t = &verified.trust;
+        let mut trust_notes: Vec<String> = Vec::new();
+        if !t.is_signed() {
+            trust_notes.push(
+                "package is unsigned (integrity verified by hash only, not author signature)"
+                    .to_owned(),
+            );
+        }
+        let clean = trust_notes.is_empty();
         if as_json {
             let mut obj = serde_json::json!({
                 "kind": "package",
                 "verified": true,
+                "clean": clean,
+                "trust_notes": trust_notes,
                 "format_version": t.format_version,
                 "name": t.name,
                 "edition": t.edition,
@@ -451,6 +461,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             println!("capabilities:{}", format_list(&t.capabilities));
             println!("files:        {}", t.file_count);
             println!("compressed:   {}", t.compressed);
+            println!("clean:        {clean}");
+            for note in &trust_notes {
+                println!("  trust-note: {note}");
+            }
             if let Some(p) = &cached_hash {
                 println!("cached-hash:  {}", p.display());
             }
@@ -479,6 +493,43 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             Err(why) => (false, why),
         };
         let t = &verified.trust;
+        let mut trust_notes: Vec<String> = Vec::new();
+        if !zero_trust_ok {
+            trust_notes.push(format!("zero-trust sandbox failed: {zero_trust_note}"));
+        }
+        let proved_kernels: std::collections::BTreeSet<&str> = t
+            .proofs
+            .iter()
+            .filter(|p| p.kind == entelechy_session::capsule::IR_PROOF_KIND)
+            .map(|p| p.kernel_id.as_str())
+            .collect();
+        let missing_proofs = t
+            .ir_hashes
+            .iter()
+            .filter(|(k, _)| !proved_kernels.contains(k.as_str()))
+            .count();
+        if missing_proofs > 0 {
+            trust_notes.push(format!(
+                "{missing_proofs} kernel(s) lack IR proof certificates"
+            ));
+        }
+        for p in &t.proofs {
+            if p.summary.contains("=unknown") || p.summary.contains("=disproved") {
+                trust_notes.push(format!(
+                    "kernel {} has non-proved certificate ({})",
+                    p.kernel_id, p.summary
+                ));
+            }
+        }
+        for pkg in &t.packages {
+            if pkg.author_pubkey.is_none() {
+                trust_notes.push(format!(
+                    "dependency package {}@{} is unsigned",
+                    pkg.name, pkg.edition
+                ));
+            }
+        }
+        let clean = trust_notes.is_empty();
         if as_json {
             let ir_map: serde_json::Map<String, serde_json::Value> = t
                 .ir_hashes
@@ -518,6 +569,8 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             let mut obj = serde_json::json!({
                 "kind": "capsule",
                 "verified": true,
+                "clean": clean,
+                "trust_notes": trust_notes,
                 "suite": t.suite.name(),
                 "standard": t.suite.standard(),
                 "author_fingerprint": t.author_fingerprint,
@@ -581,6 +634,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             }
             println!("forkable:     {} ({} sources)", t.forkable, t.source_count);
             println!("zero-trust:   {zero_trust_note}");
+            println!("clean:        {clean}");
+            for note in &trust_notes {
+                println!("  trust-note: {note}");
+            }
             if let Some(c) = &cached_at {
                 println!("cached:       {}", c.display());
             }
@@ -616,11 +673,22 @@ pub fn verify(args: &[String]) -> Result<(), String> {
         None
     };
 
+    let mut trust_notes: Vec<String> = Vec::new();
+    if reexecuted.is_none() {
+        trust_notes.push(
+            "signature verified only; pass --replay <file.replay> to re-execute and verify output digest"
+                .to_owned(),
+        );
+    }
+    let clean = trust_notes.is_empty();
+
     if as_json {
         let obj = serde_json::json!({
             "kind": "attestation",
             "signature_verified": true,
             "reexecution_verified": reexecuted.is_some(),
+            "clean": clean,
+            "trust_notes": trust_notes,
             "verified_backend": reexecuted.as_ref().map(|r| r.verified_backend.as_str()),
             "suite": attest.suite.name(),
             "standard": attest.suite.standard(),
@@ -659,6 +727,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
         println!("backend:        {}", attest.backend);
         println!("end-state-hash: {}", encode_hex(&attest.end_state_hash));
         println!("ir-modules:     {}", attest.ir_hashes.len());
+        println!("clean:          {clean}");
+        for note in &trust_notes {
+            println!("  trust-note:   {note}");
+        }
     }
     Ok(())
 }

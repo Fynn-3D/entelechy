@@ -29,14 +29,15 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Linkage, Module as _};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module as _};
 use entelechy_abi::{Encoding, Type, encoding};
 use entelechy_ir::{
     BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op, UnaryOp, Validated,
 };
 
 use crate::codegen::{
-    CompileFailure, Imports, frame_bytes, inst_is_row_invariant, pure_row_inv_functions, word_types,
+    CompileFailure, ConstMatchTable, Imports, const_match_table, frame_bytes,
+    inst_is_row_invariant, map_module_err, pure_row_inv_functions, word_types,
 };
 use crate::frame;
 use crate::layout::{byte_size, field_offset, holds_wide};
@@ -48,13 +49,45 @@ pub(crate) fn simd_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ENTELECHY_JIT_SIMD").ok().as_deref() != Some("0"))
 }
 
+/// Outcome of attempting 4-wide SPMD SIMD code generation for a module.
+#[derive(Clone, Debug)]
+pub(crate) struct SimdOutcome {
+    pub(crate) entry_id: Option<FuncId>,
+    pub(crate) loss: Option<&'static str>,
+    pub(crate) pass: &'static str,
+    pub(crate) reason: String,
+    /// True when SIMD failed strictly due to frame size or NEON register-spill
+    /// bloat, making conservative un-inlined retry viable.
+    pub(crate) outgrown: bool,
+}
+
 /// Returns whether `module` qualifies for 4-wide SPMD vectorization.
+#[allow(dead_code)]
 pub(crate) fn can_vectorize(module: &Validated) -> bool {
+    vectorize_refusal(module).is_none()
+}
+
+/// Explains why `module` cannot be vectorized into 4-wide SPMD SIMD, or
+/// returns `None` when eligible.
+pub(crate) fn vectorize_refusal(
+    module: &Validated,
+) -> Option<(&'static str, &'static str, String)> {
     if !simd_enabled() {
-        return false;
+        return Some((
+            "scalar_only",
+            "simd.gate",
+            "disabled via ENTELECHY_JIT_SIMD=0".to_owned(),
+        ));
     }
     if module.manifest.mode != Mode::Map {
-        return false;
+        return Some((
+            "scalar_only",
+            "simd.gate",
+            format!(
+                "mode is {:?} (4-wide SIMD targets Map)",
+                module.manifest.mode
+            ),
+        ));
     }
     // Outputs must stay compact enough for clean register/L1 writeback.
     let out_words: usize = module
@@ -64,7 +97,11 @@ pub(crate) fn can_vectorize(module: &Validated) -> bool {
         .map(|p| p.ty.schema.value_words())
         .sum();
     if out_words == 0 || out_words > 64 {
-        return false;
+        return Some((
+            "scalar_only",
+            "simd.gate",
+            format!("output stride {out_words} words outside 1..=64 SIMD writeback limit"),
+        ));
     }
     for port in module
         .manifest
@@ -73,46 +110,82 @@ pub(crate) fn can_vectorize(module: &Validated) -> bool {
         .chain(&module.manifest.outputs)
     {
         if holds_wide(module, port.element()) {
-            return false;
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!("64-bit wide port `{}`", port.name),
+            ));
         }
     }
     for param in &module.manifest.params {
         if holds_wide(module, param.ty) {
-            return false;
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!("64-bit wide param `{}`", param.name),
+            ));
         }
     }
     for func in &module.functions {
         if func.args.iter().any(|&ty| holds_wide(module, ty)) {
-            return false;
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!("helper `{}` takes 64-bit wide argument", func.name),
+            ));
         }
         let arg_lanes: usize = func.args.iter().map(|&t| word_types(module, t).len()).sum();
         if arg_lanes > 32 {
-            return false;
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!("helper `{}` has {arg_lanes} > 32 SIMD arg lanes", func.name),
+            ));
         }
-        if !body_vectorizable(module, &func.body, true) {
-            return false;
+        if let Some(why) = body_vectorize_refusal(module, &func.body, true) {
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!("helper `{}`: {why}", func.name),
+            ));
         }
     }
-    if !body_vectorizable(module, &module.entry.body, false) {
-        return false;
+    if let Some(why) = body_vectorize_refusal(module, &module.entry.body, false) {
+        return Some(("scalar_only", "simd.gate", why));
     }
     // Profitability gate: long-tail divergent `until` loops carrying wide
     // structs (e.g. 1024-step voxel DDA carrying 11-word hit records) suffer
     // 4× wider NEON register spills and lockstep sky-ray stalls; keep scalar.
-    if module
+    for func in module
         .functions
         .iter()
         .chain(std::iter::once(&module.entry))
-        .any(|f| has_divergent_wide_loop(module, &f.body))
     {
-        return false;
+        if let Some((count, words)) = find_divergent_wide_loop(module, &func.body) {
+            return Some((
+                "scalar_only",
+                "simd.gate",
+                format!(
+                    "divergent `until` loop in `{}` (count {count} >= 64, {words}-word carried state)",
+                    func.name
+                ),
+            ));
+        }
     }
     // Leave exact stack-frame enforcement to Cranelift's measured `frame_bytes`
     // check after compilation; only pre-filter pathologically giant modules.
-    frame::bound(module) <= frame::MAX_FRAME_BYTES.saturating_mul(8)
+    let est = frame::bound(module);
+    if est > frame::MAX_FRAME_BYTES.saturating_mul(8) {
+        return Some((
+            "simd_frame_exceeded",
+            "simd.frame",
+            format!("estimated frame {est} B exceeds SIMD pre-filter"),
+        ));
+    }
+    None
 }
 
-fn has_divergent_wide_loop(module: &Module, body: &[Instruction]) -> bool {
+fn find_divergent_wide_loop(module: &Module, body: &[Instruction]) -> Option<(u32, usize)> {
     for inst in body {
         if let Op::Loop {
             count,
@@ -120,17 +193,19 @@ fn has_divergent_wide_loop(module: &Module, body: &[Instruction]) -> bool {
             ..
         } = &inst.op
             && *count >= 64
-            && word_types(module, inst.ty).len() >= 8
         {
-            return true;
+            let words = word_types(module, inst.ty).len();
+            if words >= 8 {
+                return Some((*count, words));
+            }
         }
         for block in inst.op.blocks() {
-            if has_divergent_wide_loop(module, &block.body) {
-                return true;
+            if let Some(hit) = find_divergent_wide_loop(module, &block.body) {
+                return Some(hit);
             }
         }
     }
-    false
+    None
 }
 
 /// Returns whether a short pure, fault-free branch body (including nested
@@ -206,10 +281,14 @@ fn exact_small_int_f32(v: f32) -> Option<i32> {
     }
 }
 
-fn body_vectorizable(module: &Module, body: &[Instruction], in_helper: bool) -> bool {
+fn body_vectorize_refusal(
+    module: &Module,
+    body: &[Instruction],
+    in_helper: bool,
+) -> Option<String> {
     for inst in body {
         if holds_wide(module, inst.ty) {
-            return false;
+            return Some("64-bit wide value (Double/Long)".to_owned());
         }
         if in_helper
             && matches!(
@@ -217,28 +296,32 @@ fn body_vectorizable(module: &Module, body: &[Instruction], in_helper: bool) -> 
                 Op::Sample(_) | Op::Coord | Op::Element | Op::Part { at: None, .. }
             )
         {
-            return false;
+            return Some("reads domain coord/sample directly inside helper".to_owned());
         }
         match &inst.op {
-            Op::Put(..)
-            | Op::Emit(_)
-            | Op::Exchange(..)
-            | Op::Lanes { .. }
-            | Op::Meet(_)
-            | Op::Lane
-            | Op::Each { .. }
-            | Op::AtFiltered { .. }
-            | Op::Clock => return false,
-            Op::Intrinsic(Intrinsic::ToDouble | Intrinsic::ToLong, _) => return false,
+            Op::Put(..) => return Some("uses `Op::Put`".to_owned()),
+            Op::Emit(_) => return Some("uses `Op::Emit`".to_owned()),
+            Op::Exchange(..) => return Some("uses `Op::Exchange`".to_owned()),
+            Op::Lanes { .. } => return Some("uses `Op::Lanes`".to_owned()),
+            Op::Meet(_) => return Some("uses `Op::Meet`".to_owned()),
+            Op::Lane => return Some("uses `Op::Lane`".to_owned()),
+            Op::Each { .. } => return Some("uses `Op::Each` array builder".to_owned()),
+            Op::AtFiltered { .. } => {
+                return Some("uses filtered mip/aniso `Op::AtFiltered`".to_owned());
+            }
+            Op::Clock => return Some("uses 64-bit `Op::Clock`".to_owned()),
+            Op::Intrinsic(Intrinsic::ToDouble | Intrinsic::ToLong, _) => {
+                return Some("converts to 64-bit Double/Long".to_owned());
+            }
             _ => {}
         }
         for block in inst.op.blocks() {
-            if !body_vectorizable(module, &block.body, in_helper) {
-                return false;
+            if let Some(why) = body_vectorize_refusal(module, &block.body, in_helper) {
+                return Some(why);
             }
         }
     }
-    true
+    None
 }
 
 fn v4_type(t: types::Type) -> types::Type {
@@ -253,8 +336,9 @@ fn v4_types(module: &Module, ty: Type) -> Vec<types::Type> {
     word_types(module, ty).into_iter().map(v4_type).collect()
 }
 
-/// Compiles `vf0..vfN` and `entry_simd` into `jit`, returning `Some(entry_id)`
-/// when every function compiled within [`frame::MAX_FRAME_BYTES`].
+/// Compiles `vf0..vfN` and `entry_simd` into `jit`, returning a structured
+/// [`SimdOutcome`] with either the compiled `entry_id` or the exact fallback
+/// pass/reason and whether the failure was an `Outgrown` frame/spill overflow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_into_module(
     module: &Validated,
@@ -266,9 +350,15 @@ pub(crate) fn compile_into_module(
     ptr: types::Type,
     max_stride: usize,
     scalar_entry_bytes: Option<usize>,
-) -> Result<Option<FuncId>, CompileFailure> {
-    if !can_vectorize(module) {
-        return Ok(None);
+) -> Result<SimdOutcome, CompileFailure> {
+    if let Some((loss, pass, reason)) = vectorize_refusal(module) {
+        return Ok(SimdOutcome {
+            entry_id: None,
+            loss: Some(loss),
+            pass,
+            reason,
+            outgrown: false,
+        });
     }
     let call_conv = jit.target_config().default_call_conv;
     let sig = |params: &[types::Type], returns: &[types::Type]| {
@@ -313,11 +403,12 @@ pub(crate) fn compile_into_module(
                 &vfunctions,
                 ptr,
                 max_stride,
+                format!("vf{index}"),
             )
-            .compile_helper(function);
+            .compile_helper(function)?;
         }
         jit.define_function(vfunctions[index].0, context)
-            .map_err(|e| CompileFailure::Fatal(format!("vf{index}: {e}")))?;
+            .map_err(|e| map_module_err(&format!("vf{index}"), e))?;
         fn_bytes.push(frame_bytes(context));
         jit.clear_context(context);
     }
@@ -334,11 +425,12 @@ pub(crate) fn compile_into_module(
             &vfunctions,
             ptr,
             max_stride,
+            "entry_simd".to_owned(),
         )
-        .compile_entry(&module.entry);
+        .compile_entry(&module.entry)?;
     }
     jit.define_function(entry_id, context)
-        .map_err(|e| CompileFailure::Fatal(format!("entry_simd: {e}")))?;
+        .map_err(|e| map_module_err("entry_simd", e))?;
     let entry_bytes = frame_bytes(context);
     jit.clear_context(context);
 
@@ -352,15 +444,36 @@ pub(crate) fn compile_into_module(
             merge: 0,
         })
     })();
-    if frame::refusal(module, measured.as_ref()).is_some() {
-        return Ok(None);
+    if let Some(why) = frame::refusal(module, measured.as_ref()) {
+        return Ok(SimdOutcome {
+            entry_id: None,
+            loss: Some("simd_frame_exceeded"),
+            pass: "simd.frame",
+            reason: why,
+            outgrown: true,
+        });
     }
     if let (Some(simd_b), Some(scalar_b)) = (entry_bytes, scalar_entry_bytes)
         && simd_b > scalar_b.saturating_mul(4).saturating_add(4096)
     {
-        return Ok(None);
+        return Ok(SimdOutcome {
+            entry_id: None,
+            loss: Some("simd_spill_bloat"),
+            pass: "simd.budget",
+            reason: format!("SIMD frame {simd_b} B > 4*scalar({scalar_b} B) + 4096 B"),
+            outgrown: true,
+        });
     }
-    Ok(Some(entry_id))
+    Ok(SimdOutcome {
+        entry_id: Some(entry_id),
+        loss: None,
+        pass: "simd.codegen",
+        reason: format!(
+            "4-wide SPMD SIMD enabled (frame {} B)",
+            entry_bytes.unwrap_or(0)
+        ),
+        outgrown: false,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -403,6 +516,8 @@ struct SimdHoistedCtx {
 struct SimdFx<'a, 'b> {
     module: &'a Module,
     safety: &'a entelechy_ir::proof::FunctionSafety,
+    jit: &'a mut JITModule,
+    name: String,
     b: FunctionBuilder<'b>,
     ptr: types::Type,
     values: Vec<Vec<Value>>,
@@ -474,6 +589,10 @@ struct SimdFx<'a, 'b> {
     uniform_vals: HashSet<u32>,
     uniform_y_vec2: HashSet<u32>,
     pure_row_inv_fns: Vec<bool>,
+    /// Compile-time constant words (32-bit) for pure-constant `Op::Match`
+    /// read-only table lowering.
+    constants: HashMap<u32, Vec<u32>>,
+    failed: Option<CompileFailure>,
 }
 
 impl<'a, 'b> SimdFx<'a, 'b> {
@@ -487,6 +606,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         vfunctions: &[(FuncId, Signature)],
         ptr: types::Type,
         max_stride: usize,
+        name: String,
     ) -> Self {
         let vcalls = vfunctions
             .iter()
@@ -538,6 +658,8 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         Self {
             module,
             safety,
+            jit,
+            name,
             b,
             ptr,
             values: Vec::new(),
@@ -591,6 +713,8 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             uniform_vals: HashSet::new(),
             uniform_y_vec2: HashSet::new(),
             pure_row_inv_fns,
+            constants: HashMap::new(),
+            failed: None,
         }
     }
 
@@ -663,7 +787,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         self.b.ins().insertlane(v, c3, 3)
     }
 
-    fn compile_helper(mut self, function: &Function) {
+    fn compile_helper(mut self, function: &Function) -> Result<(), CompileFailure> {
         let slots = function.slot_count();
         self.values = vec![Vec::new(); slots];
         self.types = vec![Type::Float; slots];
@@ -710,9 +834,13 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         }
         self.b.ins().return_(&[]);
         self.b.finalize();
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        Ok(())
     }
 
-    fn compile_entry(mut self, function: &Function) {
+    fn compile_entry(mut self, function: &Function) -> Result<(), CompileFailure> {
         let slots = function.slot_count();
         self.values = vec![Vec::new(); slots];
         self.types = vec![Type::Float; slots];
@@ -934,6 +1062,10 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let done = self.b.block_params(exit)[0];
         self.b.ins().return_(&[done]);
         self.b.finalize();
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn settle_views(&mut self, y: Value, z: Value) {
@@ -1142,6 +1274,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         self.note_value_facts(instruction);
         let words = self.instruction(instruction);
         self.values[instruction.id.0 as usize] = words;
+        self.note_constant(instruction);
         let id = instruction.id.0;
         if let Op::If {
             condition,
@@ -2500,16 +2633,20 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             Op::Unary(UnaryOp::Neg, a) => {
                 let words = self.words(a);
                 if self.ty(a).is_int_kind() {
-                    let zero = self.i32x4c(0);
-                    let min_i = self.i32x4c(i64::from(i32::MIN));
-                    words
-                        .iter()
-                        .map(|&w| {
-                            let ov = self.b.ins().icmp(IntCC::Equal, w, min_i);
-                            self.trap_if_mask(ov);
-                            self.b.ins().isub(zero, w)
-                        })
-                        .collect()
+                    if self.safety.no_overflow_int.contains(&id) {
+                        words.iter().map(|&w| self.b.ins().ineg(w)).collect()
+                    } else {
+                        let zero = self.i32x4c(0);
+                        let min_i = self.i32x4c(i64::from(i32::MIN));
+                        words
+                            .iter()
+                            .map(|&w| {
+                                let ov = self.b.ins().icmp(IntCC::Equal, w, min_i);
+                                self.trap_if_mask(ov);
+                                self.b.ins().isub(zero, w)
+                            })
+                            .collect()
+                    }
                 } else {
                     words.iter().map(|&w| self.b.ins().fneg(w)).collect()
                 }
@@ -2665,7 +2802,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 scrutinee,
                 arms,
                 otherwise,
-            } => self.lower_match(ty, scrutinee, arms, otherwise),
+            } => self.lower_match(id, ty, scrutinee, arms, otherwise),
             Op::Loop {
                 count,
                 bound,
@@ -3310,8 +3447,69 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             .collect()
     }
 
+    fn note_constant(&mut self, instruction: &Instruction) {
+        let id = instruction.id.0;
+        let words = match &instruction.op {
+            Op::Const(value) => Some(value.words()),
+            Op::Construct(parts)
+                if instruction.ty.components().is_none()
+                    || parts.iter().all(|part| self.ty(part) == Type::Float) =>
+            {
+                parts
+                    .iter()
+                    .map(|part| self.constants.get(&part.0).cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .map(|parts| parts.concat())
+            }
+            Op::Extract(source, component) => self.constants.get(&source.0).and_then(|words| {
+                let (start, n) = match self.ty(source) {
+                    Type::Struct(index) => (
+                        field_offset(self.module, index, *component as usize),
+                        word_types(self.module, instruction.ty).len(),
+                    ),
+                    other if other.order().is_some() => {
+                        let n = usize::from(other.order().unwrap_or(1));
+                        (*component as usize * n, n)
+                    }
+                    _ => (*component as usize, 1),
+                };
+                words.get(start..start + n).map(<[u32]>::to_vec)
+            }),
+            _ => None,
+        };
+        if let Some(words) = words {
+            self.constants.insert(id, words);
+        }
+    }
+
+    fn emit_const_match_table(&mut self, id: u32, table: &ConstMatchTable) -> Value {
+        let bytes: Vec<u8> = table.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!("{}.m{id}", self.name);
+        let data = match self.jit.declare_data(&name, Linkage::Local, false, false) {
+            Ok(data) => data,
+            Err(error) => {
+                if self.failed.is_none() {
+                    self.failed = Some(map_module_err(&name, error));
+                }
+                return self.b.ins().iconst(self.ptr, 0);
+            }
+        };
+        let mut description = DataDescription::new();
+        description.set_align(4);
+        description.define(bytes.into_boxed_slice());
+        if let Err(error) = self.jit.define_data(data, &description) {
+            if self.failed.is_none() {
+                self.failed = Some(map_module_err(&name, error));
+            }
+            return self.b.ins().iconst(self.ptr, 0);
+        }
+        let global = self.jit.declare_data_in_func(data, self.b.func);
+        self.b.ins().global_value(self.ptr, global)
+    }
+
     fn lower_match(
         &mut self,
+        id: entelechy_ir::ValueId,
         ty: Type,
         scrutinee: &entelechy_ir::ValueId,
         arms: &[(Vec<i32>, entelechy_ir::Block)],
@@ -3319,6 +3517,64 @@ impl<'a, 'b> SimdFx<'a, 'b> {
     ) -> Vec<Value> {
         let val = self.words(scrutinee)[0];
         let res_tys = v4_types(self.module, ty);
+        // Columns-table lowering: a dense pure-constant match compiles
+        // to branchless L1 table lookups with zero `active_mask` divergence.
+        if let Some(tbl) = const_match_table(
+            self.module,
+            ty,
+            arms,
+            otherwise,
+            &self.constants,
+            &self.types,
+        ) {
+            let base = self.emit_const_match_table(id.0, &tbl);
+            let scalar_tys = word_types(self.module, ty);
+            if self.uniform_vals.contains(&scrutinee.0) {
+                let s0 = self.b.ins().extractlane(val, 0);
+                let offset = if tbl.lo == 0 {
+                    s0
+                } else {
+                    self.b.ins().iadd_imm(s0, i64::from(tbl.lo.wrapping_neg()))
+                };
+                let in_range =
+                    self.b
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThan, offset, tbl.span as i64);
+                let sentinel = self.i32c(tbl.span as i64);
+                let idx = self.b.ins().select(in_range, offset, sentinel);
+                let idx_p = self.b.ins().uextend(self.ptr, idx);
+                let byte_off = self.b.ins().imul_imm(idx_p, (tbl.nwords * 4) as i64);
+                let addr = self.b.ins().iadd(base, byte_off);
+                return scalar_tys
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &t)| {
+                        let s = self.b.ins().load(t, self.settled, addr, (k * 4) as i32);
+                        self.b.ins().splat(v4_type(t), s)
+                    })
+                    .collect();
+            }
+            let offset_v4 = if tbl.lo == 0 {
+                val
+            } else {
+                let lo_v4 = self.i32x4c(i64::from(tbl.lo));
+                self.b.ins().isub(val, lo_v4)
+            };
+            let span_v4 = self.i32x4c(tbl.span as i64);
+            let idx_v4 = self.b.ins().umin(offset_v4, span_v4);
+            let mut out_vecs: Vec<Value> = res_tys.iter().map(|&t| self.zero_vec_for(t)).collect();
+            for lane in 0..4u8 {
+                let idx = self.b.ins().extractlane(idx_v4, lane);
+                let idx_p = self.b.ins().uextend(self.ptr, idx);
+                let byte_off = self.b.ins().imul_imm(idx_p, (tbl.nwords * 4) as i64);
+                let addr = self.b.ins().iadd(base, byte_off);
+                for (k, (&t, slot)) in scalar_tys.iter().zip(out_vecs.iter_mut()).enumerate() {
+                    let s = self.b.ins().load(t, self.settled, addr, (k * 4) as i32);
+                    *slot = self.b.ins().insertlane(*slot, s, lane);
+                }
+            }
+            return out_vecs;
+        }
         // Fast path: when `scrutinee` is lane-invariant (`uniform`), all 4
         // lanes take the exact same arm via a scalar branch chain with zero
         // `vany_true` / `vselect` overhead and unchanged `predicated` state.
@@ -3711,25 +3967,38 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let (wa, wb) = (self.words(a), self.words(b));
         let int_like = ta.is_int_kind() || tb.is_int_kind();
         match op {
-            BinaryOp::Add if int_like => self.zip2(&wa, &wb, |fx, x, y| {
-                let sum = fx.b.ins().iadd(x, y);
-                let sx = fx.b.ins().bxor(sum, x);
-                let sy = fx.b.ins().bxor(sum, y);
-                let ov = fx.b.ins().band(sx, sy);
-                let ov_mask = fx.b.ins().sshr_imm(ov, 31);
-                fx.trap_if_mask(ov_mask);
-                sum
-            }),
-            BinaryOp::Sub if int_like => self.zip2(&wa, &wb, |fx, x, y| {
-                let diff = fx.b.ins().isub(x, y);
-                let xy = fx.b.ins().bxor(x, y);
-                let xd = fx.b.ins().bxor(x, diff);
-                let ov = fx.b.ins().band(xy, xd);
-                let ov_mask = fx.b.ins().sshr_imm(ov, 31);
-                fx.trap_if_mask(ov_mask);
-                diff
-            }),
+            BinaryOp::Add if int_like => {
+                if self.safety.no_overflow_int.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().iadd(x, y));
+                }
+                self.zip2(&wa, &wb, |fx, x, y| {
+                    let sum = fx.b.ins().iadd(x, y);
+                    let sx = fx.b.ins().bxor(sum, x);
+                    let sy = fx.b.ins().bxor(sum, y);
+                    let ov = fx.b.ins().band(sx, sy);
+                    let ov_mask = fx.b.ins().sshr_imm(ov, 31);
+                    fx.trap_if_mask(ov_mask);
+                    sum
+                })
+            }
+            BinaryOp::Sub if int_like => {
+                if self.safety.no_overflow_int.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().isub(x, y));
+                }
+                self.zip2(&wa, &wb, |fx, x, y| {
+                    let diff = fx.b.ins().isub(x, y);
+                    let xy = fx.b.ins().bxor(x, y);
+                    let xd = fx.b.ins().bxor(x, diff);
+                    let ov = fx.b.ins().band(xy, xd);
+                    let ov_mask = fx.b.ins().sshr_imm(ov, 31);
+                    fx.trap_if_mask(ov_mask);
+                    diff
+                })
+            }
             BinaryOp::Mul if int_like => {
+                if self.safety.no_overflow_int.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().imul(x, y));
+                }
                 let both_uniform =
                     self.uniform_vals.contains(&a.0) && self.uniform_vals.contains(&b.0);
                 self.zip2(&wa, &wb, |fx, x, y| {

@@ -72,6 +72,12 @@ pub struct Code {
     /// Each function's frame as compiled; `None` when the compiler did
     /// not report one.
     pub frames: Option<frame::Measured>,
+    /// Total statically proved runtime check elisions applied across this module.
+    pub elided_checks: usize,
+    /// Total pure-constant dense `Op::Match` tables lowered to read-only loads.
+    pub const_match_tables: usize,
+    /// Structured SIMD fallback/acceptance diagnostic from `simd::compile_into_module`.
+    pub(crate) simd_outcome: crate::simd::SimdOutcome,
 }
 
 /// The bytes of stack the function just defined in `context` takes as
@@ -162,11 +168,170 @@ pub(crate) enum CompileFailure {
     Fatal(String),
 }
 
-fn map_module_err(label: &str, error: ModuleError) -> CompileFailure {
+pub(crate) fn map_module_err(label: &str, error: ModuleError) -> CompileFailure {
     match error {
         ModuleError::Allocation { err } => CompileFailure::Exhausted(format!("{label}: {err}")),
         other => CompileFailure::Fatal(format!("{label}: {other}")),
     }
+}
+
+/// Flattened read-only lookup table derived from a pure-constant dense
+/// `Op::Match`, with `otherwise` stored in every
+/// gap slot and at the trailing sentinel index `span`.
+pub(crate) struct ConstMatchTable {
+    pub(crate) lo: i32,
+    pub(crate) span: usize,
+    pub(crate) nwords: usize,
+    pub(crate) words: Vec<u32>,
+}
+
+/// Evaluates a pure-constant dense `Op::Match` into a branchless read-only
+/// lookup table when every arm and `otherwise` yield compile-time 32-bit
+/// constants (1..=4 words) over a compact scrutinee range (`3..=512` slots).
+pub(crate) fn const_match_table(
+    module: &Module,
+    ty: Type,
+    arms: &[(Vec<i32>, entelechy_ir::Block)],
+    otherwise: &entelechy_ir::Block,
+    outer_constants: &HashMap<u32, Vec<u32>>,
+    outer_types: &[Type],
+) -> Option<ConstMatchTable> {
+    let tys = word_types(module, ty);
+    let nwords = tys.len();
+    if nwords == 0 || nwords > 4 || tys.iter().any(|t| t.bytes() != 4) {
+        return None;
+    }
+
+    let eval_block = |block: &entelechy_ir::Block| -> Option<Vec<u32>> {
+        let mut local_consts: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut local_types: HashMap<u32, Type> = HashMap::new();
+        fn lookup<'a>(
+            id: entelechy_ir::ValueId,
+            locals: &'a HashMap<u32, Vec<u32>>,
+            outer: &'a HashMap<u32, Vec<u32>>,
+        ) -> Option<&'a [u32]> {
+            locals
+                .get(&id.0)
+                .or_else(|| outer.get(&id.0))
+                .map(Vec::as_slice)
+        }
+        let lookup_ty = |id: entelechy_ir::ValueId, locals: &HashMap<u32, Type>| -> Option<Type> {
+            locals
+                .get(&id.0)
+                .copied()
+                .or_else(|| outer_types.get(id.0 as usize).copied())
+        };
+        for inst in &block.body {
+            if holds_wide(module, inst.ty) {
+                return None;
+            }
+            let words = match &inst.op {
+                Op::Const(value) => value.words(),
+                Op::Construct(parts) => {
+                    let float_vec = inst.ty.components().is_some();
+                    let mut out = Vec::new();
+                    for part in parts {
+                        let pw = lookup(*part, &local_consts, outer_constants)?;
+                        if float_vec {
+                            let pt = lookup_ty(*part, &local_types)?;
+                            match pt {
+                                Type::Float => out.extend_from_slice(pw),
+                                Type::Int | Type::Bool => {
+                                    let iv = pw.first().copied()? as i32;
+                                    out.push((iv as f32).to_bits());
+                                }
+                                _ => return None,
+                            }
+                        } else {
+                            out.extend_from_slice(pw);
+                        }
+                    }
+                    out
+                }
+                Op::Extract(source, component) => {
+                    let sw = lookup(*source, &local_consts, outer_constants)?;
+                    let st = lookup_ty(*source, &local_types)?;
+                    let (start, n) = match st {
+                        Type::Struct(index) => (
+                            field_offset(module, index, *component as usize),
+                            word_types(module, inst.ty).len(),
+                        ),
+                        other if other.order().is_some() => {
+                            let n = usize::from(other.order().unwrap_or(1));
+                            (*component as usize * n, n)
+                        }
+                        _ => (*component as usize, 1),
+                    };
+                    sw.get(start..start + n)?.to_vec()
+                }
+                Op::Unary(UnaryOp::Neg, a) => {
+                    let aw = lookup(*a, &local_consts, outer_constants)?;
+                    let at = lookup_ty(*a, &local_types)?;
+                    if at.is_int_kind() {
+                        let mut out = Vec::with_capacity(aw.len());
+                        for &w in aw {
+                            let v = w as i32;
+                            out.push(v.checked_neg()? as u32);
+                        }
+                        out
+                    } else if at.is_float_kind() {
+                        aw.iter().map(|&w| (-f32::from_bits(w)).to_bits()).collect()
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            local_types.insert(inst.id.0, inst.ty);
+            local_consts.insert(inst.id.0, words);
+        }
+        let res = lookup(block.result, &local_consts, outer_constants)?;
+        (res.len() == nwords).then(|| res.to_vec())
+    };
+
+    let all: Vec<(i32, usize)> = arms
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (values, _))| values.iter().map(move |v| (*v, index)))
+        .collect();
+    if all.len() < 3 {
+        return None;
+    }
+    let (lo, hi) = all
+        .iter()
+        .fold(None, |bounds: Option<(i32, i32)>, (v, _)| {
+            Some(bounds.map_or((*v, *v), |(lo, hi)| (lo.min(*v), hi.max(*v))))
+        })?;
+    let span_i64 = hi as i64 - lo as i64 + 1;
+    if !(3..=512).contains(&span_i64) {
+        return None;
+    }
+    let span = span_i64 as usize;
+    if span > all.len() * 4 + 16 {
+        return None;
+    }
+
+    let default_words = eval_block(otherwise)?;
+    let mut arm_words = Vec::with_capacity(arms.len());
+    for (_, arm) in arms {
+        arm_words.push(eval_block(arm)?);
+    }
+
+    let mut words = Vec::with_capacity((span + 1) * nwords);
+    for _ in 0..=span {
+        words.extend_from_slice(&default_words);
+    }
+    for (v, arm_idx) in &all {
+        let slot = (*v as i64 - lo as i64) as usize;
+        let base = slot * nwords;
+        words[base..base + nwords].copy_from_slice(&arm_words[*arm_idx]);
+    }
+    Some(ConstMatchTable {
+        lo,
+        span,
+        nwords,
+        words,
+    })
 }
 
 /// Compiles the module.
@@ -396,11 +561,13 @@ fn compile_once(
     let mut functions_bytes = Vec::with_capacity(module.functions.len());
     let mut init_bytes = Some(0);
     let mut merge_bytes = Some(0);
+    let mut const_match_tables = 0usize;
+    let elided_checks = safety.total_elided();
     for (index, function) in module.functions.iter().enumerate() {
         context.func.signature = functions[index].1.clone();
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
-            Fx::new(
+            const_match_tables += Fx::new(
                 module,
                 &safety.functions[index],
                 &mut jit,
@@ -423,7 +590,7 @@ fn compile_once(
         context.func.signature = init_signature;
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
-            Fx::new(
+            const_match_tables += Fx::new(
                 module,
                 &safety.init,
                 &mut jit,
@@ -446,7 +613,7 @@ fn compile_once(
         context.func.signature = merge_signature;
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
-            Fx::new(
+            const_match_tables += Fx::new(
                 module,
                 &safety.merge,
                 &mut jit,
@@ -468,7 +635,7 @@ fn compile_once(
     context.func.signature = entry_signature;
     {
         let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
-        Fx::new(
+        const_match_tables += Fx::new(
             module,
             &safety.entry,
             &mut jit,
@@ -490,7 +657,7 @@ fn compile_once(
         .map_err(|error| map_module_err("entry", error))?;
     let entry_bytes = frame_bytes(&context);
     jit.clear_context(&mut context);
-    let entry_simd_id = crate::simd::compile_into_module(
+    let simd_outcome = crate::simd::compile_into_module(
         module,
         &safety,
         &mut jit,
@@ -504,7 +671,9 @@ fn compile_once(
     jit.finalize_definitions()
         .map_err(|error| map_module_err("finalize", error))?;
     let entry = jit.get_finalized_function(entry_id) as usize;
-    let entry_simd = entry_simd_id.map(|id| jit.get_finalized_function(id) as usize);
+    let entry_simd = simd_outcome
+        .entry_id
+        .map(|id| jit.get_finalized_function(id) as usize);
     let init = init_id.map(|id| jit.get_finalized_function(id) as usize);
     let merge = merge_id.map(|id| jit.get_finalized_function(id) as usize);
     let frames = (|| {
@@ -522,6 +691,9 @@ fn compile_once(
         init,
         merge,
         frames,
+        elided_checks,
+        const_match_tables,
+        simd_outcome,
     })
 }
 /// The Cranelift type of each scalar of a value of `ty`, in layout
@@ -685,6 +857,9 @@ struct Fx<'a, 'b> {
     running: Option<Value>,
     /// First data-table allocation failure seen while lowering a function.
     failed: Option<CompileFailure>,
+    /// Number of pure-constant dense `Op::Match` instructions lowered into
+    /// branchless read-only lookup tables in this function.
+    const_match_tables: usize,
 }
 
 /// Run-invariant context scalars loaded once before `map_run`'s element loop.
@@ -827,6 +1002,7 @@ impl<'a, 'b> Fx<'a, 'b> {
             group: None,
             running: None,
             failed: None,
+            const_match_tables: 0,
         }
     }
 
@@ -1230,7 +1406,7 @@ impl<'a, 'b> Fx<'a, 'b> {
         function: &Function,
         kind: Kind,
         place: &str,
-    ) -> Result<(), CompileFailure> {
+    ) -> Result<usize, CompileFailure> {
         let slots = function.slot_count();
         self.name = place.to_string();
         self.values = vec![Vec::new(); slots];
@@ -1307,13 +1483,13 @@ impl<'a, 'b> Fx<'a, 'b> {
         self.b.finalize();
         match self.failed {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(self.const_match_tables),
         }
     }
 
     /// A map's entry: the body in a loop over the given run of elements,
     /// with loop-invariant reads hoisted.
-    fn map_run(mut self, function: &Function, params: &[Value]) -> Result<(), CompileFailure> {
+    fn map_run(mut self, function: &Function, params: &[Value]) -> Result<usize, CompileFailure> {
         let (x0, y, z, count, out0) = (params[1], params[2], params[3], params[4], params[5]);
         // A group's lanes are elements in rows of their own: each reads
         // at its own place.
@@ -1465,7 +1641,7 @@ impl<'a, 'b> Fx<'a, 'b> {
         self.b.finalize();
         match self.failed {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(self.const_match_tables),
         }
     }
 
@@ -1674,6 +1850,33 @@ impl<'a, 'b> Fx<'a, 'b> {
                 global
             }
         };
+        self.b.ins().global_value(self.ptr, global)
+    }
+
+    /// Emits a read-only lookup table for a pure-constant dense `Op::Match`
+    /// and returns its base address.
+    fn emit_const_match_table(&mut self, id: u32, table: &ConstMatchTable) -> Value {
+        let bytes: Vec<u8> = table.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!("{}.m{id}", self.name);
+        let data = match self.jit.declare_data(&name, Linkage::Local, false, false) {
+            Ok(data) => data,
+            Err(error) => {
+                if self.failed.is_none() {
+                    self.failed = Some(map_module_err(&name, error));
+                }
+                return self.b.ins().iconst(self.ptr, 0);
+            }
+        };
+        let mut description = DataDescription::new();
+        description.set_align(4);
+        description.define(bytes.into_boxed_slice());
+        if let Err(error) = self.jit.define_data(data, &description) {
+            if self.failed.is_none() {
+                self.failed = Some(map_module_err(&name, error));
+            }
+            return self.b.ins().iconst(self.ptr, 0);
+        }
+        let global = self.jit.declare_data_in_func(data, self.b.func);
         self.b.ins().global_value(self.ptr, global)
     }
 
@@ -2678,15 +2881,19 @@ impl<'a, 'b> Fx<'a, 'b> {
             Op::Unary(UnaryOp::Neg, a) => {
                 let words = self.words(a);
                 if self.ty(a).is_int_kind() {
-                    words
-                        .iter()
-                        .map(|w| {
-                            let zero = self.iconst(*w, 0);
-                            let (v, overflow) = self.b.ins().ssub_overflow(zero, *w);
-                            self.fail_if(overflow, OVERFLOW);
-                            v
-                        })
-                        .collect()
+                    if self.safety.no_overflow_int.contains(&id) {
+                        words.iter().map(|w| self.b.ins().ineg(*w)).collect()
+                    } else {
+                        words
+                            .iter()
+                            .map(|w| {
+                                let zero = self.iconst(*w, 0);
+                                let (v, overflow) = self.b.ins().ssub_overflow(zero, *w);
+                                self.fail_if(overflow, OVERFLOW);
+                                v
+                            })
+                            .collect()
+                    }
                 } else {
                     words.iter().map(|w| self.b.ins().fneg(*w)).collect()
                 }
@@ -2880,6 +3087,39 @@ impl<'a, 'b> Fx<'a, 'b> {
                 arms,
                 otherwise,
             } => {
+                // Columns-table lowering: a dense pure-constant match
+                // compiles to one branchless read-only table load with a
+                // trailing default sentinel instead of a `br_table` jump tree.
+                if let Some(tbl) = const_match_table(
+                    self.module,
+                    ty,
+                    arms,
+                    otherwise,
+                    &self.constants,
+                    &self.types,
+                ) {
+                    let base = self.emit_const_match_table(id.0, &tbl);
+                    let value = self.words(scrutinee)[0];
+                    let offset = if tbl.lo == 0 {
+                        value
+                    } else {
+                        self.b
+                            .ins()
+                            .iadd_imm(value, i64::from(tbl.lo.wrapping_neg()))
+                    };
+                    let in_range =
+                        self.b
+                            .ins()
+                            .icmp_imm(IntCC::UnsignedLessThan, offset, tbl.span as i64);
+                    let sentinel = self.i32c(tbl.span as i64);
+                    let idx = self.b.ins().select(in_range, offset, sentinel);
+                    let idx_p = self.b.ins().uextend(self.ptr, idx);
+                    let byte_off = self.b.ins().imul_imm(idx_p, (tbl.nwords * 4) as i64);
+                    let addr = self.b.ins().iadd(base, byte_off);
+                    let tys = word_types(self.module, ty);
+                    self.const_match_tables += 1;
+                    return self.loads(&tys, self.settled, addr, 0);
+                }
                 // A dense table when the values are close, else a chain of
                 // compares; each arm jumps to one join with its words.
                 let value = self.words(scrutinee)[0];
@@ -3660,6 +3900,13 @@ impl<'a, 'b> Fx<'a, 'b> {
         let int_like = ta.is_int_kind() || tb.is_int_kind();
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_like => {
+                if self.safety.no_overflow_int.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| match op {
+                        BinaryOp::Add => fx.b.ins().iadd(x, y),
+                        BinaryOp::Sub => fx.b.ins().isub(x, y),
+                        _ => fx.b.ins().imul(x, y),
+                    });
+                }
                 self.zip2(&wa, &wb, |fx, x, y| {
                     let (v, overflow) = match op {
                         BinaryOp::Add => fx.b.ins().sadd_overflow(x, y),

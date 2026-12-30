@@ -718,6 +718,10 @@ fn measure(args: &[String]) -> Result<(), String> {
                 options.nodes = true;
                 continue;
             }
+            "--jit-notes" => {
+                options.jit_notes = true;
+                continue;
+            }
             "--json" => {
                 options.json = Some(PathBuf::from(value("--json")?));
                 continue;

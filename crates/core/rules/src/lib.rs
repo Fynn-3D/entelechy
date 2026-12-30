@@ -12,7 +12,9 @@ pub mod reduce;
 pub mod trace;
 pub mod veil;
 
-pub use backend::{Backend, Check, ClockedFrame, Downloading, IndirectCount, NativeOp, Prepared};
+pub use backend::{
+    Backend, Check, ClockedFrame, CompileNote, Downloading, IndirectCount, NativeOp, Prepared,
+};
 
 use std::fmt;
 

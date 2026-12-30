@@ -490,6 +490,10 @@ changed since, which is how a change is shown to cost nothing.",
                         "A backend to measure on; `all` is every backend this build has.",
                     ),
                     switch("--nodes", "Measures every node as well."),
+                    switch(
+                        "--jit-notes",
+                        "Prints structured JIT SIMD/fallback notes and proved check elisions.",
+                    ),
                     window_flag(),
                     valued("--json", "<file>", "Writes the measurement to a file."),
                     valued(

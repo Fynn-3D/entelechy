@@ -26,8 +26,8 @@ pub use entelechy_abi::{
 pub use entelechy_abi::{DEFAULT_WORK, MAX_WORK, TYPED, encoding};
 pub use entelechy_ir::{IrHash, KernelId, Manifest, Validated};
 pub use entelechy_rules::{
-    Backend, Check, ClockedFrame, Downloading, ExecutionError, Extent, IndirectCount, NativeOp,
-    Prepared, check_domain_shape, check_input_types, extent, input_type_fault,
+    Backend, Check, ClockedFrame, CompileNote, Downloading, ExecutionError, Extent, IndirectCount,
+    NativeOp, Prepared, check_domain_shape, check_input_types, extent, input_type_fault,
 };
 
 mod cache;
@@ -404,6 +404,17 @@ impl Runtime {
     /// The backend executing Kernels.
     pub fn backend(&self) -> &dyn Backend {
         self.backend.as_ref()
+    }
+
+    /// Structured compilation diagnostics from the main and ordered backends
+    /// (JIT SIMD acceptance/fallbacks, adaptive retries, and check elisions).
+    pub fn compile_notes(&self) -> Vec<CompileNote> {
+        let mut out: Vec<CompileNote> = std::iter::once(&self.backend)
+            .chain(self.ordered.as_ref())
+            .flat_map(|backend| backend.compile_notes())
+            .collect();
+        out.sort_by(|a, b| a.kernel.cmp(&b.kernel).then_with(|| a.path.cmp(&b.path)));
+        out
     }
 
     /// The Host, for interfaces that import and export resources.

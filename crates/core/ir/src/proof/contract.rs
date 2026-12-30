@@ -91,11 +91,14 @@ pub fn verify_fn_contracts(
     // 1. Verify each contracted function's `ensures` postconditions under its
     //    `requires` assumptions, and observe any calls made inside its body.
     let mut all_calls = Vec::new();
+    let mut verified_ensures: Vec<FnContractSpec> = Vec::new();
     for (spec_index, spec) in specs.iter().enumerate() {
         let Some(func) = module.functions.get(spec.fn_index) else {
             continue;
         };
-        let mut interp = IntervalInterp::new(module, assumptions).with_record_calls();
+        let mut interp = IntervalInterp::new(module, assumptions)
+            .with_record_calls()
+            .with_verified_contracts(&verified_ensures);
         let (arg_vals, rel) = seed_fn_args(&interp, func, spec);
         let (results, arg_ids, oct) =
             interp.eval_function_detailed(FnScope::Helper(spec.fn_index), func, &arg_vals, &rel);
@@ -107,6 +110,7 @@ pub fn verify_fn_contracts(
             continue;
         };
         let ret_id = func.results.first().copied();
+        let before_violations = violations.len();
         for (clause_index, clause_text) in spec.ensures.iter().enumerate() {
             if let Err(reason) = check_postcondition(
                 module,
@@ -130,11 +134,23 @@ pub fn verify_fn_contracts(
                 });
             }
         }
+        if violations.len() == before_violations && !spec.ensures.is_empty() {
+            verified_ensures.push(FnContractSpec {
+                fn_index: spec.fn_index,
+                name: spec.name.clone(),
+                arg_names: spec.arg_names.clone(),
+                requires: Vec::new(),
+                ensures: spec.ensures.clone(),
+            });
+        }
     }
 
     // 2. Observe every reachable `Op::Call` from `entry`, `init`, and `merge`
-    //    with path-sensitive argument intervals and Octagon relations.
-    let mut entry_interp = IntervalInterp::new(module, assumptions).with_record_calls();
+    //    with path-sensitive argument intervals and Octagon relations, using
+    //    verified callee `ensures` postconditions modularly at call boundaries.
+    let mut entry_interp = IntervalInterp::new(module, assumptions)
+        .with_record_calls()
+        .with_verified_contracts(&verified_ensures);
     let _ = entry_interp.eval_function_in(
         FnScope::Entry,
         &module.entry,
@@ -204,6 +220,59 @@ pub fn verify_fn_contracts(
     }
 
     violations
+}
+
+/// Tightens incoming abstract arguments and relational context with a
+/// statically verified function's `requires` clauses.
+pub(super) fn apply_verified_requires_to_args(
+    func: &Function,
+    spec: &FnContractSpec,
+    args: &mut [AbsVal],
+    rel: &mut CallRelContext,
+) {
+    if args.len() != func.args.len() {
+        return;
+    }
+    for clause_text in &spec.requires {
+        let Ok(clauses) = parse_conjunction(clause_text) else {
+            continue;
+        };
+        for clause in clauses {
+            apply_requires_clause(func, spec, &clause, args, rel);
+        }
+    }
+}
+
+/// Tightens a scalar call result with a statically verified callee's `ensures`
+/// constant-bound clauses (e.g. `result >= 0`, `result <= 255`, `result != 0`).
+pub(super) fn apply_verified_ensures_to_result(
+    ty: Type,
+    spec: &FnContractSpec,
+    result: &mut AbsVal,
+) {
+    if !matches!(ty, Type::Int | Type::Long | Type::Float | Type::Double) {
+        return;
+    }
+    for clause_text in &spec.ensures {
+        let Ok(clauses) = parse_conjunction(clause_text) else {
+            continue;
+        };
+        for clause in clauses {
+            if is_result_ref(&clause.lhs)
+                && let Some(c) = eval_const(&clause.rhs)
+            {
+                refine_arg_const(ty, result, clause.rel, c);
+            } else if is_result_ref(&clause.rhs)
+                && let Some(c) = eval_const(&clause.lhs)
+            {
+                refine_arg_const(ty, result, flip_rel(clause.rel), c);
+            }
+        }
+    }
+}
+
+fn is_result_ref(expr: &InvExpr) -> bool {
+    matches!(expr, InvExpr::Ref(parts) if parts.len() == 1 && parts[0] == "result")
 }
 
 /// Seeds abstract argument values and relational constraints from a function's

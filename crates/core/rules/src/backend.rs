@@ -635,6 +635,33 @@ impl Downloading for Downloaded {
 /// A run's outputs and its deferred check, if any.
 pub type Checked = (Vec<Handle>, Option<Box<dyn Check>>);
 
+/// Structured backend compilation diagnostic: records execution path, proved
+/// safety check elisions, branchless lookup tables, and any pass/backend
+/// fallback (e.g. why a Kernel remained scalar or retried conservatively).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileNote {
+    /// Kernel identifier (`name@version`).
+    pub kernel: String,
+    /// Compilation tier or execution path (e.g. `"tier1.simd_4wide"`,
+    /// `"tier1.scalar"`, `"tier2.simd_4wide"`).
+    pub path: String,
+    /// Fallback/loss category, or `None` when the preferred fast path succeeded
+    /// cleanly (e.g. `"scalar_only"`, `"simd_outgrown_retry"`,
+    /// `"simd_frame_exceeded"`, `"simd_spill_bloat"`).
+    pub loss: Option<String>,
+    /// Pass or gate that emitted this diagnostic (e.g. `"simd.gate"`,
+    /// `"simd.budget"`, `"simd.frame"`).
+    pub pass: String,
+    /// Concise human- and AI-readable explanation.
+    pub reason: String,
+    /// Total statically proved runtime check elisions applied (`div/rem`,
+    /// `subscript`, `rows_at`, `no_overflow_int`).
+    pub elided_checks: usize,
+    /// Pure-constant dense `Op::Match` instructions lowered to branchless
+    /// read-only lookup tables.
+    pub const_match_tables: usize,
+}
+
 /// An execution backend. `prepare` does all expensive work so that
 /// publishing is a pointer swap. A backend wrapping another writes every
 /// method, passing it through where it changes nothing: a default answers
@@ -673,6 +700,13 @@ pub trait Backend: Send + Sync {
     /// since it was made. Zero for a backend that computes in Host memory.
     fn uploaded(&self) -> u64 {
         0
+    }
+
+    /// Structured compilation diagnostics recorded by this backend for
+    /// prepared Kernels (fast-path acceptance, fallback pass/reason, adaptive
+    /// retries, and proved check elisions).
+    fn compile_notes(&self) -> Vec<CompileNote> {
+        Vec::new()
     }
 
     /// Gives a Field a copy on this backend's device ahead of the runs

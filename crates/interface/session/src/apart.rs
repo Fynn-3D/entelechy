@@ -207,6 +207,9 @@ impl Backend for Apart {
     fn uploaded(&self) -> u64 {
         self.inner.uploaded()
     }
+    fn compile_notes(&self) -> Vec<entelechy_kernel::CompileNote> {
+        self.inner.compile_notes()
+    }
     fn upload(&self, handle: Handle, scope: &mut Scope<'_>) -> Result<bool, ExecutionError> {
         self.inner.upload(handle, scope)
     }

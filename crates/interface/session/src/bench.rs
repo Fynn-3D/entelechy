@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use entelechy_kernel::Context;
+use entelechy_kernel::{CompileNote, Context};
 
 use crate::Session;
 
@@ -32,6 +32,8 @@ pub struct Options {
     pub window: Option<([f32; 2], f32)>,
     /// Whether to measure each node as well as the frame.
     pub nodes: bool,
+    /// Whether to print structured JIT compilation & fallback notes.
+    pub jit_notes: bool,
     /// Where to write the measurement as JSON.
     pub json: Option<PathBuf>,
     /// A measurement to compare against.
@@ -49,6 +51,7 @@ impl Default for Options {
             rate: 60.0,
             window: None,
             nodes: false,
+            jit_notes: false,
             json: None,
             compare: None,
         }
@@ -92,6 +95,9 @@ pub struct Measured {
     pub floor: f64,
     /// Groups the backend refused to run fused, which ran apart.
     pub refused: Vec<String>,
+    /// Structured compilation diagnostics (SIMD acceptance, fallbacks, proved
+    /// check elisions, and branchless match tables).
+    pub compile_notes: Vec<CompileNote>,
 }
 
 /// Measures every backend the options name.
@@ -214,6 +220,7 @@ pub fn measure(
             gpu: None,
         }
     };
+    let compile_notes = session.runtime().compile_notes();
     Ok(Measured {
         backend: backend.to_owned(),
         best,
@@ -228,6 +235,7 @@ pub fn measure(
         device_clock: run.device_clock,
         floor: run.floor,
         refused,
+        compile_notes,
     })
 }
 
@@ -694,6 +702,30 @@ pub fn table(options: &Options, measured: &[Measured], before: Option<&[Measured
             ));
         }
     }
+    if options.jit_notes {
+        for entry in measured {
+            if entry.compile_notes.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("\n{}, JIT compilation notes:\n", entry.backend));
+            out.push_str(
+                "  kernel                        path                elided  tables  loss                  pass          reason\n",
+            );
+            for note in &entry.compile_notes {
+                let loss = note.loss.as_deref().unwrap_or("-");
+                out.push_str(&format!(
+                    "  {:<28}  {:<18}  {:>6}  {:>6}  {:<20}  {:<12}  {}\n",
+                    note.kernel,
+                    note.path,
+                    note.elided_checks,
+                    note.const_match_tables,
+                    loss,
+                    note.pass,
+                    note.reason,
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -790,14 +822,34 @@ pub fn json(options: &Options, measured: &[Measured]) -> String {
                     )
                 })
                 .collect();
+            let notes_json: Vec<String> = entry
+                .compile_notes
+                .iter()
+                .map(|note| {
+                    let loss = match &note.loss {
+                        Some(l) => format!("{l:?}"),
+                        None => "null".to_owned(),
+                    };
+                    format!(
+                        "      {{\"kernel\": {:?}, \"path\": {:?}, \"loss\": {loss}, \"pass\": {:?}, \"reason\": {:?}, \"elided_checks\": {}, \"const_match_tables\": {}}}",
+                        note.kernel,
+                        note.path,
+                        note.pass,
+                        note.reason,
+                        note.elided_checks,
+                        note.const_match_tables,
+                    )
+                })
+                .collect();
             format!(
-                "    {{\"backend\": {:?}, \"best_ms\": {:.4}, \"median_ms\": {:.4}, \"first_ms\": {:.4}, \"wait_ms\": {:.4}, \"nodes\": [\n{}\n    ]}}",
+                "    {{\"backend\": {:?}, \"best_ms\": {:.4}, \"median_ms\": {:.4}, \"first_ms\": {:.4}, \"wait_ms\": {:.4}, \"nodes\": [\n{}\n    ], \"compile_notes\": [\n{}\n    ]}}",
                 entry.backend,
                 entry.best,
                 entry.median,
                 entry.first,
                 entry.wait,
-                nodes.join(",\n")
+                nodes.join(",\n"),
+                notes_json.join(",\n"),
             )
         })
         .collect();
@@ -848,6 +900,7 @@ pub fn read(path: &Path) -> Result<Vec<Measured>, String> {
             device_clock: false,
             floor: 0.0,
             refused: Vec::new(),
+            compile_notes: Vec::new(),
         });
     }
     if measured.is_empty() {

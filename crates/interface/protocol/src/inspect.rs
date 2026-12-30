@@ -44,6 +44,23 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "ordered_entries": prepared.ordered_entries,
         },
     });
+    let compile_notes = session.runtime().compile_notes();
+    if !compile_notes.is_empty() {
+        out["compile_notes"] = json!(
+            compile_notes
+                .iter()
+                .map(|note| json!({
+                    "kernel": note.kernel,
+                    "path": note.path,
+                    "loss": note.loss,
+                    "pass": note.pass,
+                    "reason": note.reason,
+                    "elided_checks": note.elided_checks,
+                    "const_match_tables": note.const_match_tables,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     if let Some((head_branch, head_node, world_hash, branches, nodes)) = session.multiverse_head() {
         let mut universe = json!({
             "head_branch": head_branch,

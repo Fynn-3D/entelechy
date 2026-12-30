@@ -53,12 +53,18 @@ pub struct FunctionSafety {
     /// instructions on 1D `Rows` inputs proven `0 <= index < count(input)` on
     /// every path.
     pub in_bounds_rows_at: BTreeSet<ValueId>,
+    /// Integer `Op::Binary(Add | Sub | Mul)` and `Op::Unary(Neg)` instructions
+    /// proven free of signed integer overflow on every path.
+    pub no_overflow_int: BTreeSet<ValueId>,
 }
 
 impl FunctionSafety {
     /// Total number of proved check elision sites inside this function.
     pub fn total(&self) -> usize {
-        self.safe_div_rem.len() + self.in_bounds_subscript.len() + self.in_bounds_rows_at.len()
+        self.safe_div_rem.len()
+            + self.in_bounds_subscript.len()
+            + self.in_bounds_rows_at.len()
+            + self.no_overflow_int.len()
     }
 }
 
@@ -95,8 +101,41 @@ impl SafetyFacts {
 /// exact instruction [`ValueId`]s (without re-optimizing or renumbering) so
 /// backends (`entelechy-jit`, `entelechy-gpu`) can elide proved checks safely.
 pub fn derive_safety_facts(module: &Module) -> SafetyFacts {
+    derive_safety_facts_inner(module, &[])
+}
+
+/// Derives per-instruction [`SafetyFacts`] while also propagating any
+/// compile-time-verified function `requires`/`ensures` contracts in `specs`
+/// across function boundaries.
+///
+/// Only contracts that pass [`verify_fn_contracts`] with zero violations are
+/// admitted into the abstract domain, preserving 100% soundness even if a
+/// caller supplies unverified specs.
+pub fn derive_safety_facts_with_contracts(
+    module: &Validated,
+    specs: &[FnContractSpec],
+    limits: SaturateLimits,
+) -> SafetyFacts {
+    if specs.is_empty() {
+        return derive_safety_facts_inner(module, &[]);
+    }
     let assumptions = ProofAssumptions::default();
-    let mut interp = IntervalInterp::new(module, &assumptions).with_strict_wrapping();
+    let violations = verify_fn_contracts(module, &assumptions, specs, limits);
+    let failed: BTreeSet<usize> = violations.iter().map(|v| v.spec_index).collect();
+    let verified: Vec<FnContractSpec> = specs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !failed.contains(idx))
+        .map(|(_, s)| s.clone())
+        .collect();
+    derive_safety_facts_inner(module, &verified)
+}
+
+fn derive_safety_facts_inner(module: &Module, verified_specs: &[FnContractSpec]) -> SafetyFacts {
+    let assumptions = ProofAssumptions::default();
+    let mut interp = IntervalInterp::new(module, &assumptions)
+        .with_strict_wrapping()
+        .with_verified_contracts(verified_specs);
     let _ = interp.eval_function_in(
         FnScope::Entry,
         &module.entry,
@@ -174,6 +213,28 @@ pub struct ProofCertificate {
     pub reduce_laws: Option<ReduceLawsProof>,
     /// Proofs of user-supplied conservation and inequality invariants.
     pub invariants: Vec<InvariantProof>,
+    /// External input/parameter range assumptions supplied to the prover
+    /// (`"name in [lo, hi]"`). Empty when proved purely from IR and Field
+    /// storage encodings with zero external assumptions.
+    pub assumptions_used: Vec<String>,
+}
+
+impl ProofCertificate {
+    /// Returns `true` only when every verdict in this certificate is statically
+    /// proved AND zero external [`ProofAssumptions`] were relied upon.
+    pub fn is_clean(&self) -> bool {
+        self.assumptions_used.is_empty()
+            && matches!(self.no_div_zero, ProofVerdict::Proved { .. })
+            && matches!(self.finite_output, ProofVerdict::Proved { .. })
+            && self.reduce_laws.as_ref().is_none_or(|r| {
+                matches!(r.commutative, ProofVerdict::Proved { .. })
+                    && matches!(r.associative, ProofVerdict::Proved { .. })
+            })
+            && self
+                .invariants
+                .iter()
+                .all(|inv| matches!(inv.verdict, ProofVerdict::Proved { .. }))
+    }
 }
 
 /// Runs compile-time static proof-carrying analysis and symbolic invariant
@@ -265,6 +326,12 @@ pub fn prove_module(
         })
         .collect();
 
+    let assumptions_used: Vec<String> = assumptions
+        .ranges
+        .iter()
+        .map(|(name, (lo, hi))| format!("{name} in [{lo}, {hi}]"))
+        .collect();
+
     ProofCertificate {
         kernel: module.manifest.id.clone(),
         semantic_hash,
@@ -274,5 +341,6 @@ pub fn prove_module(
         output_bounds,
         reduce_laws,
         invariants: inv_proofs,
+        assumptions_used,
     }
 }

@@ -72,6 +72,7 @@ pub fn stats() -> IrCacheStats {
 pub fn key(id: &KernelId, text: &str, declarations: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(CACHE_SALT);
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(&IR_VERSION.to_le_bytes());
     h.update(&ABI_VERSION.to_le_bytes());
     h.update(&entelechy_language::LANGUAGE_VERSION.to_le_bytes());
@@ -279,6 +280,15 @@ fn write_disk_in(dir: &std::path::Path, digest: &[u8; 32], module: &Validated) {
     let hex = hex_digest(digest);
     let path = dir.join(&hex[..2]).join(format!("{hex}.entir"));
     let bytes = entelechy_ir::binary::encode_module(module);
+    // Verify serialized bytes decode cleanly back to the exact semantic hash
+    // before committing atomically to disk so corrupt payloads never poison
+    // the persistent cache across processes.
+    let Ok(roundtrip) = entelechy_ir::binary::decode_module(&bytes) else {
+        return;
+    };
+    if roundtrip.semantic_hash() != module.semantic_hash() {
+        return;
+    }
     let _ = Disk::default().write(&path, &bytes);
 }
 

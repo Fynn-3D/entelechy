@@ -1328,13 +1328,23 @@ impl<'a> Fx<'a> {
             Op::Unary(UnaryOp::Neg, a) => {
                 let words = self.words(a);
                 if self.ty(a).is_int_kind() {
-                    words
-                        .iter()
-                        .map(|w| {
-                            let zero = self.iconst(*w, 0);
-                            self.checked(zero, *w, BinaryOp::Sub)
-                        })
-                        .collect()
+                    if self.safety.no_overflow_int.contains(&id) {
+                        words
+                            .iter()
+                            .map(|w| {
+                                let zero = self.iconst(*w, 0);
+                                self.arith(zero, *w, [I32_SUB, 0x7d, 0, 0])
+                            })
+                            .collect()
+                    } else {
+                        words
+                            .iter()
+                            .map(|w| {
+                                let zero = self.iconst(*w, 0);
+                                self.checked(zero, *w, BinaryOp::Sub)
+                            })
+                            .collect()
+                    }
                 } else {
                     words
                         .iter()
@@ -2127,6 +2137,13 @@ impl<'a> Fx<'a> {
         let int_like = ta.is_int_kind() || tb.is_int_kind();
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_like => {
+                if self.safety.no_overflow_int.contains(&id) {
+                    return self.zip2(&wa, &wb, |fx, x, y| match op {
+                        BinaryOp::Add => fx.arith(x, y, [I32_ADD, I64_ADD, 0, 0]),
+                        BinaryOp::Sub => fx.arith(x, y, [I32_SUB, 0x7d, 0, 0]),
+                        _ => fx.arith(x, y, [I32_MUL, I64_MUL, 0, 0]),
+                    });
+                }
                 self.zip2(&wa, &wb, |fx, x, y| fx.checked(x, y, op))
             }
             BinaryOp::Div | BinaryOp::Rem if int_like => {

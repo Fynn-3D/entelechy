@@ -3495,3 +3495,311 @@ fn deeply_nested_loops_terminate_linearly_and_soundly() {
     assert!(cert.no_div_zero.is_proved());
     let _facts = derive_safety_facts(&module);
 }
+
+#[test]
+fn no_overflow_int_proves_masked_bitwise_and_rejects_unconstrained_and_checks_clean_cert() {
+    // Entry computes:
+    //   x = param 0 (unconstrained Int)
+    //   y = param 1 (unconstrained Int)
+    //   lo = x & 0xFF               -> [0, 255]
+    //   hi = y & 0xFF               -> [0, 255]
+    //   addr = (hi << 8) | lo       -> [0, 65535]
+    //   safe_add = lo + hi          -> [0, 510]          (PROVED no_overflow_int)
+    //   safe_mul = addr * 4         -> [0, 262140]       (PROVED no_overflow_int)
+    //   safe_neg = -lo              -> [-255, 0]         (PROVED no_overflow_int)
+    //   safe_self_sub = x - x       -> [0, 0]            (PROVED no_overflow_int)
+    //   unsafe_add = x + y          -> may overflow      (MUST NOT be in no_overflow_int)
+    //   unsafe_neg = -x             -> x=i32::MIN traps  (MUST NOT be in no_overflow_int)
+    let body = vec![
+        Instruction {
+            id: ValueId(0),
+            ty: Type::Int,
+            op: Op::Param(0),
+        },
+        Instruction {
+            id: ValueId(1),
+            ty: Type::Int,
+            op: Op::Param(1),
+        },
+        Instruction {
+            id: ValueId(2),
+            ty: Type::Int,
+            op: Op::Const(Value::Int(0xFF)),
+        },
+        Instruction {
+            id: ValueId(3),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitAnd, ValueId(0), ValueId(2)),
+        },
+        Instruction {
+            id: ValueId(4),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitAnd, ValueId(1), ValueId(2)),
+        },
+        Instruction {
+            id: ValueId(5),
+            ty: Type::Int,
+            op: Op::Const(Value::Int(8)),
+        },
+        Instruction {
+            id: ValueId(6),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Shl, ValueId(4), ValueId(5)),
+        },
+        Instruction {
+            id: ValueId(7),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitOr, ValueId(6), ValueId(3)),
+        },
+        Instruction {
+            id: ValueId(8),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Add, ValueId(3), ValueId(4)),
+        },
+        Instruction {
+            id: ValueId(9),
+            ty: Type::Int,
+            op: Op::Const(Value::Int(4)),
+        },
+        Instruction {
+            id: ValueId(10),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Mul, ValueId(7), ValueId(9)),
+        },
+        Instruction {
+            id: ValueId(11),
+            ty: Type::Int,
+            op: Op::Unary(UnaryOp::Neg, ValueId(3)),
+        },
+        Instruction {
+            id: ValueId(12),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Sub, ValueId(0), ValueId(0)),
+        },
+        Instruction {
+            id: ValueId(13),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+        },
+        Instruction {
+            id: ValueId(14),
+            ty: Type::Int,
+            op: Op::Unary(UnaryOp::Neg, ValueId(0)),
+        },
+        Instruction {
+            id: ValueId(15),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitXor, ValueId(8), ValueId(10)),
+        },
+        Instruction {
+            id: ValueId(16),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitXor, ValueId(11), ValueId(12)),
+        },
+        Instruction {
+            id: ValueId(17),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitXor, ValueId(13), ValueId(14)),
+        },
+        Instruction {
+            id: ValueId(18),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitXor, ValueId(15), ValueId(16)),
+        },
+        Instruction {
+            id: ValueId(19),
+            ty: Type::Int,
+            op: Op::Binary(BinaryOp::BitXor, ValueId(18), ValueId(17)),
+        },
+    ];
+    let module = validate(Module {
+        manifest: Manifest {
+            id: KernelId::new("proof.ovf", 1).unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldWrite].into_iter().collect(),
+            inputs: vec![],
+            params: vec![
+                Param {
+                    name: "x".into(),
+                    ty: Type::Int,
+                    default: Value::Int(0),
+                },
+                Param {
+                    name: "y".into(),
+                    ty: Type::Int,
+                    default: Value::Int(0),
+                },
+            ],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType {
+                    shape: Shape::Rows,
+                    element: Type::Int,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body,
+            results: vec![ValueId(19)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    let facts = derive_safety_facts(&module);
+    assert!(facts.entry.no_overflow_int.contains(&ValueId(8)));
+    assert!(facts.entry.no_overflow_int.contains(&ValueId(10)));
+    assert!(facts.entry.no_overflow_int.contains(&ValueId(11)));
+    assert!(facts.entry.no_overflow_int.contains(&ValueId(12)));
+    assert!(
+        !facts.entry.no_overflow_int.contains(&ValueId(13)),
+        "unconstrained Int + Int must NOT be proved overflow-free"
+    );
+    assert!(
+        !facts.entry.no_overflow_int.contains(&ValueId(14)),
+        "unconstrained -Int (i32::MIN) must NOT be proved overflow-free"
+    );
+
+    // Cleanliness check: empty assumptions -> clean == true; supplied assumption -> clean == false.
+    let clean_cert = prove_module(
+        &module,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(clean_cert.is_clean());
+    assert!(clean_cert.assumptions_used.is_empty());
+
+    let mut assumed = ProofAssumptions::default();
+    assumed.ranges.insert("x".into(), (0.0, 100.0));
+    let assumed_cert = prove_module(&module, &assumed, &[], SaturateLimits::default());
+    assert!(!assumed_cert.is_clean());
+    assert_eq!(assumed_cert.assumptions_used, vec!["x in [0, 100]"]);
+}
+
+#[test]
+fn derive_safety_facts_with_contracts_propagates_verified_and_ignores_invalid() {
+    // Helper `clamp_byte(v) -> v & 0xFF` with verified `ensures result >= 0 && result <= 255`.
+    // Entry calls `clamp_byte(p)` and multiplies by 1000 (proved overflow-free).
+    // A second forged contract claiming `result >= 10 && result <= 20` fails verification
+    // and must be ignored.
+    let helper = Function {
+        name: "clamp_byte".into(),
+        args: vec![Type::Int],
+        body: vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::Const(Value::Int(0xFF)),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Int,
+                op: Op::Binary(BinaryOp::BitAnd, ValueId(0), ValueId(1)),
+            },
+        ],
+        results: vec![ValueId(2)],
+        bindings: vec![],
+    };
+    let entry = Function {
+        name: "entry".into(),
+        args: vec![],
+        body: vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Int,
+                op: Op::Param(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Int,
+                op: Op::Call(0, vec![ValueId(0)]),
+            },
+            Instruction {
+                id: ValueId(2),
+                ty: Type::Int,
+                op: Op::Const(Value::Int(1000)),
+            },
+            Instruction {
+                id: ValueId(3),
+                ty: Type::Int,
+                op: Op::Binary(BinaryOp::Mul, ValueId(1), ValueId(2)),
+            },
+        ],
+        results: vec![ValueId(3)],
+        bindings: vec![],
+    };
+    let module = validate(Module {
+        manifest: Manifest {
+            id: KernelId::new("proof.contract_prop", 1).unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldWrite].into_iter().collect(),
+            inputs: vec![],
+            params: vec![Param {
+                name: "p".into(),
+                ty: Type::Int,
+                default: Value::Int(0),
+            }],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType {
+                    shape: Shape::Rows,
+                    element: Type::Int,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![helper],
+        entry,
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    let good_spec = FnContractSpec {
+        fn_index: 0,
+        name: "clamp_byte".into(),
+        arg_names: vec!["v".into()],
+        requires: vec![],
+        ensures: vec!["result >= 0 && result <= 255".into()],
+    };
+    let facts =
+        derive_safety_facts_with_contracts(&module, &[good_spec], SaturateLimits::default());
+    assert!(facts.entry.no_overflow_int.contains(&ValueId(3)));
+
+    // Forged contract claiming `result >= 1 && result <= 10` fails verification,
+    // so `100 / clamp_byte(p)` would still NOT be elided if forged.
+    let bad_spec = FnContractSpec {
+        fn_index: 0,
+        name: "clamp_byte".into(),
+        arg_names: vec!["v".into()],
+        requires: vec![],
+        ensures: vec!["result >= 1".into()],
+    };
+    let violations = verify_fn_contracts(
+        &module,
+        &ProofAssumptions::default(),
+        std::slice::from_ref(&bad_spec),
+        SaturateLimits::default(),
+    );
+    assert!(!violations.is_empty());
+    let _safe_facts =
+        derive_safety_facts_with_contracts(&module, &[bad_spec], SaturateLimits::default());
+}

@@ -263,6 +263,8 @@ fn certificate_json(cert: &ProofCertificate) -> Json {
         "action": "kernel",
         "kernel": cert.kernel.to_string(),
         "semantic_hash": cert.semantic_hash.to_hex(),
+        "clean": cert.is_clean(),
+        "assumptions": cert.assumptions_used,
         "no_div_zero": verdict_json(&cert.no_div_zero),
         "div_sites_checked": cert.div_sites_checked,
         "finite_output": verdict_json(&cert.finite_output),
