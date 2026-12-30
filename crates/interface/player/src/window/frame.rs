@@ -63,6 +63,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.last_output,
                         self.last_size,
                     ) {
+                    self.sync_audio_pause();
                     self.sync_shell_cursor();
                     self.present_handle(true, shell_pic).0
                 } else {
@@ -101,6 +102,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                         world_size,
                     ) {
                     let (shell_placement, path, downloaded) = self.present_handle(true, shell_pic);
+                    self.sync_audio_pause();
                     self.sync_shell_cursor();
                     let target_placement = self
                         .hooks
@@ -164,10 +166,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .evaluate_stage_frame(&focused_ctx, &base_ctx, win_w, win_h, view.scale);
         self.say();
 
+        let paused = self.play.paused();
         if let Some(audio) = &mut self.audio {
-            audio.set_paused(self.play.paused());
+            audio.set_paused(paused);
         }
-        self.sound(stage_frame.focused_sound);
+        if !paused {
+            self.sound(stage_frame.focused_sound);
+        }
 
         let labels: Vec<String> = stage_frame
             .tiles

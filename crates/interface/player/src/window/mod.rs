@@ -398,7 +398,11 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn device_is_ahead(&self) -> bool {
-        self.sound_worker.is_none() && self.audio.as_ref().is_some_and(|audio| !audio.has_room())
+        should_pace_for_audio(
+            self.play.paused(),
+            self.sound_worker.is_some(),
+            self.audio.as_ref().map(Audio::has_room),
+        )
     }
 
     /// Prints queued `Play` status lines to standard error.
@@ -696,9 +700,25 @@ fn should_download_after_present_error(error: &str) -> bool {
     error.contains("compressed texture") || error.contains("pixel encoding")
 }
 
+/// Whether video frame pacing should yield to the inline hardware audio ring.
+/// While paused the hardware audio stream stops draining its ring, so yielding
+/// on a full ring would deadlock frame rendering and Shell UI responsiveness.
+fn should_pace_for_audio(paused: bool, has_worker: bool, audio_has_room: Option<bool>) -> bool {
+    !paused && !has_worker && audio_has_room == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::should_download_after_present_error;
+    use super::{should_download_after_present_error, should_pace_for_audio};
+
+    #[test]
+    fn paused_inline_audio_never_deadlocks_frame_pacing() {
+        assert!(should_pace_for_audio(false, false, Some(false)));
+        assert!(!should_pace_for_audio(false, false, Some(true)));
+        assert!(!should_pace_for_audio(false, false, None));
+        assert!(!should_pace_for_audio(false, true, Some(false)));
+        assert!(!should_pace_for_audio(true, false, Some(false)));
+    }
 
     #[test]
     fn present_error_download_fallback_only_allows_format_unpacking() {

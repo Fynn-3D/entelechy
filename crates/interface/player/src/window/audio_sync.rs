@@ -254,10 +254,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             return;
         }
 
+        let paused = self.play.paused();
         if let Some(audio) = &mut self.audio {
-            audio.set_paused(self.play.paused());
+            audio.set_paused(paused);
         }
-        self.sound(sound);
+        if !paused {
+            self.sound(sound);
+        }
     }
 
     fn start_sound_worker(
