@@ -1657,3 +1657,98 @@ fn nested_partial_early_returns_and_breaks_execute_in_exact_order() {
     // x=2: slot0 += 1, slot1 += 10
     assert_eq!(got_slots, vec![3, 20, 100, 2000]);
 }
+
+#[test]
+fn phase_c1_flat_vm_tables_fusions_and_trace_match() {
+    // Exercises:
+    // - pure-constant dense Match -> ConstTable1 & ConstTableN (negative/out-of-range keys)
+    // - non-constant dense JumpTable + sparse SparseMatch
+    // - branchless Select1, immediate compare-and-branch fusion, Vec2/Vec3 mul-add
+    // - AtGrid4 + Size2 + FAddS2 + FSubS2
+    // - exact bit-for-bit parity between optimized execute() and for_trace trace()
+    let source = "kernel test.c1_vm_all@1 {
+        requires { field.read; field.write; }
+        input img: Image;
+        output out: Image;
+        compute {
+            let p = coord() + 0.5;
+            let sz = size(img);
+            let q = at(img, p - 0.5);
+            let k = int(coord().x) - 2;
+            // Pure-constant scalar match (`ConstTable1`) with negative and out-of-range keys.
+            let c1 = match k {
+                -1 => 10,
+                0 | 1 => 20,
+                2 => 30,
+                4 => 50,
+                _ => -7,
+            };
+            // Pure-constant Vec3 match (`ConstTableN`).
+            let pal = match k {
+                -2 => vec3(0.25, 0.5, 0.75),
+                0 => vec3(1.0, 0.0, 0.5),
+                2 => vec3(0.1, 0.2, 0.3),
+                _ => vec3(0.5, 0.5, 0.5),
+            };
+            // Non-constant dense JumpTable.
+            let dense = match k {
+                -1 => int(q.r * 10.0) + c1,
+                0 => int(q.g * 10.0) + c1 * 2,
+                1 => int(q.b * 10.0) - c1,
+                _ => c1 + 3,
+            };
+            // Non-constant sparse SparseMatch (> 4096 span).
+            let sp = match k * 10000 {
+                -20000 => dense + 1,
+                0 => dense + 2,
+                30000 => dense + 3,
+                _ => dense + 4,
+            };
+            // Branchless Select1 + fused immediate comparisons.
+            let sel = if k < 1 { sp } else { dense };
+            let flag = if k >= 2 { 1.0 } else { 0.0 };
+            let rgb = pal * 0.5 + vec3(float(sel) * 0.01, flag, sz.x * 0.1);
+            return vec4(rgb, q.a);
+        }
+    }";
+    let module = compile(source).unwrap_or_else(|e| panic!("{e}"));
+    let mut host = Host::new(1 << 20);
+    let domain = Domain::Grid(8, 2);
+    let mut pixels = Vec::with_capacity(16 * 4);
+    for i in 0..16 {
+        pixels.extend_from_slice(&[
+            ((i as f32) * 0.1).to_bits(),
+            ((i as f32) * 0.2).to_bits(),
+            ((i as f32) * 0.3).to_bits(),
+            1.0f32.to_bits(),
+        ]);
+    }
+    let img_schema = module.manifest.inputs[0].ty.schema.clone();
+    let img = host
+        .adopt(entelechy_abi::FieldData::from_storage(img_schema, domain, pixels).unwrap())
+        .unwrap();
+    let inv = Invocation {
+        inputs: vec![img],
+        params: vec![],
+        domain,
+        context: Context::default(),
+    };
+    let out = {
+        let mut scope = Scope::new(&mut host, granted());
+        CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+    };
+    for y in 0..2u32 {
+        for x in 0..8u32 {
+            let exec_words = host.element(out, y * 8 + x).unwrap().to_vec();
+            let tr = {
+                let mut scope = Scope::new(&mut host, granted());
+                entelechy_cpu::trace(&module, &inv, &mut scope, [x, y, 0]).unwrap()
+            };
+            assert!(tr.fault.is_none());
+            assert_eq!(
+                exec_words, tr.results[0].words,
+                "execute vs trace mismatch at ({x},{y})"
+            );
+        }
+    }
+}

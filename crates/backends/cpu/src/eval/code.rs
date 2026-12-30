@@ -1,5 +1,10 @@
-//! The word code: what a function compiles to. Offsets are relative
-//! to the running frame; a value is a run of words there.
+//! Compact 16-byte flat bytecode and cold side-tables for the CPU interpreter.
+//!
+//! Every hot instruction fits in 16 bytes so four instructions share a single
+//! 64-byte cache line and execute inside one flat `while pc < code.len()` loop
+//! with zero recursive Rust frames for `if`, `match`, `loop`, or `each`.
+//! Rare, 64-bit, or multi-operand instructions live in [`MiscOp`] side tables
+//! reached through [`Op::Misc`].
 
 use entelechy_ir::BinaryOp;
 
@@ -64,13 +69,914 @@ impl Lane {
     }
 }
 
-/// One compiled instruction. Offsets are relative to the running frame;
-/// `n` is a width in words; `sa`, `sb`, `sc` are operand strides, zero
-/// for a scalar broadcast beside a vector.
-pub(super) enum Instr {
-    Const {
+/// Dense O(1) `match` jump table: `targets[val - lo]` when in range, else `default_pc`.
+pub(super) struct JumpTable {
+    pub(super) lo: i32,
+    pub(super) default_pc: u32,
+    pub(super) targets: Vec<u32>,
+}
+
+/// Sorted sparse `match` table dispatched by O(log N) binary search.
+pub(super) struct SparseMatch {
+    pub(super) default_pc: u32,
+    /// Sorted by key, first-arm-wins already resolved at compile time.
+    pub(super) entries: Vec<(i32, u32)>,
+}
+
+/// Pure-constant `match` lookup table stored in [`Code::words_pool`].
+/// Layout in `words_pool`: `span` entries of `stride` words each, followed by
+/// one `stride`-word default entry at `data_off + span * stride`.
+pub(super) struct ConstTable {
+    pub(super) lo: i32,
+    pub(super) span: u32,
+    pub(super) stride: u16,
+    pub(super) data_off: u32,
+}
+
+/// Metadata for a function call.
+pub(super) struct CallMeta {
+    pub(super) function: u32,
+    pub(super) args_start: u32,
+    pub(super) args_len: u16,
+    pub(super) dst: u32,
+    pub(super) n: u32,
+    /// Enclosing loop's carried slot for `Exhausted` fault attribution (`u32::MAX` if none).
+    pub(super) fault_slot: u32,
+}
+
+/// Metadata for a dynamically bounded loop header.
+pub(super) struct LoopBoundMeta {
+    pub(super) max_count: u32,
+    pub(super) end_pc: u32,
+}
+
+/// Metadata for a generic `Part` field read.
+pub(super) struct PartMeta {
+    pub(super) dst: usize,
+    pub(super) input: usize,
+    pub(super) address: Option<(usize, Address)>,
+    pub(super) base: usize,
+    pub(super) steps: Vec<(usize, usize, usize)>,
+    pub(super) n: usize,
+}
+
+/// Metadata for a group's `Lanes` stretch, executed over `code[start..end]`.
+pub(super) struct LanesMeta {
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) dst: usize,
+    pub(super) result: usize,
+    pub(super) n: usize,
+}
+
+/// One hot flat bytecode instruction (strictly 16 bytes).
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    /// Eliminated before execution by the compaction pass.
+    Nop,
+
+    // --- Constants, parameters, and frame copies ---
+    Const1 {
+        dst: u32,
+        word: u32,
+    },
+    Const2 {
+        dst: u32,
+        w0: u32,
+        w1: u32,
+    },
+    ConstPool {
+        n: u16,
+        dst: u32,
+        off: u32,
+    },
+    Param1 {
+        dst: u32,
+        at: u32,
+    },
+    ParamN {
+        n: u16,
+        dst: u32,
+        at: u32,
+    },
+    Copy1 {
+        dst: u32,
+        src: u32,
+    },
+    Copy2 {
+        dst: u32,
+        src: u32,
+    },
+    Copy3 {
+        dst: u32,
+        src: u32,
+    },
+    Copy4 {
+        dst: u32,
+        src: u32,
+    },
+    CopyN {
+        n: u16,
+        dst: u32,
+        src: u32,
+    },
+    Vec2Build {
+        dst: u32,
+        x: u32,
+        y: u32,
+    },
+    Vec3Build {
+        dst: u16,
+        x: u16,
+        y: u16,
+        z: u16,
+    },
+    Vec4Build {
+        dst: u16,
+        x: u16,
+        y: u16,
+        z: u16,
+        w: u16,
+    },
+
+    // --- Scalar f32 inline arithmetic & intrinsics ---
+    FAdd1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FSub1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMul1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FDiv1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FRem1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FAddImm1 {
+        dst: u32,
+        a: u32,
+        bits: u32,
+    },
+    FSubImm1 {
+        dst: u32,
+        a: u32,
+        bits: u32,
+    },
+    FMulImm1 {
+        dst: u32,
+        a: u32,
+        bits: u32,
+    },
+    FDivImm1 {
+        dst: u32,
+        a: u32,
+        bits: u32,
+    },
+    /// IEEE exact `(a * b) + c` (two roundings).
+    FMulAdd1 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    /// IEEE exact `(a * b) - c`.
+    FMulSub1 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    /// IEEE exact `c - (a * b)`.
+    FSubMul1 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    /// Hardware fused multiply-add `a.mul_add(b, c)` (`Intrinsic::Fma`).
+    FFma1 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    FNeg1 {
+        dst: u32,
+        src: u32,
+    },
+    FAbs1 {
+        dst: u32,
+        src: u32,
+    },
+    FSqrt1 {
+        dst: u32,
+        src: u32,
+    },
+    FFloor1 {
+        dst: u32,
+        src: u32,
+    },
+    FCeil1 {
+        dst: u32,
+        src: u32,
+    },
+    FFract1 {
+        dst: u32,
+        src: u32,
+    },
+    FMin1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMax1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FClamp1 {
+        dst: u16,
+        v: u16,
+        lo: u16,
+        hi: u16,
+    },
+    FMix1 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        t: u16,
+    },
+    FSmoothstep1 {
+        dst: u16,
+        lo: u16,
+        hi: u16,
+        x: u16,
+    },
+    FStep1 {
+        dst: u32,
+        edge: u32,
+        x: u32,
+    },
+    FSin1 {
+        dst: u32,
+        src: u32,
+    },
+    FCos1 {
+        dst: u32,
+        src: u32,
+    },
+    FExp1 {
+        dst: u32,
+        src: u32,
+    },
+    FLog1 {
+        dst: u32,
+        src: u32,
+    },
+    FPow1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FAtan2 {
+        dst: u32,
+        y: u32,
+        x: u32,
+    },
+
+    // --- Unrolled Vec2 / Vec3 / Vec4 float ops ---
+    FAdd2 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FSub2 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMul2 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FDiv2 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMulS2 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FAddS2 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FSubS2 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FAdd3 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FSub3 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMul3 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FDiv3 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMulS3 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FAddS3 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FSubS3 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FNeg3 {
+        dst: u32,
+        src: u32,
+    },
+    FMulAdd3 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    FMulAddS3 {
+        dst: u16,
+        v: u16,
+        s: u16,
+        c: u16,
+    },
+    FAdd4 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FSub4 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMul4 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FDiv4 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FMulS4 {
+        dst: u32,
+        v: u32,
+        s: u32,
+    },
+    FMulAdd4 {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    FMulAddS4 {
+        dst: u16,
+        v: u16,
+        s: u16,
+        c: u16,
+    },
+
+    // --- Scalar i32 inline ops (proved no-overflow fast + checked + immediates) ---
+    IAdd1Fast {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ISub1Fast {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IMul1Fast {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IDiv1Fast {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IRem1Fast {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    INeg1Fast {
+        dst: u32,
+        src: u32,
+    },
+    IAddImmFast {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    IAddImmChk {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    IMulImmFast {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    IAdd1Chk {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ISub1Chk {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IMul1Chk {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IDiv1Chk {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IRem1Chk {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    INeg1Chk {
+        dst: u32,
+        src: u32,
+    },
+    IBitAnd1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IBitOr1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IBitXor1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IShl1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IShr1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IUshr1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IBitAndImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IBitOrImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IBitXorImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IShlImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IShrImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IUshrImm {
+        dst: u32,
+        a: u32,
+        imm: u32,
+    },
+    IMin1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IMax1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IAbs1 {
+        dst: u32,
+        src: u32,
+    },
+    IClamp1 {
+        dst: u16,
+        v: u16,
+        lo: u16,
+        hi: u16,
+    },
+    Not1 {
+        dst: u32,
+        src: u32,
+    },
+    And1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    Or1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ToFloat1 {
+        dst: u32,
+        src: u32,
+    },
+    ToInt1 {
+        dst: u32,
+        src: u32,
+    },
+
+    // --- Scalar comparisons ---
+    ICmpLt1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ICmpLe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ICmpGt1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    ICmpGe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IEq1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    INe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    IEqImm1 {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    INeImm1 {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    ICmpLtImm1 {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    ICmpGeImm1 {
+        dst: u32,
+        a: u32,
+        imm: i32,
+    },
+    FCmpLt1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FCmpLe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FCmpGt1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FCmpGe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FEq1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    FNe1 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+
+    // --- Flat control flow & O(1) match dispatch ---
+    Jump {
+        target: u32,
+    },
+    JumpIfFalse {
+        cond: u32,
+        target: u32,
+    },
+    JumpIfTrue {
+        cond: u32,
+        target: u32,
+    },
+    JmpIfIEqImmFalse {
+        a: u32,
+        imm: i32,
+        target: u32,
+    },
+    JmpIfINeImmFalse {
+        a: u32,
+        imm: i32,
+        target: u32,
+    },
+    JmpIfILtImmFalse {
+        a: u32,
+        imm: i32,
+        target: u32,
+    },
+    JmpIfIGeImmFalse {
+        a: u32,
+        imm: i32,
+        target: u32,
+    },
+    Select1 {
+        dst: u16,
+        cond: u16,
+        a: u16,
+        b: u16,
+    },
+    JmpIfILtFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfILeFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfIGtFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfIGeFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfIEqFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfINeFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfFLtFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfFLeFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfFGtFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JmpIfFGeFalse {
+        a: u32,
+        b: u32,
+        target: u32,
+    },
+    JumpTable {
+        scrutinee: u32,
+        table: u32,
+    },
+    SparseMatch {
+        scrutinee: u32,
+        table: u32,
+    },
+    ConstTable1 {
+        dst: u32,
+        scrutinee: u32,
+        table: u32,
+    },
+    ConstTableN {
+        dst: u32,
+        scrutinee: u32,
+        table: u32,
+    },
+
+    // --- Flat loops & work accounting ---
+    LoopInitConst {
+        idx: u16,
+        limit: u16,
+        count: u32,
+        end: u32,
+    },
+    LoopInitBound {
+        idx: u16,
+        limit: u16,
+        bound: u32,
+        meta: u32,
+    },
+    LoopNext {
+        idx: u32,
+        limit: u32,
+        body: u32,
+    },
+    EachCopy {
+        dst: u16,
+        n: u16,
+        src: u32,
+        idx: u32,
+    },
+    SpendSlot {
+        dst: u32,
+        ran: u32,
+    },
+    LookBudget {
+        dst: u32,
+        fault_slot: u32,
+    },
+
+    // --- Function calls ---
+    Call {
+        meta: u32,
+    },
+
+    // --- Fast specialized Field / Memory & Context ops ---
+    AtRows1 {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtRows1InBounds {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtMemRows1 {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtMemRows1InBounds {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtGrid1 {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtGrid2 {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    AtGrid4 {
+        input: u16,
+        dst: u32,
+        addr: u32,
+    },
+    Size2 {
+        input: u16,
+        dst: u32,
+    },
+    PutMemRows1 {
+        input: u16,
+        dst: u16,
+        addr: u32,
+        val: u32,
+    },
+    PartRowsOffset1 {
+        input: u16,
+        offset: u16,
+        dst: u32,
+        addr: u32,
+    },
+    Sample1 {
+        input: u16,
+        dst: u32,
+    },
+    Sample4 {
+        input: u16,
+        dst: u32,
+    },
+    Coord2 {
+        dst: u32,
+    },
+    Coord3 {
+        dst: u32,
+    },
+    Element {
+        dst: u32,
+    },
+    ScanIndex {
+        dst: u32,
+    },
+    Count {
+        input: u16,
+        dst: u32,
+    },
+
+    // --- Cold / generic / 64-bit / rare operations ---
+    Misc {
+        idx: u32,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<Op>() == 16);
+
+/// Cold, 64-bit, multi-word generic, or rare instructions stored out-of-line
+/// in [`Code::misc`] so the hot dispatch stream stays strictly 16 bytes per op.
+pub(super) enum MiscOp {
+    ConstWords {
         dst: usize,
-        words: [u32; 4],
+        off: usize,
         n: usize,
     },
     Param {
@@ -87,13 +993,10 @@ pub(super) enum Instr {
         dst: usize,
         parts: Vec<Loc>,
     },
-    /// A value known when the function compiled: its words.
-    Words {
+    Vector {
         dst: usize,
-        words: Vec<u32>,
+        parts: Vec<(usize, Widen)>,
     },
-    /// `dst` = the `n` words of element `index` (clamped to `count`) of
-    /// the array at `base`.
     Subscript {
         dst: usize,
         base: usize,
@@ -101,8 +1004,6 @@ pub(super) enum Instr {
         count: usize,
         n: usize,
     },
-    /// The 64-bit operations: `n` lanes of two words each, the low word
-    /// first; strides count lanes, zero for a scalar broadcast.
     DMap1 {
         f: D1,
         dst: usize,
@@ -142,9 +1043,6 @@ pub(super) enum Instr {
         n: usize,
         negate: bool,
     },
-    /// Arithmetic, bit operations and shifts on longs; the arithmetic
-    /// fails on overflow as an `Int`'s does, and a shift takes its count
-    /// modulo 64.
     LBin {
         op: BinaryOp,
         dst: usize,
@@ -191,18 +1089,12 @@ pub(super) enum Instr {
         a: usize,
         b: usize,
     },
-    /// `n` scalars of one kind as another: what `float`, `int`,
-    /// `double` and `long` do where a 64-bit kind is on either side.
     Convert {
         from: Lane,
         to: Lane,
         dst: usize,
         src: usize,
         n: usize,
-    },
-    Vector {
-        dst: usize,
-        parts: Vec<(usize, Widen)>,
     },
     FNeg {
         dst: usize,
@@ -213,10 +1105,7 @@ pub(super) enum Instr {
         dst: usize,
         src: usize,
         n: usize,
-    },
-    Not {
-        dst: usize,
-        src: usize,
+        no_overflow: bool,
     },
     FBin {
         f: F2,
@@ -227,21 +1116,6 @@ pub(super) enum Instr {
         sb: usize,
         n: usize,
     },
-    /// Two float operations as one: `g(f(a, b), c)`, or `g(c, f(a, b))`
-    /// with `flip`, in one dispatch; the intermediate stays off the frame.
-    FBin2 {
-        f: F2,
-        g: F2,
-        flip: bool,
-        dst: usize,
-        a: usize,
-        sa: usize,
-        b: usize,
-        sb: usize,
-        c: usize,
-        sc: usize,
-        n: usize,
-    },
     IBin {
         op: BinaryOp,
         dst: usize,
@@ -250,18 +1124,8 @@ pub(super) enum Instr {
         b: usize,
         sb: usize,
         n: usize,
-    },
-    FCmp {
-        op: BinaryOp,
-        dst: usize,
-        a: usize,
-        b: usize,
-    },
-    ICmp {
-        op: BinaryOp,
-        dst: usize,
-        a: usize,
-        b: usize,
+        no_overflow: bool,
+        safe_div_rem: bool,
     },
     FEq {
         dst: usize,
@@ -276,16 +1140,6 @@ pub(super) enum Instr {
         b: usize,
         n: usize,
         negate: bool,
-    },
-    And {
-        dst: usize,
-        a: usize,
-        b: usize,
-    },
-    Or {
-        dst: usize,
-        a: usize,
-        b: usize,
     },
     Map1 {
         f: F1,
@@ -319,7 +1173,6 @@ pub(super) enum Instr {
         src: usize,
         n: usize,
     },
-    /// An integer operation that may fail, a division by zero say.
     IMap2Checked {
         f: fn(i32, i32) -> Result<i32, ArithmeticError>,
         dst: usize,
@@ -354,73 +1207,36 @@ pub(super) enum Instr {
         src: usize,
         n: usize,
     },
-    Atan2 {
-        dst: usize,
-        y: usize,
-        x: usize,
-    },
-    If {
-        condition: usize,
-        then: Vec<Instr>,
-        then_result: usize,
-        otherwise: Vec<Instr>,
-        otherwise_result: usize,
-        dst: usize,
-        n: usize,
-    },
-    Match {
-        scrutinee: usize,
-        /// Each arm's values, code and result; the first holding the
-        /// value runs.
-        arms: Vec<(Vec<i32>, Vec<Instr>, usize)>,
-        otherwise: Vec<Instr>,
-        otherwise_result: usize,
-        dst: usize,
-        n: usize,
-    },
-    Loop {
+    LoopInitConstLarge {
+        idx: usize,
+        limit: usize,
         count: u32,
-        /// The slot of a run-time count, clamped to `0..=count`.
-        bound: Option<usize>,
-        init: usize,
-        carried: usize,
-        n: usize,
-        until: Option<(Vec<Instr>, usize)>,
-        body: Vec<Instr>,
-        body_result: usize,
+        end: u32,
     },
-    /// An array built element by element: `body` runs `count` times, its
-    /// position the innermost index, and its `n`-word result is element
-    /// `k` at `dst + k * n`.
-    Each {
-        count: u32,
+    LoopInitBoundLarge {
+        idx: usize,
+        limit: usize,
+        bound: usize,
+        max_count: u32,
+        end: u32,
+    },
+    EachCopyLarge {
         dst: usize,
         n: usize,
-        body: Vec<Instr>,
-        body_result: usize,
+        src: usize,
+        idx: usize,
     },
-    Index {
-        dst: usize,
-    },
-    /// `body` run for each lane of the group as that lane
-    /// ([`Group`](super::run::Group)), its `n`-word result lane `k`'s
-    /// element at `dst + k * n`.
-    Lanes {
-        dst: usize,
-        n: usize,
-        body: Vec<Instr>,
-        body_result: usize,
-    },
-    /// The end of a stretch of the group: a lane held fails the run; the
-    /// `n` words at `given`, the lanes' at an exchange, kept for a trace.
+    Lanes(LanesMeta),
     Meet {
         dst: usize,
         given: Option<(usize, usize)>,
     },
-    Call {
-        function: usize,
-        args: Vec<Loc>,
+    Lane {
         dst: usize,
+    },
+    Exchange {
+        dst: usize,
+        lane: usize,
         n: usize,
     },
     Coord {
@@ -429,20 +1245,6 @@ pub(super) enum Instr {
     },
     Extent {
         dst: usize,
-    },
-    Element {
-        dst: usize,
-    },
-    /// The element's place in its group.
-    Lane {
-        dst: usize,
-    },
-    /// A traced lane's exchange: lane `lane`'s `n` words where the
-    /// group's run gave them ([`Answers`](super::run::Answers)).
-    Exchange {
-        dst: usize,
-        lane: usize,
-        n: usize,
     },
     Time {
         dst: usize,
@@ -474,7 +1276,6 @@ pub(super) enum Instr {
         dst: usize,
         code: usize,
     },
-    /// `dst` = the pad axis pair numbered by the slot at `which`.
     Stick {
         dst: usize,
         which: usize,
@@ -482,7 +1283,6 @@ pub(super) enum Instr {
     Wheel {
         dst: usize,
     },
-    /// `dst` = how many pads are connected.
     Pads {
         dst: usize,
     },
@@ -491,10 +1291,6 @@ pub(super) enum Instr {
     },
     Scale {
         dst: usize,
-    },
-    Count {
-        dst: usize,
-        input: usize,
     },
     Size {
         dst: usize,
@@ -512,18 +1308,7 @@ pub(super) enum Instr {
         kind: Address,
         n: usize,
     },
-    /// `dst` = the `n` words a path names inside one element of `input`:
-    /// `base` words in, then per index step the clamped index times its
-    /// stride. The element is at `address`, or this element's own (as
-    /// `Sample` reads it) without one.
-    Part {
-        dst: usize,
-        input: usize,
-        address: Option<(usize, Address)>,
-        base: usize,
-        steps: Vec<(usize, usize, usize)>,
-        n: usize,
-    },
+    Part(PartMeta),
     AtLinear {
         dst: usize,
         input: usize,
@@ -549,30 +1334,29 @@ pub(super) enum Instr {
         value: usize,
         n: usize,
     },
-    /// Appends the pair's words to the machine's emitted pairs, in order.
     Emit {
         dst: usize,
         pair: usize,
         n: usize,
     },
-    /// Adds the finished loop's run iterations to the element's work.
-    Spend {
-        dst: usize,
-    },
-    /// Checks the element's work: fails past a bound, and hands filled
-    /// blocks to the run.
-    Look {
-        dst: usize,
-    },
 }
 
-/// A compiled function: its frame size in words, where its arguments
-/// and results live in the frame, and its code.
+/// A compiled function: its frame size in words, where its arguments and
+/// results live in the frame, its flat 16-byte instruction stream, and its
+/// out-of-line side tables.
 pub(super) struct Code {
     pub(super) frame: usize,
     pub(super) args: Vec<Loc>,
     pub(super) results: Vec<Loc>,
-    pub(super) code: Vec<Instr>,
+    pub(super) code: Vec<Op>,
+    pub(super) words_pool: Vec<u32>,
+    pub(super) jump_tables: Vec<JumpTable>,
+    pub(super) sparse_matches: Vec<SparseMatch>,
+    pub(super) const_tables: Vec<ConstTable>,
+    pub(super) calls: Vec<CallMeta>,
+    pub(super) call_args: Vec<Loc>,
+    pub(super) loop_bounds: Vec<LoopBoundMeta>,
+    pub(super) misc: Vec<MiscOp>,
     /// Where every value of the function lives in its frame, by id.
     pub(super) locs: Vec<Loc>,
 }

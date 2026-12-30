@@ -1767,6 +1767,148 @@ impl<'a> Fx<'a> {
         }
     }
 
+    /// Evaluates a pure-constant dense `Op::Match` into `(lo, span, words)`
+    /// for a branchless linear-memory lookup table in WebAssembly.
+    fn const_match_table(
+        &self,
+        ty: Type,
+        arms: &[(Vec<i32>, entelechy_ir::Block)],
+        otherwise: &entelechy_ir::Block,
+    ) -> Option<(i32, usize, Vec<u32>)> {
+        let tys = word_types(self.module, ty);
+        let nwords = tys.len();
+        if nwords == 0 || nwords > 4 || tys.iter().any(|t| t.bytes() != 4) {
+            return None;
+        }
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        let mut total = 0usize;
+        for (values, _) in arms {
+            for &v in values {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                total += 1;
+            }
+        }
+        if total < 2 {
+            return None;
+        }
+        let span_i64 = i64::from(hi) - i64::from(lo) + 1;
+        if !(2..=512).contains(&span_i64) || (span_i64 as usize) > total * 4 + 16 {
+            return None;
+        }
+        let span = span_i64 as usize;
+
+        let eval_block = |block: &entelechy_ir::Block| -> Option<Vec<u32>> {
+            let mut locals: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut local_types: HashMap<u32, Type> = HashMap::new();
+            fn lookup<'a>(
+                id: &entelechy_ir::ValueId,
+                locals: &'a HashMap<u32, Vec<u32>>,
+                outer: &'a HashMap<u32, Vec<u32>>,
+            ) -> Option<&'a [u32]> {
+                locals
+                    .get(&id.0)
+                    .or_else(|| outer.get(&id.0))
+                    .map(Vec::as_slice)
+            }
+            let lookup_ty =
+                |id: &entelechy_ir::ValueId, local_types: &HashMap<u32, Type>| -> Option<Type> {
+                    local_types
+                        .get(&id.0)
+                        .copied()
+                        .or_else(|| self.types.get(id.0 as usize).copied())
+                };
+            for inst in &block.body {
+                if holds_wide(self.module, inst.ty) {
+                    return None;
+                }
+                let words = match &inst.op {
+                    Op::Const(value) => value.words(),
+                    Op::Construct(parts) => {
+                        let float_vec = inst.ty.components().is_some();
+                        let mut out = Vec::new();
+                        for part in parts {
+                            let pw = lookup(part, &locals, &self.constants)?;
+                            if float_vec {
+                                match lookup_ty(part, &local_types)? {
+                                    Type::Float => out.extend_from_slice(pw),
+                                    Type::Int | Type::Bool => {
+                                        out.push((*pw.first()? as i32 as f32).to_bits());
+                                    }
+                                    _ => return None,
+                                }
+                            } else {
+                                out.extend_from_slice(pw);
+                            }
+                        }
+                        out
+                    }
+                    Op::Extract(source, component) => {
+                        let sw = lookup(source, &locals, &self.constants)?;
+                        let st = lookup_ty(source, &local_types)?;
+                        let n = word_types(self.module, inst.ty).len();
+                        let start = match st {
+                            Type::Struct(index) => {
+                                field_offset(self.module, index, *component as usize)
+                            }
+                            other if other.order().is_some() => {
+                                *component as usize * usize::from(other.order().unwrap_or(1))
+                            }
+                            _ => *component as usize,
+                        };
+                        sw.get(start..start + n)?.to_vec()
+                    }
+                    Op::Unary(UnaryOp::Neg, a) => {
+                        let aw = lookup(a, &locals, &self.constants)?;
+                        let at = lookup_ty(a, &local_types)?;
+                        if at == Type::Int || at.int_components().is_some() {
+                            let mut out = Vec::with_capacity(aw.len());
+                            for &w in aw {
+                                out.push((w as i32).checked_neg()? as u32);
+                            }
+                            out
+                        } else if at == Type::Float || at.components().is_some() {
+                            aw.iter().map(|&w| (-f32::from_bits(w)).to_bits()).collect()
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                local_types.insert(inst.id.0, inst.ty);
+                locals.insert(inst.id.0, words);
+            }
+            lookup(&block.result, &locals, &self.constants).map(ToOwned::to_owned)
+        };
+
+        let default_words = eval_block(otherwise)?;
+        if default_words.len() != nwords {
+            return None;
+        }
+        let mut arm_words = Vec::with_capacity(arms.len());
+        for (_, block) in arms {
+            let w = eval_block(block)?;
+            if w.len() != nwords {
+                return None;
+            }
+            arm_words.push(w);
+        }
+
+        let mut words = Vec::with_capacity((span + 1) * nwords);
+        for _ in 0..=span {
+            words.extend_from_slice(&default_words);
+        }
+        for ((values, _), aw) in arms.iter().zip(&arm_words).rev() {
+            for &v in values {
+                let idx = (i64::from(v) - i64::from(lo)) as usize;
+                let off = idx * nwords;
+                words[off..off + nwords].copy_from_slice(aw);
+            }
+        }
+        Some((lo, span, words))
+    }
+
     fn match_(
         &mut self,
         ty: Type,
@@ -1775,6 +1917,24 @@ impl<'a> Fx<'a> {
         otherwise: &entelechy_ir::Block,
     ) -> Vec<W> {
         let value = self.words(&scrutinee)[0];
+        if let Some((lo, span, words)) = self.const_match_table(ty, arms, otherwise) {
+            let tys = word_types(self.module, ty);
+            let nwords = tys.len() as i32;
+            let offset = self.shared.reserve(words.len() as u32 * 4);
+            self.shared.tables.push((offset, words));
+            let base = self.slot(offset);
+            let delta = if lo == 0 {
+                value
+            } else {
+                let lo_c = self.i32c(lo);
+                self.bin(value, lo_c, I32_SUB, Val::I32)
+            };
+            let span_c = self.i32c(span as i32);
+            let slot = self.umin(delta, span_c);
+            let byte_off = self.mul_imm(slot, nwords * 4);
+            let addr = self.bin(base, byte_off, I32_ADD, Val::I32);
+            return self.loads(&tys, addr, 0);
+        }
         let results: Vec<W> = word_types(self.module, ty)
             .into_iter()
             .map(|t| self.local(t))
@@ -1806,8 +1966,8 @@ impl<'a> Fx<'a> {
             (true, Some((lo, hi))) => {
                 let span = (hi as i64 - lo as i64 + 1) as usize;
                 let mut targets = vec![n; span];
-                for (v, index) in &all {
-                    targets[(*v as i64 - lo as i64) as usize] = *index;
+                for &(v, index) in all.iter().rev() {
+                    targets[(v as i64 - lo as i64) as usize] = index;
                 }
                 self.get(value);
                 if lo != 0 {

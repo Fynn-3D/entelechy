@@ -39,7 +39,9 @@ impl Code {
     /// lanes ([`entelechy_ir::lanes`]).
     pub fn of(module: &Validated) -> Result<Self, String> {
         let lowered = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
-        Ok(Self(std::sync::Arc::new(eval::Program::compile(&lowered))))
+        Ok(Self(std::sync::Arc::new(eval::Program::compile(
+            &lowered, false,
+        ))))
     }
 }
 
@@ -901,12 +903,23 @@ fn compute(program: &eval::Program<'_>, strides: &[usize]) -> Result<Vec<u32>, E
     let per_thread = element_count.div_ceil(threads).max(1);
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
         let mut machine = eval::Machine::new(program);
-        for (offset, slot) in chunk.chunks_exact_mut(stride.max(1)).enumerate() {
-            let element = first + offset;
-            let x = (element % width.max(1)) as u32;
-            let row = (element / width.max(1)) as u32;
-            let (y, z) = (row % height, row / height);
+        let w = width.max(1);
+        let mut x = (first % w) as u32;
+        let row = (first / w) as u32;
+        let mut y = row % height;
+        let mut z = row / height;
+        let w_u32 = w as u32;
+        for slot in chunk.chunks_exact_mut(stride.max(1)) {
             machine.run_entry_words([x, y, z], slot)?;
+            x += 1;
+            if x == w_u32 {
+                x = 0;
+                y += 1;
+                if y == height {
+                    y = 0;
+                    z += 1;
+                }
+            }
         }
         machine.finish()
     };

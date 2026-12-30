@@ -1,8 +1,8 @@
-//! The machine that runs word code: one frame per call on a stack, the
-//! memories' working copies, and what a trace records.
+//! The flat bytecode machine: one frame per call on a contiguous word stack,
+//! const-generic `TRACE` separation so hot execution pays zero tracing checks,
+//! and hoisted frame slices inside a tight 16-byte instruction loop.
 
 use entelechy_abi::Domain;
-use entelechy_ir::BinaryOp;
 
 use crate::{ArithmeticError, ExecutionError};
 
@@ -19,28 +19,26 @@ pub(crate) struct CallRecord {
 /// How many calls a trace records before it stops recording.
 pub(crate) const CALL_RECORDS: usize = 256;
 
-/// A group running its lanes ([`Instr::Lanes`]): the lane running, each
-/// lane's work and work at its last look, the lanes that failed and the
-/// lowest of them, held until the stretch ends ([`Instr::Meet`]).
+/// A group running its lanes: the lane running, each lane's work and work at
+/// its last look, the lanes that failed and the lowest of them, held until
+/// the stretch ends.
 pub(crate) struct Group {
-    size: usize,
-    /// The element of lane 0.
-    first: usize,
-    lane: usize,
-    work: Vec<u32>,
-    looked: Vec<u32>,
-    failed: Vec<bool>,
-    held: Option<Held>,
-    /// What the lanes gave at each exchange, when kept for a trace.
-    given: Option<Vec<Vec<u32>>>,
+    pub(super) size: usize,
+    pub(super) first: usize,
+    pub(super) lane: usize,
+    pub(super) work: Vec<u32>,
+    pub(super) looked: Vec<u32>,
+    pub(super) failed: Vec<bool>,
+    pub(super) held: Option<Held>,
+    pub(super) given: Option<Vec<Vec<u32>>>,
 }
 
 /// The lowest lane failed in a stretch, its failure and the word it was
 /// writing.
-struct Held {
-    lane: usize,
-    error: ExecutionError,
-    failed_at: Option<usize>,
+pub(super) struct Held {
+    pub(super) lane: usize,
+    pub(super) error: ExecutionError,
+    pub(super) failed_at: Option<usize>,
 }
 
 /// A traced lane's answers: what the lanes of its group gave at each
@@ -49,13 +47,12 @@ pub(crate) struct Answers {
     pub(crate) size: usize,
     pub(crate) lane: usize,
     pub(crate) given: Vec<Vec<u32>>,
-    /// Exchanges passed.
     pub(crate) passed: usize,
 }
 
 /// The place of element `element` in `domain`, `x` fastest; past the end
 /// the place a linear index reads back as that element.
-pub(crate) fn place(element: usize, domain: entelechy_abi::Domain) -> [u32; 3] {
+pub(crate) fn place(element: usize, domain: Domain) -> [u32; 3] {
     let width = (domain.width() as usize).max(1);
     let height = (domain.height() as usize).max(1);
     let row = element / width;
@@ -66,74 +63,44 @@ pub(crate) fn place(element: usize, domain: entelechy_abi::Domain) -> [u32; 3] {
     ]
 }
 
-/// Interpreter state for one thread: a stack of words holding every
-/// frame, and the loop indices of the running element.
+/// Interpreter state for one thread: a stack of words holding every frame,
+/// the memories' working copies, and optional trace records.
 pub(crate) struct Machine<'p, 's> {
     pub(super) program: &'p Program<'s>,
-    /// The group whose lanes run, when the entry runs a group's.
-    group: Option<Group>,
-    /// A traced lane's answers at its exchanges.
+    pub(super) group: Option<Group>,
     pub(crate) answers: Option<Answers>,
-    /// The calls made while recording, for a trace; `None` when not.
     pub(super) calls: Option<Vec<CallRecord>>,
-    /// Whether more calls happened than were recorded.
     pub(super) calls_truncated: bool,
-    /// While tracing, the iterations each loop ran in all, by the function
-    /// it is in (`None` the entry) and the word of its spend.
-    spent: Option<std::collections::BTreeMap<(Option<usize>, usize), u64>>,
-    /// While tracing, the functions called and not yet returned.
-    within: Vec<usize>,
-    /// The memories' working copies, one per memory input; the outputs
-    /// at the end.
+    pub(super) spent: Option<std::collections::BTreeMap<(Option<usize>, usize), u64>>,
+    pub(super) within: Vec<usize>,
     pub(super) memories: Vec<Option<Vec<u32>>>,
-    /// The pairs emitted, in order, taken by a scatter after each
-    /// element.
     pub(super) emitted: Vec<u32>,
-    /// A scatter's charge against the Host's budget: every emitted pair
-    /// plus the word naming its element.
     pub(super) held: Option<&'p entelechy_rules::Held>,
     pub(super) stack: Vec<u32>,
-    /// Top of the stack: where the next call's frame begins.
     pub(super) sp: usize,
-    pub(super) loops: Vec<i32>,
-    /// Loop iterations the running element has run, when counted.
     pub(super) work: u32,
-    /// `work` at the last look; blocks up to it are already the run's.
     pub(super) looked: u32,
-    /// The run iterations of the last finished loop, for the next spend.
-    pub(super) ran: u32,
-    /// This thread's finished elements' partial-block work, not yet
-    /// handed to the run's total.
     pub(super) left: u64,
     pub(super) at: [u32; 3],
     pub(super) scratch: Vec<f32>,
-    /// The stack word the failing instruction was writing, when a run
-    /// failed at one.
     pub(super) failed_at: std::cell::Cell<Option<usize>>,
-    /// Where the element failed: the function (`None` the entry), the
-    /// frame word the failing instruction wrote, and that frame's words.
     pub(crate) fault: Option<Fault>,
 }
 
 /// Where an element's run failed, for a trace to name.
 #[derive(Clone, Debug)]
 pub(crate) struct Fault {
-    /// The function it failed in; `None` the entry.
     pub function: Option<usize>,
-    /// The frame word the failing instruction wrote.
     pub word: usize,
-    /// The frame's words as the failure left them.
     pub frame: Vec<u32>,
-    /// In the entry's frame, the word of the call it failed under, when
-    /// it failed in a function.
     pub entry_word: Option<usize>,
 }
 
+#[inline(always)]
 pub(super) fn f(word: u32) -> f32 {
     f32::from_bits(word)
 }
 
-/// The 64 bits of two words at `at`, the low one first.
 #[inline]
 pub(super) fn wide(s: &[u32], at: usize) -> u64 {
     u64::from(s[at]) | u64::from(s[at + 1]) << 32
@@ -163,6 +130,7 @@ impl<'p, 's> Machine<'p, 's> {
             .zip(&program.memories)
             .map(|(view, memory)| memory.then(|| view.words.to_vec()))
             .collect();
+        let initial = (program.code.entry.frame * 2).max(64);
         Self {
             program,
             group: None,
@@ -174,12 +142,10 @@ impl<'p, 's> Machine<'p, 's> {
             memories,
             emitted: Vec::new(),
             held: None,
-            stack: vec![0; program.code.entry.frame * 2],
+            stack: vec![0; initial],
             sp: 0,
-            loops: Vec::new(),
             work: 0,
             looked: 0,
-            ran: 0,
             left: 0,
             at: [0; 3],
             scratch: Vec::new(),
@@ -188,45 +154,52 @@ impl<'p, 's> Machine<'p, 's> {
         }
     }
 
-    /// Charges what this machine emits to `held`.
     pub(crate) fn hold(&mut self, held: &'p entelechy_rules::Held) {
         self.held = Some(held);
     }
 
-    /// The pairs emitted since the last call, in order.
     pub(crate) fn take_emitted(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.emitted)
     }
 
-    /// Runs the entry point for one element and writes its results into
-    /// `out` as words, result after result.
+    #[inline]
+    fn run_code_dispatch(&mut self, code: &Code, fp: usize) -> Result<(), ExecutionError> {
+        if self.calls.is_some() {
+            self.run_range::<true>(code, 0, code.code.len(), fp)
+        } else {
+            self.run_range::<false>(code, 0, code.code.len(), fp)
+        }
+    }
+
+    /// Runs the entry point for one element and writes its results into `out`.
     pub(crate) fn run_entry_words(
         &mut self,
         at: [u32; 3],
         out: &mut [u32],
     ) -> Result<(), ExecutionError> {
-        let program = self.program;
-        let entry = &program.code.entry;
+        let entry = &self.program.code.entry;
         self.at = at;
-        self.loops.clear();
-        self.failed_at.set(None);
-        self.fault = None;
         self.begin(entry.frame)?;
-        self.run(&entry.code, 0)?;
-        let mut cursor = 0;
-        for result in &entry.results {
-            out[cursor..cursor + result.n]
-                .copy_from_slice(&self.stack[result.at..result.at + result.n]);
-            cursor += result.n;
+        if self.calls.is_some() {
+            self.failed_at.set(None);
+            self.fault = None;
+            self.run_range::<true>(entry, 0, entry.code.len(), 0)?;
+        } else {
+            self.run_range::<false>(entry, 0, entry.code.len(), 0)?;
+        }
+        if let [r] = entry.results.as_slice() {
+            out[..r.n].copy_from_slice(&self.stack[r.at..r.at + r.n]);
+        } else {
+            let mut cursor = 0;
+            for result in &entry.results {
+                out[cursor..cursor + result.n]
+                    .copy_from_slice(&self.stack[result.at..result.at + result.n]);
+                cursor += result.n;
+            }
         }
         Ok(())
     }
 
-    /// Runs group `group` of `size` lanes, the entry rewritten to run them
-    /// ([`entelechy_ir::lanes`]): each output's array of lanes, output
-    /// after output, in `out`. Each lane's partial block goes to the run as
-    /// an element's does. With `keep`, answers what the lanes gave at each
-    /// exchange, for a trace.
     pub(crate) fn run_group(
         &mut self,
         group: usize,
@@ -257,74 +230,55 @@ impl<'p, 's> Machine<'p, 's> {
         Ok(group.given)
     }
 
-    /// Runs the entry for element `index` of a scan with the carried value
-    /// `carried`, writing the step's result (the next carried value) into
-    /// `out`.
     pub(crate) fn run_scan_step(
         &mut self,
         index: u32,
         carried: &[u32],
         out: &mut [u32],
     ) -> Result<(), ExecutionError> {
-        let program = self.program;
-        let entry = &program.code.entry;
+        let entry = &self.program.code.entry;
         self.at = [index, 0, 0];
-        self.loops.clear();
-        self.loops.push(index as i32);
-        self.failed_at.set(None);
-        self.fault = None;
         self.begin(entry.frame)?;
-        self.stack[..program.code.carry].copy_from_slice(carried);
-        self.run(&entry.code, 0)?;
+        self.stack[..carried.len()].copy_from_slice(carried);
+        self.run_code_dispatch(entry, 0)?;
         let result = entry.results[0];
         out.copy_from_slice(&self.stack[result.at..result.at + result.n]);
         Ok(())
     }
 
-    /// Runs the module's `init` and writes the carried value into `out`.
     pub(crate) fn run_init_words(&mut self, out: &mut [u32]) -> Result<(), ExecutionError> {
-        let program = self.program;
-        let init = program
-            .code
-            .init
-            .as_ref()
-            .expect("only scan modules have an init");
-        self.at = [0; 3];
-        self.loops.clear();
+        let init = self.program.code.init.as_ref().expect("a scan has an init");
+        self.at = [0, 0, 0];
         self.begin(init.frame)?;
-        self.run(&init.code, 0)?;
+        self.run_code_dispatch(init, 0)?;
         let result = init.results[0];
         out.copy_from_slice(&self.stack[result.at..result.at + result.n]);
         Ok(())
     }
 
-    /// Runs the module's `merge` on two encoded values and writes the
-    /// result into `out`.
     pub(crate) fn run_merge_words(
         &mut self,
         a: &[u32],
         b: &[u32],
         out: &mut [u32],
     ) -> Result<(), ExecutionError> {
-        let program = self.program;
-        let merge = program
+        let merge = self
+            .program
             .code
             .merge
             .as_ref()
-            .expect("only reduce modules merge");
-        self.at = [0; 3];
-        self.loops.clear();
+            .expect("a reduction has a merge");
+        self.at = [0, 0, 0];
         self.begin(merge.frame)?;
         let (la, lb) = (merge.args[0], merge.args[1]);
         self.stack[la.at..la.at + la.n].copy_from_slice(a);
         self.stack[lb.at..lb.at + lb.n].copy_from_slice(b);
-        self.run(&merge.code, 0)?;
+        self.run_code_dispatch(merge, 0)?;
         let result = merge.results[0];
         out.copy_from_slice(&self.stack[result.at..result.at + result.n]);
         Ok(())
     }
 
-    /// Starts recording the calls made from here on, for a trace.
     pub(crate) fn record_calls(&mut self) {
         self.calls = Some(Vec::new());
         self.calls_truncated = false;
@@ -332,8 +286,6 @@ impl<'p, 's> Machine<'p, 's> {
         self.within.clear();
     }
 
-    /// The loop that ran the most iterations in all while tracing: the
-    /// function it is in (`None` the entry) and the word of its spend.
     pub(crate) fn most_spent(&self) -> Option<(Option<usize>, usize)> {
         let spent = self.spent.as_ref()?;
         let most = spent.values().copied().max()?;
@@ -343,12 +295,10 @@ impl<'p, 's> Machine<'p, 's> {
             .map(|(place, _)| *place)
     }
 
-    /// The calls recorded, and whether any went unrecorded.
     pub(crate) fn take_calls(&mut self) -> (Vec<CallRecord>, bool) {
         (self.calls.take().unwrap_or_default(), self.calls_truncated)
     }
 
-    /// The words of value `id` of function `function` in a recorded frame.
     pub(crate) fn function_value(
         &self,
         function: usize,
@@ -359,18 +309,11 @@ impl<'p, 's> Machine<'p, 's> {
         frame[loc.at..loc.at + loc.n].to_vec()
     }
 
-    /// The words of the `index`th result of function `function` in a
-    /// recorded frame.
     pub(crate) fn function_result(&self, function: usize, frame: &[u32], index: usize) -> Vec<u32> {
         let loc = self.program.code.functions[function].results[index];
         frame[loc.at..loc.at + loc.n].to_vec()
     }
 
-    /// Zeros the entry's frame, so a traced step shows only its own values.
-    /// Where the last element failed, when it failed at an instruction:
-    /// the function (`None` the entry), the word the instruction wrote in
-    /// that function's frame, the frame's words, and, when in a function,
-    /// the word of the entry's call it failed under.
     pub(crate) fn failure(&self) -> Option<Fault> {
         match &self.fault {
             Some(fault) => Some(fault.clone()),
@@ -383,8 +326,6 @@ impl<'p, 's> Machine<'p, 's> {
         }
     }
 
-    /// The frame word each value of the entry (`None`) or of `function`
-    /// is kept at.
     pub(crate) fn locs(&self, function: Option<usize>) -> Vec<(usize, usize)> {
         let code = match function {
             None => &self.program.code.entry,
@@ -401,21 +342,16 @@ impl<'p, 's> Machine<'p, 's> {
         self.stack[..frame].fill(0);
     }
 
-    /// The words of the entry's value `id` after the last run (the entry
-    /// frame starts the stack): its last assignment, or zeros if its
-    /// block never ran.
     pub(crate) fn entry_value(&self, id: entelechy_ir::ValueId) -> Vec<u32> {
         let loc = self.program.code.entry.locs[id.0 as usize];
         self.stack[loc.at..loc.at + loc.n].to_vec()
     }
 
-    /// The words of the entry's `index`th result after a run.
     pub(crate) fn entry_result(&self, index: usize) -> Vec<u32> {
         let loc = self.program.code.entry.results[index];
         self.stack[loc.at..loc.at + loc.n].to_vec()
     }
 
-    /// The memories as the steps left them, by input index.
     pub(crate) fn take_memories(&mut self) -> Vec<(usize, Vec<u32>)> {
         self.memories
             .iter_mut()
@@ -424,11 +360,11 @@ impl<'p, 's> Machine<'p, 's> {
             .collect()
     }
 
-    /// Opens the outermost frame of `words` for a new element, keeping
-    /// the last one's partial block for the run's total, which stops this
-    /// thread once the run has exceeded it.
+    #[inline]
     fn begin(&mut self, words: usize) -> Result<(), ExecutionError> {
-        self.keep_left()?;
+        if self.program.budget.is_some() {
+            self.keep_left()?;
+        }
         if self.stack.len() < words {
             self.stack.resize(words, 0);
         }
@@ -436,8 +372,6 @@ impl<'p, 's> Machine<'p, 's> {
         Ok(())
     }
 
-    /// Keeps the running element's partial block; hands the thread's sum
-    /// on at [`Run::LEFT_HANDED`](entelechy_rules::Run::LEFT_HANDED).
     fn keep_left(&mut self) -> Result<(), ExecutionError> {
         self.left += u64::from(self.work % entelechy_ir::WORK_BLOCK);
         self.work = 0;
@@ -456,16 +390,14 @@ impl<'p, 's> Machine<'p, 's> {
         }
     }
 
-    /// Hands the run this thread's remaining work, after its last element.
     pub(crate) fn finish(&mut self) -> Result<(), ExecutionError> {
-        self.keep_left()?;
-        self.hand_left()
+        if self.program.budget.is_some() {
+            self.keep_left()?;
+            self.hand_left()?;
+        }
+        Ok(())
     }
 
-    /// Checks the running element's work: past the budget the element
-    /// fails; blocks filled since the last look go to the run's total,
-    /// and past that the run fails. An element looks when it finishes and
-    /// at each iteration of a loop that contains loops.
     fn look(&mut self) -> Result<(), ExecutionError> {
         let (Some(budget), Some(run)) = (self.program.budget, &self.program.run) else {
             return Ok(());
@@ -481,7 +413,7 @@ impl<'p, 's> Machine<'p, 's> {
         Ok(())
     }
 
-    /// The element that ran past its budget, as a failure names it.
+    #[cold]
     fn exhausted(&self, budget: u32) -> ExecutionError {
         let [x, y, z] = self.at;
         ExecutionError::Exhausted {
@@ -491,8 +423,7 @@ impl<'p, 's> Machine<'p, 's> {
         }
     }
 
-    /// A loop an element ran past its budget in, the innermost that
-    /// looked, named by the word its value is at.
+    #[cold]
     fn past_budget(&self, error: ExecutionError, word: usize) -> ExecutionError {
         if matches!(error, ExecutionError::Exhausted { .. }) && self.failed_at.get().is_none() {
             self.failed_at.set(Some(word));
@@ -500,7 +431,8 @@ impl<'p, 's> Machine<'p, 's> {
         error
     }
 
-    fn arithmetic(&self, word: usize, error: ArithmeticError) -> ExecutionError {
+    #[cold]
+    pub(super) fn arithmetic(&self, word: usize, error: ArithmeticError) -> ExecutionError {
         if self.failed_at.get().is_none() {
             self.failed_at.set(Some(word));
         }
@@ -512,955 +444,1092 @@ impl<'p, 's> Machine<'p, 's> {
         }
     }
 
-    /// Runs `code` with its frame at `fp`.
-    fn run(&mut self, code: &[Instr], fp: usize) -> Result<(), ExecutionError> {
-        for instr in code {
-            self.step(instr, fp)?;
-        }
-        Ok(())
-    }
-
-    fn step(&mut self, instr: &Instr, fp: usize) -> Result<(), ExecutionError> {
+    /// Hot flat dispatch loop over `code.code[start..end]`.
+    pub(super) fn run_range<const TRACE: bool>(
+        &mut self,
+        code: &Code,
+        start: usize,
+        end: usize,
+        fp: usize,
+    ) -> Result<(), ExecutionError> {
+        let ops = &code.code;
         let program = self.program;
-        let s = &mut self.stack;
-        match instr {
-            Instr::Const { dst, words, n } => {
-                s[fp + dst..fp + dst + n].copy_from_slice(&words[..*n]);
-            }
-            Instr::Words { dst, words } => {
-                s[fp + dst..fp + dst + words.len()].copy_from_slice(words);
-            }
-            Instr::Param { dst, at, n } => {
-                s[fp + dst..fp + dst + n].copy_from_slice(&program.params[*at..at + n]);
-            }
-            Instr::Move { dst, src, n } => {
-                if src != dst {
-                    s.copy_within(fp + src..fp + src + n, fp + dst);
+        let frame_end = fp + code.frame;
+        let mut pc = start;
+
+        while pc < end {
+            let op = ops[pc];
+            pc += 1;
+            let frame = &mut self.stack[fp..frame_end];
+
+            match op {
+                Op::Nop => {}
+                Op::Const1 { dst, word } => {
+                    frame[dst as usize] = word;
                 }
-            }
-            Instr::Gather { dst, parts } => {
-                let mut cursor = fp + dst;
-                for part in parts {
-                    s.copy_within(fp + part.at..fp + part.at + part.n, cursor);
-                    cursor += part.n;
+                Op::Const2 { dst, w0, w1 } => {
+                    let d = dst as usize;
+                    frame[d] = w0;
+                    frame[d + 1] = w1;
                 }
-            }
-            Instr::Subscript {
-                dst,
-                base,
-                index,
-                count,
-                n,
-            } => {
-                let k = (s[fp + index] as i32).clamp(0, *count as i32 - 1) as usize;
-                s.copy_within(fp + base + k * n..fp + base + (k + 1) * n, fp + dst);
-            }
-            Instr::DMap1 { f: op, dst, src, n } => {
-                for i in 0..*n {
-                    let v = op(d(s, fp + src + 2 * i));
-                    put_wide(s, fp + dst + 2 * i, v.to_bits());
+                Op::ConstPool { n, dst, off } => {
+                    let d = dst as usize;
+                    let o = off as usize;
+                    let len = n as usize;
+                    frame[d..d + len].copy_from_slice(&code.words_pool[o..o + len]);
                 }
-            }
-            Instr::DMap2 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    let v = op(d(s, fp + a + 2 * i * sa), d(s, fp + b + 2 * i * sb));
-                    put_wide(s, fp + dst + 2 * i, v.to_bits());
+                Op::Param1 { dst, at } => {
+                    frame[dst as usize] = program.params[at as usize];
                 }
-            }
-            Instr::DMap3 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                c,
-                sc,
-                n,
-            } => {
-                for i in 0..*n {
-                    let v = op(
-                        d(s, fp + a + 2 * i * sa),
-                        d(s, fp + b + 2 * i * sb),
-                        d(s, fp + c + 2 * i * sc),
+                Op::ParamN { n, dst, at } => {
+                    let d = dst as usize;
+                    let a = at as usize;
+                    let len = n as usize;
+                    frame[d..d + len].copy_from_slice(&program.params[a..a + len]);
+                }
+                Op::Copy1 { dst, src } => {
+                    frame[dst as usize] = frame[src as usize];
+                }
+                Op::Copy2 { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    let (w0, w1) = (frame[s], frame[s + 1]);
+                    frame[d] = w0;
+                    frame[d + 1] = w1;
+                }
+                Op::Copy3 { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    let (w0, w1, w2) = (frame[s], frame[s + 1], frame[s + 2]);
+                    frame[d] = w0;
+                    frame[d + 1] = w1;
+                    frame[d + 2] = w2;
+                }
+                Op::Copy4 { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    let (w0, w1, w2, w3) = (frame[s], frame[s + 1], frame[s + 2], frame[s + 3]);
+                    frame[d] = w0;
+                    frame[d + 1] = w1;
+                    frame[d + 2] = w2;
+                    frame[d + 3] = w3;
+                }
+                Op::CopyN { n, dst, src } => {
+                    let (d, s, len) = (dst as usize, src as usize, n as usize);
+                    frame.copy_within(s..s + len, d);
+                }
+                Op::Vec2Build { dst, x, y } => {
+                    let d = dst as usize;
+                    let (vx, vy) = (frame[x as usize], frame[y as usize]);
+                    frame[d] = vx;
+                    frame[d + 1] = vy;
+                }
+                Op::Vec3Build { dst, x, y, z } => {
+                    let d = dst as usize;
+                    let (vx, vy, vz) = (frame[x as usize], frame[y as usize], frame[z as usize]);
+                    frame[d] = vx;
+                    frame[d + 1] = vy;
+                    frame[d + 2] = vz;
+                }
+                Op::Vec4Build { dst, x, y, z, w } => {
+                    let d = dst as usize;
+                    let (vx, vy, vz, vw) = (
+                        frame[x as usize],
+                        frame[y as usize],
+                        frame[z as usize],
+                        frame[w as usize],
                     );
-                    put_wide(s, fp + dst + 2 * i, v.to_bits());
+                    frame[d] = vx;
+                    frame[d + 1] = vy;
+                    frame[d + 2] = vz;
+                    frame[d + 3] = vw;
                 }
-            }
-            Instr::DCmp { op, dst, a, b } => {
-                let (a, b) = (d(s, fp + a), d(s, fp + b));
-                let holds = match op {
-                    BinaryOp::Less => a < b,
-                    BinaryOp::LessEqual => a <= b,
-                    BinaryOp::Greater => a > b,
-                    _ => a >= b,
-                };
-                s[fp + dst] = holds as u32;
-            }
-            Instr::DEq {
-                dst,
-                a,
-                b,
-                n,
-                negate,
-            } => {
-                let equal = (0..*n).all(|i| d(s, fp + a + 2 * i) == d(s, fp + b + 2 * i));
-                s[fp + dst] = (equal != *negate) as u32;
-            }
-            Instr::LBin {
-                op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    let (a, b) = (
-                        l(&self.stack, fp + a + 2 * i * sa),
-                        l(&self.stack, fp + b + 2 * i * sb),
-                    );
-                    let result = match op {
-                        BinaryOp::Add => a.checked_add(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Sub => a.checked_sub(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Mul => a.checked_mul(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Div if b == 0 => Err(ArithmeticError::DivisionByZero),
-                        BinaryOp::Div => a.checked_div(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Rem if b == 0 => Err(ArithmeticError::DivisionByZero),
-                        BinaryOp::Rem => a.checked_rem(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::BitAnd => Ok(a & b),
-                        BinaryOp::BitOr => Ok(a | b),
-                        BinaryOp::BitXor => Ok(a ^ b),
-                        // The count modulo 64.
-                        BinaryOp::Shl => Ok(a.wrapping_shl(b as u32)),
-                        BinaryOp::Shr => Ok(a.wrapping_shr(b as u32)),
-                        BinaryOp::Ushr => Ok((a as u64).wrapping_shr(b as u32) as i64),
-                        _ => unreachable!("compiled from an arithmetic operator"),
-                    };
-                    let v = result.map_err(|e| self.arithmetic(fp + dst, e))?;
-                    put_wide(&mut self.stack, fp + dst + 2 * i, v as u64);
+
+                // --- Scalar f32 inline ops ---
+                Op::FAdd1 { dst, a, b } => {
+                    frame[dst as usize] = (f(frame[a as usize]) + f(frame[b as usize])).to_bits();
                 }
-            }
-            Instr::LNeg { dst, src, n } => {
-                for i in 0..*n {
-                    let v = l(&self.stack, fp + src + 2 * i)
-                        .checked_neg()
-                        .ok_or(ArithmeticError::Overflow)
-                        .map_err(|e| self.arithmetic(fp + dst, e))?;
-                    put_wide(&mut self.stack, fp + dst + 2 * i, v as u64);
+                Op::FSub1 { dst, a, b } => {
+                    frame[dst as usize] = (f(frame[a as usize]) - f(frame[b as usize])).to_bits();
                 }
-            }
-            Instr::LMap1 { f: op, dst, src, n } => {
-                for i in 0..*n {
-                    let v = op(l(s, fp + src + 2 * i));
-                    put_wide(s, fp + dst + 2 * i, v as u64);
+                Op::FMul1 { dst, a, b } => {
+                    frame[dst as usize] = (f(frame[a as usize]) * f(frame[b as usize])).to_bits();
                 }
-            }
-            Instr::LMap2 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    let v = op(l(s, fp + a + 2 * i * sa), l(s, fp + b + 2 * i * sb));
-                    put_wide(s, fp + dst + 2 * i, v as u64);
+                Op::FDiv1 { dst, a, b } => {
+                    frame[dst as usize] = (f(frame[a as usize]) / f(frame[b as usize])).to_bits();
                 }
-            }
-            Instr::LMap3 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                c,
-                sc,
-                n,
-            } => {
-                for i in 0..*n {
-                    let v = op(
-                        l(s, fp + a + 2 * i * sa),
-                        l(s, fp + b + 2 * i * sb),
-                        l(s, fp + c + 2 * i * sc),
-                    );
-                    put_wide(s, fp + dst + 2 * i, v as u64);
+                Op::FRem1 { dst, a, b } => {
+                    frame[dst as usize] = (f(frame[a as usize]) % f(frame[b as usize])).to_bits();
                 }
-            }
-            Instr::LCmp { op, dst, a, b } => {
-                let (a, b) = (l(s, fp + a), l(s, fp + b));
-                let holds = match op {
-                    BinaryOp::Less => a < b,
-                    BinaryOp::LessEqual => a <= b,
-                    BinaryOp::Greater => a > b,
-                    _ => a >= b,
-                };
-                s[fp + dst] = holds as u32;
-            }
-            Instr::Convert {
-                from,
-                to,
-                dst,
-                src,
-                n,
-            } => {
-                for i in 0..*n {
-                    let at = fp + src + i * from.words();
-                    // Every kind is first the widest of its sort: a float
-                    // as an `f64`, an integer as an `i64`.
-                    let (float, integer) = match from {
-                        Lane::Float => (f64::from(f(s[at])), None),
-                        Lane::Double => (d(s, at), None),
-                        Lane::Int => (0.0, Some(i64::from(s[at] as i32))),
-                        Lane::Bool => (0.0, Some(i64::from(s[at] != 0))),
-                        Lane::Long => (0.0, Some(l(s, at))),
-                    };
-                    let out = fp + dst + i * to.words();
-                    match (to, integer) {
-                        (Lane::Float, Some(v)) => s[out] = (v as f32).to_bits(),
-                        (Lane::Float, None) => s[out] = (float as f32).to_bits(),
-                        (Lane::Double, Some(v)) => put_wide(s, out, (v as f64).to_bits()),
-                        (Lane::Double, None) => put_wide(s, out, float.to_bits()),
-                        // A float truncates toward zero, saturating, and
-                        // a NaN is zero, as `as` does; a long wraps.
-                        (Lane::Int, Some(v)) => s[out] = v as i32 as u32,
-                        (Lane::Int, None) => s[out] = float as i32 as u32,
-                        (Lane::Long, Some(v)) => put_wide(s, out, v as u64),
-                        (Lane::Long, None) => put_wide(s, out, float as i64 as u64),
-                        (Lane::Bool, Some(v)) => s[out] = u32::from(v != 0),
-                        (Lane::Bool, None) => s[out] = u32::from(float != 0.0),
-                    }
+                Op::FAddImm1 { dst, a, bits } => {
+                    frame[dst as usize] = (f(frame[a as usize]) + f(bits)).to_bits();
                 }
-            }
-            Instr::Vector { dst, parts } => {
-                for (k, (src, widen)) in parts.iter().enumerate() {
-                    let word = s[fp + src];
-                    s[fp + dst + k] = match widen {
-                        Widen::Float => word,
-                        Widen::Int => (word as i32 as f32).to_bits(),
-                    };
+                Op::FSubImm1 { dst, a, bits } => {
+                    frame[dst as usize] = (f(frame[a as usize]) - f(bits)).to_bits();
                 }
-            }
-            Instr::FNeg { dst, src, n } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = (-f(s[fp + src + i])).to_bits();
+                Op::FMulImm1 { dst, a, bits } => {
+                    frame[dst as usize] = (f(frame[a as usize]) * f(bits)).to_bits();
                 }
-            }
-            Instr::INeg { dst, src, n } => {
-                // Reads through `self`, since a failure reports through
-                // `self` too.
-                for i in 0..*n {
-                    let v = (self.stack[fp + src + i] as i32)
-                        .checked_neg()
-                        .ok_or(ArithmeticError::Overflow)
-                        .map_err(|e| self.arithmetic(fp + dst, e))?;
-                    self.stack[fp + dst + i] = v as u32;
+                Op::FDivImm1 { dst, a, bits } => {
+                    frame[dst as usize] = (f(frame[a as usize]) / f(bits)).to_bits();
                 }
-            }
-            Instr::Not { dst, src } => s[fp + dst] = (s[fp + src] == 0) as u32,
-            Instr::FBin {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = op(f(s[fp + a + i * sa]), f(s[fp + b + i * sb])).to_bits();
-                }
-            }
-            Instr::FBin2 {
-                f: inner,
-                g: outer,
-                flip,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                c,
-                sc,
-                n,
-            } => {
-                if *flip {
-                    for i in 0..*n {
-                        let x = inner(f(s[fp + a + i * sa]), f(s[fp + b + i * sb]));
-                        s[fp + dst + i] = outer(f(s[fp + c + i * sc]), x).to_bits();
-                    }
-                } else {
-                    for i in 0..*n {
-                        let x = inner(f(s[fp + a + i * sa]), f(s[fp + b + i * sb]));
-                        s[fp + dst + i] = outer(x, f(s[fp + c + i * sc])).to_bits();
-                    }
-                }
-            }
-            Instr::IBin {
-                op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    let (a, b) = (
-                        self.stack[fp + a + i * sa] as i32,
-                        self.stack[fp + b + i * sb] as i32,
-                    );
-                    let result = match op {
-                        BinaryOp::Add => a.checked_add(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Sub => a.checked_sub(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Mul => a.checked_mul(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Div if b == 0 => Err(ArithmeticError::DivisionByZero),
-                        BinaryOp::Div => a.checked_div(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::Rem if b == 0 => Err(ArithmeticError::DivisionByZero),
-                        BinaryOp::Rem => a.checked_rem(b).ok_or(ArithmeticError::Overflow),
-                        BinaryOp::BitAnd => Ok(a & b),
-                        BinaryOp::BitOr => Ok(a | b),
-                        BinaryOp::BitXor => Ok(a ^ b),
-                        // The count modulo 32, as the GPU masks it.
-                        BinaryOp::Shl => Ok(a.wrapping_shl(b as u32)),
-                        BinaryOp::Shr => Ok(a.wrapping_shr(b as u32)),
-                        BinaryOp::Ushr => Ok((a as u32).wrapping_shr(b as u32) as i32),
-                        _ => unreachable!("compiled from an arithmetic operator"),
-                    };
-                    let v = result.map_err(|e| self.arithmetic(fp + dst, e))?;
-                    self.stack[fp + dst + i] = v as u32;
-                }
-            }
-            Instr::FCmp { op, dst, a, b } => {
-                let (a, b) = (f(s[fp + a]), f(s[fp + b]));
-                // NaN compares false, as in IEEE 754 and every GPU language.
-                let holds = match op {
-                    BinaryOp::Less => a < b,
-                    BinaryOp::LessEqual => a <= b,
-                    BinaryOp::Greater => a > b,
-                    _ => a >= b,
-                };
-                s[fp + dst] = holds as u32;
-            }
-            Instr::ICmp { op, dst, a, b } => {
-                let (a, b) = (s[fp + a] as i32, s[fp + b] as i32);
-                let holds = match op {
-                    BinaryOp::Less => a < b,
-                    BinaryOp::LessEqual => a <= b,
-                    BinaryOp::Greater => a > b,
-                    _ => a >= b,
-                };
-                s[fp + dst] = holds as u32;
-            }
-            Instr::FEq {
-                dst,
-                a,
-                b,
-                n,
-                negate,
-            } => {
-                let equal = (0..*n).all(|i| f(s[fp + a + i]) == f(s[fp + b + i]));
-                s[fp + dst] = (equal != *negate) as u32;
-            }
-            Instr::IEq {
-                dst,
-                a,
-                b,
-                n,
-                negate,
-            } => {
-                let same = (0..*n).all(|i| s[fp + a + i] == s[fp + b + i]);
-                s[fp + dst] = (same != *negate) as u32;
-            }
-            Instr::And { dst, a, b } => s[fp + dst] = (s[fp + a] != 0 && s[fp + b] != 0) as u32,
-            Instr::Or { dst, a, b } => s[fp + dst] = (s[fp + a] != 0 || s[fp + b] != 0) as u32,
-            Instr::Map1 { f: op, dst, src, n } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = op(f(s[fp + src + i])).to_bits();
-                }
-            }
-            Instr::Map2 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = op(f(s[fp + a + i * sa]), f(s[fp + b + i * sb])).to_bits();
-                }
-            }
-            Instr::Map3 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                c,
-                sc,
-                n,
-            } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = op(
-                        f(s[fp + a + i * sa]),
-                        f(s[fp + b + i * sb]),
-                        f(s[fp + c + i * sc]),
-                    )
+                Op::FMulAdd1 { dst, a, b, c } => {
+                    frame[dst as usize] = (f(frame[a as usize]) * f(frame[b as usize])
+                        + f(frame[c as usize]))
                     .to_bits();
                 }
-            }
-            Instr::IMap1 { f: op, dst, src, n } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = op(s[fp + src + i] as i32) as u32;
+                Op::FMulSub1 { dst, a, b, c } => {
+                    frame[dst as usize] = (f(frame[a as usize]) * f(frame[b as usize])
+                        - f(frame[c as usize]))
+                    .to_bits();
                 }
-            }
-            Instr::IMap2Checked { f: op, dst, a, b } => {
-                let v = op(s[fp + a] as i32, s[fp + b] as i32)
-                    .map_err(|e| self.arithmetic(fp + dst, e))?;
-                self.stack[fp + dst] = v as u32;
-            }
-            Instr::IMap2 {
-                f: op,
-                dst,
-                a,
-                sa,
-                b,
-                sb,
-                n,
-            } => {
-                for i in 0..*n {
-                    s[fp + dst + i] =
-                        op(s[fp + a + i * sa] as i32, s[fp + b + i * sb] as i32) as u32;
+                Op::FSubMul1 { dst, a, b, c } => {
+                    frame[dst as usize] = (f(frame[c as usize])
+                        - f(frame[a as usize]) * f(frame[b as usize]))
+                    .to_bits();
                 }
-            }
-            Instr::IClamp {
-                dst,
-                v,
-                low,
-                sl,
-                high,
-                sh,
-                n,
-            } => {
-                for i in 0..*n {
-                    let (v, low, high) = (
-                        s[fp + v + i] as i32,
-                        s[fp + low + i * sl] as i32,
-                        s[fp + high + i * sh] as i32,
+                Op::FFma1 { dst, a, b, c } => {
+                    frame[dst as usize] = f(frame[a as usize])
+                        .mul_add(f(frame[b as usize]), f(frame[c as usize]))
+                        .to_bits();
+                }
+                Op::FNeg1 { dst, src } => {
+                    frame[dst as usize] = (-f(frame[src as usize])).to_bits();
+                }
+                Op::FAbs1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).abs().to_bits();
+                }
+                Op::FSqrt1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).sqrt().to_bits();
+                }
+                Op::FFloor1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).floor().to_bits();
+                }
+                Op::FCeil1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).ceil().to_bits();
+                }
+                Op::FFract1 { dst, src } => {
+                    let v = f(frame[src as usize]);
+                    frame[dst as usize] = (v - v.floor()).to_bits();
+                }
+                Op::FMin1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        entelechy_rules::min_f32(f(frame[a as usize]), f(frame[b as usize]))
+                            .to_bits();
+                }
+                Op::FMax1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        entelechy_rules::max_f32(f(frame[a as usize]), f(frame[b as usize]))
+                            .to_bits();
+                }
+                Op::FClamp1 { dst, v, lo, hi } => {
+                    let r = entelechy_rules::min_f32(
+                        entelechy_rules::max_f32(f(frame[v as usize]), f(frame[lo as usize])),
+                        f(frame[hi as usize]),
                     );
-                    s[fp + dst + i] = v.max(low).min(high) as u32;
+                    frame[dst as usize] = r.to_bits();
                 }
-            }
-            Instr::ToFloat { dst, src, n } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = (s[fp + src + i] as i32 as f32).to_bits();
+                Op::FMix1 { dst, a, b, t } => {
+                    let (va, vb, vt) = (
+                        f(frame[a as usize]),
+                        f(frame[b as usize]),
+                        f(frame[t as usize]),
+                    );
+                    frame[dst as usize] = (va + (vb - va) * vt).to_bits();
                 }
-            }
-            Instr::ToInt { dst, src, n } => {
-                for i in 0..*n {
-                    s[fp + dst + i] = (f(s[fp + src + i]) as i32) as u32;
+                Op::FSmoothstep1 { dst, lo, hi, x } => {
+                    let (l, h, vx) = (
+                        f(frame[lo as usize]),
+                        f(frame[hi as usize]),
+                        f(frame[x as usize]),
+                    );
+                    let t = entelechy_rules::min_f32(
+                        entelechy_rules::max_f32((vx - l) / (h - l), 0.0),
+                        1.0,
+                    );
+                    frame[dst as usize] = (t * t * (3.0 - 2.0 * t)).to_bits();
                 }
-            }
-            Instr::Atan2 { dst, y, x } => s[fp + dst] = f(s[fp + y]).atan2(f(s[fp + x])).to_bits(),
-            Instr::If {
-                condition,
-                then,
-                then_result,
-                otherwise,
-                otherwise_result,
-                dst,
-                n,
-            } => {
-                let result = if s[fp + condition] != 0 {
-                    self.run(then, fp)?;
-                    *then_result
-                } else {
-                    self.run(otherwise, fp)?;
-                    *otherwise_result
-                };
-                if result != *dst {
-                    self.stack
-                        .copy_within(fp + result..fp + result + n, fp + dst);
-                }
-            }
-            Instr::Match {
-                scrutinee,
-                arms,
-                otherwise,
-                otherwise_result,
-                dst,
-                n,
-            } => {
-                let value = s[fp + scrutinee] as i32;
-                let (code, result) = arms
-                    .iter()
-                    .find(|(values, _, _)| values.contains(&value))
-                    .map_or((otherwise, *otherwise_result), |(_, code, result)| {
-                        (code, *result)
-                    });
-                self.run(code, fp)?;
-                if result != *dst {
-                    self.stack
-                        .copy_within(fp + result..fp + result + n, fp + dst);
-                }
-            }
-            Instr::Loop {
-                count,
-                bound,
-                init,
-                carried,
-                n,
-                until,
-                body,
-                body_result,
-            } => {
-                s.copy_within(fp + init..fp + init + n, fp + carried);
-                let times = match bound {
-                    Some(bound) => (s[fp + bound] as i32).clamp(0, *count as i32) as u32,
-                    None => *count,
-                };
-                self.loops.push(0);
-                // The iterations whose body ran: all of them, unless
-                // `until` stops one.
-                let mut ran = times;
-                for index in 0..times {
-                    *self.loops.last_mut().expect("loop is open") = index as i32;
-                    if let Some((until, done)) = until {
-                        self.run(until, fp)
-                            .map_err(|error| self.past_budget(error, fp + carried))?;
-                        if self.stack[fp + done] != 0 {
-                            ran = index;
-                            break;
-                        }
-                    }
-                    self.run(body, fp)
-                        .map_err(|error| self.past_budget(error, fp + carried))?;
-                    self.stack
-                        .copy_within(fp + body_result..fp + body_result + n, fp + carried);
-                }
-                self.loops.pop();
-                self.ran = ran;
-            }
-            Instr::Each {
-                count,
-                dst,
-                n,
-                body,
-                body_result,
-            } => {
-                // Its position is the innermost index, as a loop's is.
-                self.loops.push(0);
-                for index in 0..*count {
-                    *self.loops.last_mut().expect("each is open") = index as i32;
-                    self.run(body, fp)?;
-                    let to = fp + dst + index as usize * n;
-                    self.stack
-                        .copy_within(fp + body_result..fp + body_result + n, to);
-                }
-                self.loops.pop();
-            }
-            Instr::Index { dst } => {
-                s[fp + dst] = *self.loops.last().expect("validation guarantees a loop") as u32;
-            }
-            Instr::Call {
-                function,
-                args,
-                dst,
-                n,
-            } => {
-                let callee = &program.code.functions[*function];
-                let base = self.sp;
-                if s.len() < base + callee.frame {
-                    s.resize(base + callee.frame, 0);
-                }
-                for (arg, param) in args.iter().zip(&callee.args) {
-                    s.copy_within(fp + arg.at..fp + arg.at + arg.n, base + param.at);
-                }
-                self.sp = base + callee.frame;
-                if self.spent.is_some() {
-                    self.within.push(*function);
-                }
-                let ran = self.run(&callee.code, base);
-                if self.spent.is_some() {
-                    self.within.pop();
-                }
-                if let Err(error) = ran {
-                    // The innermost function the failure is in names it;
-                    // the entry's call it failed under is kept too.
-                    if let Some(word) = self.failed_at.get() {
-                        if self.fault.is_none() && word >= base {
-                            self.fault = Some(Fault {
-                                function: Some(*function),
-                                word: word - base,
-                                frame: self.stack[base..base + callee.frame].to_vec(),
-                                entry_word: None,
-                            });
-                        }
-                        if fp == 0
-                            && let Some(fault) = &mut self.fault
-                        {
-                            fault.entry_word = Some(*dst);
-                        }
-                    }
-                    return Err(error);
-                }
-                if let Some(records) = &mut self.calls {
-                    if records.len() < CALL_RECORDS {
-                        records.push(CallRecord {
-                            function: *function,
-                            frame: self.stack[base..base + callee.frame].to_vec(),
-                        });
+                Op::FStep1 { dst, edge, x } => {
+                    frame[dst as usize] = (if f(frame[x as usize]) >= f(frame[edge as usize]) {
+                        1.0f32
                     } else {
-                        self.calls_truncated = true;
+                        0.0f32
+                    })
+                    .to_bits();
+                }
+                Op::FSin1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).sin().to_bits();
+                }
+                Op::FCos1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).cos().to_bits();
+                }
+                Op::FExp1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).exp().to_bits();
+                }
+                Op::FLog1 { dst, src } => {
+                    frame[dst as usize] = f(frame[src as usize]).ln().to_bits();
+                }
+                Op::FPow1 { dst, a, b } => {
+                    frame[dst as usize] = f(frame[a as usize]).powf(f(frame[b as usize])).to_bits();
+                }
+                Op::FAtan2 { dst, y, x } => {
+                    frame[dst as usize] =
+                        f(frame[y as usize]).atan2(f(frame[x as usize])).to_bits();
+                }
+
+                // --- Unrolled Vec2 / Vec3 / Vec4 float ops ---
+                Op::FAdd2 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) + f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) + f(frame[b + 1])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FSub2 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) - f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) - f(frame[b + 1])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FMul2 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) * f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) * f(frame[b + 1])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FDiv2 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) / f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) / f(frame[b + 1])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FMulS2 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) * sc).to_bits();
+                    let r1 = (f(frame[v + 1]) * sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FAddS2 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) + sc).to_bits();
+                    let r1 = (f(frame[v + 1]) + sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FSubS2 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) - sc).to_bits();
+                    let r1 = (f(frame[v + 1]) - sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                }
+                Op::FAdd3 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) + f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) + f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) + f(frame[b + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FSub3 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) - f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) - f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) - f(frame[b + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FMul3 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) * f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) * f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) * f(frame[b + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FDiv3 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) / f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) / f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) / f(frame[b + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FMulS3 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) * sc).to_bits();
+                    let r1 = (f(frame[v + 1]) * sc).to_bits();
+                    let r2 = (f(frame[v + 2]) * sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FAddS3 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) + sc).to_bits();
+                    let r1 = (f(frame[v + 1]) + sc).to_bits();
+                    let r2 = (f(frame[v + 2]) + sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FSubS3 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) - sc).to_bits();
+                    let r1 = (f(frame[v + 1]) - sc).to_bits();
+                    let r2 = (f(frame[v + 2]) - sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FNeg3 { dst, src } => {
+                    let (d, s) = (dst as usize, src as usize);
+                    let r0 = (-f(frame[s])).to_bits();
+                    let r1 = (-f(frame[s + 1])).to_bits();
+                    let r2 = (-f(frame[s + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FMulAdd3 { dst, a, b, c } => {
+                    let (d, a, b, c) = (dst as usize, a as usize, b as usize, c as usize);
+                    let r0 = (f(frame[a]) * f(frame[b]) + f(frame[c])).to_bits();
+                    let r1 = (f(frame[a + 1]) * f(frame[b + 1]) + f(frame[c + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) * f(frame[b + 2]) + f(frame[c + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FMulAddS3 { dst, v, s, c } => {
+                    let (d, v, c) = (dst as usize, v as usize, c as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) * sc + f(frame[c])).to_bits();
+                    let r1 = (f(frame[v + 1]) * sc + f(frame[c + 1])).to_bits();
+                    let r2 = (f(frame[v + 2]) * sc + f(frame[c + 2])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                }
+                Op::FAdd4 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) + f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) + f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) + f(frame[b + 2])).to_bits();
+                    let r3 = (f(frame[a + 3]) + f(frame[b + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FSub4 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) - f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) - f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) - f(frame[b + 2])).to_bits();
+                    let r3 = (f(frame[a + 3]) - f(frame[b + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FMul4 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) * f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) * f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) * f(frame[b + 2])).to_bits();
+                    let r3 = (f(frame[a + 3]) * f(frame[b + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FDiv4 { dst, a, b } => {
+                    let (d, a, b) = (dst as usize, a as usize, b as usize);
+                    let r0 = (f(frame[a]) / f(frame[b])).to_bits();
+                    let r1 = (f(frame[a + 1]) / f(frame[b + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) / f(frame[b + 2])).to_bits();
+                    let r3 = (f(frame[a + 3]) / f(frame[b + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FMulS4 { dst, v, s } => {
+                    let (d, v) = (dst as usize, v as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) * sc).to_bits();
+                    let r1 = (f(frame[v + 1]) * sc).to_bits();
+                    let r2 = (f(frame[v + 2]) * sc).to_bits();
+                    let r3 = (f(frame[v + 3]) * sc).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FMulAdd4 { dst, a, b, c } => {
+                    let (d, a, b, c) = (dst as usize, a as usize, b as usize, c as usize);
+                    let r0 = (f(frame[a]) * f(frame[b]) + f(frame[c])).to_bits();
+                    let r1 = (f(frame[a + 1]) * f(frame[b + 1]) + f(frame[c + 1])).to_bits();
+                    let r2 = (f(frame[a + 2]) * f(frame[b + 2]) + f(frame[c + 2])).to_bits();
+                    let r3 = (f(frame[a + 3]) * f(frame[b + 3]) + f(frame[c + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+                Op::FMulAddS4 { dst, v, s, c } => {
+                    let (d, v, c) = (dst as usize, v as usize, c as usize);
+                    let sc = f(frame[s as usize]);
+                    let r0 = (f(frame[v]) * sc + f(frame[c])).to_bits();
+                    let r1 = (f(frame[v + 1]) * sc + f(frame[c + 1])).to_bits();
+                    let r2 = (f(frame[v + 2]) * sc + f(frame[c + 2])).to_bits();
+                    let r3 = (f(frame[v + 3]) * sc + f(frame[c + 3])).to_bits();
+                    frame[d] = r0;
+                    frame[d + 1] = r1;
+                    frame[d + 2] = r2;
+                    frame[d + 3] = r3;
+                }
+
+                // --- Scalar i32 inline ops (proved fast + checked + immediates) ---
+                Op::IAdd1Fast { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize].wrapping_add(frame[b as usize]);
+                }
+                Op::ISub1Fast { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize].wrapping_sub(frame[b as usize]);
+                }
+                Op::IMul1Fast { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize].wrapping_mul(frame[b as usize]);
+                }
+                Op::IDiv1Fast { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).wrapping_div(frame[b as usize] as i32) as u32;
+                }
+                Op::IRem1Fast { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).wrapping_rem(frame[b as usize] as i32) as u32;
+                }
+                Op::INeg1Fast { dst, src } => {
+                    frame[dst as usize] = (frame[src as usize] as i32).wrapping_neg() as u32;
+                }
+                Op::IAddImmFast { dst, a, imm } => {
+                    frame[dst as usize] = (frame[a as usize] as i32).wrapping_add(imm) as u32;
+                }
+                Op::IAddImmChk { dst, a, imm } => {
+                    let av = frame[a as usize] as i32;
+                    if let Some(v) = av.checked_add(imm) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
                     }
                 }
-                let result = callee.results[0];
-                self.stack
-                    .copy_within(base + result.at..base + result.at + n, fp + dst);
-                self.sp = base;
-            }
-            Instr::Coord { dst, n } => {
-                for (i, axis) in self.at.iter().enumerate().take(*n) {
-                    s[fp + dst + i] = (*axis as f32).to_bits();
+                Op::IMulImmFast { dst, a, imm } => {
+                    frame[dst as usize] = (frame[a as usize] as i32).wrapping_mul(imm) as u32;
                 }
-            }
-            Instr::Extent { dst } => write_extent(s, fp + dst, program.domain),
-            Instr::Element { dst } => {
-                let [x, y, z] = self.at;
-                let domain = program.domain;
-                s[fp + dst] = (z * domain.height() + y) * domain.width() + x;
-            }
-            Instr::Lane { dst } => {
-                s[fp + dst] = match (&self.group, &self.answers) {
-                    (Some(group), _) => group.lane as u32,
-                    (None, Some(answers)) => answers.lane as u32,
-                    (None, None) => 0,
-                };
-            }
-            Instr::Exchange { dst, lane, n } => {
-                // A traced lane takes what its group's run gave here.
-                let answers = self
-                    .answers
-                    .as_mut()
-                    .expect("a group's entry runs its lanes; only a traced lane exchanges");
-                let at = answers.passed;
-                answers.passed += 1;
-                let Some(given) = answers.given.get(at) else {
-                    return Err(ExecutionError::Device(
-                        "a traced lane passed more exchanges than its group".into(),
-                    ));
-                };
-                let size = answers.size as i64;
-                let k = (i64::from(s[fp + lane] as i32)).rem_euclid(size) as usize;
-                s[fp + dst..fp + dst + n].copy_from_slice(&given[k * n..(k + 1) * n]);
-            }
-            Instr::Lanes {
-                dst,
-                n,
-                body,
-                body_result,
-            } => {
-                // Each lane as itself; one that fails is held and runs no
-                // more, the lowest held failing the run where the stretch
-                // ends.
-                let at = self.at;
-                let ran = self.ran;
-                let size = self.group.as_ref().expect("lanes run in a group").size;
-                for lane in 0..size {
-                    let group = self.group.as_mut().expect("lanes run in a group");
-                    if group.failed[lane] {
-                        continue;
+                Op::IAdd1Chk { dst, a, b } => {
+                    let (av, bv) = (frame[a as usize] as i32, frame[b as usize] as i32);
+                    if let Some(v) = av.checked_add(bv) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
                     }
-                    group.lane = lane;
-                    self.work = group.work[lane];
-                    self.looked = group.looked[lane];
-                    self.at = place(group.first + lane, program.domain);
-                    self.ran = ran;
-                    self.failed_at.set(None);
-                    let outcome = self.run(body, fp);
-                    let group = self.group.as_mut().expect("lanes run in a group");
-                    group.work[lane] = self.work;
-                    group.looked[lane] = self.looked;
-                    match outcome {
-                        Ok(()) => {
-                            let to = fp + dst + lane * n;
+                }
+                Op::ISub1Chk { dst, a, b } => {
+                    let (av, bv) = (frame[a as usize] as i32, frame[b as usize] as i32);
+                    if let Some(v) = av.checked_sub(bv) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
+                    }
+                }
+                Op::IMul1Chk { dst, a, b } => {
+                    let (av, bv) = (frame[a as usize] as i32, frame[b as usize] as i32);
+                    if let Some(v) = av.checked_mul(bv) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
+                    }
+                }
+                Op::IDiv1Chk { dst, a, b } => {
+                    let (av, bv) = (frame[a as usize] as i32, frame[b as usize] as i32);
+                    if bv == 0 {
+                        return Err(
+                            self.arithmetic(fp + dst as usize, ArithmeticError::DivisionByZero)
+                        );
+                    }
+                    if let Some(v) = av.checked_div(bv) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
+                    }
+                }
+                Op::IRem1Chk { dst, a, b } => {
+                    let (av, bv) = (frame[a as usize] as i32, frame[b as usize] as i32);
+                    if bv == 0 {
+                        return Err(
+                            self.arithmetic(fp + dst as usize, ArithmeticError::DivisionByZero)
+                        );
+                    }
+                    if let Some(v) = av.checked_rem(bv) {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
+                    }
+                }
+                Op::INeg1Chk { dst, src } => {
+                    let av = frame[src as usize] as i32;
+                    if let Some(v) = av.checked_neg() {
+                        frame[dst as usize] = v as u32;
+                    } else {
+                        return Err(self.arithmetic(fp + dst as usize, ArithmeticError::Overflow));
+                    }
+                }
+                Op::IBitAnd1 { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize] & frame[b as usize];
+                }
+                Op::IBitOr1 { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize] | frame[b as usize];
+                }
+                Op::IBitXor1 { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize] ^ frame[b as usize];
+                }
+                Op::IShl1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).wrapping_shl(frame[b as usize]) as u32;
+                }
+                Op::IShr1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).wrapping_shr(frame[b as usize]) as u32;
+                }
+                Op::IUshr1 { dst, a, b } => {
+                    frame[dst as usize] = frame[a as usize].wrapping_shr(frame[b as usize]);
+                }
+                Op::IBitAndImm { dst, a, imm } => {
+                    frame[dst as usize] = frame[a as usize] & imm;
+                }
+                Op::IBitOrImm { dst, a, imm } => {
+                    frame[dst as usize] = frame[a as usize] | imm;
+                }
+                Op::IBitXorImm { dst, a, imm } => {
+                    frame[dst as usize] = frame[a as usize] ^ imm;
+                }
+                Op::IShlImm { dst, a, imm } => {
+                    frame[dst as usize] = (frame[a as usize] as i32).wrapping_shl(imm) as u32;
+                }
+                Op::IShrImm { dst, a, imm } => {
+                    frame[dst as usize] = (frame[a as usize] as i32).wrapping_shr(imm) as u32;
+                }
+                Op::IUshrImm { dst, a, imm } => {
+                    frame[dst as usize] = frame[a as usize].wrapping_shr(imm);
+                }
+                Op::IMin1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).min(frame[b as usize] as i32) as u32;
+                }
+                Op::IMax1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        (frame[a as usize] as i32).max(frame[b as usize] as i32) as u32;
+                }
+                Op::IAbs1 { dst, src } => {
+                    frame[dst as usize] = (frame[src as usize] as i32).wrapping_abs() as u32;
+                }
+                Op::IClamp1 { dst, v, lo, hi } => {
+                    let vv = frame[v as usize] as i32;
+                    let lv = frame[lo as usize] as i32;
+                    let hv = frame[hi as usize] as i32;
+                    frame[dst as usize] = vv.max(lv).min(hv) as u32;
+                }
+                Op::Not1 { dst, src } => {
+                    frame[dst as usize] = u32::from(frame[src as usize] == 0);
+                }
+                Op::And1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from(frame[a as usize] != 0 && frame[b as usize] != 0);
+                }
+                Op::Or1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from(frame[a as usize] != 0 || frame[b as usize] != 0);
+                }
+                Op::ToFloat1 { dst, src } => {
+                    frame[dst as usize] = (frame[src as usize] as i32 as f32).to_bits();
+                }
+                Op::ToInt1 { dst, src } => {
+                    frame[dst as usize] = (f(frame[src as usize]) as i32) as u32;
+                }
+
+                // --- Scalar comparisons ---
+                Op::ICmpLt1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from((frame[a as usize] as i32) < (frame[b as usize] as i32));
+                }
+                Op::ICmpLe1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from((frame[a as usize] as i32) <= (frame[b as usize] as i32));
+                }
+                Op::ICmpGt1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from((frame[a as usize] as i32) > (frame[b as usize] as i32));
+                }
+                Op::ICmpGe1 { dst, a, b } => {
+                    frame[dst as usize] =
+                        u32::from((frame[a as usize] as i32) >= (frame[b as usize] as i32));
+                }
+                Op::IEq1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(frame[a as usize] == frame[b as usize]);
+                }
+                Op::INe1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(frame[a as usize] != frame[b as usize]);
+                }
+                Op::IEqImm1 { dst, a, imm } => {
+                    frame[dst as usize] = u32::from((frame[a as usize] as i32) == imm);
+                }
+                Op::INeImm1 { dst, a, imm } => {
+                    frame[dst as usize] = u32::from((frame[a as usize] as i32) != imm);
+                }
+                Op::ICmpLtImm1 { dst, a, imm } => {
+                    frame[dst as usize] = u32::from((frame[a as usize] as i32) < imm);
+                }
+                Op::ICmpGeImm1 { dst, a, imm } => {
+                    frame[dst as usize] = u32::from((frame[a as usize] as i32) >= imm);
+                }
+                Op::FCmpLt1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) < f(frame[b as usize]));
+                }
+                Op::FCmpLe1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) <= f(frame[b as usize]));
+                }
+                Op::FCmpGt1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) > f(frame[b as usize]));
+                }
+                Op::FCmpGe1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) >= f(frame[b as usize]));
+                }
+                Op::FEq1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) == f(frame[b as usize]));
+                }
+                Op::FNe1 { dst, a, b } => {
+                    frame[dst as usize] = u32::from(f(frame[a as usize]) != f(frame[b as usize]));
+                }
+
+                // --- Flat control flow & O(1) match dispatch ---
+                Op::Jump { target } => {
+                    pc = target as usize;
+                }
+                Op::JumpIfFalse { cond, target } => {
+                    if frame[cond as usize] == 0 {
+                        pc = target as usize;
+                    }
+                }
+                Op::JumpIfTrue { cond, target } => {
+                    if frame[cond as usize] != 0 {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfIEqImmFalse { a, imm, target } => {
+                    if (frame[a as usize] as i32) != imm {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfINeImmFalse { a, imm, target } => {
+                    if (frame[a as usize] as i32) == imm {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfILtImmFalse { a, imm, target } => {
+                    if (frame[a as usize] as i32) >= imm {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfIGeImmFalse { a, imm, target } => {
+                    if (frame[a as usize] as i32) < imm {
+                        pc = target as usize;
+                    }
+                }
+                Op::Select1 { dst, cond, a, b } => {
+                    frame[dst as usize] = if frame[cond as usize] != 0 {
+                        frame[a as usize]
+                    } else {
+                        frame[b as usize]
+                    };
+                }
+                Op::JmpIfILtFalse { a, b, target } => {
+                    if (frame[a as usize] as i32) >= (frame[b as usize] as i32) {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfILeFalse { a, b, target } => {
+                    if (frame[a as usize] as i32) > (frame[b as usize] as i32) {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfIGtFalse { a, b, target } => {
+                    if (frame[a as usize] as i32) <= (frame[b as usize] as i32) {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfIGeFalse { a, b, target } => {
+                    if (frame[a as usize] as i32) < (frame[b as usize] as i32) {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfIEqFalse { a, b, target } => {
+                    if frame[a as usize] != frame[b as usize] {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfINeFalse { a, b, target } => {
+                    if frame[a as usize] == frame[b as usize] {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfFLtFalse { a, b, target } => {
+                    let ok = f(frame[a as usize]) < f(frame[b as usize]);
+                    if !ok {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfFLeFalse { a, b, target } => {
+                    let ok = f(frame[a as usize]) <= f(frame[b as usize]);
+                    if !ok {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfFGtFalse { a, b, target } => {
+                    let ok = f(frame[a as usize]) > f(frame[b as usize]);
+                    if !ok {
+                        pc = target as usize;
+                    }
+                }
+                Op::JmpIfFGeFalse { a, b, target } => {
+                    let ok = f(frame[a as usize]) >= f(frame[b as usize]);
+                    if !ok {
+                        pc = target as usize;
+                    }
+                }
+                Op::JumpTable { scrutinee, table } => {
+                    let val = frame[scrutinee as usize] as i32;
+                    let jt = &code.jump_tables[table as usize];
+                    let offset = val.wrapping_sub(jt.lo) as u32 as usize;
+                    pc = if offset < jt.targets.len() {
+                        jt.targets[offset] as usize
+                    } else {
+                        jt.default_pc as usize
+                    };
+                }
+                Op::SparseMatch { scrutinee, table } => {
+                    let val = frame[scrutinee as usize] as i32;
+                    let sm = &code.sparse_matches[table as usize];
+                    pc = match sm.entries.binary_search_by_key(&val, |(k, _)| *k) {
+                        Ok(i) => sm.entries[i].1 as usize,
+                        Err(_) => sm.default_pc as usize,
+                    };
+                }
+                Op::ConstTable1 {
+                    dst,
+                    scrutinee,
+                    table,
+                } => {
+                    let val = frame[scrutinee as usize] as i32;
+                    let ct = &code.const_tables[table as usize];
+                    let idx = val.wrapping_sub(ct.lo) as u32;
+                    let slot = if idx < ct.span { idx } else { ct.span };
+                    frame[dst as usize] = code.words_pool[(ct.data_off + slot) as usize];
+                }
+                Op::ConstTableN {
+                    dst,
+                    scrutinee,
+                    table,
+                } => {
+                    let val = frame[scrutinee as usize] as i32;
+                    let ct = &code.const_tables[table as usize];
+                    let idx = val.wrapping_sub(ct.lo) as u32;
+                    let slot = if idx < ct.span { idx } else { ct.span } as usize;
+                    let stride = ct.stride as usize;
+                    let src_off = ct.data_off as usize + slot * stride;
+                    let d = dst as usize;
+                    frame[d..d + stride]
+                        .copy_from_slice(&code.words_pool[src_off..src_off + stride]);
+                }
+
+                // --- Flat loops & work accounting ---
+                Op::LoopInitConst {
+                    idx,
+                    limit,
+                    count,
+                    end: loop_end,
+                } => {
+                    frame[idx as usize] = 0;
+                    frame[limit as usize] = count;
+                    if count == 0 {
+                        pc = loop_end as usize;
+                    }
+                }
+                Op::LoopInitBound {
+                    idx,
+                    limit,
+                    bound,
+                    meta,
+                } => {
+                    let lb = &code.loop_bounds[meta as usize];
+                    let times = (frame[bound as usize] as i32).clamp(0, lb.max_count as i32) as u32;
+                    frame[idx as usize] = 0;
+                    frame[limit as usize] = times;
+                    if times == 0 {
+                        pc = lb.end_pc as usize;
+                    }
+                }
+                Op::LoopNext { idx, limit, body } => {
+                    let next = frame[idx as usize].wrapping_add(1);
+                    frame[idx as usize] = next;
+                    if next < frame[limit as usize] {
+                        pc = body as usize;
+                    }
+                }
+                Op::EachCopy { dst, n, src, idx } => {
+                    let len = n as usize;
+                    let s = src as usize;
+                    let to = dst as usize + frame[idx as usize] as usize * len;
+                    frame.copy_within(s..s + len, to);
+                }
+                Op::SpendSlot { dst, ran } => {
+                    let iterations = frame[ran as usize];
+                    frame[dst as usize] = iterations;
+                    self.work = self.work.saturating_add(iterations);
+                    if TRACE && let Some(spent) = &mut self.spent {
+                        *spent
+                            .entry((self.within.last().copied(), dst as usize))
+                            .or_default() += u64::from(iterations);
+                    }
+                }
+                Op::LookBudget { dst, fault_slot } => {
+                    if let Err(err) = self.look() {
+                        return Err(if fault_slot != u32::MAX {
+                            self.past_budget(err, fp + fault_slot as usize)
+                        } else {
+                            err
+                        });
+                    }
+                    self.stack[fp + dst as usize] = 0;
+                }
+
+                // --- Function calls ---
+                Op::Call { meta } => {
+                    let cm = &code.calls[meta as usize];
+                    let fn_idx = cm.function as usize;
+                    let callee = &program.code.functions[fn_idx];
+                    let base = self.sp;
+                    let need = base + callee.frame;
+                    if self.stack.len() < need {
+                        self.stack.resize(need, 0);
+                    }
+                    let arg_start = cm.args_start as usize;
+                    let arg_end = arg_start + cm.args_len as usize;
+                    for (arg, param) in code.call_args[arg_start..arg_end].iter().zip(&callee.args)
+                    {
+                        if arg.n == 1 {
+                            self.stack[base + param.at] = self.stack[fp + arg.at];
+                        } else {
                             self.stack
-                                .copy_within(fp + body_result..fp + body_result + n, to);
+                                .copy_within(fp + arg.at..fp + arg.at + arg.n, base + param.at);
                         }
-                        Err(
-                            error @ (ExecutionError::Arithmetic { .. }
-                            | ExecutionError::Exhausted { .. }),
-                        ) => {
-                            group.failed[lane] = true;
-                            if group.held.as_ref().is_none_or(|held| lane < held.lane) {
-                                group.held = Some(Held {
-                                    lane,
-                                    error,
-                                    failed_at: self.failed_at.get(),
+                    }
+                    self.sp = need;
+                    if TRACE && self.spent.is_some() {
+                        self.within.push(fn_idx);
+                    }
+                    let ran = self.run_range::<TRACE>(callee, 0, callee.code.len(), base);
+                    if TRACE && self.spent.is_some() {
+                        self.within.pop();
+                    }
+                    if let Err(error) = ran {
+                        if let Some(word) = self.failed_at.get() {
+                            if self.fault.is_none() && word >= base {
+                                self.fault = Some(Fault {
+                                    function: Some(fn_idx),
+                                    word: word - base,
+                                    frame: self.stack[base..base + callee.frame].to_vec(),
+                                    entry_word: None,
                                 });
                             }
+                            if fp == 0
+                                && let Some(fault) = &mut self.fault
+                            {
+                                fault.entry_word = Some(cm.dst as usize);
+                            }
+                        } else if cm.fault_slot != u32::MAX {
+                            return Err(self.past_budget(error, fp + cm.fault_slot as usize));
                         }
-                        Err(error) => {
-                            self.at = at;
-                            return Err(error);
+                        return Err(error);
+                    }
+                    if TRACE && let Some(records) = &mut self.calls {
+                        if records.len() < CALL_RECORDS {
+                            records.push(CallRecord {
+                                function: fn_idx,
+                                frame: self.stack[base..base + callee.frame].to_vec(),
+                            });
+                        } else {
+                            self.calls_truncated = true;
+                        }
+                    }
+                    let result = callee.results[0];
+                    let dst = cm.dst as usize;
+                    let n = cm.n as usize;
+                    if n == 1 {
+                        self.stack[fp + dst] = self.stack[base + result.at];
+                    } else {
+                        self.stack
+                            .copy_within(base + result.at..base + result.at + n, fp + dst);
+                    }
+                    self.sp = base;
+                }
+
+                // --- Fast specialized Field / Memory & Context ops ---
+                Op::AtRows1 { input, dst, addr } => {
+                    let view = &program.inputs[input as usize];
+                    let last = view.domain.count() as i32 - 1;
+                    let idx = (frame[addr as usize] as i32).clamp(0, last) as usize;
+                    frame[dst as usize] = view.read1(view.words, idx, 0);
+                }
+                Op::AtRows1InBounds { input, dst, addr } => {
+                    let view = &program.inputs[input as usize];
+                    let idx = frame[addr as usize] as usize;
+                    frame[dst as usize] = view.read1(view.words, idx, 0);
+                }
+                Op::AtMemRows1 { input, dst, addr } => {
+                    let inp = input as usize;
+                    let view = &program.inputs[inp];
+                    let last = view.domain.count() as i32 - 1;
+                    let idx = (frame[addr as usize] as i32).clamp(0, last) as usize;
+                    let words = self.memories[inp].as_deref().unwrap_or(view.words);
+                    frame[dst as usize] = view.read1(words, idx, 0);
+                }
+                Op::AtMemRows1InBounds { input, dst, addr } => {
+                    let inp = input as usize;
+                    let view = &program.inputs[inp];
+                    let idx = frame[addr as usize] as usize;
+                    let words = self.memories[inp].as_deref().unwrap_or(view.words);
+                    frame[dst as usize] = view.read1(words, idx, 0);
+                }
+                Op::AtGrid1 { input, dst, addr } => {
+                    let view = &program.inputs[input as usize];
+                    let a = addr as usize;
+                    let w = view.domain.width();
+                    let h = view.domain.height();
+                    let cx = entelechy_rules::clamp_axis(f(frame[a]), w);
+                    let cy = entelechy_rules::clamp_axis(f(frame[a + 1]), h);
+                    let idx = (cy * w + cx) as usize;
+                    frame[dst as usize] = view.read1(view.words, idx, 0);
+                }
+                Op::AtGrid2 { input, dst, addr } => {
+                    let view = &program.inputs[input as usize];
+                    let a = addr as usize;
+                    let w = view.domain.width();
+                    let h = view.domain.height();
+                    let cx = entelechy_rules::clamp_axis(f(frame[a]), w);
+                    let cy = entelechy_rules::clamp_axis(f(frame[a + 1]), h);
+                    let idx = (cy * w + cx) as usize;
+                    let d = dst as usize;
+                    view.read(view.words, idx, 0, &mut frame[d..d + 2]);
+                }
+                Op::AtGrid4 { input, dst, addr } => {
+                    let view = &program.inputs[input as usize];
+                    let a = addr as usize;
+                    let w = view.domain.width();
+                    let h = view.domain.height();
+                    let cx = entelechy_rules::clamp_axis(f(frame[a]), w);
+                    let cy = entelechy_rules::clamp_axis(f(frame[a + 1]), h);
+                    let idx = (cy * w + cx) as usize;
+                    let d = dst as usize;
+                    view.read(view.words, idx, 0, &mut frame[d..d + 4]);
+                }
+                Op::Size2 { input, dst } => {
+                    let dom = program.inputs[input as usize].domain;
+                    let d = dst as usize;
+                    frame[d] = (dom.width() as f32).to_bits();
+                    frame[d + 1] = (dom.height() as f32).to_bits();
+                }
+                Op::PutMemRows1 {
+                    input,
+                    dst,
+                    addr,
+                    val,
+                } => {
+                    let inp = input as usize;
+                    let view = &program.inputs[inp];
+                    let word = frame[val as usize];
+                    frame[dst as usize] = word;
+                    let idx = frame[addr as usize] as i32;
+                    if idx >= 0
+                        && (idx as usize) < view.domain.count()
+                        && let Some(memory) = self.memories[inp].as_mut()
+                    {
+                        match &view.narrow {
+                            None => memory[idx as usize] = word,
+                            Some(schema) => schema.store(memory, idx as usize, 0, word),
                         }
                     }
                 }
-                self.at = at;
-                self.work = 0;
-                self.looked = 0;
-            }
-            Instr::Meet { dst, given } => {
-                let group = self.group.as_mut().expect("a group meets");
-                if let (Some(kept), Some((at, n))) = (group.given.as_mut(), given) {
-                    kept.push(self.stack[fp + at..fp + at + n].to_vec());
+                Op::PartRowsOffset1 {
+                    input,
+                    offset,
+                    dst,
+                    addr,
+                } => {
+                    let view = &program.inputs[input as usize];
+                    let last = view.domain.count() as i32 - 1;
+                    let idx = (frame[addr as usize] as i32).clamp(0, last) as usize;
+                    let first = (offset as usize).min(view.stride.saturating_sub(1));
+                    frame[dst as usize] = view.read1(view.words, idx, first);
                 }
-                if let Some(held) = group.held.take() {
-                    self.failed_at.set(held.failed_at);
-                    self.at = place(group.first + held.lane, program.domain);
-                    return Err(held.error);
+                Op::Sample1 { input, dst } => {
+                    let view = &program.inputs[input as usize];
+                    let idx = own_index(self.at, view.domain);
+                    frame[dst as usize] = view.read1(view.words, idx, 0);
                 }
-                self.stack[fp + dst] = 1;
-            }
-            Instr::Time { dst } => s[fp + dst] = program.context.float_time().to_bits(),
-            Instr::Clock { dst } => put_wide(s, fp + dst, program.context.time.to_bits()),
-            Instr::Rate { dst } => s[fp + dst] = program.context.rate.to_bits(),
-            Instr::Queued { dst } => s[fp + dst] = program.context.queued.min(i32::MAX as u32),
-            Instr::Pointer { dst } => {
-                let [x, y] = program.context.input.pointer;
-                s[fp + dst] = x.to_bits();
-                s[fp + dst + 1] = y.to_bits();
-            }
-            Instr::PointerDown { dst } => s[fp + dst] = program.context.input.pointer_down as u32,
-            Instr::Key { dst, code } => {
-                s[fp + dst] = program.context.input.key(s[fp + code] as i32) as u32;
-            }
-            Instr::Typed { dst, k } => {
-                s[fp + dst] = program.context.input.typed(s[fp + k] as i32) as u32;
-            }
-            Instr::Button { dst, code } => {
-                s[fp + dst] = program.context.input.button(s[fp + code] as i32) as u32;
-            }
-            Instr::Stick { dst, which } => {
-                let [x, y] = program.context.input.stick(s[fp + which] as i32);
-                s[fp + dst] = x.to_bits();
-                s[fp + dst + 1] = y.to_bits();
-            }
-            Instr::Pads { dst } => s[fp + dst] = program.context.input.pads,
-            Instr::Wheel { dst } => {
-                let [x, y] = program.context.input.wheel;
-                s[fp + dst] = x.to_bits();
-                s[fp + dst + 1] = y.to_bits();
-            }
-            Instr::Window { dst } => {
-                let [w, h] = program.context.window;
-                s[fp + dst] = w.to_bits();
-                s[fp + dst + 1] = h.to_bits();
-            }
-            Instr::Scale { dst } => s[fp + dst] = program.context.scale.to_bits(),
-            Instr::Count { dst, input } => {
-                s[fp + dst] = program.inputs[*input].domain.count() as u32;
-            }
-            Instr::Size { dst, input } => write_extent(s, fp + dst, program.inputs[*input].domain),
-            Instr::Sample { dst, input, n } => {
-                let view = &program.inputs[*input];
-                let index = own_index(self.at, view.domain);
-                let words = self.memories[*input].as_deref().unwrap_or(view.words);
-                view.read(words, index, 0, &mut s[fp + dst..fp + dst + n]);
-            }
-            Instr::At {
-                dst,
-                input,
-                address,
-                kind,
-                n,
-            } => {
-                let view = &program.inputs[*input];
-                let index = address_index(s, fp + address, *kind, view.domain);
-                let words = self.memories[*input].as_deref().unwrap_or(view.words);
-                view.read(words, index, 0, &mut s[fp + dst..fp + dst + n]);
-            }
-            Instr::Part {
-                dst,
-                input,
-                address,
-                base,
-                steps,
-                n,
-            } => {
-                let view = &program.inputs[*input];
-                let index = match address {
-                    Some((at, kind)) => address_index(s, fp + at, *kind, view.domain),
-                    None => own_index(self.at, view.domain),
-                };
-                let words = self.memories[*input].as_deref().unwrap_or(view.words);
-                // Where the path leads: the words it is known to pass
-                // over, then each index clamped into what it indexes.
-                let mut offset = *base;
-                for (slot, count, stride) in steps {
-                    let k = (s[fp + slot] as i32).clamp(0, *count as i32 - 1) as usize;
-                    offset += k * stride;
+                Op::Sample4 { input, dst } => {
+                    let view = &program.inputs[input as usize];
+                    let idx = own_index(self.at, view.domain);
+                    let d = dst as usize;
+                    view.read(view.words, idx, 0, &mut frame[d..d + 4]);
                 }
-                let first = offset.min(view.stride.saturating_sub(*n));
-                view.read(words, index, first, &mut s[fp + dst..fp + dst + n]);
-            }
-            Instr::Spend { dst } => {
-                self.work = self.work.saturating_add(self.ran);
-                self.stack[fp + dst] = self.ran;
-                if let Some(spent) = &mut self.spent {
-                    *spent
-                        .entry((self.within.last().copied(), *dst))
-                        .or_default() += u64::from(self.ran);
+                Op::Coord2 { dst } => {
+                    let d = dst as usize;
+                    frame[d] = (self.at[0] as f32).to_bits();
+                    frame[d + 1] = (self.at[1] as f32).to_bits();
                 }
-            }
-            Instr::Look { dst } => {
-                // A failing look returns; a continuing element has not
-                // failed.
-                self.look()?;
-                self.stack[fp + dst] = 0;
-            }
-            Instr::Put {
-                dst,
-                input,
-                address,
-                kind,
-                value,
-                n,
-            } => {
-                // The written value is also the instruction's value; a
-                // write outside the memory is dropped.
-                let view = &program.inputs[*input];
-                let written = fp + value;
-                s.copy_within(written..written + n, fp + dst);
-                let index = match kind {
-                    Address::Int => {
-                        let i = s[fp + address] as i32;
-                        (i >= 0 && (i as usize) < view.domain.count()).then_some(i as usize)
+                Op::Coord3 { dst } => {
+                    let d = dst as usize;
+                    frame[d] = (self.at[0] as f32).to_bits();
+                    frame[d + 1] = (self.at[1] as f32).to_bits();
+                    frame[d + 2] = (self.at[2] as f32).to_bits();
+                }
+                Op::Element { dst } => {
+                    let [x, y, z] = self.at;
+                    let domain = program.domain;
+                    frame[dst as usize] = (z * domain.height() + y) * domain.width() + x;
+                }
+                Op::ScanIndex { dst } => {
+                    frame[dst as usize] = self.at[0];
+                }
+                Op::Count { input, dst } => {
+                    frame[dst as usize] = program.inputs[input as usize].domain.count() as u32;
+                }
+
+                // --- Cold / generic / 64-bit / rare operations ---
+                Op::Misc { idx } => {
+                    if let Some(next_pc) = self.step_misc::<TRACE>(code, idx as usize, fp)? {
+                        pc = next_pc;
                     }
-                    _ => {
-                        let address = read_address(s, fp + address, *kind, 0.0);
-                        let words: Vec<u32> = address.iter().map(|v| v.to_bits()).collect();
-                        crate::scatter_index(view.domain, &words)
-                    }
-                };
-                if let (Some(index), Some(memory)) = (index, self.memories[*input].as_mut()) {
-                    view.write(memory, index, &s[written..written + n]);
-                }
-            }
-            Instr::Emit { dst, pair, n } => {
-                if let Some(held) = self.held
-                    && !held.take(n + 1)
-                {
-                    return Err(held.over());
-                }
-                let words = fp + pair;
-                s.copy_within(words..words + n, fp + dst);
-                self.emitted.extend_from_slice(&s[words..words + n]);
-            }
-            Instr::AtLinear {
-                dst,
-                input,
-                position,
-                kind,
-                n,
-            } => {
-                let view = &program.inputs[*input];
-                let address = read_address(s, fp + position, *kind, 0.5);
-                let domain = view.domain;
-                // Element centers sit at half-integers: the position less
-                // a half splits into the lower neighbor and a weight,
-                // each axis clamped at the edges.
-                let axis = |v: f32, limit: u32| -> (usize, usize, f32) {
-                    let (lower, upper, weight) = entelechy_rules::linear_axis(v, limit);
-                    (lower as usize, upper as usize, weight)
-                };
-                let (x0, x1, fx) = axis(address[0], domain.width());
-                let (y0, y1, fy) = axis(address[1], domain.height());
-                let (z0, z1, fz) = axis(address[2], domain.depth());
-                self.scratch.clear();
-                self.scratch.resize(*n, 0.0);
-                let (width, height) = (domain.width() as usize, domain.height() as usize);
-                for (corner, weight) in [
-                    ((x0, y0, z0), (1.0 - fx) * (1.0 - fy) * (1.0 - fz)),
-                    ((x1, y0, z0), fx * (1.0 - fy) * (1.0 - fz)),
-                    ((x0, y1, z0), (1.0 - fx) * fy * (1.0 - fz)),
-                    ((x1, y1, z0), fx * fy * (1.0 - fz)),
-                    ((x0, y0, z1), (1.0 - fx) * (1.0 - fy) * fz),
-                    ((x1, y0, z1), fx * (1.0 - fy) * fz),
-                    ((x0, y1, z1), (1.0 - fx) * fy * fz),
-                    ((x1, y1, z1), fx * fy * fz),
-                ] {
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    let (cx, cy, cz) = corner;
-                    let index = (cz * height + cy) * width + cx;
-                    let words = self.memories[*input].as_deref().unwrap_or(view.words);
-                    for (k, slot) in self.scratch.iter_mut().enumerate() {
-                        let word = match &view.narrow {
-                            None => words[index * view.stride + k],
-                            Some(schema) => schema.load(words, index, k),
-                        };
-                        *slot += f(word) * weight;
-                    }
-                }
-                for (i, v) in self.scratch.iter().enumerate() {
-                    self.stack[fp + dst + i] = v.to_bits();
-                }
-            }
-            Instr::AtFiltered {
-                dst,
-                input,
-                position,
-                kind,
-                repeat,
-                lod,
-                grad,
-                n,
-            } => {
-                let view = &program.inputs[*input];
-                let address = read_address(s, fp + position, *kind, 0.5);
-                let lod_val = lod.map(|at| f(s[fp + at]));
-                let grad_val = grad.map(|(dx, dy)| {
-                    (
-                        [f(s[fp + dx]), f(s[fp + dx + 1])],
-                        [f(s[fp + dy]), f(s[fp + dy + 1])],
-                    )
-                });
-                let out_slice = &mut self.stack[fp + dst..fp + dst + *n];
-                if let Some(mem_words) = self.memories[*input].as_deref() {
-                    let schema = view
-                        .narrow
-                        .clone()
-                        .unwrap_or_else(|| view.field.schema().clone());
-                    let tmp = entelechy_abi::FieldData::from_storage(
-                        schema,
-                        view.domain,
-                        mem_words.to_vec(),
-                    )
-                    .expect("memory storage matches domain");
-                    entelechy_abi::mip::sample_filtered(
-                        &tmp, address, *repeat, lod_val, grad_val, out_slice,
-                    );
-                } else {
-                    entelechy_abi::mip::sample_filtered(
-                        view.field, address, *repeat, lod_val, grad_val, out_slice,
-                    );
                 }
             }
         }
@@ -1484,8 +1553,6 @@ pub(super) fn write_extent(stack: &mut [u32], at: usize, domain: Domain) {
     }
 }
 
-/// This element's own place in an input, clamped into it: what `sample`
-/// and a part of it read.
 #[inline]
 pub(super) fn own_index([x, y, z]: [u32; 3], domain: Domain) -> usize {
     linear(
@@ -1498,8 +1565,6 @@ pub(super) fn own_index([x, y, z]: [u32; 3], domain: Domain) -> usize {
     )
 }
 
-/// The element an address names, clamped into an input: an `Int` row
-/// address in one clamp, the rest by axis through floats.
 #[inline]
 pub(super) fn address_index(stack: &[u32], at: usize, kind: Address, domain: Domain) -> usize {
     match kind {
@@ -1523,7 +1588,6 @@ pub(super) fn read_address(stack: &[u32], at: usize, kind: Address, rest: f32) -
     }
 }
 
-/// Each axis floored and clamped into range (NaN counts as zero).
 pub(super) fn clamp_address(domain: Domain, address: [f32; 3]) -> [u32; 3] {
     [
         entelechy_rules::clamp_axis(address[0], domain.width()),
@@ -1532,7 +1596,6 @@ pub(super) fn clamp_address(domain: Domain, address: [f32; 3]) -> [u32; 3] {
     ]
 }
 
-/// The linear index of an in-range address.
 pub(super) fn linear(domain: Domain, [x, y, z]: [u32; 3]) -> usize {
     ((z * domain.height() + y) * domain.width() + x) as usize
 }
