@@ -30,10 +30,12 @@ documents = [
     "entelechy-graph/specialize",
 ]
 # Native/WebAssembly Cranelift JIT backend. Omit beside `cpu` for a minimal
-# GPU + interpreter standalone runner without Cranelift codegen.
-jit = ["dep:entelechy-jit"]
-# Reference CPU interpreter backend (`entelechy-cpu`).
-cpu = ["dep:entelechy-cpu"]
+# GPU + interpreter (+ zero-Cranelift AOT) standalone runner.
+jit = ["dep:entelechy-jit", "entelechy-jit/cranelift"]
+# Reference CPU interpreter backend (`entelechy-cpu`) and zero-Cranelift AOT runtime.
+cpu = ["dep:entelechy-cpu", "aot"]
+# Zero-Cranelift AOT native runtime executor (`entelechy-jit` without `cranelift`).
+aot = ["dep:entelechy-jit"]
 # Native GPU driver backends forwarded to `entelechy-gpu`.
 gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
 gpu-dx12 = ["entelechy-gpu/dx12"]
@@ -60,12 +62,14 @@ entelechy-capsule = { version = "0.2.0", path = "../../interface/capsule" }
 entelechy-std-packages = { version = "0.2.0", path = "../std-packages", optional = true }
 
 # iOS forbids mapping executable pages for a runtime JIT; bundled iOS apps run
-# on Metal (`entelechy-gpu`) with the interpreter beside it for small work.
+# on Metal (`entelechy-gpu`) with zero-Cranelift AOT native code (when linked)
+# and the fast CPU interpreter (`entelechy-cpu`) beside it.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-entelechy-jit = { version = "0.2.0", path = "../../backends/jit", optional = true }
+entelechy-jit = { version = "0.2.0", path = "../../backends/jit", default-features = false, optional = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 entelechy-cpu = { version = "0.2.0", path = "../../backends/cpu" }
+entelechy-jit = { version = "0.2.0", path = "../../backends/jit", default-features = false }
 
 [dev-dependencies]
 entelechy-import = { path = "../../interface/import", default-features = false, features = ["models"] }

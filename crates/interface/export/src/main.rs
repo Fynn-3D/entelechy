@@ -69,7 +69,13 @@ usage:
       (.android) over `entelechy.h` and `scene.bundle`, using `bridges/ios` or
       `bridges/android` under --web (current directory by default; .entc
       capsules are verified at launch); --lib copies a prebuilt
-      `libentelechy_ffi.a` or `libentelechy_ffi.so` into it.";
+      `libentelechy_ffi.a` or `libentelechy_ffi.so` into it; --aot precompiles
+      all scene Kernels into `lib/entelechy_aot.o` (zero-JIT native + SIMD on
+      iOS, targetable via --aot-target <triple>).
+      To .o or .obj: a scene (.esn), precompiled bundle (.bundle), or signed
+      .entc capsule precompiled ahead of time into a standalone relocatable
+      native object file exporting `entelechy_aot_registry` (--aot-target
+      <triple> chooses a cross-compilation target, default host).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -173,6 +179,8 @@ fn export(args: &[String]) -> Result<String, String> {
     let mut backend: Option<String> = None;
     let mut pointer = page::PointerMode::Free;
     let mut strip_symbols = false;
+    let mut aot = false;
+    let mut aot_target: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -240,6 +248,14 @@ fn export(args: &[String]) -> Result<String, String> {
             "--hold-pointer" => pointer = page::PointerMode::Hold,
             "--lock-pointer" => pointer = page::PointerMode::Lock,
             "--strip-symbols" => strip_symbols = true,
+            "--aot" => aot = true,
+            "--aot-target" => {
+                aot_target = Some(
+                    iter.next()
+                        .ok_or("--aot-target needs a target triple")?
+                        .clone(),
+                );
+            }
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
             other => inputs.push(PathBuf::from(other)),
         }
@@ -294,6 +310,12 @@ fn export(args: &[String]) -> Result<String, String> {
     if strip_symbols && ext != "bundle" && !is_scene_app {
         return Err("--strip-symbols is for a bundle, a page, or an application".into());
     }
+    if aot && !matches!(ext.as_str(), "ios" | "o" | "obj") {
+        return Err("--aot is for .ios or .o / .obj object exports".into());
+    }
+    if aot_target.is_some() && !matches!(ext.as_str(), "ios" | "o" | "obj") {
+        return Err("--aot-target is for .ios or .o / .obj object exports".into());
+    }
 
     let native_opts = native::Options {
         runner: runner.as_deref(),
@@ -306,6 +328,8 @@ fn export(args: &[String]) -> Result<String, String> {
         window,
         app_id: app_id.as_deref(),
         strip_symbols,
+        aot,
+        aot_target: aot_target.as_deref(),
     };
 
     match ext.as_str() {
@@ -412,8 +436,16 @@ fn export(args: &[String]) -> Result<String, String> {
         "ios" => {
             let scene = require_scene_or_bundle(&inputs, "an iOS project")?;
             let made = native::ios_project(scene, &out, &native_opts)?;
+            let aot_part = if made.aot_bytes > 0 {
+                format!(
+                    ", AOT {} Kernel(s) ({} SIMD, {} bytes)",
+                    made.aot_kernels, made.aot_simd_kernels, made.aot_bytes
+                )
+            } else {
+                String::new()
+            };
             let mut said = format!(
-                "{}: Xcode project ({} Kernel(s), {} input(s), bundle {} bytes{})",
+                "{}: Xcode project ({} Kernel(s), {} input(s), bundle {} bytes{}{})",
                 out.display(),
                 made.modules,
                 made.inputs,
@@ -422,10 +454,26 @@ fn export(args: &[String]) -> Result<String, String> {
                     ", libentelechy_ffi.a included"
                 } else {
                     ""
-                }
+                },
+                aot_part,
             );
             append_fonts(&mut said, &made.fonts);
             Ok(said)
+        }
+        "o" | "obj" => {
+            let scene = require_scene_or_bundle(&inputs, "an AOT object")?;
+            let made = native::aot_object(scene, &out, &native_opts)?;
+            Ok(format!(
+                "{}: {} bytes ({} Kernel(s), {} 4-wide SIMD, {} scalar, {} proved elision(s), {} match table(s), target {})",
+                out.display(),
+                made.bytes,
+                made.kernels,
+                made.simd_kernels,
+                made.scalar_kernels,
+                made.elided_checks,
+                made.const_match_tables,
+                made.target,
+            ))
         }
         "android" => {
             let scene = require_scene_or_bundle(&inputs, "an Android project")?;
@@ -588,7 +636,7 @@ fn export(args: &[String]) -> Result<String, String> {
             })
         }
         other => Err(format!(
-            "`.{other}` is not a format export knows; write .glb, .wav, .mid, .png, .ttf, .otf, .woff, .bundle, .html, .app, .exe, .bin, .entapp, .ios or .android"
+            "`.{other}` is not a format export knows; write .glb, .wav, .mid, .png, .ttf, .otf, .woff, .bundle, .html, .app, .exe, .bin, .entapp, .ios, .android, .o or .obj"
         )),
     }
 }
@@ -617,5 +665,78 @@ mod tests {
         assert!(html_section.contains(".entc"));
         assert!(desktop_section.contains(".entc"));
         assert!(mobile_section.contains(".entc"));
+    }
+
+    #[test]
+    fn export_aot_object_and_ios_project_with_and_without_aot() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("repo root");
+        let scene = root.join("examples/ant/scene.esn");
+        let dir = std::env::temp_dir().join(format!("entelechy_export_aot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Standalone host `.o` export.
+        let obj_path = dir.join("ant.o");
+        let made_obj = super::native::aot_object(
+            &scene,
+            &obj_path,
+            &super::native::Options {
+                aot: true,
+                ..Default::default()
+            },
+        )
+        .expect("export standalone .o");
+        assert!(made_obj.kernels >= 1);
+        assert!(made_obj.bytes > 64);
+        assert!(obj_path.exists());
+
+        // 2. iOS Xcode project WITHOUT `--aot`: no stray slot tokens, no `entelechy_aot.o`.
+        let ios_plain = dir.join("AntPlain.ios");
+        let plain = super::native::ios_project(
+            &scene,
+            &ios_plain,
+            &super::native::Options {
+                bridge_root: Some(root),
+                ..Default::default()
+            },
+        )
+        .expect("export plain .ios");
+        assert_eq!(plain.aot_bytes, 0);
+        assert!(!ios_plain.join("lib/entelechy_aot.o").exists());
+        let plain_pbx =
+            std::fs::read_to_string(ios_plain.join("AntPlain.xcodeproj/project.pbxproj")).unwrap();
+        assert!(!plain_pbx.contains("@@slot:"));
+        assert!(!plain_pbx.contains("entelechy_aot.o"));
+
+        // 3. iOS Xcode project WITH `--aot` (ARM64 iOS Mach-O object linked in `OTHER_LDFLAGS`).
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ios_aot = dir.join("AntAot.ios");
+            let aot = super::native::ios_project(
+                &scene,
+                &ios_aot,
+                &super::native::Options {
+                    bridge_root: Some(root),
+                    aot: true,
+                    ..Default::default()
+                },
+            )
+            .expect("export AOT .ios");
+            assert!(aot.aot_kernels >= 1);
+            assert!(aot.aot_bytes > 64);
+            let aot_bytes = std::fs::read(ios_aot.join("lib/entelechy_aot.o")).unwrap();
+            assert_eq!(&aot_bytes[0..4], &0xfeed_facfu32.to_le_bytes());
+            let aot_pbx =
+                std::fs::read_to_string(ios_aot.join("AntAot.xcodeproj/project.pbxproj")).unwrap();
+            assert!(!aot_pbx.contains("@@slot:"));
+            assert!(aot_pbx.contains("$(PROJECT_DIR)/lib/entelechy_aot.o"));
+            let app_m = std::fs::read_to_string(ios_aot.join("App.m")).unwrap();
+            assert!(app_m.contains("entelechy_register_aot_table(&entelechy_aot_registry)"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

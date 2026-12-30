@@ -12,6 +12,9 @@
 
 #include "entelechy.h"
 
+/* Optional statically linked AOT kernel table emitted when exported with --aot. */
+extern const char entelechy_aot_registry __attribute__((weak_import));
+
 #define RING_FRAMES 16384u
 #define RING_MASK (RING_FRAMES - 1u)
 
@@ -80,6 +83,15 @@ static void ring_push(AudioRing *ring, const float *words, uint32_t frames, uint
     if (!bundleData || bundleData.length == 0) {
         NSLog(@"[Entelechy] missing scene.bundle in main bundle");
         return;
+    }
+
+    if (&entelechy_aot_registry != NULL) {
+        int aotCount = entelechy_register_aot_table(&entelechy_aot_registry);
+        if (aotCount < 0) {
+            NSLog(@"[Entelechy] AOT table registration failed: %s", entelechy_open_error());
+        } else if (aotCount > 0) {
+            NSLog(@"[Entelechy] registered %d AOT native kernel(s)", aotCount);
+        }
     }
 
     const char *backend = "@@slot:backend@@";

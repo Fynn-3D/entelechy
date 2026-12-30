@@ -26,6 +26,8 @@ entelechy-capsule = { version = "0.2.0", path = "../../interface/capsule" }
 entelechy-formats = { version = "0.2.0", path = "../../interface/formats" }
 entelechy-host = { version = "0.2.0", path = "../../core/host" }
 entelechy-import = { version = "0.2.0", path = "../../interface/import" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
+entelechy-jit = { version = "0.2.0", path = "../../backends/jit", features = ["aot-compile"] }
 entelechy-session = { version = "0.2.0", path = "../../interface/session" }
 serde_json = "1"
 

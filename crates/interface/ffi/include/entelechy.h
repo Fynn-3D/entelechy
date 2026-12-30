@@ -408,6 +408,13 @@ int entelechy_shell_active(const EntelechySession *session);
  * or 0 when no Shell is active. */
 int entelechy_shell_cursor(const EntelechySession *session);
 
+/* Registers a statically linked ahead-of-time (AOT) kernel table symbol
+ * (`entelechy_aot_registry`, emitted by `entelechy-export --aot` / `.o`) so
+ * W^X-restricted hosts such as iOS execute precompiled native + SIMD Kernels
+ * with zero runtime JIT. Returns the number of registered Kernels (>= 0), or
+ * -1 with `entelechy_open_error()` set on ABI mismatch or invalid table. */
+int entelechy_register_aot_table(const void *table);
+
 #ifdef __cplusplus
 }
 #endif

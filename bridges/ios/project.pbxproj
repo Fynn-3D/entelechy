@@ -126,7 +126,7 @@
 					"-framework",
 					"AVFAudio",
 					"-framework",
-					"CoreGraphics",
+					"CoreGraphics",@@slot:aot_ldflags@@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "@@slot:bundle_id@@";
 				PRODUCT_NAME = "$(TARGET_NAME)";

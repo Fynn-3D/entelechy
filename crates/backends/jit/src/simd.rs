@@ -28,8 +28,7 @@ use cranelift_codegen::ir::{
     Signature, StackSlot, StackSlotData, StackSlotKind, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::JITModule;
-use cranelift_module::{DataDescription, FuncId, Linkage, Module as _};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module as CraneliftModule};
 use entelechy_abi::{Encoding, Type, encoding};
 use entelechy_ir::{
     BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op, UnaryOp, Validated,
@@ -340,16 +339,17 @@ fn v4_types(module: &Module, ty: Type) -> Vec<types::Type> {
 /// [`SimdOutcome`] with either the compiled `entry_id` or the exact fallback
 /// pass/reason and whether the failure was an `Outgrown` frame/spill overflow.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_into_module(
+pub(crate) fn compile_into_module<M: CraneliftModule>(
     module: &Validated,
     safety: &entelechy_ir::proof::SafetyFacts,
-    jit: &mut JITModule,
+    jit: &mut M,
     context: &mut cranelift_codegen::Context,
     fbc: &mut FunctionBuilderContext,
     imports: &Imports,
     ptr: types::Type,
     max_stride: usize,
     scalar_entry_bytes: Option<usize>,
+    sym_prefix: &str,
 ) -> Result<SimdOutcome, CompileFailure> {
     if let Some((loss, pass, reason)) = vectorize_refusal(module) {
         return Ok(SimdOutcome {
@@ -376,21 +376,24 @@ pub(crate) fn compile_into_module(
             params.extend(v4_types(module, *arg));
         }
         let signature = sig(&params, &[]);
+        let vf_name = format!("{sym_prefix}vf{index}");
         let id = jit
-            .declare_function(&format!("vf{index}"), Linkage::Local, &signature)
-            .map_err(|e| CompileFailure::Fatal(format!("vf{index}: {e}")))?;
+            .declare_function(&vf_name, Linkage::Local, &signature)
+            .map_err(|e| CompileFailure::Fatal(format!("{vf_name}: {e}")))?;
         vfunctions.push((id, signature));
     }
 
     // `entry_simd(ctx, x0, y, z, count, out0) -> done_elements (u32)`.
     let i = types::I32;
     let entry_sig = sig(&[ptr, i, i, i, i, ptr], &[i]);
+    let entry_simd_name = format!("{sym_prefix}entry_simd");
     let entry_id = jit
-        .declare_function("entry_simd", Linkage::Local, &entry_sig)
-        .map_err(|e| CompileFailure::Fatal(format!("entry_simd: {e}")))?;
+        .declare_function(&entry_simd_name, Linkage::Local, &entry_sig)
+        .map_err(|e| CompileFailure::Fatal(format!("{entry_simd_name}: {e}")))?;
 
     let mut fn_bytes = Vec::with_capacity(module.functions.len());
     for (index, function) in module.functions.iter().enumerate() {
+        let vf_name = format!("{sym_prefix}vf{index}");
         context.func.signature = vfunctions[index].1.clone();
         {
             let builder = FunctionBuilder::new(&mut context.func, fbc);
@@ -403,12 +406,12 @@ pub(crate) fn compile_into_module(
                 &vfunctions,
                 ptr,
                 max_stride,
-                format!("vf{index}"),
+                vf_name.clone(),
             )
             .compile_helper(function)?;
         }
         jit.define_function(vfunctions[index].0, context)
-            .map_err(|e| map_module_err(&format!("vf{index}"), e))?;
+            .map_err(|e| map_module_err(&vf_name, e))?;
         fn_bytes.push(frame_bytes(context));
         jit.clear_context(context);
     }
@@ -425,12 +428,12 @@ pub(crate) fn compile_into_module(
             &vfunctions,
             ptr,
             max_stride,
-            "entry_simd".to_owned(),
+            entry_simd_name.clone(),
         )
         .compile_entry(&module.entry)?;
     }
     jit.define_function(entry_id, context)
-        .map_err(|e| map_module_err("entry_simd", e))?;
+        .map_err(|e| map_module_err(&entry_simd_name, e))?;
     let entry_bytes = frame_bytes(context);
     jit.clear_context(context);
 
@@ -513,10 +516,10 @@ struct SimdHoistedCtx {
     lane_ramp: Value,
 }
 
-struct SimdFx<'a, 'b> {
+struct SimdFx<'a, 'b, M: CraneliftModule> {
     module: &'a Module,
     safety: &'a entelechy_ir::proof::FunctionSafety,
-    jit: &'a mut JITModule,
+    jit: &'a mut M,
     name: String,
     b: FunctionBuilder<'b>,
     ptr: types::Type,
@@ -595,12 +598,12 @@ struct SimdFx<'a, 'b> {
     failed: Option<CompileFailure>,
 }
 
-impl<'a, 'b> SimdFx<'a, 'b> {
+impl<'a, 'b, M: CraneliftModule> SimdFx<'a, 'b, M> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         module: &'a Module,
         safety: &'a entelechy_ir::proof::FunctionSafety,
-        jit: &'a mut JITModule,
+        jit: &'a mut M,
         mut b: FunctionBuilder<'b>,
         imports: &Imports,
         vfunctions: &[(FuncId, Signature)],
@@ -612,7 +615,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             .iter()
             .map(|(id, _)| jit.declare_func_in_func(*id, b.func))
             .collect();
-        let import = |jit: &mut JITModule, b: &mut FunctionBuilder<'b>, id: FuncId| {
+        let import = |jit: &mut M, b: &mut FunctionBuilder<'b>, id: FuncId| {
             jit.declare_func_in_func(id, b.func)
         };
         let linear = import(jit, &mut b, imports.linear);

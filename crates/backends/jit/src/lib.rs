@@ -12,31 +12,43 @@
 //! function pointer.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod aot;
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod codegen;
 mod failure;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 mod frame;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 mod layout;
 mod pool;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod simd;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod tier2;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 use std::any::Any;
 use std::collections::HashMap;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Mutex;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+use std::sync::{Arc, OnceLock, Weak};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 use cranelift_codegen::isa::TargetIsa;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 use cranelift_codegen::settings::{self, Configurable};
 use entelechy_abi::{Domain, Handle, Invocation, Scope};
-use entelechy_ir::{Combine, Mode, Validated};
-use entelechy_rules::{ArithmeticError, CompileNote, ExecutionError, check_invocation};
-use entelechy_rules::{Backend, NativeOp, Prepared};
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+use entelechy_ir::Mode;
+use entelechy_ir::{Combine, Validated};
+use entelechy_rules::NativeOp;
+use entelechy_rules::{ArithmeticError, CompileNote, ExecutionError};
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+use entelechy_rules::{Backend, Prepared, check_invocation};
 
 /// One input as the compiled code sees it: its memory and its extent.
 #[repr(C)]
@@ -154,8 +166,11 @@ type Merge = unsafe extern "C" fn(*mut Ctx, *const u32, *const u32, *mut u32);
 /// Shared compiled code keyed by nameless structural IR so repeated fused
 /// groups, sibling graph nodes, and Tier-2 specialized variants compile once
 /// and share one hot L1i instruction footprint while any version holds them.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 type SharedSlot = OnceLock<Result<Arc<Compiled>, String>>;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 type CodeEntry = (entelechy_ir::Module, Vec<u32>, Weak<SharedSlot>);
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 pub(crate) type CodeMemo = Mutex<HashMap<u64, Vec<CodeEntry>>>;
 
 /// Bounded per-backend compilation diagnostic ledger keyed by `(kernel_id, tier)`.
@@ -163,7 +178,7 @@ pub(crate) type NoteLog = Mutex<HashMap<(String, String), CompileNote>>;
 
 /// Kernel-agnostic compilation summary stored on [`Compiled`] so structurally
 /// deduplicated modules in [`CodeMemo`] stamp accurate notes per Kernel id.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 #[derive(Clone, Debug)]
 pub(crate) struct CompileReport {
     pub(crate) path_suffix: &'static str,
@@ -174,7 +189,7 @@ pub(crate) struct CompileReport {
     pub(crate) const_match_tables: usize,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 pub(crate) fn record_compile_note(
     notes: &NoteLog,
     kernel_id: &str,
@@ -203,6 +218,7 @@ pub(crate) fn record_compile_note(
 
 /// The JIT backend: a target ISA to compile for, and a weak table of live
 /// compiled code shared across structurally identical modules.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 pub struct JitBackend {
     #[cfg(not(target_arch = "wasm32"))]
     isa: Arc<dyn TargetIsa>,
@@ -210,6 +226,7 @@ pub struct JitBackend {
     notes: Arc<NoteLog>,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 impl std::fmt::Debug for JitBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "JitBackend({})", self.target())
@@ -236,7 +253,7 @@ impl JitBackend {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 impl JitBackend {
     /// Opens the backend for this machine.
     pub fn new() -> Result<Self, String> {
@@ -271,7 +288,7 @@ impl JitBackend {
 
 /// A module's compiled code. Its function pointers are valid while the
 /// JIT module lives, which is as long as the Kernel version.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 pub(crate) struct Compiled {
     module: Option<cranelift_jit::JITModule>,
     entry: usize,
@@ -286,12 +303,12 @@ pub(crate) struct Compiled {
 
 // The module is read-only after `prepare`; its code is called from any
 // thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 unsafe impl Send for Compiled {}
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 unsafe impl Sync for Compiled {}
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 impl Drop for Compiled {
     fn drop(&mut self) {
         if let Some(module) = self.module.take() {
@@ -302,7 +319,7 @@ impl Drop for Compiled {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 impl Compiled {
     fn simd_entry(&self) -> Option<usize> {
         self.entry_simd
@@ -354,7 +371,7 @@ fn check_ports(module: &Validated) -> Result<(), String> {
 /// measured stack frames. When 4-wide SIMD fails strictly due to `Outgrown`
 /// (frame size or NEON register-spill bloat) and a conservative un-inlined
 /// `fallback` module is available, retries once conservatively to rescue SIMD.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 pub(crate) fn compile_raw(
     module: &Validated,
     conservative: Option<&Validated>,
@@ -428,7 +445,7 @@ pub(crate) fn compile_raw(
 
 /// Compiles an already-optimized Tier-2 module through the shared structural
 /// `CodeMemo` so identical specialized sibling nodes share one executable image.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 pub(crate) fn compile_memoized(
     memo: &CodeMemo,
     module: &Validated,
@@ -471,7 +488,7 @@ pub(crate) fn compile_memoized(
 /// Tier-1 compiler entry: flattens helper functions with CPU-oriented
 /// inlining limits when safe, then emits native + 4-wide SIMD code (with
 /// conservative `Outgrown` retry when aggressive inlining bloats SIMD spills).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
     let cpu_module;
     let (target, conservative) =
@@ -492,6 +509,7 @@ fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compil
 
 /// Strips diagnostic names and defaults that machine-code generation never
 /// reads, so structurally identical modules compare equal.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 fn nameless(module: &entelechy_ir::Module) -> entelechy_ir::Module {
     fn strip_fn(function: &entelechy_ir::Function) -> entelechy_ir::Function {
         entelechy_ir::Function {
@@ -563,6 +581,7 @@ fn nameless(module: &entelechy_ir::Module) -> entelechy_ir::Module {
 
 /// Raw bit words of every constant in `module` (keeping `-0.0` distinct from
 /// `+0.0`) and a structural hash for bucket lookup.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, Vec<u32>) {
     fn collect_consts(body: &[entelechy_ir::Instruction], out: &mut Vec<u32>) {
         for inst in body {
@@ -605,6 +624,7 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
 /// asks, and kept from then on. Hot `Mode::Map` kernels also track parameter
 /// stability and asynchronously upgrade to a Tier-2 specialized + E-Graph +
 /// 4-wide SIMD build.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 struct Lazy {
     #[cfg(not(target_arch = "wasm32"))]
     kernel_id: String,
@@ -627,6 +647,7 @@ struct Lazy {
     compiled: OnceLock<Arc<SharedSlot>>,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 impl Lazy {
     fn is_built(&self) -> bool {
         let tier1 = self.compiled.get().is_some_and(|slot| slot.get().is_some());
@@ -739,12 +760,14 @@ impl Lazy {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 impl Prepared for Lazy {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 impl Backend for JitBackend {
     fn name(&self) -> &'static str {
         "jit"
@@ -954,23 +977,29 @@ impl Backend for JitBackend {
         invocation: &Invocation,
         scope: &mut Scope<'_>,
     ) -> Result<Vec<Handle>, ExecutionError> {
-        match op {
-            NativeOp::Rasterize => entelechy_rules::raster::rasterize(invocation, scope),
-            NativeOp::RasterizeCutout => {
-                entelechy_rules::raster::rasterize_cutout(invocation, scope)
-            }
-            NativeOp::Cover => entelechy_rules::raster::cover(invocation, scope),
-            NativeOp::RasterizeCanvas => {
-                entelechy_rules::raster::rasterize_canvas(invocation, scope)
-            }
-            NativeOp::RasterizeCutoutCanvas => {
-                entelechy_rules::raster::rasterize_cutout_canvas(invocation, scope)
-            }
-            NativeOp::Trace => entelechy_rules::trace::trace(invocation, scope),
-            NativeOp::TraceInstances => entelechy_rules::trace::trace_instances(invocation, scope),
-            NativeOp::Veil => entelechy_rules::veil::veil(invocation, scope),
-            NativeOp::VeilTextured => entelechy_rules::veil::veil_textured(invocation, scope),
+        execute_native_op(op, invocation, scope)
+    }
+}
+
+/// Executes a Host-provided native operation (`native.rasterize`, `native.trace`,
+/// `native.cover`, `native.veil`), shared by both [`JitBackend`] and [`aot::AotBackend`].
+pub(crate) fn execute_native_op(
+    op: NativeOp,
+    invocation: &Invocation,
+    scope: &mut Scope<'_>,
+) -> Result<Vec<Handle>, ExecutionError> {
+    match op {
+        NativeOp::Rasterize => entelechy_rules::raster::rasterize(invocation, scope),
+        NativeOp::RasterizeCutout => entelechy_rules::raster::rasterize_cutout(invocation, scope),
+        NativeOp::Cover => entelechy_rules::raster::cover(invocation, scope),
+        NativeOp::RasterizeCanvas => entelechy_rules::raster::rasterize_canvas(invocation, scope),
+        NativeOp::RasterizeCutoutCanvas => {
+            entelechy_rules::raster::rasterize_cutout_canvas(invocation, scope)
         }
+        NativeOp::Trace => entelechy_rules::trace::trace(invocation, scope),
+        NativeOp::TraceInstances => entelechy_rules::trace::trace_instances(invocation, scope),
+        NativeOp::Veil => entelechy_rules::veil::veil(invocation, scope),
+        NativeOp::VeilTextured => entelechy_rules::veil::veil_textured(invocation, scope),
     }
 }
 
@@ -2255,7 +2284,14 @@ unsafe fn copy_in(view: &View, index: usize, value: *const u32) {
 }
 
 /// `at` on rows: the index clamped into range.
-unsafe extern "C" fn entelechy_jit_read_rows(ctx: *const Ctx, input: u32, i: i32, out: *mut u32) {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_read_rows(
+    ctx: *const Ctx,
+    input: u32,
+    i: i32,
+    out: *mut u32,
+) {
     let view = unsafe { view(ctx, input) };
     let count = view.width * view.height * view.depth;
     let index = i.clamp(0, count as i32 - 1) as usize;
@@ -2263,7 +2299,9 @@ unsafe extern "C" fn entelechy_jit_read_rows(ctx: *const Ctx, input: u32, i: i32
 }
 
 /// `sample`: this element's coordinates, clamped into the input.
-unsafe extern "C" fn entelechy_jit_sample(
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_sample(
     ctx: *const Ctx,
     input: u32,
     x: u32,
@@ -2282,7 +2320,9 @@ unsafe extern "C" fn entelechy_jit_sample(
 }
 
 /// `at_linear`: the CPU interpreter's blend of the neighboring elements.
-unsafe extern "C" fn entelechy_jit_linear(
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_linear(
     ctx: *const Ctx,
     input: u32,
     x: f32,
@@ -2345,8 +2385,10 @@ unsafe extern "C" fn entelechy_jit_linear(
 
 /// `at_linear` (with lod or gradients) and `at_repeat`: shares the Host's exact
 /// [`entelechy_abi::mip::sample_filtered`] implementation with the CPU backend.
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn entelechy_jit_filtered(
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_filtered(
     ctx: *const Ctx,
     input: u32,
     x: f32,
@@ -2421,7 +2463,9 @@ unsafe extern "C" fn entelechy_jit_filtered(
 }
 
 /// Whether a key is held, by code.
-unsafe extern "C" fn entelechy_jit_key(ctx: *const Ctx, code: i32) -> i32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_key(ctx: *const Ctx, code: i32) -> i32 {
     if !(0..256).contains(&code) {
         return 0;
     }
@@ -2431,7 +2475,9 @@ unsafe extern "C" fn entelechy_jit_key(ctx: *const Ctx, code: i32) -> i32 {
 
 /// The character typed at place `k` since the last evaluation, 0 after
 /// the last.
-unsafe extern "C" fn entelechy_jit_typed(ctx: *const Ctx, k: i32) -> i32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_typed(ctx: *const Ctx, k: i32) -> i32 {
     if !(0..entelechy_abi::TYPED as i32).contains(&k) {
         return 0;
     }
@@ -2440,7 +2486,9 @@ unsafe extern "C" fn entelechy_jit_typed(ctx: *const Ctx, k: i32) -> i32 {
 
 /// Whether a button is held: 0 left, 1 right, 2 middle of a pointer,
 /// then a pad's from 8.
-unsafe extern "C" fn entelechy_jit_button(ctx: *const Ctx, code: i32) -> i32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_button(ctx: *const Ctx, code: i32) -> i32 {
     if !(0..entelechy_abi::BUTTONS).contains(&code) {
         return 0;
     }
@@ -2450,7 +2498,9 @@ unsafe extern "C" fn entelechy_jit_button(ctx: *const Ctx, code: i32) -> i32 {
 
 /// `emit`: the element's index and the pair's `n` words, kept in the
 /// order they come.
-unsafe extern "C" fn entelechy_jit_emit(ctx: *mut Ctx, element: u32, pair: *const u32, n: u32) {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_emit(ctx: *mut Ctx, element: u32, pair: *const u32, n: u32) {
     let ctx = unsafe { &mut *ctx };
     if ctx.emitted.is_null() || ctx.error != 0 {
         return;
@@ -2469,7 +2519,9 @@ unsafe extern "C" fn entelechy_jit_emit(ctx: *mut Ctx, element: u32, pair: *cons
 
 /// `put` into a rows memory: the element's words replaced; an index
 /// outside the memory is dropped.
-unsafe extern "C" fn entelechy_jit_put_rows(
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_put_rows(
     ctx: *const Ctx,
     input: u32,
     i: i32,
@@ -2485,7 +2537,9 @@ unsafe extern "C" fn entelechy_jit_put_rows(
 
 /// `put` into a grid or volume memory: an address outside it (NaN
 /// included) is dropped unclamped, as in the interpreter.
-unsafe extern "C" fn entelechy_jit_put(
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_put(
     ctx: *const Ctx,
     input: u32,
     x: f32,
@@ -2508,7 +2562,9 @@ unsafe extern "C" fn entelechy_jit_put(
 }
 
 /// The float error flag: the first failure wins.
-unsafe extern "C" fn entelechy_jit_fail(ctx: *mut Ctx, code: u32) {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub unsafe extern "C" fn entelechy_jit_fail(ctx: *mut Ctx, code: u32) {
     unsafe {
         if (*ctx).error == 0 {
             (*ctx).error = code;
@@ -2520,7 +2576,9 @@ macro_rules! unary_math {
     ($($name:ident => $method:ident),* $(,)?) => {
         $(
             /// Rust's `f32` math, so the JIT rounds as the interpreter does.
-            extern "C" fn $name(x: f32) -> f32 {
+            #[doc(hidden)]
+            #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+            pub extern "C" fn $name(x: f32) -> f32 {
                 x.$method()
             }
         )*
@@ -2547,7 +2605,9 @@ macro_rules! unary_math64 {
     ($($name:ident => $method:ident),* $(,)?) => {
         $(
             /// Rust's `f64` math, so the JIT rounds as the interpreter does.
-            extern "C" fn $name(x: f64) -> f64 {
+            #[doc(hidden)]
+            #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+            pub extern "C" fn $name(x: f64) -> f64 {
                 x.$method()
             }
         )*
@@ -2571,49 +2631,67 @@ unary_math64! {
 }
 
 /// `pow` on doubles.
-extern "C" fn entelechy_jit_pow(x: f64, y: f64) -> f64 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
 
 /// `atan2` on doubles.
-extern "C" fn entelechy_jit_atan2(y: f64, x: f64) -> f64 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
 
 /// `%` on doubles: the remainder, truncated.
-extern "C" fn entelechy_jit_fmod(a: f64, b: f64) -> f64 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_fmod(a: f64, b: f64) -> f64 {
     a % b
 }
 
 /// `pow` on floats.
-extern "C" fn entelechy_jit_powf(x: f32, y: f32) -> f32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_powf(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
 
 /// `atan2` on floats.
-extern "C" fn entelechy_jit_atan2f(y: f32, x: f32) -> f32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_atan2f(y: f32, x: f32) -> f32 {
     y.atan2(x)
 }
 
 /// `%` on floats: the remainder, truncated.
-extern "C" fn entelechy_jit_fmodf(a: f32, b: f32) -> f32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_fmodf(a: f32, b: f32) -> f32 {
     a % b
 }
 
 /// `fma` on floats and doubles: one rounding, as the interpreter's
 /// `mul_add`. WebAssembly code calls this.
+#[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-extern "C" fn entelechy_jit_fmaf(a: f32, b: f32, c: f32) -> f32 {
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_fmaf(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
 
+#[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-extern "C" fn entelechy_jit_fma(a: f64, b: f64, c: f64) -> f64 {
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_fma(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
 
 /// A half float's bits widened to a float's by the Host's rule.
-extern "C" fn entelechy_jit_half(h: u32) -> u32 {
+#[doc(hidden)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
+pub extern "C" fn entelechy_jit_half(h: u32) -> u32 {
     entelechy_abi::encoding::f16_to_f32(h)
 }
 
@@ -2623,7 +2701,9 @@ macro_rules! unary_math4 {
         $(
             /// Direct in-place 4-lane `f32` math matching `entelechy-cpu`
             /// bit-for-bit with one pointer argument and zero tag dispatch.
-            unsafe extern "C" fn $name(lanes: *mut f32) {
+            #[doc(hidden)]
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $name(lanes: *mut f32) {
                 let v = unsafe { &mut *(lanes as *mut [f32; 4]) };
                 v[0] = v[0].$method();
                 v[1] = v[1].$method();
@@ -2652,8 +2732,10 @@ unary_math4! {
 }
 
 /// Direct in-place 4-lane `powf` matching `entelechy-cpu` bit-for-bit.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
     va[0] = va[0].powf(vb[0]);
@@ -2663,8 +2745,10 @@ unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
 }
 
 /// Direct in-place 4-lane `atan2f` matching `entelechy-cpu` bit-for-bit.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
     va[0] = va[0].atan2(vb[0]);
@@ -2674,8 +2758,10 @@ unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
 }
 
 /// Direct in-place 4-lane float remainder matching `entelechy-cpu` bit-for-bit.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn entelechy_jit_fmod4f(a: *mut f32, b: *const f32) {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_jit_fmod4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
     va[0] %= vb[0];
@@ -2684,7 +2770,81 @@ unsafe extern "C" fn entelechy_jit_fmod4f(a: *mut f32, b: *const f32) {
     va[3] %= vb[3];
 }
 
+/// Keeps every `#[unsafe(no_mangle)]` C-ABI helper symbol reachable so linkers
+/// (including iOS `-dead_strip` and host binaries loading AOT shared objects)
+/// always retain the symbols imported by AOT `.o` files.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn anchor_runtime_helpers() {
+    let fns: [*const u8; 53] = [
+        entelechy_jit_read_rows as *const u8,
+        entelechy_jit_sample as *const u8,
+        entelechy_jit_linear as *const u8,
+        entelechy_jit_filtered as *const u8,
+        entelechy_jit_key as *const u8,
+        entelechy_jit_typed as *const u8,
+        entelechy_jit_button as *const u8,
+        entelechy_jit_put as *const u8,
+        entelechy_jit_put_rows as *const u8,
+        entelechy_jit_emit as *const u8,
+        entelechy_jit_fail as *const u8,
+        entelechy_jit_sinf as *const u8,
+        entelechy_jit_cosf as *const u8,
+        entelechy_jit_tanf as *const u8,
+        entelechy_jit_asinf as *const u8,
+        entelechy_jit_acosf as *const u8,
+        entelechy_jit_atanf as *const u8,
+        entelechy_jit_expf as *const u8,
+        entelechy_jit_logf as *const u8,
+        entelechy_jit_exp2f as *const u8,
+        entelechy_jit_log2f as *const u8,
+        entelechy_jit_sinhf as *const u8,
+        entelechy_jit_coshf as *const u8,
+        entelechy_jit_tanhf as *const u8,
+        entelechy_jit_powf as *const u8,
+        entelechy_jit_atan2f as *const u8,
+        entelechy_jit_fmodf as *const u8,
+        entelechy_jit_half as *const u8,
+        entelechy_jit_sin4f as *const u8,
+        entelechy_jit_cos4f as *const u8,
+        entelechy_jit_tan4f as *const u8,
+        entelechy_jit_asin4f as *const u8,
+        entelechy_jit_acos4f as *const u8,
+        entelechy_jit_atan4f as *const u8,
+        entelechy_jit_exp4f as *const u8,
+        entelechy_jit_log4f as *const u8,
+        entelechy_jit_exp2_4f as *const u8,
+        entelechy_jit_log2_4f as *const u8,
+        entelechy_jit_sinh4f as *const u8,
+        entelechy_jit_cosh4f as *const u8,
+        entelechy_jit_tanh4f as *const u8,
+        entelechy_jit_pow4f as *const u8,
+        entelechy_jit_atan2_4f as *const u8,
+        entelechy_jit_fmod4f as *const u8,
+        entelechy_jit_sin as *const u8,
+        entelechy_jit_cos as *const u8,
+        entelechy_jit_tan as *const u8,
+        entelechy_jit_asin as *const u8,
+        entelechy_jit_acos as *const u8,
+        entelechy_jit_atan as *const u8,
+        entelechy_jit_exp as *const u8,
+        entelechy_jit_log as *const u8,
+        entelechy_jit_pow as *const u8,
+    ];
+    let fns2: [*const u8; 8] = [
+        entelechy_jit_exp2 as *const u8,
+        entelechy_jit_log2 as *const u8,
+        entelechy_jit_sinh as *const u8,
+        entelechy_jit_cosh as *const u8,
+        entelechy_jit_tanh as *const u8,
+        entelechy_jit_atan2 as *const u8,
+        entelechy_jit_fmod as *const u8,
+        entelechy_jit_fmaf as *const u8,
+    ];
+    std::hint::black_box((fns, fns2));
+}
+
 /// The helpers by symbol name, for the JIT to import.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         (
@@ -2781,6 +2941,7 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
 }
 
 /// Byte offsets of the context's fields, for the compiled code's loads.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 pub(crate) mod offsets {
     use super::{Ctx, View};
     pub const VIEWS: i32 = std::mem::offset_of!(Ctx, views) as i32;
@@ -2817,7 +2978,7 @@ pub(crate) mod offsets {
     pub const VIEW_CHANGED_BITS: i32 = std::mem::offset_of!(View, changed_bits) as i32;
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "cranelift"))]
 mod tests {
     use super::*;
 

@@ -19,7 +19,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module as _, ModuleError};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module as CraneliftModule, ModuleError};
 use entelechy_abi::{Encoding, Scalar, Type, encoding};
 use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Module, Op, UnaryOp, Validated};
 
@@ -166,6 +166,14 @@ fn estimate_reserve(module: &Module) -> usize {
 pub(crate) enum CompileFailure {
     Exhausted(String),
     Fatal(String),
+}
+
+impl std::fmt::Display for CompileFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted(msg) | Self::Fatal(msg) => f.write_str(msg),
+        }
+    }
 }
 
 pub(crate) fn map_module_err(label: &str, error: ModuleError) -> CompileFailure {
@@ -370,33 +378,35 @@ fn compile_from_reserve(
     }
 }
 
-fn compile_once(
-    module: &Validated,
-    isa: Arc<dyn TargetIsa>,
-    reserve: usize,
-) -> Result<Code, CompileFailure> {
-    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    for (name, address) in crate::symbols() {
-        builder.symbol(name, address);
-    }
-    // A module's code and read-only data lie in one reserved region, so the
-    // page-relative address of a table from the code that reads it is in
-    // reach (±2 GiB), however far apart the process's other memory lies.
-    let arena = ArenaMemoryProvider::new_with_size(reserve).map_err(|error| {
-        CompileFailure::Fatal(format!("reserving room for machine code: {error}"))
-    })?;
-    builder.memory_provider(Box::new(arena));
-    let mut jit = JITModule::new(builder);
-    let ptr = jit.target_config().pointer_type();
-    let call_conv = jit.target_config().default_call_conv;
+/// Function ids and diagnostics produced when lowering one validated module
+/// into any [`CraneliftModule`] (`JITModule` or AOT `ObjectModule`).
+#[cfg_attr(not(feature = "aot-compile"), allow(dead_code))]
+pub(crate) struct ModuleCompiledIds {
+    pub(crate) entry_id: FuncId,
+    pub(crate) entry_simd_id: Option<FuncId>,
+    pub(crate) init_id: Option<FuncId>,
+    pub(crate) merge_id: Option<FuncId>,
+    pub(crate) frames: Option<frame::Measured>,
+    pub(crate) elided_checks: usize,
+    pub(crate) const_match_tables: usize,
+    pub(crate) simd_outcome: crate::simd::SimdOutcome,
+}
+
+/// Declares all imported `entelechy_jit_*` runtime helper symbols once inside
+/// `target` (shared by both runtime JIT and ahead-of-time object emission).
+pub(crate) fn declare_imports<M: CraneliftModule>(
+    target: &mut M,
+) -> Result<Imports, CompileFailure> {
+    let ptr = target.target_config().pointer_type();
+    let call_conv = target.target_config().default_call_conv;
     let sig = move |params: &[types::Type], returns: &[types::Type]| {
         let mut signature = Signature::new(call_conv);
         signature.params = params.iter().map(|t| AbiParam::new(*t)).collect();
         signature.returns = returns.iter().map(|t| AbiParam::new(*t)).collect();
         signature
     };
-    let declare = |jit: &mut JITModule, name: &str, signature: &Signature| {
-        jit.declare_function(name, Linkage::Import, signature)
+    let declare = |m: &mut M, name: &str, signature: &Signature| {
+        m.declare_function(name, Linkage::Import, signature)
             .map_err(|error| CompileFailure::Fatal(error.to_string()))
     };
     let (f, i) = (types::F32, types::I32);
@@ -412,15 +422,15 @@ fn compile_once(
     let binary64_sig = sig(&[types::F64, types::F64], &[types::F64]);
     let unary4_sig = sig(&[ptr], &[]);
     let binary4_sig = sig(&[ptr, ptr], &[]);
-    let imports = Imports {
-        linear: declare(&mut jit, "entelechy_jit_linear", &linear_sig)?,
-        filtered: declare(&mut jit, "entelechy_jit_filtered", &filtered_sig)?,
-        key: declare(&mut jit, "entelechy_jit_key", &key_sig)?,
-        typed: declare(&mut jit, "entelechy_jit_typed", &key_sig)?,
-        button: declare(&mut jit, "entelechy_jit_button", &key_sig)?,
-        put: declare(&mut jit, "entelechy_jit_put", &put_sig)?,
-        put_rows: declare(&mut jit, "entelechy_jit_put_rows", &put_rows_sig)?,
-        emit: declare(&mut jit, "entelechy_jit_emit", &emit_sig)?,
+    Ok(Imports {
+        linear: declare(target, "entelechy_jit_linear", &linear_sig)?,
+        filtered: declare(target, "entelechy_jit_filtered", &filtered_sig)?,
+        key: declare(target, "entelechy_jit_key", &key_sig)?,
+        typed: declare(target, "entelechy_jit_typed", &key_sig)?,
+        button: declare(target, "entelechy_jit_button", &key_sig)?,
+        put: declare(target, "entelechy_jit_put", &put_sig)?,
+        put_rows: declare(target, "entelechy_jit_put_rows", &put_rows_sig)?,
+        emit: declare(target, "entelechy_jit_emit", &emit_sig)?,
         unary: [
             (Intrinsic::Sin, "entelechy_jit_sinf"),
             (Intrinsic::Cos, "entelechy_jit_cosf"),
@@ -437,12 +447,12 @@ fn compile_once(
             (Intrinsic::Tanh, "entelechy_jit_tanhf"),
         ]
         .into_iter()
-        .map(|(intrinsic, name)| declare(&mut jit, name, &unary_sig).map(|id| (intrinsic, id)))
+        .map(|(intrinsic, name)| declare(target, name, &unary_sig).map(|id| (intrinsic, id)))
         .collect::<Result<Vec<_>, _>>()?,
-        powf: declare(&mut jit, "entelechy_jit_powf", &binary_sig)?,
-        atan2f: declare(&mut jit, "entelechy_jit_atan2f", &binary_sig)?,
-        fmodf: declare(&mut jit, "entelechy_jit_fmodf", &binary_sig)?,
-        half: declare(&mut jit, "entelechy_jit_half", &sig(&[i], &[i]))?,
+        powf: declare(target, "entelechy_jit_powf", &binary_sig)?,
+        atan2f: declare(target, "entelechy_jit_atan2f", &binary_sig)?,
+        fmodf: declare(target, "entelechy_jit_fmodf", &binary_sig)?,
+        half: declare(target, "entelechy_jit_half", &sig(&[i], &[i]))?,
         unary4: [
             (Intrinsic::Sin, "entelechy_jit_sin4f"),
             (Intrinsic::Cos, "entelechy_jit_cos4f"),
@@ -459,11 +469,11 @@ fn compile_once(
             (Intrinsic::Tanh, "entelechy_jit_tanh4f"),
         ]
         .into_iter()
-        .map(|(intrinsic, name)| declare(&mut jit, name, &unary4_sig).map(|id| (intrinsic, id)))
+        .map(|(intrinsic, name)| declare(target, name, &unary4_sig).map(|id| (intrinsic, id)))
         .collect::<Result<Vec<_>, _>>()?,
-        pow4f: declare(&mut jit, "entelechy_jit_pow4f", &binary4_sig)?,
-        atan2_4f: declare(&mut jit, "entelechy_jit_atan2_4f", &binary4_sig)?,
-        fmod4f: declare(&mut jit, "entelechy_jit_fmod4f", &binary4_sig)?,
+        pow4f: declare(target, "entelechy_jit_pow4f", &binary4_sig)?,
+        atan2_4f: declare(target, "entelechy_jit_atan2_4f", &binary4_sig)?,
+        fmod4f: declare(target, "entelechy_jit_fmod4f", &binary4_sig)?,
         unary64: [
             (Intrinsic::Sin, "entelechy_jit_sin"),
             (Intrinsic::Cos, "entelechy_jit_cos"),
@@ -480,12 +490,33 @@ fn compile_once(
             (Intrinsic::Tanh, "entelechy_jit_tanh"),
         ]
         .into_iter()
-        .map(|(intrinsic, name)| declare(&mut jit, name, &unary64_sig).map(|id| (intrinsic, id)))
+        .map(|(intrinsic, name)| declare(target, name, &unary64_sig).map(|id| (intrinsic, id)))
         .collect::<Result<Vec<_>, _>>()?,
-        pow: declare(&mut jit, "entelechy_jit_pow", &binary64_sig)?,
-        atan2: declare(&mut jit, "entelechy_jit_atan2", &binary64_sig)?,
-        fmod: declare(&mut jit, "entelechy_jit_fmod", &binary64_sig)?,
+        pow: declare(target, "entelechy_jit_pow", &binary64_sig)?,
+        atan2: declare(target, "entelechy_jit_atan2", &binary64_sig)?,
+        fmod: declare(target, "entelechy_jit_fmod", &binary64_sig)?,
+    })
+}
+
+/// Lowers `module` (all helpers, optional `init`/`merge`, scalar `entry`, and
+/// optional 4-wide SIMD `entry_simd`) into `target`, prefixing local symbol
+/// names with `sym_prefix` so multiple kernels coexist cleanly in one object.
+pub(crate) fn compile_into<M: CraneliftModule>(
+    module: &Validated,
+    target: &mut M,
+    imports: &Imports,
+    sym_prefix: &str,
+) -> Result<ModuleCompiledIds, CompileFailure> {
+    let ptr = target.target_config().pointer_type();
+    let call_conv = target.target_config().default_call_conv;
+    let sig = move |params: &[types::Type], returns: &[types::Type]| {
+        let mut signature = Signature::new(call_conv);
+        signature.params = params.iter().map(|t| AbiParam::new(*t)).collect();
+        signature.returns = returns.iter().map(|t| AbiParam::new(*t)).collect();
+        signature
     };
+    let i = types::I32;
+
     // Single-word helpers return directly in a CPU register (no stack slot or
     // output pointer); multi-word helpers write through an output pointer.
     let fn_uses_work = functions_use_work(module);
@@ -504,8 +535,8 @@ fn compile_once(
         } else {
             sig(&params, &[])
         };
-        let id = jit
-            .declare_function(&format!("f{index}"), Linkage::Local, &signature)
+        let id = target
+            .declare_function(&format!("{sym_prefix}f{index}"), Linkage::Local, &signature)
             .map_err(|error| map_module_err(&function.name, error))?;
         functions.push((id, signature));
     }
@@ -515,27 +546,30 @@ fn compile_once(
     } else {
         sig(&[ptr, i, i, i, i, ptr], &[])
     };
-    let entry_id = jit
-        .declare_function("entry", Linkage::Local, &entry_signature)
-        .map_err(|error| map_module_err("entry", error))?;
+    let entry_name = format!("{sym_prefix}entry");
+    let entry_id = target
+        .declare_function(&entry_name, Linkage::Local, &entry_signature)
+        .map_err(|error| map_module_err(&entry_name, error))?;
     let init_signature = sig(&[ptr, ptr], &[]);
+    let init_name = format!("{sym_prefix}init");
     let init_id = match &module.init {
         Some(_) if scan => Some(
-            jit.declare_function("init", Linkage::Local, &init_signature)
-                .map_err(|error| map_module_err("init", error))?,
+            target
+                .declare_function(&init_name, Linkage::Local, &init_signature)
+                .map_err(|error| map_module_err(&init_name, error))?,
         ),
         _ => None,
     };
     let merge_signature = sig(&[ptr, ptr, ptr, ptr], &[]);
+    let merge_name = format!("{sym_prefix}merge");
     let merge_id = match &module.merge {
         Some(_) if module.manifest.mode == entelechy_ir::Mode::Reduce => Some(
-            jit.declare_function("merge", Linkage::Local, &merge_signature)
-                .map_err(|error| map_module_err("merge", error))?,
+            target
+                .declare_function(&merge_name, Linkage::Local, &merge_signature)
+                .map_err(|error| map_module_err(&merge_name, error))?,
         ),
         _ => None,
     };
-    // The scratch slot holds a `put`'s value, an input's element, or an
-    // `emit`'s pair: an address of at most three words, then the element.
     let pair = match module.manifest.mode {
         entelechy_ir::Mode::Scatter { base, .. } => {
             module.manifest.inputs[base as usize]
@@ -555,7 +589,7 @@ fn compile_once(
         .unwrap_or(1)
         .max(pair)
         .max(1);
-    let mut context = jit.make_context();
+    let mut context = target.make_context();
     let mut fbc = FunctionBuilderContext::new();
     let safety = entelechy_ir::proof::derive_safety_facts(module);
     let mut functions_bytes = Vec::with_capacity(module.functions.len());
@@ -564,27 +598,29 @@ fn compile_once(
     let mut const_match_tables = 0usize;
     let elided_checks = safety.total_elided();
     for (index, function) in module.functions.iter().enumerate() {
+        let fn_name = format!("{sym_prefix}f{index}");
         context.func.signature = functions[index].1.clone();
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut fbc);
             const_match_tables += Fx::new(
                 module,
                 &safety.functions[index],
-                &mut jit,
+                target,
                 builder,
-                &imports,
+                imports,
                 &functions,
                 &fn_reg_return,
                 &fn_uses_work,
                 ptr,
                 max_stride,
             )
-            .function(function, Kind::Function(index), &format!("f{index}"))?;
+            .function(function, Kind::Function(index), &fn_name)?;
         }
-        jit.define_function(functions[index].0, &mut context)
+        target
+            .define_function(functions[index].0, &mut context)
             .map_err(|error| map_module_err(&function.name, error))?;
         functions_bytes.push(frame_bytes(&context));
-        jit.clear_context(&mut context);
+        target.clear_context(&mut context);
     }
     if let (Some(init_id), Some(init)) = (init_id, &module.init) {
         context.func.signature = init_signature;
@@ -593,21 +629,22 @@ fn compile_once(
             const_match_tables += Fx::new(
                 module,
                 &safety.init,
-                &mut jit,
+                target,
                 builder,
-                &imports,
+                imports,
                 &functions,
                 &fn_reg_return,
                 &fn_uses_work,
                 ptr,
                 max_stride,
             )
-            .function(init, Kind::Init, "init")?;
+            .function(init, Kind::Init, &init_name)?;
         }
-        jit.define_function(init_id, &mut context)
-            .map_err(|error| map_module_err("init", error))?;
+        target
+            .define_function(init_id, &mut context)
+            .map_err(|error| map_module_err(&init_name, error))?;
         init_bytes = frame_bytes(&context);
-        jit.clear_context(&mut context);
+        target.clear_context(&mut context);
     }
     if let (Some(merge_id), Some(merge)) = (merge_id, &module.merge) {
         context.func.signature = merge_signature;
@@ -616,21 +653,22 @@ fn compile_once(
             const_match_tables += Fx::new(
                 module,
                 &safety.merge,
-                &mut jit,
+                target,
                 builder,
-                &imports,
+                imports,
                 &functions,
                 &fn_reg_return,
                 &fn_uses_work,
                 ptr,
                 max_stride,
             )
-            .function(merge, Kind::Merge, "merge")?;
+            .function(merge, Kind::Merge, &merge_name)?;
         }
-        jit.define_function(merge_id, &mut context)
-            .map_err(|error| map_module_err("merge", error))?;
+        target
+            .define_function(merge_id, &mut context)
+            .map_err(|error| map_module_err(&merge_name, error))?;
         merge_bytes = frame_bytes(&context);
-        jit.clear_context(&mut context);
+        target.clear_context(&mut context);
     }
     context.func.signature = entry_signature;
     {
@@ -638,9 +676,9 @@ fn compile_once(
         const_match_tables += Fx::new(
             module,
             &safety.entry,
-            &mut jit,
+            target,
             builder,
-            &imports,
+            imports,
             &functions,
             &fn_reg_return,
             &fn_uses_work,
@@ -650,32 +688,26 @@ fn compile_once(
         .function(
             &module.entry,
             if scan { Kind::Scan } else { Kind::Map },
-            "entry",
+            &entry_name,
         )?;
     }
-    jit.define_function(entry_id, &mut context)
-        .map_err(|error| map_module_err("entry", error))?;
+    target
+        .define_function(entry_id, &mut context)
+        .map_err(|error| map_module_err(&entry_name, error))?;
     let entry_bytes = frame_bytes(&context);
-    jit.clear_context(&mut context);
+    target.clear_context(&mut context);
     let simd_outcome = crate::simd::compile_into_module(
         module,
         &safety,
-        &mut jit,
+        target,
         &mut context,
         &mut fbc,
-        &imports,
+        imports,
         ptr,
         max_stride,
         entry_bytes,
+        sym_prefix,
     )?;
-    jit.finalize_definitions()
-        .map_err(|error| map_module_err("finalize", error))?;
-    let entry = jit.get_finalized_function(entry_id) as usize;
-    let entry_simd = simd_outcome
-        .entry_id
-        .map(|id| jit.get_finalized_function(id) as usize);
-    let init = init_id.map(|id| jit.get_finalized_function(id) as usize);
-    let merge = merge_id.map(|id| jit.get_finalized_function(id) as usize);
     let frames = (|| {
         Some(frame::Measured {
             functions: functions_bytes.into_iter().collect::<Option<Vec<_>>>()?,
@@ -684,16 +716,59 @@ fn compile_once(
             merge: merge_bytes?,
         })
     })();
+    Ok(ModuleCompiledIds {
+        entry_id,
+        entry_simd_id: simd_outcome.entry_id,
+        init_id,
+        merge_id,
+        frames,
+        elided_checks,
+        const_match_tables,
+        simd_outcome,
+    })
+}
+
+fn compile_once(
+    module: &Validated,
+    isa: Arc<dyn TargetIsa>,
+    reserve: usize,
+) -> Result<Code, CompileFailure> {
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    for (name, address) in crate::symbols() {
+        builder.symbol(name, address);
+    }
+    // A module's code and read-only data lie in one reserved region, so the
+    // page-relative address of a table from the code that reads it is in
+    // reach (±2 GiB), however far apart the process's other memory lies.
+    let arena = ArenaMemoryProvider::new_with_size(reserve).map_err(|error| {
+        CompileFailure::Fatal(format!("reserving room for machine code: {error}"))
+    })?;
+    builder.memory_provider(Box::new(arena));
+    let mut jit = JITModule::new(builder);
+    let imports = declare_imports(&mut jit)?;
+    let built = compile_into(module, &mut jit, &imports, "")?;
+    jit.finalize_definitions()
+        .map_err(|error| map_module_err("finalize", error))?;
+    let entry = jit.get_finalized_function(built.entry_id) as usize;
+    let entry_simd = built
+        .entry_simd_id
+        .map(|id| jit.get_finalized_function(id) as usize);
+    let init = built
+        .init_id
+        .map(|id| jit.get_finalized_function(id) as usize);
+    let merge = built
+        .merge_id
+        .map(|id| jit.get_finalized_function(id) as usize);
     Ok(Code {
         module: jit,
         entry,
         entry_simd,
         init,
         merge,
-        frames,
-        elided_checks,
-        const_match_tables,
-        simd_outcome,
+        frames: built.frames,
+        elided_checks: built.elided_checks,
+        const_match_tables: built.const_match_tables,
+        simd_outcome: built.simd_outcome,
     })
 }
 /// The Cranelift type of each scalar of a value of `ty`, in layout
@@ -758,10 +833,10 @@ struct LightView {
 }
 
 /// One function being translated.
-struct Fx<'a, 'b> {
+struct Fx<'a, 'b, M: CraneliftModule> {
     module: &'a Module,
     safety: &'a entelechy_ir::proof::FunctionSafety,
-    jit: &'a mut JITModule,
+    jit: &'a mut M,
     b: FunctionBuilder<'b>,
     ptr: types::Type,
     /// The function's place in the module (`f0`, `entry`), which names
@@ -891,12 +966,12 @@ struct GroupSlots {
     first: Value,
 }
 
-impl<'a, 'b> Fx<'a, 'b> {
+impl<'a, 'b, M: CraneliftModule> Fx<'a, 'b, M> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         module: &'a Module,
         safety: &'a entelechy_ir::proof::FunctionSafety,
-        jit: &'a mut JITModule,
+        jit: &'a mut M,
         mut b: FunctionBuilder<'b>,
         imports: &Imports,
         functions: &[(FuncId, Signature)],
@@ -909,7 +984,7 @@ impl<'a, 'b> Fx<'a, 'b> {
             .iter()
             .map(|(id, _)| jit.declare_func_in_func(*id, b.func))
             .collect();
-        let import = |jit: &mut JITModule, b: &mut FunctionBuilder<'b>, id: FuncId| {
+        let import = |jit: &mut M, b: &mut FunctionBuilder<'b>, id: FuncId| {
             jit.declare_func_in_func(id, b.func)
         };
         let linear = import(jit, &mut b, imports.linear);
@@ -4211,7 +4286,7 @@ impl<'a, 'b> Fx<'a, 'b> {
 
 /// Whether an extraction reads out of a value holding a 64-bit scalar,
 /// whose words a table would misplace.
-fn instruction_reads_wide(fx: &Fx<'_, '_>, op: &Op) -> bool {
+fn instruction_reads_wide<M: CraneliftModule>(fx: &Fx<'_, '_, M>, op: &Op) -> bool {
     match op {
         Op::Extract(source, _) => holds_wide(fx.module, fx.ty(source)),
         _ => false,

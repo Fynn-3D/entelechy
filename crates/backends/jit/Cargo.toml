@@ -16,6 +16,17 @@ categories.workspace = true
 doctest = false
 
 [features]
+default = ["cranelift"]
+# Native Cranelift JIT compiler (maps executable memory at runtime).
+cranelift = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+# Ahead-of-time static native object emitter (`.o` via `cranelift-object`).
+aot-compile = ["cranelift", "dep:cranelift-object"]
 # On WebAssembly, the code the JIT makes is WebAssembly, which the host
 # loads (`entelechy.load`, an import the host provides); without this the JIT
 # is absent there, and a WebAssembly build imports nothing.
@@ -27,14 +38,16 @@ entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
 entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
 
 # Cranelift makes native code; on WebAssembly the JIT writes WebAssembly
-# itself.
+# itself. Omitting `cranelift` leaves the zero-Cranelift AOT runtime executor
+# and C ABI math/field helpers for W^X-restricted hosts (such as iOS).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # 0.131 is the newest Cranelift that builds on Rust 1.93; later ones want 1.94.
-cranelift-codegen = "0.131"
-cranelift-frontend = "0.131"
-cranelift-jit = "0.131"
-cranelift-module = "0.131"
-cranelift-native = "0.131"
+cranelift-codegen = { version = "0.131", optional = true }
+cranelift-frontend = { version = "0.131", optional = true }
+cranelift-jit = { version = "0.131", optional = true }
+cranelift-module = { version = "0.131", optional = true }
+cranelift-native = { version = "0.131", optional = true }
+cranelift-object = { version = "0.131", optional = true }
 
 [dev-dependencies]
 entelechy-cpu = { path = "../../backends/cpu" }

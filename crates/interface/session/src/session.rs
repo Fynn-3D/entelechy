@@ -50,7 +50,7 @@ pub(super) const BEST: &[&str] = &["gpu", "jit"];
     not(all(feature = "jit", not(target_os = "ios"))),
     any(feature = "cpu", target_os = "ios")
 ))]
-pub(super) const BEST: &[&str] = &["gpu", "cpu"];
+pub(super) const BEST: &[&str] = &["gpu", "aot", "cpu"];
 #[cfg(not(any(
     all(feature = "jit", not(target_os = "ios")),
     feature = "cpu",
@@ -643,10 +643,36 @@ impl Session {
                 Ok((Box::new(gpu), Self::ordered_beside_gpu(), Some(display)))
             }
             "jit" => Ok((Self::jit()?, None, None)),
+            "aot" => Ok((Self::aot()?, None, None)),
             other => Err(format!(
-                "unknown backend `{other}`; use cpu, gpu, jit, or best"
+                "unknown backend `{other}`; use cpu, gpu, jit, aot, or best"
             )),
         }
+    }
+
+    /// Ahead-of-time statically linked native code, falling back to `cpu` for
+    /// any dynamic Kernel not present in the registered AOT tables.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "jit", feature = "cpu", feature = "aot", target_os = "ios")
+    ))]
+    pub(super) fn aot() -> Result<Box<dyn Backend>, String> {
+        if entelechy_jit::aot::registered_aot_count() == 0 {
+            return Err("no AOT kernel table is registered in this process".into());
+        }
+        #[cfg(any(feature = "cpu", target_os = "ios"))]
+        let fallback: Option<Box<dyn Backend>> = Some(Box::new(entelechy_cpu::CpuBackend));
+        #[cfg(not(any(feature = "cpu", target_os = "ios")))]
+        let fallback: Option<Box<dyn Backend>> = None;
+        Ok(Box::new(entelechy_jit::aot::AotBackend::new(fallback)))
+    }
+
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        any(feature = "jit", feature = "cpu", feature = "aot", target_os = "ios")
+    )))]
+    pub(super) fn aot() -> Result<Box<dyn Backend>, String> {
+        Err("the AOT backend is unavailable in this build".into())
     }
 
     /// The JIT, where the machine or a WebAssembly host runs its code.
@@ -661,14 +687,22 @@ impl Session {
         if cfg!(target_os = "ios") {
             Err("the JIT is unavailable on iOS: executable memory cannot be mapped".into())
         } else {
-            Err("the JIT backend is not included in this runtime; use gpu, cpu, or best".into())
+            Err(
+                "the JIT backend is not included in this runtime; use gpu, aot, cpu, or best"
+                    .into(),
+            )
         }
     }
 
-    /// The processor backend kept beside a GPU for small or ordered runs.
+    /// The processor backend kept beside a GPU for small or ordered runs:
+    /// prefers runtime JIT when available, else statically linked AOT native
+    /// code (on iOS and slim runners), else the CPU bytecode interpreter.
     fn ordered_beside_gpu() -> Option<Box<dyn Backend>> {
         if let Ok(jit) = Self::jit() {
             return Some(jit);
+        }
+        if let Ok(aot) = Self::aot() {
+            return Some(aot);
         }
         #[cfg(any(feature = "cpu", target_os = "ios"))]
         {

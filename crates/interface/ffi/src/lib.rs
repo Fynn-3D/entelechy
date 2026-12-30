@@ -2697,6 +2697,43 @@ pub unsafe extern "C" fn entelechy_request(
     session.response.as_ptr()
 }
 
+/// Registers a statically linked ahead-of-time (AOT) kernel table symbol
+/// (`entelechy_aot_registry`, emitted by `entelechy-export --aot` / `.o`) so
+/// W^X-restricted hosts such as iOS execute precompiled native + SIMD Kernels
+/// with zero runtime JIT. Returns the number of registered Kernels (`>= 0`),
+/// or `-1` with `entelechy_open_error()` set on invalid table or ABI mismatch.
+///
+/// # Safety
+/// `table` must point to a live `AotTable` whose code pointers remain mapped
+/// and executable for the lifetime of the process.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_register_aot_table(table: *const core::ffi::c_void) -> c_int {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+            entelechy_jit::aot::register_aot_table(table as *const entelechy_jit::aot::AotTable)
+        }));
+        match result {
+            Ok(Ok(count)) => count.min(c_int::MAX as usize) as c_int,
+            Ok(Err(msg)) => {
+                OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&msg));
+                -1
+            }
+            Err(_) => {
+                OPEN_ERROR.with(|slot| {
+                    *slot.borrow_mut() = c_string("panic while registering AOT table");
+                });
+                -1
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = table;
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3780,5 +3817,49 @@ output result <- view.result;
             entelechy_close(cap_sess);
             entelechy_files_free(shell_files);
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_aot_table_validates_pointer_and_abi_version() {
+        // Null table pointer must fail cleanly with error string set.
+        assert_eq!(
+            unsafe { entelechy_register_aot_table(std::ptr::null()) },
+            -1
+        );
+        let err = unsafe { CStr::from_ptr(entelechy_open_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err.contains("null"), "unexpected error: {err}");
+
+        // Bad ABI version must fail cleanly.
+        let bad = entelechy_jit::aot::AotTable {
+            abi_version: 999,
+            count: 0,
+            records: std::ptr::null(),
+        };
+        assert_eq!(
+            unsafe {
+                entelechy_register_aot_table(
+                    (&bad as *const entelechy_jit::aot::AotTable).cast::<core::ffi::c_void>(),
+                )
+            },
+            -1
+        );
+
+        // Valid empty table succeeds with 0 registered kernels.
+        let ok = entelechy_jit::aot::AotTable {
+            abi_version: entelechy_jit::aot::AOT_ABI_VERSION,
+            count: 0,
+            records: std::ptr::null(),
+        };
+        assert_eq!(
+            unsafe {
+                entelechy_register_aot_table(
+                    (&ok as *const entelechy_jit::aot::AotTable).cast::<core::ffi::c_void>(),
+                )
+            },
+            0
+        );
     }
 }

@@ -39,6 +39,12 @@ pub struct Options<'a> {
     pub app_id: Option<&'a str>,
     /// Anonymize internal implementation symbols in the compiled [`Bundle`].
     pub strip_symbols: bool,
+    /// Precompile scene Kernels ahead-of-time into a native object file
+    /// (`lib/entelechy_aot.o` for `.ios`, or standalone `.o` output).
+    pub aot: bool,
+    /// Target triple for AOT object emission (e.g. `aarch64-apple-ios`;
+    /// defaults to `aarch64-apple-ios` for `.ios` and the host triple for `.o`).
+    pub aot_target: Option<&'a str>,
 }
 
 /// Kind of single-file packed desktop executable.
@@ -66,7 +72,59 @@ pub struct MadeMobile {
     pub inputs: usize,
     pub bundle_bytes: usize,
     pub lib_copied: bool,
+    pub aot_kernels: usize,
+    pub aot_simd_kernels: usize,
+    pub aot_bytes: usize,
     pub fonts: Vec<(String, usize, usize)>,
+}
+
+/// Summary of an exported standalone ahead-of-time native object file (`.o`).
+pub struct MadeAot {
+    pub target: String,
+    pub kernels: usize,
+    pub simd_kernels: usize,
+    pub scalar_kernels: usize,
+    pub elided_checks: usize,
+    pub const_match_tables: usize,
+    pub bytes: usize,
+}
+
+fn validate_bundle_modules(bundle_bytes: &[u8]) -> Result<Vec<entelechy_ir::Validated>, String> {
+    let bundle = if let Ok(verified) = entelechy_capsule::Capsule::verify(bundle_bytes) {
+        verified.bundle
+    } else {
+        entelechy_session::bundle::Bundle::decode(bundle_bytes)?
+    };
+    let mut validated = Vec::with_capacity(bundle.modules.len());
+    for module in bundle.modules {
+        validated.push(entelechy_ir::validate(module).map_err(|e| e.to_string())?);
+    }
+    Ok(validated)
+}
+
+/// Compiles all Kernels in `scene` (`.esn`, `.bundle`, or `.entc`) ahead of
+/// time into a single relocatable native object file (`.o`) exporting
+/// `entelechy_aot_registry`.
+pub fn aot_object(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeAot, String> {
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
+    let validated = validate_bundle_modules(&compiled.bundle)?;
+    let refs: Vec<&entelechy_ir::Validated> = validated.iter().collect();
+    let obj = entelechy_jit::aot::compile_object(&refs, opts.aot_target)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(out, &obj.bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(MadeAot {
+        target: obj.target,
+        kernels: obj.kernels,
+        simd_kernels: obj.simd_kernels,
+        scalar_kernels: obj.scalar_kernels,
+        elided_checks: obj.elided_checks,
+        const_match_tables: obj.const_match_tables,
+        bytes: obj.bytes.len(),
+    })
 }
 
 fn chosen_title(scene: &Path, title: Option<&str>) -> String {
@@ -504,16 +562,16 @@ fn write_filled(
 pub fn ios_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeMobile, String> {
     let backend = match opts.backend {
         None | Some("best") => "best",
-        Some(name @ ("gpu" | "cpu")) => name,
+        Some(name @ ("gpu" | "aot" | "cpu")) => name,
         Some("jit") => {
             return Err(
-                "iOS forbids mapping executable pages for a runtime JIT; use gpu, cpu or best"
+                "iOS forbids mapping executable pages for a runtime JIT; use gpu, aot, cpu or best"
                     .into(),
             );
         }
         Some(other) => {
             return Err(format!(
-                "--backend for .ios is gpu, cpu or best, not `{other}`"
+                "--backend for .ios is gpu, aot, cpu or best, not `{other}`"
             ));
         }
     };
@@ -529,12 +587,29 @@ pub fn ios_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeM
     let exe_name = executable_stem(out, &title);
     let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
 
+    let aot_obj = if opts.aot {
+        let validated = validate_bundle_modules(&compiled.bundle)?;
+        let refs: Vec<&entelechy_ir::Validated> = validated.iter().collect();
+        let target = opts.aot_target.unwrap_or("aarch64-apple-ios");
+        Some(entelechy_jit::aot::compile_object(&refs, Some(target))?)
+    } else {
+        None
+    };
+
     let mut slots = BTreeMap::new();
     slots.insert("title", escape_xml(&title));
     slots.insert("executable", exe_name.clone());
     slots.insert("bundle_id", app_id);
     slots.insert("backend", backend.to_owned());
     slots.insert("pointer", opts.pointer.as_str().to_owned());
+    slots.insert(
+        "aot_ldflags",
+        if aot_obj.is_some() {
+            "\n\t\t\t\t\t\"$(PROJECT_DIR)/lib/entelechy_aot.o\",".to_owned()
+        } else {
+            String::new()
+        },
+    );
 
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     write_filled(&bridge, "Info.plist", &slots, &out.join("Info.plist"))?;
@@ -562,12 +637,22 @@ pub fn ios_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeM
         std::fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
         lib_copied = true;
     }
+    let (aot_kernels, aot_simd_kernels, aot_bytes) = if let Some(obj) = aot_obj {
+        let dst = lib_dir.join("entelechy_aot.o");
+        std::fs::write(&dst, &obj.bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+        (obj.kernels, obj.simd_kernels, obj.bytes.len())
+    } else {
+        (0, 0, 0)
+    };
 
     Ok(MadeMobile {
         modules: compiled.modules,
         inputs: compiled.inputs,
         bundle_bytes: compiled.bundle.len(),
         lib_copied,
+        aot_kernels,
+        aot_simd_kernels,
+        aot_bytes,
         fonts: compiled.fonts,
     })
 }
@@ -640,6 +725,9 @@ pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<M
         inputs: compiled.inputs,
         bundle_bytes: compiled.bundle.len(),
         lib_copied,
+        aot_kernels: 0,
+        aot_simd_kernels: 0,
+        aot_bytes: 0,
         fonts: compiled.fonts,
     })
 }

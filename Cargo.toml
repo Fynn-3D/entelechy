@@ -42,6 +42,10 @@ debug = false
 opt-level = 2
 debug = false
 
+[profile.dev.package.cranelift-object]
+opt-level = 2
+debug = false
+
 [profile.dev.package.regalloc2]
 opt-level = 2
 debug = false
