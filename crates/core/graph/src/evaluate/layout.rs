@@ -234,6 +234,7 @@ impl Layout {
         graph: &Graph,
         groups: &[Group],
         pinned: &BTreeSet<NodeId>,
+        host_read_outputs: &BTreeSet<String>,
         needed: Option<&BTreeSet<NodeId>>,
         runtime: &Runtime,
     ) -> Self {
@@ -381,6 +382,20 @@ impl Layout {
                 host_outputs[at].push(slot);
             }
         };
+        if !host_read_outputs.is_empty() {
+            for (out_name, source) in &graph.outputs {
+                if host_read_outputs.contains(out_name)
+                    && let Source::Node {
+                        node: producer,
+                        port,
+                    } = source
+                    && let Some((at, out_slot)) = output_slot(producer, port)
+                {
+                    mark_host(&mut host_outputs, at, out_slot);
+                    prefer_host[at] = true;
+                }
+            }
+        }
         for node in &graph.nodes {
             for awake in &node.awake {
                 if let Source::Node {
@@ -573,6 +588,7 @@ impl Evaluator {
             graph,
             groups,
             &eff_pinned,
+            &self.host_outputs,
             needed.map(|needed| needed.as_ref()),
             runtime,
         ));

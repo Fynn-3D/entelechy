@@ -365,6 +365,11 @@ pub struct Evaluator {
     /// What a headless state step of the graph in `shape` reads, kept so
     /// repeated `warp` ticks share one [`Layout`] and [`Quiet`] state.
     state_needed: Option<StateReach>,
+    /// Graph output names read directly in Host memory by the caller (e.g.
+    /// `to protocol`, `to stage`, `to clipboard`, `to sound`): their modest
+    /// pure host-input producers prefer the ordered (CPU/JIT) backend to avoid
+    /// a synchronous GPU flush and download.
+    host_outputs: BTreeSet<String>,
     /// The layout of the last plan run, with the plan and the reach it
     /// was found for.
     layout: Option<LayoutFor>,
@@ -510,6 +515,18 @@ impl Evaluator {
     /// The nodes kept materialized.
     pub fn pins(&self) -> &BTreeSet<NodeId> {
         &self.pinned
+    }
+
+    /// Declares graph output names read directly in Host memory by the caller
+    /// (such as non-picture Host devices `to protocol`, `to stage`,
+    /// `to clipboard`, `to sound`, or `to pointer_tip`). Modest pure
+    /// host-input producers of these outputs execute on the ordered (CPU/JIT)
+    /// backend when available, avoiding a mid-frame GPU drain and download.
+    pub fn set_host_outputs(&mut self, outputs: BTreeSet<String>) {
+        if self.host_outputs != outputs {
+            self.host_outputs = outputs;
+            self.layout = None;
+        }
     }
 
     /// The node `node` runs fused into, when the plan has folded it into

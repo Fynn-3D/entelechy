@@ -506,11 +506,12 @@ impl Placer {
             _ => 0,
         };
         let is_few_domain = elements.max(carried) <= FEW_ELEMENTS;
-        // For `<= FEW_ELEMENTS` runs, settled uncompressed device-only Fields
-        // within `static_promote_cap()` (both per-Field and in aggregate) may
-        // promote once into Host memory so static assets do not trap small
-        // control logic onto the GPU forever.
-        let promote_cap = if is_few_domain {
+        // For `<= FEW_ELEMENTS` or Host-output-preferred runs, settled
+        // uncompressed device-only Fields within `static_promote_cap()` may
+        // promote once into Host memory so static assets (like cached scene
+        // metadata) do not trap small control logic or Host-consumed outputs
+        // (`to protocol`, `to stage`, `to clipboard`) onto the GPU forever.
+        let promote_cap = if is_few_domain || prefer_host {
             self.static_promote_cap(host)
         } else {
             0

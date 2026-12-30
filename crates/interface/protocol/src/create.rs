@@ -1417,10 +1417,20 @@ pub(crate) fn param(session: &mut Session, request: &Request) -> Result<Json, Js
     let (ty, given) = validate_param_entry(session, &name, raw)?;
     apply_param_entry(session, &name, given, &ty, raw)?;
     let value = session.params().get(&name).cloned().expect("just set");
-    // A param that sizes the graph lowers the document now, as this
-    // request's change.
-    session.claim_scene();
-    let events = session.sync();
+    // Only a param that sizes the graph (`times`) or an unlowered/pending scene
+    // needs a synchronous re-lower; ordinary runtime uniform overrides take
+    // effect immediately without scanning disk documents on every drag tick.
+    let needs_sync = session.graph().is_none()
+        || session.scene_waiting()
+        || session
+            .graph()
+            .is_some_and(|g| g.times_params.iter().any(|p| p == &name));
+    let events = if needs_sync {
+        session.claim_scene();
+        session.sync()
+    } else {
+        Vec::new()
+    };
     Ok(json!({ "name": name, "value": value_json(&value), "events": events_json(&events) }))
 }
 
@@ -1495,7 +1505,18 @@ fn param_batch(session: &mut Session, request: &Request) -> Result<Json, Json> {
         return Err(failure("`values` must set at least one param"));
     }
     let applied = apply_param_map(session, values)?;
-    session.claim_scene();
-    let events = session.sync();
+    let needs_sync = session.graph().is_none()
+        || session.scene_waiting()
+        || session.graph().is_some_and(|g| {
+            values
+                .keys()
+                .any(|name| g.times_params.iter().any(|p| p == name))
+        });
+    let events = if needs_sync {
+        session.claim_scene();
+        session.sync()
+    } else {
+        Vec::new()
+    };
     Ok(json!({ "values": applied, "events": events_json(&events) }))
 }

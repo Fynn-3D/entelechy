@@ -46,6 +46,11 @@ const SHELL_UNDO_LIMIT: usize = 32;
 /// Maximum number of recent raw protocol / hot-reload events projected to `__world__/proto_log.json`.
 const SHELL_PROTO_LOG_LIMIT: usize = 32;
 
+/// Coalescing window for continuous slider drags (`param` log entries and
+/// `compose` node-local Undo snapshots) so dragging at 60-120 Hz stays smooth
+/// without flooding the 32-entry protocol timeline or taking 60 GPU snapshots/s.
+const SHELL_DRAG_COALESCE_WINDOW: Duration = Duration::from_millis(450);
+
 /// One raw protocol or disk hot-reload event recorded by the Host dumb bridge.
 #[derive(Clone, Debug)]
 struct ProtoLogEntry {
@@ -57,6 +62,8 @@ struct ProtoLogEntry {
     ms: f32,
     req: String,
     rep: String,
+    target_key: Option<String>,
+    recorded_at: Instant,
 }
 
 /// Cached per-graph structural metadata & parsed [`KernelUiMeta`] map.
@@ -71,6 +78,7 @@ struct CachedGraphMeta {
     port_count: i32,
     kernel_count: i32,
     node_param_count: i32,
+    has_graph_bound_node_params: bool,
     swatch_specs: Vec<(i32, i32, NodeId, String)>,
     last_swatch_handles: Vec<Option<Handle>>,
     last_swatch_count: i32,
@@ -84,6 +92,7 @@ impl CachedGraphMeta {
         self.port_count = 0;
         self.kernel_count = 0;
         self.node_param_count = 0;
+        self.has_graph_bound_node_params = false;
         self.swatch_specs.clear();
         self.last_swatch_handles.clear();
         self.last_swatch_count = 0;
@@ -122,6 +131,11 @@ impl CachedGraphMeta {
         self.edge_count = count_edges(graph) as i32;
         self.port_count = count_ports(target) as i32;
         self.node_param_count = count_node_params(target) as i32;
+        self.has_graph_bound_node_params = graph.nodes.iter().any(|n| {
+            n.params
+                .values()
+                .any(|pv| matches!(pv, ParamValue::Graph(_)))
+        });
 
         // Pre-resolve any `@palette` / `@toolbox` live swatch bindings once per graph.
         let scene_param_idx: HashMap<&str, i32> = graph
@@ -246,6 +260,7 @@ pub struct ShellBridge {
     history_synced: bool,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
+    last_compose_drag: Option<(String, String, Instant)>,
     last_status_tick: Option<Instant>,
     last_sync: Instant,
     last_error: Option<String>,
@@ -303,6 +318,7 @@ impl ShellBridge {
             history_synced: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_compose_drag: None,
             last_status_tick: None,
             last_sync: Instant::now(),
             last_error: None,
@@ -420,6 +436,7 @@ impl ShellBridge {
         self.last_attempt_count = 0;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.last_compose_drag = None;
         self.last_status_tick = None;
     }
 
@@ -438,35 +455,70 @@ impl ShellBridge {
         response: &str,
         elapsed_ms: f32,
     ) {
-        self.proto_log_seq = self.proto_log_seq.saturating_add(1);
+        let now = Instant::now();
+        let target_key = (origin == 0 && op == "param")
+            .then(|| {
+                crate::parse_request(request)
+                    .ok()
+                    .and_then(|(_, req)| req.get("name").and_then(Json::as_str).map(str::to_owned))
+            })
+            .flatten();
         let ok = extract_reply_error(response).is_none();
         if !ok {
             self.last_proto_error = extract_reply_error(response);
         } else if origin != 2 {
             self.last_proto_error = None;
         }
-        let entry = ProtoLogEntry {
-            seq: self.proto_log_seq,
-            origin,
-            op: compact_wire_snippet(op, 16),
-            channel: compact_wire_snippet(channel, 16),
-            ok,
-            ms: if elapsed_ms.is_finite() {
-                elapsed_ms.max(0.0)
-            } else {
-                0.0
-            },
-            req: compact_wire_snippet(request, 96),
-            rep: compact_wire_snippet(response, 96),
+        let ms = if elapsed_ms.is_finite() {
+            elapsed_ms.max(0.0)
+        } else {
+            0.0
         };
-        if self.proto_log.len() >= SHELL_PROTO_LOG_LIMIT {
-            self.proto_log.pop_front();
+        let req_snip = compact_wire_snippet(request, 96);
+        let rep_snip = compact_wire_snippet(response, 96);
+        let coalesced = if let (Some(key), Some(last)) =
+            (target_key.as_ref(), self.proto_log.back_mut())
+            && last.origin == 0
+            && last.op == "param"
+            && last.target_key.as_deref() == Some(key.as_str())
+            && now.duration_since(last.recorded_at) <= SHELL_DRAG_COALESCE_WINDOW
+        {
+            self.proto_log_seq = self.proto_log_seq.saturating_add(1);
+            last.seq = self.proto_log_seq;
+            last.ok = ok;
+            last.ms = ms;
+            last.req = req_snip.clone();
+            last.rep = rep_snip.clone();
+            last.recorded_at = now;
+            true
+        } else {
+            false
+        };
+        if !coalesced {
+            self.proto_log_seq = self.proto_log_seq.saturating_add(1);
+            let entry = ProtoLogEntry {
+                seq: self.proto_log_seq,
+                origin,
+                op: compact_wire_snippet(op, 16),
+                channel: compact_wire_snippet(channel, 16),
+                ok,
+                ms,
+                req: req_snip,
+                rep: rep_snip,
+                target_key,
+                recorded_at: now,
+            };
+            if self.proto_log.len() >= SHELL_PROTO_LOG_LIMIT {
+                self.proto_log.pop_front();
+            }
+            self.proto_log.push_back(entry);
         }
-        self.proto_log.push_back(entry);
         if !response.is_empty() && origin != 2 {
             let _ = self.session.feed_protocol_reply(response);
         }
-        self.last_status_tick = None;
+        if !coalesced {
+            self.last_status_tick = None;
+        }
     }
 
     /// Number of recent protocol/reload events currently retained in the ring buffer.
@@ -530,6 +582,12 @@ impl ShellBridge {
         }
 
         // 4. Evaluate Shell scene with full window dimensions and human input.
+        //    Keep asynchronous device overlap enabled (matching `Play::frame`)
+        //    so Shell evaluation never calls `settle_device()` and drains the
+        //    target world's in-flight GPU work on the shared `Warm` device.
+        if !self.session.overlaps() {
+            let _ = self.session.set_overlap(true);
+        }
         self.session
             .set_window(Some((shell_ctx.window, shell_ctx.scale)));
         let report = match self.session.evaluate(shell_ctx) {
@@ -553,6 +611,7 @@ impl ShellBridge {
 
         // 6. Execute any newly changed `to protocol` JSON request line(s).
         let mut mutated = false;
+        let mut fast_param_only = true;
         if let Some(raw_cmd) = self.session.protocol_request_of(&report) {
             let trimmed = raw_cmd.trim();
             if trimmed.is_empty() {
@@ -571,8 +630,11 @@ impl ShellBridge {
                             req.get("op").and_then(Json::as_str).map(str::to_owned)
                         })
                         .unwrap_or_else(|| "raw".to_owned());
+                    if op_name != "param" {
+                        fast_param_only = false;
+                    }
                     let t0 = Instant::now();
-                    let reply = execute_protocol_line_with_history(
+                    let reply = execute_protocol_line_with_state(
                         target,
                         target_play.as_deref_mut(),
                         target_view,
@@ -581,6 +643,7 @@ impl ShellBridge {
                         &mut self.undo_stack,
                         &mut self.redo_stack,
                         &mut self.thumbs_enabled,
+                        Some(&mut self.last_compose_drag),
                     );
                     let ms = t0.elapsed().as_secs_f32() * 1000.0;
                     self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
@@ -592,11 +655,15 @@ impl ShellBridge {
                     let _ = self.session.feed_protocol_reply(&last_reply);
                 }
                 if mutated {
-                    // Refresh projected Typed Fields promptly on the next step.
+                    // Refresh projected Typed Fields promptly on the next step,
+                    // without forcing 60 Hz thumbnail readbacks or full timing
+                    // repacks during continuous scalar/color slider drags.
                     self.last_param_sig = 0;
                     self.last_dirty = None;
-                    self.last_status_tick = None;
-                    self.last_thumb_tick = None;
+                    if !fast_param_only {
+                        self.last_status_tick = None;
+                        self.last_thumb_tick = None;
+                    }
                 }
             }
         }
@@ -884,7 +951,7 @@ impl ShellBridge {
                 "params.json" if param_changed || swatches_changed => {
                     Some(build_params_rows(target, &self.graph_meta))
                 }
-                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => {
+                "nodes.json" if graph_changed || thumbs_slots_changed => {
                     Some(build_nodes_rows(target, self.thumb_atlas.slots()))
                 }
                 "edges.json" if graph_changed => Some(build_edges_rows(target)),
@@ -893,7 +960,10 @@ impl ShellBridge {
                 "kernels.json" if graph_changed => {
                     Some(build_kernels_rows(target, &self.graph_meta))
                 }
-                "node_params.json" if param_changed => {
+                "node_params.json"
+                    if graph_changed
+                        || (param_changed && self.graph_meta.has_graph_bound_node_params) =>
+                {
                     Some(build_node_params_rows(target, &self.graph_meta))
                 }
                 "swatches.json" if swatches_built.is_some() => swatches_built.clone(),
@@ -950,8 +1020,33 @@ fn execute_protocol_line(
 /// Executes one Creation Protocol JSON line emitted by a Shell against `target`,
 /// handling live window `pause`, non-destructive `preview`, toggleable `thumbs`,
 /// and atomic `undo`/`redo`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_protocol_line_with_history(
+    target: &mut Session,
+    target_play: Option<&mut Play>,
+    target_view: View,
+    target_picture: Option<Handle>,
+    line: &str,
+    undo_stack: &mut Vec<UndoEntry>,
+    redo_stack: &mut Vec<UndoEntry>,
+    thumbs_enabled: &mut bool,
+) -> String {
+    execute_protocol_line_with_state(
+        target,
+        target_play,
+        target_view,
+        target_picture,
+        line,
+        undo_stack,
+        redo_stack,
+        thumbs_enabled,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_protocol_line_with_state(
     target: &mut Session,
     mut target_play: Option<&mut Play>,
     target_view: View,
@@ -960,6 +1055,7 @@ fn execute_protocol_line_with_history(
     undo_stack: &mut Vec<UndoEntry>,
     redo_stack: &mut Vec<UndoEntry>,
     thumbs_enabled: &mut bool,
+    mut last_compose_drag: Option<&mut Option<(String, String, Instant)>>,
 ) -> String {
     if let Ok((id, req)) = crate::parse_request(line) {
         let op = req.get("op").and_then(Json::as_str);
@@ -1141,10 +1237,41 @@ fn execute_protocol_line_with_history(
             }
         }
         if op == Some("compose") {
-            let pre_entry = UndoEntry {
+            let member_drag_key = req
+                .get("edits")
+                .and_then(Json::as_array)
+                .filter(|arr| arr.len() == 1)
+                .and_then(|arr| arr.first())
+                .and_then(|edit| {
+                    let node = edit.get("node").and_then(Json::as_str)?;
+                    let member = edit.get("member").and_then(Json::as_str)?;
+                    let text = edit.get("text").and_then(Json::as_str)?;
+                    // Only coalesce scalar/color member assignment drags (`name = val;`).
+                    (!text.contains("<-") && text.contains('='))
+                        .then(|| (node.to_owned(), member.to_owned()))
+                });
+            let now = Instant::now();
+            let skip_snapshot = if let (Some(slot), Some((node, member))) =
+                (last_compose_drag.as_deref_mut(), member_drag_key.as_ref())
+            {
+                let same_drag = !undo_stack.is_empty()
+                    && slot.as_ref().is_some_and(|(pn, pm, at)| {
+                        pn == node
+                            && pm == member
+                            && now.duration_since(*at) <= SHELL_DRAG_COALESCE_WINDOW
+                    });
+                *slot = Some((node.clone(), member.clone(), now));
+                same_drag
+            } else {
+                if let Some(slot) = last_compose_drag {
+                    *slot = None;
+                }
+                false
+            };
+            let pre_entry = (!skip_snapshot).then(|| UndoEntry {
                 scene_text: target.scene_text().ok(),
                 snapshot: target.snapshot().ok(),
-            };
+            });
             let reply = if let Some(play) = target_play.as_deref_mut() {
                 let (r, _) =
                     crate::respond_line_with_play(target, play, target_view, target_picture, line);
@@ -1153,7 +1280,8 @@ fn execute_protocol_line_with_history(
             } else {
                 crate::respond_line(target, line).0
             };
-            if extract_reply_error(&reply).is_none()
+            if let Some(pre_entry) = pre_entry
+                && extract_reply_error(&reply).is_none()
                 && (pre_entry.scene_text.is_some() || pre_entry.snapshot.is_some())
             {
                 undo_stack.push(pre_entry);
@@ -1912,38 +2040,34 @@ fn build_timings_rows(target: &Session) -> Vec<Row> {
     let Some(graph) = target.graph() else {
         return vec![sentinel_timing_row()];
     };
-    let timings = node_timings_map(target);
-    if timings.is_empty() {
+    if graph.nodes.is_empty() {
         return vec![sentinel_timing_row()];
     }
-    let mut entries: Vec<(i32, String, f32)> = graph
+    let timings = node_timings_map(target);
+    let total: f32 = graph
+        .nodes
+        .iter()
+        .map(|n| timings.get(n.id.0.as_str()).copied().unwrap_or(0.0))
+        .sum();
+    // Canonical `node_index` order (`0..nodes.len()`) so Shells read live
+    // per-node `ms` in O(1) (`at(timings, node_idx).ms`) without repacking
+    // static topology (`nodes.json`) on every 250ms telemetry tick!
+    graph
         .nodes
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| {
+        .map(|(node_index, n)| {
             let id = n.id.to_string();
-            let ms = *timings.get(&id)?;
-            Some((i as i32, id, ms))
-        })
-        .collect();
-    if entries.is_empty() {
-        return vec![sentinel_timing_row()];
-    }
-    let total: f32 = entries.iter().map(|(_, _, ms)| *ms).sum();
-    entries.sort_by(|a, b| b.2.total_cmp(&a.2));
-    entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, (node_index, id, ms))| {
+            let ms = timings.get(id.as_str()).copied().unwrap_or(0.0);
             let pct = if total > 1e-6 {
                 (ms / total) * 100.0
             } else {
                 0.0
             };
             Row::new()
-                .int("index", index as i32)
+                .int("index", node_index as i32)
                 .bool("valid", true)
-                .int("node_index", node_index)
+                .int("node_index", node_index as i32)
                 .str("id", id)
                 .float("ms", ms)
                 .float("pct", pct)
@@ -4025,6 +4149,7 @@ output result <- main.result;
             Some(&FieldVal::Bool(false))
         );
 
+        let now = Instant::now();
         entries.push_back(ProtoLogEntry {
             seq: 1,
             origin: 0,
@@ -4034,6 +4159,8 @@ output result <- main.result;
             ms: 0.4,
             req: r#"{"id":1,"op":"status"}"#.to_owned(),
             rep: r#"{"id":1,"ok":true}"#.to_owned(),
+            target_key: None,
+            recorded_at: now,
         });
         entries.push_back(ProtoLogEntry {
             seq: 2,
@@ -4044,6 +4171,8 @@ output result <- main.result;
             ms: 3.2,
             req: r#"{"id":2,"op":"compose"}"#.to_owned(),
             rep: r#"{"id":2,"ok":false,"error":{"message":"bad syntax"}}"#.to_owned(),
+            target_key: None,
+            recorded_at: now,
         });
         entries.push_back(ProtoLogEntry {
             seq: 3,
@@ -4054,6 +4183,8 @@ output result <- main.result;
             ms: 0.0,
             req: "shader.ent -> demo.main@1".to_owned(),
             rep: r#"{"ok":true,"gen":2}"#.to_owned(),
+            target_key: None,
+            recorded_at: now,
         });
 
         let rows = build_proto_log_rows(&entries);
@@ -4070,5 +4201,144 @@ output result <- main.result;
         assert_eq!(rows[1].get("ok"), Some(&FieldVal::Bool(false)));
         assert_eq!(rows[2].get("seq"), Some(&FieldVal::Int(1)));
         assert_eq!(rows[2].get("origin"), Some(&FieldVal::Int(0)));
+    }
+
+    #[test]
+    fn shell_coalesces_param_drag_logs_and_compose_drag_undo_snapshots() {
+        use crate::shell_fields::FieldVal;
+        let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+        let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+        let mut target = Session::open_in(
+            target_store,
+            Path::new("/target/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = target.sync();
+
+        let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+        let mut bridge =
+            ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+                .expect("open shell");
+
+        // Record an external AI event, then 5 rapid Shell `param` drags on `gain`.
+        bridge.record_protocol_event(
+            1,
+            "socket 1",
+            "status",
+            r#"{"id":1,"op":"status"}"#,
+            r#"{"id":1,"ok":true}"#,
+            0.2,
+        );
+        for k in 1..=5 {
+            let req = format!(r#"{{"id":{k},"op":"param","name":"gain","value":0.{k}}}"#);
+            bridge.record_protocol_event(0, "shell", "param", &req, r#"{"ok":true}"#, 0.1);
+        }
+        // All 5 `gain` drags coalesce into ONE entry, preserving the earlier AI event!
+        assert_eq!(bridge.proto_log_len(), 2);
+        let rows = build_proto_log_rows(&bridge.proto_log);
+        assert_eq!(rows[0].get("origin"), Some(&FieldVal::Int(0)));
+        assert_eq!(
+            rows[0].get("req"),
+            Some(&FieldVal::Str(
+                r#"{"id":5,"op":"param","name":"gain","value":0.5}"#.to_owned()
+            ))
+        );
+        assert_eq!(rows[1].get("origin"), Some(&FieldVal::Int(1)));
+
+        // Rapid node-local `compose` drags on the same `(node, member)` push only 1 Undo snapshot.
+        let mem = Arc::new(Memory::default());
+        mem.put(
+            Path::new("/drag/k.ent"),
+            b"kernel drag.fill@1 { requires { field.write; } param gain: Float = 0.2; output result: Image; compute { return vec4(gain, 0.2, 0.3, 1.0); } }".to_vec(),
+        );
+        mem.put(
+            Path::new("/drag/scene.esn"),
+            b"use \"k.ent\";\nnode main: drag.fill@1 { domain = vec2(4, 4); gain = 0.2; }\noutput result <- main.result;\n".to_vec(),
+        );
+        let mut drag_target =
+            Session::open_in(mem, Path::new("/drag/scene.esn"), None, warm.runtime());
+        let _ = drag_target.sync();
+        let mut undo_stack = Vec::new();
+        let mut redo_stack = Vec::new();
+        let mut thumbs = false;
+        let mut drag_slot = None;
+        let view = View {
+            window: [64.0, 64.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        drag_target.enable_working_buffer();
+        for k in 1..=4 {
+            let line = format!(
+                r#"{{"id":{k},"op":"compose","edits":[{{"node":"main","member":"gain","text":"gain = 0.{k};"}}]}}"#
+            );
+            let rep = execute_protocol_line_with_state(
+                &mut drag_target,
+                None,
+                view,
+                None,
+                &line,
+                &mut undo_stack,
+                &mut redo_stack,
+                &mut thumbs,
+                Some(&mut drag_slot),
+            );
+            assert!(extract_reply_error(&rep).is_none(), "compose failed: {rep}");
+        }
+        assert_eq!(
+            undo_stack.len(),
+            1,
+            "continuous node-local drag should capture one pre-drag undo snapshot"
+        );
+    }
+
+    #[test]
+    fn gpu_protocol_output_prefers_ordered_backend_without_device_readback() {
+        let Ok(warm) = Warm::open("gpu", Limits::default()) else {
+            return;
+        };
+        const PROTO_SHELL: &str = r#"
+input tpl: Rows<Int> = text "{\"id\":1,\"op\":\"status\"}";
+node emit_cmd: kernel {
+    requires { field.read; field.write; }
+    input tpl: Rows<Int> <- tpl;
+    output result: Rows<Int>;
+    domain = 640;
+    compute {
+        let i = element();
+        return if i < size(tpl) { at(tpl, i) } else { 0 };
+    }
+}
+node pic: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(64, 64);
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+output result <- pic.result;
+output proto_cmd <- emit_cmd.result to protocol;
+"#;
+        let store = make_memory_scene("/proto_shell/scene.esn", PROTO_SHELL);
+        let mut session = Session::open_in(
+            store,
+            Path::new("/proto_shell/scene.esn"),
+            None,
+            warm.runtime(),
+        );
+        let _ = session.sync();
+        let report = session.evaluate(&Context::default()).expect("evaluate");
+        let cmd_handle = session
+            .presented(&report, "protocol")
+            .expect("protocol output");
+        assert!(
+            session.runtime().host().data(cmd_handle).is_ok(),
+            "640-element `to protocol` output should already live in Host RAM via prefer_host"
+        );
+        assert_eq!(
+            session.protocol_request_of(&report).as_deref(),
+            Some(r#"{"id":1,"op":"status"}"#)
+        );
     }
 }

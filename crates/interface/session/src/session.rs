@@ -1914,6 +1914,19 @@ impl Session {
                 }
             }
         }
+        let mut host_out_names = BTreeSet::new();
+        for device in [
+            crate::devices::PROTOCOL,
+            crate::devices::STAGE,
+            crate::devices::CLIPBOARD,
+            crate::devices::SOUND,
+            crate::devices::POINTER_TIP,
+        ] {
+            if let Some(out_name) = self.world.backing.presented_output(device) {
+                host_out_names.insert(out_name.to_owned());
+            }
+        }
+        self.world.evaluator.set_host_outputs(host_out_names);
         self.repin_at = key;
     }
 
