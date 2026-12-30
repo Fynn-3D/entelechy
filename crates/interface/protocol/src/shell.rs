@@ -47,14 +47,6 @@ const SHELL_UNDO_LIMIT: usize = 32;
 ///
 /// Rebuilt strictly once per `graph_ptr` change (scene open / `compose` edit) so
 /// live frames and 250ms telemetry ticks never re-parse `.ent` source files.
-#[derive(Clone, Debug, Default)]
-struct NodeGroupInfo {
-    group: i32,
-    lead: i32,
-    size: i32,
-    name: String,
-}
-
 #[derive(Default)]
 struct CachedGraphMeta {
     graph_ptr: usize,
@@ -63,9 +55,6 @@ struct CachedGraphMeta {
     port_count: i32,
     kernel_count: i32,
     node_param_count: i32,
-    group_count: i32,
-    node_groups: Vec<NodeGroupInfo>,
-    group_leads: Vec<usize>,
     swatch_specs: Vec<(i32, i32, NodeId, String)>,
     last_swatch_handles: Vec<Option<Handle>>,
     last_swatch_count: i32,
@@ -79,9 +68,6 @@ impl CachedGraphMeta {
         self.port_count = 0;
         self.kernel_count = 0;
         self.node_param_count = 0;
-        self.group_count = 0;
-        self.node_groups.clear();
-        self.group_leads.clear();
         self.swatch_specs.clear();
         self.last_swatch_handles.clear();
         self.last_swatch_count = 0;
@@ -120,10 +106,6 @@ impl CachedGraphMeta {
         self.edge_count = count_edges(graph) as i32;
         self.port_count = count_ports(target) as i32;
         self.node_param_count = count_node_params(target) as i32;
-        let (group_count, node_groups, group_leads) = compute_node_groups(graph);
-        self.group_count = group_count;
-        self.node_groups = node_groups;
-        self.group_leads = group_leads;
 
         // Pre-resolve any `@palette` / `@toolbox` live swatch bindings once per graph.
         let scene_param_idx: HashMap<&str, i32> = graph
@@ -647,11 +629,8 @@ impl ShellBridge {
                 if target_graph_changed {
                     self.thumb_atlas.clear();
                 }
-                let (maybe_atlas, slots_changed) = self.thumb_atlas.refresh(
-                    target,
-                    &self.graph_meta.group_leads,
-                    SHELL_THUMB_BUDGET,
-                );
+                let (maybe_atlas, slots_changed) =
+                    self.thumb_atlas.refresh(target, SHELL_THUMB_BUDGET);
                 if slots_changed {
                     thumbs_slots_changed = true;
                 }
@@ -738,9 +717,9 @@ impl ShellBridge {
                 "params.json" if param_changed || swatches_changed => {
                     Some(build_params_rows(target, &self.graph_meta))
                 }
-                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => Some(
-                    build_nodes_rows(target, &self.graph_meta, self.thumb_atlas.slots()),
-                ),
+                "nodes.json" if graph_changed || tick_due || thumbs_slots_changed => {
+                    Some(build_nodes_rows(target, self.thumb_atlas.slots()))
+                }
                 "edges.json" if graph_changed => Some(build_edges_rows(target)),
                 "timings.json" if graph_changed || tick_due => Some(build_timings_rows(target)),
                 "ports.json" if graph_changed => Some(build_ports_rows(target)),
@@ -1146,7 +1125,6 @@ fn empty_status_seed() -> Json {
         "kernel_count": 0,
         "node_param_count": 0,
         "swatch_count": 0,
-        "group_count": 0,
         "world_w": 0,
         "world_h": 0,
         "scene": "",
@@ -1223,7 +1201,6 @@ fn build_status_rows(
             .int("kernel_count", kernel_count)
             .int("node_param_count", node_param_count)
             .int("swatch_count", swatch_count)
-            .int("group_count", graph_meta.group_count)
             .int("world_w", meta.world_size.0 as i32)
             .int("world_h", meta.world_size.1 as i32)
             .str("scene", scene_name)
@@ -1321,7 +1298,6 @@ fn bound_input_element_count(
 }
 
 fn apply_param_ui_meta(
-    kind: i32,
     meta: &entelechy_session::ParamUiMeta,
     min: &mut f32,
     max: &mut f32,
@@ -1349,8 +1325,6 @@ fn apply_param_ui_meta(
         *min = 0.0;
         *max = (meta.enum_variants.len().saturating_sub(1)) as f32;
         *step = 1.0;
-    } else if kind == 4 && *widget == 0 && meta.widget.is_none() {
-        // Default Vec3 parameters remain sliders unless annotated with `@color`.
     }
     if *max <= *min {
         *max = *min + 1.0;
@@ -1396,14 +1370,7 @@ fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) -> Vec<Row>
                         && gname == &decl.name
                     {
                         if let Some(pm) = ui.params.get(kp_name) {
-                            apply_param_ui_meta(
-                                kind,
-                                pm,
-                                &mut min,
-                                &mut max,
-                                &mut step,
-                                &mut widget,
-                            );
+                            apply_param_ui_meta(pm, &mut min, &mut max, &mut step, &mut widget);
                         }
                         if let Some((in_port, p_name)) = &ui.palette_input
                             && p_name == kp_name
@@ -1550,11 +1517,7 @@ fn sentinel_node_seed() -> Json {
         "outputs": 0,
         "first_port": -1,
         "port_span": 0,
-        "group": -1,
-        "group_lead": -1,
-        "group_size": 0,
-        "group_name": "",
-        "out_kind": 0,
+        "out_type": "",
         "is_stateful": false,
         "is_output": false,
         "thumb_slot": -1,
@@ -1568,19 +1531,14 @@ fn sentinel_node_row() -> Row {
         .bool("valid", false)
         .int("first_port", -1)
         .int("port_span", 0)
-        .int("group", -1)
-        .int("group_lead", -1)
-        .int("group_size", 0)
-        .int("out_kind", 0)
         .int("thumb_slot", -1)
 }
 
-/// Classifies a node's primary output into a concise data-type visual preview category:
-///   0 = Image, 1 = Scalar/Value, 2 = Color/Palette, 3 = Grid/Field/Mask,
-///   4 = Audio/Signal, 5 = Geometry/Camera/Sim, 6 = Tool/UI/Struct.
-fn classify_node_out_kind(target: &Session, node: &entelechy_graph::Node) -> i32 {
-    let k = node.kernel.to_string();
-    let ty_name = target
+/// Raw Entelechy IR type name of a node's primary output port (e.g. `"Image"`,
+/// `"Rows<Vec4>"`, `"Grid<Float>"`, `"Float"`). Policy-free reflection fact;
+/// Shells classify or style output kinds entirely in `.ent`.
+fn node_primary_out_type(target: &Session, node: &entelechy_graph::Node) -> String {
+    target
         .runtime()
         .kernel(&node.kernel)
         .and_then(|kv| {
@@ -1590,65 +1548,7 @@ fn classify_node_out_kind(target: &Session, node: &entelechy_graph::Node) -> i32
                 .first()
                 .map(|p| entelechy_ir::port_type_name(&p.ty, structs))
         })
-        .unwrap_or_default();
-
-    if ty_name == "Image" {
-        return 0;
-    }
-    if k.starts_with("sound.")
-        || k.starts_with("audio.")
-        || k.starts_with("music.")
-        || k.starts_with("signal.")
-    {
-        return 4;
-    }
-    if k.starts_with("palette.")
-        || k.starts_with("data.color")
-        || k.starts_with("data.palette")
-        || ty_name == "Vec3"
-        || ty_name == "Vec4"
-        || ty_name == "Rows<Vec4>"
-        || ty_name == "Rows<Color>"
-    {
-        return 2;
-    }
-    if ty_name.starts_with("Grid<")
-        || k.starts_with("mask.")
-        || k.starts_with("pattern.")
-        || k.starts_with("flow.")
-        || k.starts_with("terrain.")
-        || k.starts_with("voxel.")
-    {
-        return 3;
-    }
-    if k.starts_with("orbit.")
-        || k.starts_with("mesh.")
-        || k.starts_with("geometry.")
-        || k.starts_with("sim.")
-        || k.starts_with("physics.")
-        || k.starts_with("world.")
-        || k.starts_with("shape.")
-        || ty_name.contains("Camera")
-        || ty_name.contains("Body")
-        || ty_name.contains("Particle")
-        || ty_name.contains("Mesh")
-        || ty_name.contains("Ray")
-    {
-        return 5;
-    }
-    if k.starts_with("tool.")
-        || k.starts_with("ui.")
-        || k.starts_with("text.")
-        || k.starts_with("data.pen")
-        || (ty_name.starts_with("Rows<")
-            && !matches!(
-                ty_name.as_str(),
-                "Rows<Float>" | "Rows<Double>" | "Rows<Int>" | "Rows<Long>" | "Rows<Bool>"
-            ))
-    {
-        return 6;
-    }
-    1
+        .unwrap_or_default()
 }
 
 /// Exact declared `(inputs, outputs)` port counts emitted by [`build_ports_rows`].
@@ -1660,131 +1560,6 @@ fn node_port_counts(target: &Session, node: &entelechy_graph::Node) -> (usize, u
     } else {
         (node.inputs.len(), 1)
     }
-}
-
-/// Extracts a clean natural group key from a node ID (`sub/node` subgraph path or
-/// `prefix_name` semantic prefix), ignoring freshly spawned `n_<digits>` draft nodes.
-fn candidate_group_key(id: &str) -> Option<&str> {
-    if let Some(pos) = id.find('/')
-        && pos > 0
-    {
-        return Some(&id[..pos]);
-    }
-    if let Some(pos) = id.find('_')
-        && pos > 0
-    {
-        let prefix = &id[..pos];
-        let rest = &id[pos + 1..];
-        if prefix == "n" && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        return Some(prefix);
-    }
-    None
-}
-
-/// Auto-discovers up to 32 collapsible node groups (`>= 2` members sharing a
-/// subgraph namespace or semantic prefix) and picks each group's natural output lead.
-fn compute_node_groups(graph: &entelechy_graph::Graph) -> (i32, Vec<NodeGroupInfo>, Vec<usize>) {
-    let n = graph.nodes.len();
-    let mut infos = vec![
-        NodeGroupInfo {
-            group: -1,
-            lead: -1,
-            size: 0,
-            name: String::new(),
-        };
-        n
-    ];
-    if n < 2 {
-        return (0, infos, Vec::new());
-    }
-
-    let mut order: Vec<String> = Vec::new();
-    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, node) in graph.nodes.iter().enumerate() {
-        if let Some(key) = candidate_group_key(&node.id.0) {
-            let entry = buckets.entry(key.to_owned()).or_insert_with(|| {
-                order.push(key.to_owned());
-                Vec::new()
-            });
-            entry.push(idx);
-        }
-    }
-
-    let output_nodes: std::collections::HashSet<&str> = graph
-        .outputs
-        .iter()
-        .filter_map(|(_, src)| match src {
-            Source::Node { node, .. } => Some(node.0.as_str()),
-            Source::External(_) => None,
-        })
-        .collect();
-    let index_of: HashMap<&str, usize> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| (node.id.0.as_str(), i))
-        .collect();
-
-    // Assign temporary group IDs so we can detect cross-group outgoing edges for lead selection.
-    let mut promoted: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut temp_group = vec![-1i32; n];
-    for key in order {
-        if promoted.len() >= 32 {
-            break;
-        }
-        if let Some(members) = buckets.remove(&key)
-            && members.len() >= 2
-        {
-            let gid = promoted.len() as i32;
-            for &m in &members {
-                temp_group[m] = gid;
-            }
-            promoted.push((key, members));
-        }
-    }
-
-    let mut has_external_out = vec![false; n];
-    for (to_idx, node) in graph.nodes.iter().enumerate() {
-        let to_g = temp_group[to_idx];
-        for binding in node.inputs.values() {
-            let src = match binding {
-                Binding::Now(s) | Binding::Previous { source: s, .. } => s,
-            };
-            if let Source::Node { node: from_id, .. } = src
-                && let Some(&from_idx) = index_of.get(from_id.0.as_str())
-                && temp_group[from_idx] >= 0
-                && temp_group[from_idx] != to_g
-            {
-                has_external_out[from_idx] = true;
-            }
-        }
-    }
-
-    let mut leads = Vec::with_capacity(promoted.len());
-    for (gid_u, (name, members)) in promoted.iter().enumerate() {
-        let gid = gid_u as i32;
-        let lead = members
-            .iter()
-            .rev()
-            .copied()
-            .find(|&m| output_nodes.contains(graph.nodes[m].id.0.as_str()))
-            .or_else(|| members.iter().rev().copied().find(|&m| has_external_out[m]))
-            .unwrap_or_else(|| *members.last().unwrap());
-        leads.push(lead);
-        let sz = members.len() as i32;
-        for &m in members {
-            infos[m] = NodeGroupInfo {
-                group: gid,
-                lead: lead as i32,
-                size: sz,
-                name: name.clone(),
-            };
-        }
-    }
-
-    (promoted.len() as i32, infos, leads)
 }
 
 fn node_timings_map(target: &Session) -> HashMap<String, f32> {
@@ -1803,11 +1578,7 @@ fn node_timings_map(target: &Session) -> HashMap<String, f32> {
     map
 }
 
-fn build_nodes_rows(
-    target: &Session,
-    graph_meta: &CachedGraphMeta,
-    thumb_slots: &HashMap<usize, i32>,
-) -> Vec<Row> {
+fn build_nodes_rows(target: &Session, thumb_slots: &HashMap<usize, i32>) -> Vec<Row> {
     let Some(graph) = target.graph() else {
         return vec![sentinel_node_row()];
     };
@@ -1839,16 +1610,11 @@ fn build_nodes_rows(
             let port_span = (inputs + outputs) as i32;
             let first_port = if port_span > 0 { port_cursor } else { -1 };
             port_cursor += port_span;
-            let grp = graph_meta.node_groups.get(index);
-            let (group, group_lead, group_size, group_name) = match grp {
-                Some(g) => (g.group, g.lead, g.size, g.name.as_str()),
-                None => (-1, -1, 0, ""),
-            };
             let is_stateful = node
                 .inputs
                 .values()
                 .any(|binding| matches!(binding, Binding::Previous { .. }));
-            let out_kind = classify_node_out_kind(target, node);
+            let out_type = node_primary_out_type(target, node);
             let ms = timings.get(&id).copied().unwrap_or(0.0);
             let thumb_slot = thumb_slots.get(&index).copied().unwrap_or(-1);
             Row::new()
@@ -1860,11 +1626,7 @@ fn build_nodes_rows(
                 .int("outputs", outputs as i32)
                 .int("first_port", first_port)
                 .int("port_span", port_span)
-                .int("group", group)
-                .int("group_lead", group_lead)
-                .int("group_size", group_size)
-                .str("group_name", group_name)
-                .int("out_kind", out_kind)
+                .str("out_type", out_type)
                 .bool("is_stateful", is_stateful)
                 .bool("is_output", output_nodes.contains(node.id.0.as_str()))
                 .int("thumb_slot", thumb_slot)
@@ -2358,13 +2120,7 @@ fn build_node_params_rows(target: &Session, graph_meta: &CachedGraphMeta) -> Vec
             let (mut min, mut max, mut step) = infer_range(kind, def_val, value, lanes, def_lanes);
             let mut widget: i32 = 0;
             if let Some(pm) = ui.params.get(&decl.name) {
-                apply_param_ui_meta(kind, pm, &mut min, &mut max, &mut step, &mut widget);
-            }
-            if kind == 4 && widget == 0 && decl.name.to_ascii_lowercase().contains("color") {
-                widget = 3;
-                min = 0.0;
-                max = 1.0;
-                step = 0.01;
+                apply_param_ui_meta(pm, &mut min, &mut max, &mut step, &mut widget);
             }
             let idx = rows.len() as i32;
             rows.push(
@@ -3863,7 +3619,7 @@ output probe_out <- probe.result;
     }
 
     #[test]
-    fn shell_preserves_unwired_manifest_ports_and_auto_groups() {
+    fn shell_preserves_unwired_manifest_ports_and_raw_out_type() {
         const WORLD: &str = r#"
 kernel demo.gen@1 {
     requires { field.write; }
@@ -3884,40 +3640,129 @@ node n_2: demo.mix@1 { domain = vec2(8, 8); }
 node viewport: demo.mix@1 { a <- bg_final.result; b <- bg_base.result; domain = vec2(8, 8); }
 output result <- viewport.result;
 "#;
+        use crate::shell_fields::FieldVal;
+
         let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
         let store = make_memory_scene("/world/scene.esn", WORLD);
         let mut target =
             Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
         let _ = target.sync();
+
+        // Unwired draft node `n_1` (index 2) MUST still report full declared manifest inputs (2),
+        // exact contiguous `first_port`/`port_span` (3), raw IR `out_type` ("Image"), and 2 unwired `PortRow`s!
+        let node_rows = build_nodes_rows(&target, &HashMap::new());
+        let port_rows = build_ports_rows(&target);
+        assert_eq!(node_rows.len(), 5);
+        assert_eq!(
+            node_rows[2].get("out_type"),
+            Some(&FieldVal::Str("Image".to_owned()))
+        );
+        assert_eq!(node_rows[2].get("first_port"), Some(&FieldVal::Int(4)));
+        assert_eq!(node_rows[2].get("port_span"), Some(&FieldVal::Int(3)));
+        let total_ports: i32 = [1, 3, 3, 3, 3].iter().sum();
+        assert_eq!(port_rows.len(), total_ports as usize);
+
+        let n1_ports = node_port_counts(&target, &target.graph().unwrap().nodes[2]);
+        assert_eq!(n1_ports, (2, 1));
+    }
+
+    #[test]
+    fn shell_projects_vec4_rgba_color_params_and_updates_scene_and_node_colors() {
+        const WORLD: &str = r#"
+param sky_tint: Vec4 = vec4(0.2, 0.4, 0.8, 0.65);
+
+kernel demo.tint@1 {
+    requires { field.write; }
+    param sky: Vec4 = vec4(0.0, 0.0, 0.0, 1.0);
+    @color
+    param accent_rgba: Vec4 = vec4(1.0, 0.5, 0.25, 0.75);
+    output result: Image;
+    compute {
+        return mix(sky, accent_rgba, accent_rgba.w);
+    }
+}
+
+node main: demo.tint@1 {
+    sky = sky_tint;
+    domain = vec2(8, 8);
+}
+output result <- main.result;
+"#;
+        let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+        let store = make_memory_scene("/world/scene.esn", WORLD);
+        let mut target =
+            Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+        let _ = target.sync();
+        assert!(target.enable_working_buffer());
+
         let graph_ptr = target
             .shared_graph()
             .map_or(0usize, |g| Arc::as_ptr(&g) as usize);
         let mut meta = CachedGraphMeta::default();
         meta.rebuild(&target, graph_ptr);
 
-        // Only `bg_*` forms a group (2 members, lead = `bg_final` which feeds `viewport`);
-        // freshly added `n_1`/`n_2` draft nodes and singleton `viewport` stay ungrouped.
-        assert_eq!(meta.group_count, 1);
-        assert_eq!(meta.node_groups[0].group, 0);
-        assert_eq!(meta.node_groups[1].group, 0);
-        assert_eq!(meta.node_groups[0].lead, 1);
-        assert_eq!(meta.node_groups[1].lead, 1);
-        assert_eq!(meta.node_groups[0].size, 2);
-        assert_eq!(meta.node_groups[0].name, "bg");
-        assert_eq!(meta.node_groups[2].group, -1);
-        assert_eq!(meta.node_groups[3].group, -1);
-        assert_eq!(meta.node_groups[4].group, -1);
+        use crate::shell_fields::FieldVal;
 
-        // Unwired draft node `n_1` (index 2) MUST still report full declared manifest inputs (2),
-        // exact contiguous `first_port`/`port_span` (3), and 2 unwired `PortRow`s!
-        let node_rows = build_nodes_rows(&target, &meta, &HashMap::new());
-        let port_rows = build_ports_rows(&target);
-        assert_eq!(node_rows.len(), 5);
-        let total_ports: i32 = [1, 3, 3, 3, 3].iter().sum();
-        assert_eq!(port_rows.len(), total_ports as usize);
+        // Unannotated `sky_tint` projects raw Vec4 facts (`kind=5, widget=0, x/y/z/w`) —
+        // zero Host-side name heuristics; Shells decide widget choice in `.ent`.
+        let p_rows = build_params_rows(&target, &meta);
+        assert_eq!(p_rows.len(), 1);
+        assert_eq!(p_rows[0].get("kind"), Some(&FieldVal::Int(5)));
+        assert_eq!(p_rows[0].get("widget"), Some(&FieldVal::Int(0)));
+        assert_eq!(p_rows[0].get("w"), Some(&FieldVal::Float(0.65)));
 
-        // Check `n_1` (index 2): inputs=2, outputs=1, first_port=4, port_span=3.
-        let n1_ports = node_port_counts(&target, &target.graph().unwrap().nodes[2]);
-        assert_eq!(n1_ports, (2, 1));
+        // Explicit `@color` annotation projects `widget = 3` alongside raw Vec4 lanes.
+        let np_rows = build_node_params_rows(&target, &meta);
+        assert_eq!(np_rows.len(), 2);
+        assert_eq!(np_rows[1].get("kind"), Some(&FieldVal::Int(5)));
+        assert_eq!(np_rows[1].get("widget"), Some(&FieldVal::Int(3)));
+        assert_eq!(np_rows[1].get("w"), Some(&FieldVal::Float(0.75)));
+
+        let mut play = Play::new(|| 0.0);
+        let view = View {
+            window: [8.0, 8.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let mut undo_stack = Vec::new();
+        let mut redo_stack = Vec::new();
+        let mut thumbs = false;
+        let r1 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":1,"op":"param","name":"sky_tint","value":[0.9,0.3,0.1,0.5]}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(
+            extract_reply_error(&r1).is_none(),
+            "param Vec4 failed: {r1}"
+        );
+        let r2 = execute_protocol_line_with_history(
+            &mut target,
+            Some(&mut play),
+            view,
+            None,
+            r#"{"id":2,"op":"compose","edits":[{"node":"main","member":"accent_rgba","text":"accent_rgba = vec4(0.10, 0.80, 0.95, 0.40);"}]}"#,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+        );
+        assert!(
+            extract_reply_error(&r2).is_none(),
+            "compose Vec4 failed: {r2}"
+        );
+
+        let p_after = build_params_rows(&target, &meta);
+        assert_eq!(p_after[0].get("x"), Some(&FieldVal::Float(0.9)));
+        assert_eq!(p_after[0].get("w"), Some(&FieldVal::Float(0.5)));
+
+        let np_after = build_node_params_rows(&target, &meta);
+        assert_eq!(np_after[1].get("z"), Some(&FieldVal::Float(0.95)));
+        assert_eq!(np_after[1].get("w"), Some(&FieldVal::Float(0.4)));
     }
 }

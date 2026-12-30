@@ -40,7 +40,7 @@ pub(crate) const SEED_PNG_1X1: &[u8] = &[
 ];
 
 /// One typed column value in a native Shell projection row.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FieldVal {
     Bool(bool),
     Int(i32),
@@ -82,7 +82,7 @@ impl Row {
         self
     }
 
-    fn get(&self, name: &str) -> Option<&FieldVal> {
+    pub(crate) fn get(&self, name: &str) -> Option<&FieldVal> {
         self.fields
             .iter()
             .find_map(|(k, v)| (*k == name).then_some(v))
@@ -274,7 +274,6 @@ impl ThumbAtlasState {
     pub(crate) fn refresh(
         &mut self,
         target: &mut Session,
-        group_leads: &[usize],
         budget: Duration,
     ) -> (Option<Image>, bool) {
         let Some(graph) = target.shared_graph() else {
@@ -290,7 +289,6 @@ impl ThumbAtlasState {
                 Source::External(_) => None,
             })
             .collect();
-        let lead_set: HashSet<usize> = group_leads.iter().copied().collect();
 
         // Collect all `Image`-output nodes, ranking live-cached & sticky-ready nodes ahead of
         // GPU-fused/uncached nodes so all 32 live slots go to real viewable pictures first.
@@ -311,10 +309,8 @@ impl ThumbAtlasState {
                     || self.slots.contains_key(&node_idx);
                 let base_tier: u8 = if output_nodes.contains(node.id.0.as_str()) {
                     0
-                } else if lead_set.contains(&node_idx) {
-                    1
                 } else {
-                    2
+                    1
                 };
                 let tier = if has_live { base_tier } else { base_tier + 4 };
                 ranked.push((tier, node_idx, node.id.clone(), port_name));
@@ -332,7 +328,7 @@ impl ThumbAtlasState {
         let atlas_h = THUMB_ROWS * THUMB_H;
         let first_alloc = self.pixels.len() != atlas_w * atlas_h;
         if first_alloc {
-            self.pixels = vec![[0.045f32, 0.042, 0.062, 1.0]; atlas_w * atlas_h];
+            self.pixels = vec![[0.0f32, 0.0, 0.0, 0.0]; atlas_w * atlas_h];
             self.tile_nodes = [None; MAX_THUMB_SLOTS];
             self.tile_handles = [None; MAX_THUMB_SLOTS];
             self.tile_ready = [false; MAX_THUMB_SLOTS];
@@ -473,7 +469,7 @@ fn blit_thumb_tile(src: &Image, slot: usize, atlas_w: usize, pixels: &mut [[f32;
         for dx in 0..THUMB_W {
             let dst_idx = (tile_y + dy) * atlas_w + (tile_x + dx);
             if dx < off_x || dx >= off_x + fit_w || dy < off_y || dy >= off_y + fit_h {
-                pixels[dst_idx] = [0.032, 0.030, 0.045, 1.0];
+                pixels[dst_idx] = [0.0, 0.0, 0.0, 0.0];
                 continue;
             }
             let (r, g, b, a) = if pixel_art {
@@ -528,18 +524,8 @@ fn blit_thumb_tile(src: &Image, slot: usize, atlas_w: usize, pixels: &mut [[f32;
                     (acc[3] * 0.25).clamp(0.0, 1.0),
                 )
             };
-            // Composite transparent sprites cleanly over a subtle dark checkerboard.
-            let chk = if ((dx >> 2) ^ (dy >> 2)) & 1 == 0 {
-                0.075f32
-            } else {
-                0.115f32
-            };
-            pixels[dst_idx] = [
-                r * a + chk * (1.0 - a),
-                g * a + chk * (1.0 - a),
-                b * a + chk * (1.0 - a),
-                1.0,
-            ];
+            // Preserve pure raw RGBA; Shells composite over their own theme matte/checkerboard in `.ent`.
+            pixels[dst_idx] = [r, g, b, a];
         }
     }
 }
