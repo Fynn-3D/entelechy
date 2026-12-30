@@ -1770,6 +1770,7 @@ impl Evaluator {
                 // what reads them finds nothing changed.
                 let new = self.output_epoch(&node.id) != before;
                 if new {
+                    frame.changed[at] = true;
                     frame.layout.touch_readers(at, &mut dirty);
                 }
                 if chills && new {
@@ -2283,9 +2284,25 @@ impl Evaluator {
         // only on a backend that repeats exactly; else its readers find a
         // new epoch and run.
         let output_names = output_names(group);
+        let worth_device_compare = frame.layout.graph_outputs.contains(&node.id)
+            || frame.layout.state_readers.contains_key(&node.id)
+            || frame.layout.readers_at[at].iter().any(|&r_at| {
+                !frame.layout.moving[r_at]
+                    && !frame.layout.light_sync_reader[r_at]
+                    && !frame.layout.now_producers_at[r_at]
+                        .iter()
+                        .any(|&p| p != at && frame.changed[p])
+            });
         match rerun.filter(|_| runtime.last_repeats_exactly()) {
             Some(epoch) => self.store_as(&node.id, key, outputs, output_names, epoch, runtime),
-            None => self.store(&node.id, key, outputs, output_names, runtime),
+            None => self.store(
+                &node.id,
+                key,
+                outputs,
+                output_names,
+                worth_device_compare,
+                runtime,
+            ),
         }
         if on_main && !self.trial && runtime.has_device() {
             // Static Frame-0 producers that feed a dynamic `<= FEW_ELEMENTS`
@@ -2316,15 +2333,30 @@ impl Evaluator {
                     let _ = runtime.materialize(handle);
                 }
             }
+            const SMALL_STATE_PREFETCH: u64 = 4096;
             let host_slots = &frame.layout.host_outputs[at];
+            let state_prefetch_slots = &frame.layout.state_few_prefetch[at];
             let readers = &frame.layout.slot_readers[at];
-            if (!host_slots.is_empty() || !readers.is_empty())
+            if (!host_slots.is_empty() || !state_prefetch_slots.is_empty() || !readers.is_empty())
                 && let Some(cached) = self.ledger.entry(&node.id)
             {
                 let mut to_prefetch: Vec<Handle> = Vec::new();
                 for &slot in host_slots {
                     if let Some(&handle) = cached.outputs.get(slot)
                         && !to_prefetch.contains(&handle)
+                    {
+                        to_prefetch.push(handle);
+                    }
+                }
+                for &slot in state_prefetch_slots {
+                    if let Some(&handle) = cached.outputs.get(slot)
+                        && !to_prefetch.contains(&handle)
+                        && runtime.host().data(handle).is_err()
+                        && !runtime.host().is_block_compressed(handle)
+                        && runtime
+                            .host()
+                            .field_bytes(handle)
+                            .is_ok_and(|bytes| bytes.device <= SMALL_STATE_PREFETCH)
                     {
                         to_prefetch.push(handle);
                     }
@@ -2400,7 +2432,14 @@ impl Evaluator {
             node: id.clone(),
             error,
         })?;
-        self.store(id, running.key, outputs, running.output_names, runtime);
+        self.store(
+            id,
+            running.key,
+            outputs,
+            running.output_names,
+            true,
+            runtime,
+        );
         Ok(())
     }
 }

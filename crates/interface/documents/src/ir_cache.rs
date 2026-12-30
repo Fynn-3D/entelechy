@@ -25,7 +25,7 @@ pub const IR_CACHE_ENV: &str = "ENTELECHY_IR_CACHE";
 
 /// Bump whenever compiler lowering or optimizer output semantics change without
 /// raising `IR_VERSION` or `ABI_VERSION`.
-const CACHE_SALT: &[u8] = b"entelechy-ir-cache-v2";
+const CACHE_SALT: &[u8] = b"entelechy-ir-cache-v3";
 
 /// Maximum in-process cached modules before eviction keeps RAM bounded.
 const MAX_MEMORY_ENTRIES: usize = 8192;

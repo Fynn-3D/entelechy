@@ -662,6 +662,14 @@ impl<'a> IntervalInterp<'a> {
                 oct.set_eq_offset(OctVar::Value(inst.id), OctVar::Count(*i), 0);
                 self.abstract_of_type(inst.ty, Interval::non_negative())
             }
+            Op::Lane => {
+                if let crate::Mode::Group { size } = self.module.manifest.mode {
+                    let hi = f64::from(size.saturating_sub(1));
+                    self.abstract_of_type(inst.ty, Interval::range(0.0, hi))
+                } else {
+                    self.abstract_of_type(inst.ty, Interval::non_negative())
+                }
+            }
             Op::Coord
             | Op::Element
             | Op::Size(_)
@@ -671,8 +679,7 @@ impl<'a> IntervalInterp<'a> {
             | Op::Queued
             | Op::Scale
             | Op::Window
-            | Op::Pads
-            | Op::Lane => self.abstract_of_type(inst.ty, Interval::non_negative()),
+            | Op::Pads => self.abstract_of_type(inst.ty, Interval::non_negative()),
             Op::Pointer | Op::Wheel | Op::Stick(_) => {
                 self.abstract_of_type(inst.ty, Interval::any_finite())
             }
@@ -1684,8 +1691,27 @@ impl<'a> IntervalInterp<'a> {
                         }
                     }
                     if op == BinaryOp::Rem && safe && y_eff.iv.is_finite() {
-                        let bound = y_eff.iv.abs().hi;
-                        AbsScalar::from_interval(Interval::range(-bound, bound))
+                        if ty.is_int_kind() {
+                            let max_mag = (y_eff.iv.abs().hi.trunc() - 1.0).max(0.0);
+                            let rem_iv = if x.iv.is_finite() && x.iv.lo >= 0.0 {
+                                Interval::range(0.0, max_mag.min(x.iv.hi.trunc()))
+                            } else if x.iv.is_finite() && x.iv.hi <= 0.0 {
+                                Interval::range((-max_mag).max(x.iv.lo.trunc()), 0.0)
+                            } else {
+                                Interval::range(-max_mag, max_mag)
+                            };
+                            AbsScalar::from_interval(rem_iv)
+                        } else {
+                            let bound = y_eff.iv.abs().hi;
+                            AbsScalar::from_interval(Interval::range(-bound, bound))
+                        }
+                    } else if op == BinaryOp::Div && ty.is_int_kind() && q.iv.is_finite() {
+                        let lo = q.iv.lo.trunc();
+                        let hi = q.iv.hi.trunc();
+                        AbsScalar {
+                            iv: Interval::range(lo.min(hi), lo.max(hi)),
+                            ..q
+                        }
                     } else {
                         q
                     }

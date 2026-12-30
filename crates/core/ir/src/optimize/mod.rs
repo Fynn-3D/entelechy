@@ -351,6 +351,19 @@ impl Ctx<'_> {
         let (body, results, bindings, narrowed_branches) =
             crate::specialize::narrow_branch_structs(self.structs, body, results, bindings, &bound);
         let (body, results, bindings, sweep_cap) = if narrowed_branches {
+            let (body, narrowed2) = if self.has_narrowable_read(&body) {
+                self.narrowed(body)
+            } else {
+                (body, HashSet::new())
+            };
+            let bindings: Vec<(ValueId, String)> = if narrowed2.is_empty() {
+                bindings
+            } else {
+                bindings
+                    .into_iter()
+                    .filter(|(id, _)| !narrowed2.contains(&id.0))
+                    .collect()
+            };
             let cap2 = dense_cap(&body);
             let mut pass2 = Simplify::new(self, cap2);
             let body = pass2.block(body);

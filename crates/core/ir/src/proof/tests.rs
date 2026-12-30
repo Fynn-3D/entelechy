@@ -3803,3 +3803,359 @@ fn derive_safety_facts_with_contracts_propagates_verified_and_ignores_invalid() 
     let _safe_facts =
         derive_safety_facts_with_contracts(&module, &[bad_spec], SaturateLimits::default());
 }
+
+#[test]
+fn group_lane_and_nonneg_int_rem_tighten_overflow_proofs() {
+    // `group 32`: `lane()` is strictly in `[0, 31]`, so `lane() * 1000 + 1`
+    // is proved overflow-free without any runtime checks.
+    let group_mod = validate(Module {
+        manifest: Manifest {
+            id: KernelId::new("proof.group_lane", 1).unwrap(),
+            mode: Mode::Group { size: 32 },
+            requires: [Capability::FieldWrite].into_iter().collect(),
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType {
+                    shape: Shape::Rows,
+                    element: Type::Int,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Int,
+                    op: Op::Lane,
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1000)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1)),
+                },
+                Instruction {
+                    id: ValueId(4),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(2), ValueId(3)),
+                },
+            ],
+            results: vec![ValueId(4)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let group_facts = derive_safety_facts(&group_mod);
+    assert!(group_facts.entry.no_overflow_int.contains(&ValueId(2)));
+    assert!(group_facts.entry.no_overflow_int.contains(&ValueId(4)));
+
+    // `Map`: `element() % 16` is in `[0, 15]` (non-negative & strictly < 16),
+    // so `(element() % 16) * 1000 + 1` is proved overflow-free and `rem` is safe.
+    let rem_mod = validate(Module {
+        manifest: Manifest {
+            id: KernelId::new("proof.nonneg_rem", 1).unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldWrite].into_iter().collect(),
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType {
+                    shape: Shape::Rows,
+                    element: Type::Int,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Int,
+                    op: Op::Element,
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(16)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Rem, ValueId(0), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1000)),
+                },
+                Instruction {
+                    id: ValueId(4),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Mul, ValueId(2), ValueId(3)),
+                },
+                Instruction {
+                    id: ValueId(5),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1)),
+                },
+                Instruction {
+                    id: ValueId(6),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(4), ValueId(5)),
+                },
+            ],
+            results: vec![ValueId(6)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let rem_facts = derive_safety_facts(&rem_mod);
+    assert!(rem_facts.entry.safe_div_rem.contains(&ValueId(2)));
+    assert!(rem_facts.entry.no_overflow_int.contains(&ValueId(4)));
+    assert!(rem_facts.entry.no_overflow_int.contains(&ValueId(6)));
+}
+
+#[test]
+fn conditional_wide_struct_field_projection_narrows_all_branches_to_part() {
+    use crate::{Field, StructDef};
+    // Mirror `let q = if i < n0 { at(a, i) } else if i - n0 < n1 { at(b, i - n0) } else { at(c, ...) }; q.tag`.
+    let tag_ty = Type::Struct(0);
+    let quad_ty = Type::Struct(1);
+    let structs = vec![
+        StructDef {
+            name: "Tag".into(),
+            fields: vec![
+                Field {
+                    name: "mat".into(),
+                    ty: Type::Int,
+                },
+                Field {
+                    name: "seed".into(),
+                    ty: Type::Int,
+                },
+            ],
+            element: None,
+        },
+        StructDef {
+            name: "Quad".into(),
+            fields: vec![
+                Field {
+                    name: "a".into(),
+                    ty: Type::Vec4,
+                },
+                Field {
+                    name: "b".into(),
+                    ty: Type::Vec4,
+                },
+                Field {
+                    name: "c".into(),
+                    ty: Type::Vec4,
+                },
+                Field {
+                    name: "tag".into(),
+                    ty: tag_ty,
+                },
+            ],
+            element: None,
+        },
+    ];
+    let quad_schema = Schema::new(vec![
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Float,
+        Scalar::Int,
+        Scalar::Int,
+    ]);
+    let tag_schema = Schema::new(vec![Scalar::Int, Scalar::Int]);
+    let quad_port = |name: &str| Port {
+        name: name.into(),
+        ty: PortType {
+            shape: Shape::Rows,
+            element: quad_ty,
+            schema: quad_schema.clone(),
+        },
+    };
+    let raw = Module {
+        manifest: Manifest {
+            id: KernelId::new("opt.cond_part", 1).unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldRead, Capability::FieldWrite]
+                .into_iter()
+                .collect(),
+            inputs: vec![quad_port("a"), quad_port("b"), quad_port("c")],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType {
+                    shape: Shape::Rows,
+                    element: tag_ty,
+                    schema: tag_schema,
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs,
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Int,
+                    op: Op::Element,
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Int,
+                    op: Op::Count(0),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Bool,
+                    op: Op::Binary(BinaryOp::Less, ValueId(0), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: quad_ty,
+                    op: Op::If {
+                        condition: ValueId(2),
+                        then: Block {
+                            body: vec![Instruction {
+                                id: ValueId(4),
+                                ty: quad_ty,
+                                op: Op::At(0, ValueId(0)),
+                            }],
+                            result: ValueId(4),
+                        },
+                        otherwise: Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(5),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Sub, ValueId(0), ValueId(1)),
+                                },
+                                Instruction {
+                                    id: ValueId(6),
+                                    ty: Type::Int,
+                                    op: Op::Count(1),
+                                },
+                                Instruction {
+                                    id: ValueId(7),
+                                    ty: Type::Bool,
+                                    op: Op::Binary(BinaryOp::Less, ValueId(5), ValueId(6)),
+                                },
+                                Instruction {
+                                    id: ValueId(8),
+                                    ty: quad_ty,
+                                    op: Op::If {
+                                        condition: ValueId(7),
+                                        then: Block {
+                                            body: vec![Instruction {
+                                                id: ValueId(9),
+                                                ty: quad_ty,
+                                                op: Op::At(1, ValueId(5)),
+                                            }],
+                                            result: ValueId(9),
+                                        },
+                                        otherwise: Block {
+                                            body: vec![
+                                                Instruction {
+                                                    id: ValueId(10),
+                                                    ty: Type::Int,
+                                                    op: Op::Binary(
+                                                        BinaryOp::Sub,
+                                                        ValueId(5),
+                                                        ValueId(6),
+                                                    ),
+                                                },
+                                                Instruction {
+                                                    id: ValueId(11),
+                                                    ty: quad_ty,
+                                                    op: Op::At(2, ValueId(10)),
+                                                },
+                                            ],
+                                            result: ValueId(11),
+                                        },
+                                    },
+                                },
+                            ],
+                            result: ValueId(8),
+                        },
+                    },
+                },
+                Instruction {
+                    id: ValueId(12),
+                    ty: tag_ty,
+                    op: Op::Extract(ValueId(3), 3),
+                },
+            ],
+            results: vec![ValueId(12)],
+            // Keep a trace binding on `q` (`ValueId(3)`) just like real `.ent` code.
+            bindings: vec![(ValueId(3), "q".into())],
+        },
+        merge: None,
+        init: None,
+    };
+    let validated = validate(raw).unwrap();
+    let opt = crate::optimize((*validated).clone());
+    let opt = validate(opt).expect("optimized IR must validate");
+    fn count_ops(body: &[Instruction], whole_at: &mut usize, parts: &mut usize) {
+        for inst in body {
+            match &inst.op {
+                Op::At(..) => *whole_at += 1,
+                Op::Part { .. } => *parts += 1,
+                _ => {}
+            }
+            for b in inst.op.blocks() {
+                count_ops(&b.body, whole_at, parts);
+            }
+        }
+    }
+    let (mut whole_at, mut parts) = (0, 0);
+    count_ops(&opt.entry.body, &mut whole_at, &mut parts);
+    assert_eq!(whole_at, 0, "all three whole Quad reads must narrow away");
+    assert_eq!(
+        parts, 3,
+        "all three branches must emit narrow Op::Part reads"
+    );
+}

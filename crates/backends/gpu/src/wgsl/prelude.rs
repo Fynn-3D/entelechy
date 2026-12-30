@@ -260,6 +260,22 @@ fn smoothstep_ref{sfx}(l: {ft}, h: {ft}, x: {ft}) -> {ft} {{
     let t = saturate_ref{sfx}((x - l) / select(d, {f1}, zero));
     let s = t * t * (3.0 - 2.0 * t);
     return select(s, select({f0}, {f1}, x > l), zero);
+}}
+fn smoothstep_const{sfx}(l: {ft}, d: {ft}, x: {ft}) -> {ft} {{
+    let t = saturate_ref{sfx}((x - l) / d);
+    return t * t * (3.0 - 2.0 * t);
+}}
+fn smoothstep_fast{sfx}(l: {ft}, d: {ft}, x: {ft}) -> {ft} {{
+    let t = saturate((x - l) / d);
+    return t * t * (3.0 - 2.0 * t);
+}}
+fn smoothstep_const_mul{sfx}(l: {ft}, inv_d: {ft}, x: {ft}) -> {ft} {{
+    let t = saturate_ref{sfx}((x - l) * inv_d);
+    return t * t * (3.0 - 2.0 * t);
+}}
+fn smoothstep_fast_mul{sfx}(l: {ft}, inv_d: {ft}, x: {ft}) -> {ft} {{
+    let t = saturate((x - l) * inv_d);
+    return t * t * (3.0 - 2.0 * t);
 }}"
         );
         if n >= 2 {
@@ -985,8 +1001,8 @@ fn load_in{index}(index: u32) -> {ty} {{
                 "fn load_in{index}(index: u32) -> {} {{\n{body}\n}}",
                 wgsl_type(element)
             );
-        } else if native_word_input(module, index, packs, textured, &parts).is_some() {
-            let body = native_word_load_body(&format!("in{index}"), element);
+        } else if let Some(native) = native_word_input(module, index, packs, textured, &parts) {
+            let body = native_word_load_body(module, &format!("in{index}"), element, native);
             let _ = writeln!(
                 out,
                 "fn load_in{index}(index: u32) -> {} {{\n{body}\n}}",
@@ -1297,7 +1313,7 @@ pub(crate) fn emit_memory_writer(
     let body = if let Some(binding) = native_f16 {
         native_f16_store_body(module, &format!("in{index}"), element, binding)
     } else if let Some(binding) = native_word {
-        native_word_store_body(&format!("in{index}"), binding)
+        native_word_store_body(module, &format!("in{index}"), element, binding)
     } else if encoding == Encoding::Word {
         let stride = port.ty.schema.value_words();
         let mut stores = Vec::new();

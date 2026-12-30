@@ -91,6 +91,7 @@ impl Evaluator {
         key: CacheKey,
         outputs: Vec<Handle>,
         output_names: Arc<Vec<String>>,
+        worth_device_compare: bool,
         runtime: &mut Runtime,
     ) {
         let by_state = self
@@ -98,11 +99,13 @@ impl Evaluator {
             .entry(id)
             .is_some_and(|previous| key.moved_by_state_alone(&previous.key));
         // Small outputs are compared on the device whatever moved the
-        // node: what reads them, however costly, runs again only when
-        // they changed, wherever the node was placed.
-        let compared = by_state || outputs_bytes(runtime, &outputs) <= SMALL_COMPARED;
+        // node, provided at least one downstream reader could actually be
+        // skipped and is costly enough to justify a device sync. Host-RAM
+        // comparisons remain unconditional and free.
+        let small_output = outputs_bytes(runtime, &outputs) <= SMALL_COMPARED;
+        let compared = by_state || (small_output && worth_device_compare);
         let on_device = compared && self.rest.entry(id.clone()).or_default().due();
-        if !compared {
+        if !by_state && !small_output {
             self.rest.remove(id);
         }
         // Equal to what this frame of the remembered run left: those

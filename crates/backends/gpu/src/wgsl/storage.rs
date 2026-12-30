@@ -87,16 +87,50 @@ impl NativeWordBinding {
     }
 }
 
-fn word_vec_binding(ty: Type) -> Option<NativeWordBinding> {
+/// Maximum input element size in 32-bit words vectorized via `array<vec4<u32>>`
+/// / `array<vec2<u32>>` (`2 × vec4<u32>` = 32 bytes: `Vec2`, `Vec4`, `Surface`,
+/// `Ray`, `QuadTag`, `Mat2`). Wider input structs stay on `array<u32>` so
+/// driver DCE can drop unread fields without inflating register pressure.
+const MAX_VEC_WORD_INPUT_ELEMS: usize = 8;
+
+/// Maximum output element size in 32-bit words vectorized via `array<vec4<u32>>`
+/// / `array<vec2<u32>>` (`16 × vec4<u32>` = 256 bytes: outputs always write
+/// every word, so 128-bit stores cut store ops and bounds checks by 4x).
+const MAX_VEC_WORD_OUTPUT_ELEMS: usize = 64;
+
+fn type_contains_long(module: &Module, ty: Type) -> bool {
     match ty {
-        Type::Vec4 | Type::IVec4 => Some(NativeWordBinding::Vec4),
-        Type::Vec2 | Type::IVec2 => Some(NativeWordBinding::Vec2),
-        _ => None,
+        Type::Scalar(Scalar::Long)
+        | Type::Vector(Scalar::Long, _)
+        | Type::Matrix(Scalar::Long, _) => true,
+        Type::Struct(index) => module.structs[index as usize]
+            .fields
+            .iter()
+            .any(|field| type_contains_long(module, field.ty)),
+        _ => false,
+    }
+}
+
+fn word_vec_binding(module: &Module, ty: Type, max_words: usize) -> Option<NativeWordBinding> {
+    if type_contains_long(module, ty) {
+        return None;
+    }
+    let words = type_words(module, ty);
+    if words == 0 || words > max_words {
+        return None;
+    }
+    if words.is_multiple_of(4) {
+        Some(NativeWordBinding::Vec4)
+    } else if words.is_multiple_of(2) {
+        Some(NativeWordBinding::Vec2)
+    } else {
+        None
     }
 }
 
 /// Native vectorized `u32` storage binding for input `index` when it is an
-/// unpacked, untextured, non-`Op::Part` `Encoding::Word` `Vec2`/`Vec4` buffer.
+/// unpacked, untextured, non-`Op::Part` uniformly-wide `Encoding::Word` buffer
+/// whose element stride is a multiple of 2 or 4 words (`<= 8` words).
 pub(crate) fn native_word_input(
     module: &Module,
     index: usize,
@@ -104,35 +138,123 @@ pub(crate) fn native_word_input(
     textured: &[usize],
     parts: &std::collections::BTreeSet<usize>,
 ) -> Option<NativeWordBinding> {
-    if input_encoding(module, index) != Encoding::Word
+    let port = &module.manifest.inputs[index];
+    if !port.ty.schema.is_wide()
         || textured.contains(&index)
         || packs.iter().any(|group| group.contains(&index))
         || parts.contains(&index)
     {
         return None;
     }
-    word_vec_binding(module.manifest.inputs[index].element())
+    let element = port.element();
+    if port.ty.schema.value_words() != type_words(module, element) {
+        return None;
+    }
+    word_vec_binding(module, element, MAX_VEC_WORD_INPUT_ELEMS)
 }
 
 /// Native vectorized `u32` storage binding for written output `k` when it is a
-/// non-scatter `Encoding::Word` `Vec2`/`Vec4` buffer.
+/// non-scatter uniformly-wide `Encoding::Word` buffer whose element stride is
+/// a multiple of 2 or 4 words (`<= 64` words).
 pub(crate) fn native_word_output(module: &Module, k: usize) -> Option<NativeWordBinding> {
-    if matches!(module.manifest.mode, Mode::Scatter { .. })
-        || output_encoding(module, k) != Encoding::Word
-    {
+    let port = &module.manifest.outputs[k];
+    if matches!(module.manifest.mode, Mode::Scatter { .. }) || !port.ty.schema.is_wide() {
         return None;
     }
-    word_vec_binding(module.manifest.outputs[k].element())
+    let element = port.element();
+    if port.ty.schema.value_words() != type_words(module, element) {
+        return None;
+    }
+    word_vec_binding(module, element, MAX_VEC_WORD_OUTPUT_ELEMS)
 }
 
-/// Generates a single vectorized `array<vec2<u32>>` / `array<vec4<u32>>` load.
-pub(crate) fn native_word_load_body(buf: &str, ty: Type) -> String {
-    format!("    return bitcast<{}>({buf}[index]);", wgsl_type(ty))
+/// Generates a vectorized `array<vec2<u32>>` / `array<vec4<u32>>` load body
+/// for bare vectors, matrices, or wide structs.
+pub(crate) fn native_word_load_body(
+    module: &Module,
+    buf: &str,
+    ty: Type,
+    binding: NativeWordBinding,
+) -> String {
+    if matches!(
+        (ty, binding),
+        (Type::Vec4 | Type::IVec4, NativeWordBinding::Vec4)
+            | (Type::Vec2 | Type::IVec2, NativeWordBinding::Vec2)
+    ) {
+        return format!("    return bitcast<{}>({buf}[index]);", wgsl_type(ty));
+    }
+    const COMPS: [&str; 4] = ["x", "y", "z", "w"];
+    let lane = match binding {
+        NativeWordBinding::Vec4 => 4usize,
+        NativeWordBinding::Vec2 => 2usize,
+    };
+    let words = type_words(module, ty);
+    let chunks = words / lane;
+    let mut lines = Vec::with_capacity(chunks + 2);
+    if chunks == 1 {
+        lines.push(format!("    let q0 = {buf}[index];"));
+    } else {
+        lines.push(format!("    let b = index * {chunks}u;"));
+        for c in 0..chunks {
+            lines.push(format!("    let q{c} = {buf}[b + {c}u];"));
+        }
+    }
+    let (expr, _) = compose(module, ty, 0, &|kind, k| {
+        let word = format!("q{}.{}", k / lane, COMPS[k % lane]);
+        match kind {
+            Scalar::Float => format!("bitcast<f32>({word})"),
+            Scalar::Int => format!("bitcast<i32>({word})"),
+            Scalar::Bool => format!("({word} != 0u)"),
+            other => unreachable!("native_word excludes {other:?}"),
+        }
+    });
+    lines.push(format!("    return {expr};"));
+    lines.join("\n")
 }
 
-/// Generates a single vectorized `array<vec2<u32>>` / `array<vec4<u32>>` store.
-pub(crate) fn native_word_store_body(buf: &str, binding: NativeWordBinding) -> String {
-    format!("    {buf}[index] = bitcast<{}>(v);", binding.wgsl_elem())
+/// Generates a vectorized `array<vec2<u32>>` / `array<vec4<u32>>` store body
+/// for bare vectors, matrices, or wide structs.
+pub(crate) fn native_word_store_body(
+    module: &Module,
+    buf: &str,
+    ty: Type,
+    binding: NativeWordBinding,
+) -> String {
+    if matches!(
+        (ty, binding),
+        (Type::Vec4 | Type::IVec4, NativeWordBinding::Vec4)
+            | (Type::Vec2 | Type::IVec2, NativeWordBinding::Vec2)
+    ) {
+        return format!("    {buf}[index] = bitcast<{}>(v);", binding.wgsl_elem());
+    }
+    let lane = match binding {
+        NativeWordBinding::Vec4 => 4usize,
+        NativeWordBinding::Vec2 => 2usize,
+    };
+    let mut scalars = Vec::new();
+    scalar_paths(module, ty, "v", &mut scalars);
+    let mut words_expr = Vec::with_capacity(scalars.len());
+    for (expr, kind) in &scalars {
+        words_expr.extend(stored_words(*kind, expr));
+    }
+    let chunks = words_expr.len() / lane;
+    let elem_ty = binding.wgsl_elem();
+    let mut lines = Vec::with_capacity(chunks + 1);
+    if chunks == 1 {
+        lines.push(format!(
+            "    {buf}[index] = {elem_ty}({});",
+            words_expr.join(", ")
+        ));
+    } else {
+        lines.push(format!("    let b = index * {chunks}u;"));
+        for (c, chunk) in words_expr.chunks_exact(lane).enumerate() {
+            lines.push(format!(
+                "    {buf}[b + {c}u] = {elem_ty}({});",
+                chunk.join(", ")
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Indices of input ports read via `Op::Part` anywhere in `module`.

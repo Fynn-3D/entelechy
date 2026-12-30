@@ -1810,3 +1810,598 @@ fn unreachable_unbound_draft_node_stays_dormant_during_live_frame() {
         .expect_err("strict plan_summary must still report unbound draft nodes");
     assert!(matches!(strict_err, EvaluateError::UnboundInput { .. }));
 }
+
+#[test]
+fn reader_aware_gpu_same_resident_skips_doomed_and_light_readers() {
+    use entelechy_abi::{Capabilities, Context, Domain, Invocation, Scope};
+    use entelechy_ir::{
+        Function, Instruction, Manifest, Mode, Module, Op, Port, PortType, Type, Value, ValueId,
+    };
+    use entelechy_kernel::{Backend, ExecutionError, Prepared};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Given {
+        value: [f32; 4],
+        clocked: bool,
+    }
+    impl Prepared for Given {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct CountingDevice {
+        compares: Arc<AtomicUsize>,
+    }
+    impl Backend for CountingDevice {
+        fn name(&self) -> &'static str {
+            "counting-g2"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &entelechy_ir::Validated) -> Result<Box<dyn Prepared>, String> {
+            let value = match module.entry.body.first().map(|i| &i.op) {
+                Some(Op::Const(Value::Vec4(v))) => *v,
+                _ => [0.0, 0.0, 0.0, 1.0],
+            };
+            Ok(Box::new(Given {
+                value,
+                clocked: module.manifest.requires.contains(Capability::TimeRead),
+            }))
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &entelechy_ir::Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let Given { value, clocked } = prepared.as_any().downcast_ref::<Given>().unwrap();
+            let mut pixel = *value;
+            if *clocked {
+                pixel[0] += invocation.context.time as f32;
+            }
+            let raw: Vec<u32> = pixel.iter().map(|v| v.to_bits()).collect();
+            let words = raw.repeat(invocation.domain.count());
+            let schema = module.manifest.outputs[0].ty.schema.clone();
+            Ok(vec![scope.adopt_resident(
+                schema,
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn same_resident(
+            &self,
+            a: &(dyn std::any::Any + Send + Sync),
+            b: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<bool, String> {
+            self.compares.fetch_add(1, Ordering::SeqCst);
+            let wa = a.downcast_ref::<Vec<u32>>().unwrap();
+            let wb = b.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(wa[..byte_len / 4] == wb[..byte_len / 4])
+        }
+        fn download(
+            &self,
+            device: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            let w = device.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(w[..byte_len / 4].to_vec())
+        }
+    }
+
+    let make_mod = |name: &str, inputs: &[&str], value: [f32; 4], req: &[Capability]| {
+        let mut requires: Capabilities = [Capability::FieldWrite].into_iter().collect();
+        if !inputs.is_empty() {
+            requires.insert(Capability::FieldRead);
+        }
+        for &c in req {
+            requires.insert(c);
+        }
+        entelechy_ir::validate(Module {
+            manifest: Manifest {
+                id: name.parse().unwrap(),
+                mode: Mode::Map,
+                requires,
+                inputs: inputs
+                    .iter()
+                    .map(|&n| Port {
+                        name: n.into(),
+                        ty: PortType::image(),
+                    })
+                    .collect(),
+                params: vec![],
+                outputs: vec![Port {
+                    name: "result".into(),
+                    ty: PortType::image(),
+                }],
+                memories: vec![],
+                budget: entelechy_ir::DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "compute".into(),
+                args: vec![],
+                body: vec![Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4(value)),
+                }],
+                results: vec![ValueId(0)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap()
+    };
+
+    let compares = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::with_backend(
+        1 << 20,
+        Box::new(CountingDevice {
+            compares: Arc::clone(&compares),
+        }),
+    );
+    rt.set_small(0);
+    rt.load(
+        make_mod(
+            "test.drv@1",
+            &[],
+            [1.0, 0.0, 0.0, 1.0],
+            &[Capability::TimeRead],
+        ),
+        "",
+    )
+    .unwrap();
+    rt.load(
+        make_mod("test.small_mid@1", &["src"], [0.5, 0.0, 0.0, 1.0], &[]),
+        "",
+    )
+    .unwrap();
+    rt.load(
+        make_mod("test.light_mid@1", &["src"], [0.25, 0.0, 0.0, 1.0], &[]),
+        "",
+    )
+    .unwrap();
+    rt.load(
+        make_mod(
+            "test.sink3@1",
+            &["a", "b", "drv"],
+            [0.75, 0.0, 0.0, 1.0],
+            &[],
+        ),
+        "",
+    )
+    .unwrap();
+
+    // `small_doomed` feeds `sink` which ALSO reads moving `drv` (already doomed).
+    // `small_light` feeds ONLY `light_mid` (single-input light pass), which feeds doomed `sink`.
+    // Neither non-state intermediate should trigger a synchronous `same_resident` compare!
+    let mut drv = node("drv", "test.drv@1", None);
+    drv.domain = Some(DomainSpec::Literal(Domain::Grid(128, 128)));
+    let small_doomed = Node {
+        id: id("small_doomed"),
+        kernel: "test.small_mid@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "src".into(),
+            Binding::Now(Source::Node {
+                node: id("drv"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let small_light = Node {
+        id: id("small_light"),
+        kernel: "test.small_mid@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "src".into(),
+            Binding::Now(Source::Node {
+                node: id("drv"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let light_mid = Node {
+        id: id("light_mid"),
+        kernel: "test.light_mid@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "src".into(),
+            Binding::Now(Source::Node {
+                node: id("small_light"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: None,
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let sink = Node {
+        id: id("sink"),
+        kernel: "test.sink3@1".parse().unwrap(),
+        inputs: BTreeMap::from([
+            (
+                "a".into(),
+                Binding::Now(Source::Node {
+                    node: id("small_doomed"),
+                    port: "result".into(),
+                }),
+            ),
+            (
+                "b".into(),
+                Binding::Now(Source::Node {
+                    node: id("light_mid"),
+                    port: "result".into(),
+                }),
+            ),
+            (
+                "drv".into(),
+                Binding::Now(Source::Node {
+                    node: id("drv"),
+                    port: "result".into(),
+                }),
+            ),
+        ]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(128, 128))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let scene = graph(
+        vec![drv, small_doomed, small_light, light_mid, sink],
+        "sink",
+    );
+    let mut ev = Evaluator::new();
+    ev.set_fusion(false);
+    for step in 1..=8 {
+        ev.evaluate(
+            &scene,
+            &mut rt,
+            &BTreeMap::new(),
+            &Context {
+                time: step as f64,
+                ..Context::default()
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        compares.load(Ordering::SeqCst),
+        0,
+        "doomed and light-only small non-state GPU intermediates must never stall with same_resident"
+    );
+}
+
+#[test]
+fn transitive_prefer_host_prefetches_small_feedback_and_unlocks_control_chain() {
+    use entelechy_abi::{Capabilities, Context, Domain, Invocation, Scope};
+    use entelechy_ir::{
+        Function, Instruction, Manifest, Mode, Module, Op, Port, PortType, Type, Value, ValueId,
+    };
+    use entelechy_kernel::{Backend, Downloading, ExecutionError, Prepared};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Pass;
+    impl Prepared for Pass {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct ReadyDownload(Vec<u32>);
+    impl Downloading for ReadyDownload {
+        fn take(self: Box<Self>) -> Result<Vec<u32>, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct SplitDevice {
+        downloads_later: Arc<AtomicUsize>,
+        sync_downloads: Arc<AtomicUsize>,
+    }
+    impl Backend for SplitDevice {
+        fn name(&self) -> &'static str {
+            "split-device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, _: &entelechy_ir::Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Pass))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &entelechy_ir::Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let schema = module.manifest.outputs[0].ty.schema.clone();
+            let v = (invocation.context.time as f32 + 1.0).to_bits();
+            let words = vec![v; schema.storage_words(invocation.domain.count())];
+            Ok(vec![scope.adopt_resident(
+                schema,
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn download(
+            &self,
+            device: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            self.sync_downloads.fetch_add(1, Ordering::SeqCst);
+            let w = device.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(w[..byte_len / 4].to_vec())
+        }
+        fn download_later(
+            &self,
+            device: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Box<dyn Downloading>, String> {
+            self.downloads_later.fetch_add(1, Ordering::SeqCst);
+            let w = device.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(Box::new(ReadyDownload(w[..byte_len / 4].to_vec())))
+        }
+        fn same_resident(
+            &self,
+            a: &(dyn std::any::Any + Send + Sync),
+            b: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<bool, String> {
+            let wa = a.downcast_ref::<Vec<u32>>().unwrap();
+            let wb = b.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(wa[..byte_len / 4] == wb[..byte_len / 4])
+        }
+    }
+
+    struct OrderedCpu;
+    impl Backend for OrderedCpu {
+        fn name(&self) -> &'static str {
+            "ordered-cpu"
+        }
+        fn prepare(&self, _: &entelechy_ir::Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Pass))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &entelechy_ir::Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let schema = module.manifest.outputs[0].ty.schema.clone();
+            let v = (invocation.context.time as f32 + 2.0).to_bits();
+            let words = vec![v; schema.storage_words(invocation.domain.count())];
+            Ok(vec![scope.adopt_storage(
+                schema,
+                invocation.domain,
+                words,
+            )?])
+        }
+    }
+
+    let make_mod = |name: &str, inputs: &[&str], clocked: bool| {
+        let mut requires: Capabilities = [Capability::FieldWrite].into_iter().collect();
+        if !inputs.is_empty() {
+            requires.insert(Capability::FieldRead);
+        }
+        if clocked {
+            requires.insert(Capability::TimeRead);
+        }
+        entelechy_ir::validate(Module {
+            manifest: Manifest {
+                id: name.parse().unwrap(),
+                mode: Mode::Map,
+                requires,
+                inputs: inputs
+                    .iter()
+                    .map(|&n| Port {
+                        name: n.into(),
+                        ty: PortType::image(),
+                    })
+                    .collect(),
+                params: vec![],
+                outputs: vec![Port {
+                    name: "result".into(),
+                    ty: PortType::image(),
+                }],
+                memories: vec![],
+                budget: entelechy_ir::DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "compute".into(),
+                args: vec![],
+                body: vec![Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4([1.0, 0.0, 0.0, 1.0])),
+                }],
+                results: vec![ValueId(0)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap()
+    };
+
+    let downloads_later = Arc::new(AtomicUsize::new(0));
+    let sync_downloads = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::with_backends(
+        1 << 24,
+        Box::new(SplitDevice {
+            downloads_later: Arc::clone(&downloads_later),
+            sync_downloads: Arc::clone(&sync_downloads),
+        }),
+        Some(Box::new(OrderedCpu)),
+    );
+    rt.load(make_mod("test.init0@1", &[], false), "").unwrap();
+    rt.load(make_mod("test.ctrl@1", &["prev_probe"], true), "")
+        .unwrap();
+    rt.load(make_mod("test.inst@1", &["ctrl"], false), "")
+        .unwrap();
+    // Large enough to run on GPU (`200x200` > small budget) and produce a tiny
+    // `<~` feedback result (`16 B`) via `probe`.
+    rt.load(make_mod("test.big@1", &["inst"], false), "")
+        .unwrap();
+    rt.load(make_mod("test.probe@1", &["big"], false), "")
+        .unwrap();
+
+    let mut init0 = node("init0", "test.init0@1", None);
+    init0.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+    let ctrl = Node {
+        id: id("ctrl"),
+        kernel: "test.ctrl@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "prev_probe".into(),
+            Binding::Previous {
+                source: Source::Node {
+                    node: id("probe"),
+                    port: "result".into(),
+                },
+                initial: Source::Node {
+                    node: id("init0"),
+                    port: "result".into(),
+                },
+                migration: None,
+            },
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let inst = Node {
+        id: id("inst"),
+        kernel: "test.inst@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "ctrl".into(),
+            Binding::Now(Source::Node {
+                node: id("ctrl"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(2, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let big = Node {
+        id: id("big"),
+        kernel: "test.big@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "inst".into(),
+            Binding::Now(Source::Node {
+                node: id("inst"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1000, 1000))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let probe = Node {
+        id: id("probe"),
+        kernel: "test.probe@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "big".into(),
+            Binding::Now(Source::Node {
+                node: id("big"),
+                port: "result".into(),
+            }),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+
+    let mut scene = graph(vec![init0, ctrl, inst, big, probe], "inst");
+    scene.outputs = vec![
+        (
+            "inst_out".into(),
+            Source::Node {
+                node: id("inst"),
+                port: "result".into(),
+            },
+        ),
+        (
+            "probe_out".into(),
+            Source::Node {
+                node: id("probe"),
+                port: "result".into(),
+            },
+        ),
+    ];
+    let mut ev = Evaluator::new();
+    ev.set_fusion(false);
+    // Mark `inst_out` as a Host-read output (same `prefer_host` seed as
+    // `native_host_inputs` for `native.trace@2`).
+    ev.set_host_outputs(std::collections::BTreeSet::from(["inst_out".into()]));
+
+    let mut last_report = None;
+    for step in 1..=4 {
+        let rep = ev
+            .evaluate(
+                &scene,
+                &mut rt,
+                &BTreeMap::new(),
+                &Context {
+                    time: step as f64,
+                    ..Context::default()
+                },
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        last_report = Some(rep);
+    }
+    let rep = last_report.unwrap();
+    let ctrl_placed = rep
+        .placements
+        .iter()
+        .find(|p| p.node == id("ctrl"))
+        .unwrap();
+    let inst_placed = rep
+        .placements
+        .iter()
+        .find(|p| p.node == id("inst"))
+        .unwrap();
+    assert_eq!(ctrl_placed.backend, "ordered-cpu");
+    assert_eq!(inst_placed.backend, "ordered-cpu");
+    assert!(
+        downloads_later.load(Ordering::SeqCst) >= 3,
+        "probe's tiny <~ feedback must be prefetched asynchronously"
+    );
+    assert_eq!(
+        sync_downloads.load(Ordering::SeqCst),
+        0,
+        "control chain must incur zero synchronous mid-frame downloads"
+    );
+}

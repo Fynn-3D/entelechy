@@ -622,22 +622,22 @@ pub(crate) fn narrow_branch_structs(
     // Pass B2: single-field projection pushdown (single O(N) use-map over the
     // whole function, since ValueIds are unique across all nested blocks).
     let mut alias: HashMap<u32, ValueId> = HashMap::new();
+    let mut narrowed_bound: HashSet<u32> = HashSet::new();
     let body = if has_struct_branch(&body) {
         let mut uses: HashMap<u32, FieldUse> = HashMap::new();
         collect_uses(&body, &mut uses);
         for &r in &results {
             uses.entry(r.0).or_insert(FieldUse::None).record_other();
         }
-        for &b in &bound {
-            uses.entry(b).or_insert(FieldUse::None).record_other();
-        }
         let mut narrowed_branches: HashMap<u32, u32> = HashMap::new();
         pushdown_body(
             structs,
             body,
             &uses,
+            &bound,
             &mut next_id,
             &mut narrowed_branches,
+            &mut narrowed_bound,
             &mut alias,
             &mut changed,
         )
@@ -662,6 +662,7 @@ pub(crate) fn narrow_branch_structs(
     let results = results.into_iter().map(resolve).collect();
     let bindings = bindings
         .into_iter()
+        .filter(|(id, _)| !narrowed_bound.contains(&id.0))
         .map(|(id, name)| (resolve(id), name))
         .collect();
     (body, results, bindings, true)
@@ -1006,12 +1007,15 @@ fn block_can_fail(block: &Block) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pushdown_block(
     structs: &[StructDef],
     block: Block,
     uses: &HashMap<u32, FieldUse>,
+    bound: &HashSet<u32>,
     next_id: &mut u32,
     narrowed_branches: &mut HashMap<u32, u32>,
+    narrowed_bound: &mut HashSet<u32>,
     alias: &mut HashMap<u32, ValueId>,
     changed: &mut bool,
 ) -> Block {
@@ -1019,8 +1023,10 @@ fn pushdown_block(
         structs,
         block.body,
         uses,
+        bound,
         next_id,
         narrowed_branches,
+        narrowed_bound,
         alias,
         changed,
     );
@@ -1031,12 +1037,98 @@ fn pushdown_block(
     Block { body, result: res }
 }
 
+/// Whether every leaf yield of `block` (recursing into trailing nested
+/// `If`/`Match` branches) is a direct immutable field read (`Op::At`,
+/// `Op::Sample`, or `Op::Part`). Pushing `Op::Extract` into such branches
+/// preserves every address computation and failure order while exposing
+/// direct `Op::Part` read narrowing.
+fn block_leaves_are_field_reads(block: &Block) -> bool {
+    let Some(inst) = block.body.iter().find(|i| i.id == block.result) else {
+        return false;
+    };
+    match &inst.op {
+        Op::At(..) | Op::Sample(_) | Op::Part { .. } => true,
+        Op::If { .. } | Op::Match { .. } => op_leaves_are_field_reads(&inst.op),
+        _ => false,
+    }
+}
+
+fn op_leaves_are_field_reads(op: &Op) -> bool {
+    match op {
+        Op::If {
+            then, otherwise, ..
+        } => block_leaves_are_field_reads(then) && block_leaves_are_field_reads(otherwise),
+        Op::Match {
+            arms, otherwise, ..
+        } => {
+            block_leaves_are_field_reads(otherwise)
+                && arms.iter().all(|(_, b)| block_leaves_are_field_reads(b))
+        }
+        _ => false,
+    }
+}
+
+/// Pushes `Op::Extract(_, field)` into the leaves of `block`, recursively
+/// narrowing any trailing single-use nested `If`/`Match` that yields `block.result`.
+fn append_extract_to_block(
+    mut block: Block,
+    field: u32,
+    field_ty: Type,
+    next_id: &mut u32,
+) -> Block {
+    let tail_is_branch = block.body.last().is_some_and(|inst| {
+        inst.id == block.result && matches!(inst.op, Op::If { .. } | Op::Match { .. })
+    });
+    if tail_is_branch && let Some(mut last) = block.body.pop() {
+        last.op = match last.op {
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => Op::If {
+                condition,
+                then: append_extract_to_block(then, field, field_ty, next_id),
+                otherwise: append_extract_to_block(otherwise, field, field_ty, next_id),
+            },
+            Op::Match {
+                scrutinee,
+                arms,
+                otherwise,
+            } => Op::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|(vals, b)| (vals, append_extract_to_block(b, field, field_ty, next_id)))
+                    .collect(),
+                otherwise: append_extract_to_block(otherwise, field, field_ty, next_id),
+            },
+            other => other,
+        };
+        last.ty = field_ty;
+        block.body.push(last);
+        return block;
+    }
+    let ext_id = ValueId(*next_id);
+    *next_id += 1;
+    let old_res = block.result;
+    block.body.push(Instruction {
+        id: ext_id,
+        ty: field_ty,
+        op: Op::Extract(old_res, field),
+    });
+    block.result = ext_id;
+    block
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pushdown_body(
     structs: &[StructDef],
     body: Vec<Instruction>,
     uses: &HashMap<u32, FieldUse>,
+    bound: &HashSet<u32>,
     next_id: &mut u32,
     narrowed_branches: &mut HashMap<u32, u32>,
+    narrowed_bound: &mut HashSet<u32>,
     alias: &mut HashMap<u32, ValueId>,
     changed: &mut bool,
 ) -> Vec<Instruction> {
@@ -1064,8 +1156,10 @@ fn pushdown_body(
                     structs,
                     then,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1073,8 +1167,10 @@ fn pushdown_body(
                     structs,
                     otherwise,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1094,8 +1190,10 @@ fn pushdown_body(
                                 structs,
                                 b,
                                 uses,
+                                bound,
                                 next_id,
                                 narrowed_branches,
+                                narrowed_bound,
                                 alias,
                                 changed,
                             ),
@@ -1106,8 +1204,10 @@ fn pushdown_body(
                     structs,
                     otherwise,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1123,14 +1223,26 @@ fn pushdown_body(
                 bound: limit,
                 init,
                 until: until.map(|b| {
-                    pushdown_block(structs, b, uses, next_id, narrowed_branches, alias, changed)
+                    pushdown_block(
+                        structs,
+                        b,
+                        uses,
+                        bound,
+                        next_id,
+                        narrowed_branches,
+                        narrowed_bound,
+                        alias,
+                        changed,
+                    )
                 }),
                 body: pushdown_block(
                     structs,
                     body,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1141,8 +1253,10 @@ fn pushdown_body(
                     structs,
                     body,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1152,8 +1266,10 @@ fn pushdown_body(
                     structs,
                     body,
                     uses,
+                    bound,
                     next_id,
                     narrowed_branches,
+                    narrowed_bound,
                     alias,
                     changed,
                 ),
@@ -1168,6 +1284,8 @@ fn pushdown_body(
             && let Some(field_def) = s_def.fields.get(field as usize)
             && crate::words(structs, field_def.ty) < crate::words(structs, ty)
         {
+            let field_reads_only = op_leaves_are_field_reads(&op);
+            let is_bound = bound.contains(&id.0);
             let fault_free = match &op {
                 Op::If {
                     then, otherwise, ..
@@ -1177,20 +1295,8 @@ fn pushdown_body(
                 } => !block_can_fail(otherwise) && arms.iter().all(|(_, b)| !block_can_fail(b)),
                 _ => false,
             };
-            if fault_free {
+            if (!is_bound && fault_free) || field_reads_only {
                 let field_ty = field_def.ty;
-                let append_extract = |mut block: Block, next_id: &mut u32| -> Block {
-                    let ext_id = ValueId(*next_id);
-                    *next_id += 1;
-                    let old_res = block.result;
-                    block.body.push(Instruction {
-                        id: ext_id,
-                        ty: field_ty,
-                        op: Op::Extract(old_res, field),
-                    });
-                    block.result = ext_id;
-                    block
-                };
                 op = match op {
                     Op::If {
                         condition,
@@ -1198,8 +1304,8 @@ fn pushdown_body(
                         otherwise,
                     } => Op::If {
                         condition,
-                        then: append_extract(then, next_id),
-                        otherwise: append_extract(otherwise, next_id),
+                        then: append_extract_to_block(then, field, field_ty, next_id),
+                        otherwise: append_extract_to_block(otherwise, field, field_ty, next_id),
                     },
                     Op::Match {
                         scrutinee,
@@ -1209,14 +1315,19 @@ fn pushdown_body(
                         scrutinee,
                         arms: arms
                             .into_iter()
-                            .map(|(vals, b)| (vals, append_extract(b, next_id)))
+                            .map(|(vals, b)| {
+                                (vals, append_extract_to_block(b, field, field_ty, next_id))
+                            })
                             .collect(),
-                        otherwise: append_extract(otherwise, next_id),
+                        otherwise: append_extract_to_block(otherwise, field, field_ty, next_id),
                     },
                     other => other,
                 };
                 ty = field_ty;
                 narrowed_branches.insert(id.0, field);
+                if is_bound {
+                    narrowed_bound.insert(id.0);
+                }
                 *changed = true;
             }
         }

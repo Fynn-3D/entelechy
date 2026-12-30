@@ -223,7 +223,7 @@ pub fn emit_full_with_caps_report(
         let body = if let Some(native) = native_f16_output(module, k, shader_f16) {
             native_f16_store_body(module, &format!("out{k}"), element, native)
         } else if let Some(native) = native_word_output(module, k) {
-            native_word_store_body(&format!("out{k}"), native)
+            native_word_store_body(module, &format!("out{k}"), element, native)
         } else if !scattering && !port.ty.schema.is_wide() {
             narrow_store_body(module, k, element)
         } else {

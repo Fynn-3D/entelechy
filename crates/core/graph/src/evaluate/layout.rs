@@ -101,6 +101,8 @@ pub(super) struct Frame {
     pub(super) executed: Vec<NodeId>,
     /// Whether each group of the plan ran, by its place.
     pub(super) ran: Vec<bool>,
+    /// Whether each group produced a new output epoch on this frame.
+    pub(super) changed: Vec<bool>,
     pub(super) timings: Vec<(NodeId, std::time::Duration)>,
     /// The nodes that waited for the device ([`Report::waits`]).
     pub(super) waits: Vec<(NodeId, std::time::Duration)>,
@@ -125,6 +127,7 @@ impl Frame {
         Self {
             executed: Vec::new(),
             ran: vec![false; layout.place.len()],
+            changed: vec![false; layout.place.len()],
             timings: Vec::new(),
             waits: Vec::new(),
             waiting: None,
@@ -195,6 +198,12 @@ pub(super) struct Layout {
     pub(super) fused_at: BTreeMap<NodeId, usize>,
     /// The groups that read each group `<-`, by place.
     pub(super) readers_at: Vec<Vec<usize>>,
+    /// The upstream groups each group reads `<-`, by place (transpose of `readers_at`).
+    pub(super) now_producers_at: Vec<Vec<usize>>,
+    /// Groups cheap enough on a device that a synchronous mid-frame
+    /// `same_resident` GPU flush on a non-state upstream producer costs far
+    /// more than running the group inside the open batch.
+    pub(super) light_sync_reader: Vec<bool>,
     /// Whether a group's key may change with nothing it reads `<-`
     /// changing while the parameters and the caller's Fields stay as they
     /// were: it reads the clock, input or state, runs off the frame, takes
@@ -214,9 +223,15 @@ pub(super) struct Layout {
     /// Host-read native operation inputs).
     pub(super) host_outputs: Vec<Vec<usize>>,
     /// Groups producing inputs a downstream native operation reads in Host
-    /// memory: modest pure host-input runs prefer the ordered (CPU/JIT)
-    /// backend to avoid a GPU flush and download.
+    /// memory (and small `<= FEW_ELEMENTS` control chains feeding them):
+    /// modest pure host-input runs prefer the ordered (CPU/JIT) backend to
+    /// avoid a GPU flush and download.
     pub(super) prefer_host: Vec<bool>,
+    /// Output slots of GPU producers read via `<~` by a `prefer_host` control
+    /// chain: when the output is tiny (`<= SMALL_STATE_PREFETCH`), it is
+    /// prefetched asynchronously right after execution so the next frame's
+    /// control chain runs on CPU with zero mid-frame GPU stall.
+    pub(super) state_few_prefetch: Vec<Vec<usize>>,
     /// Output slots of static (`!dynamic`) groups read by a dynamic
     /// `<= FEW_ELEMENTS` group: materialized once on Frame 1 when small so
     /// downstream control/state chains start in Host memory instead of
@@ -375,8 +390,37 @@ impl Layout {
         };
         let mut host_outputs = vec![Vec::new(); groups.len()];
         let mut prefer_host = vec![false; groups.len()];
+        let mut state_few_prefetch = vec![Vec::new(); groups.len()];
         let mut static_few_outputs = vec![Vec::new(); groups.len()];
         let mut slot_readers: Vec<Vec<(usize, NodeId)>> = vec![Vec::new(); groups.len()];
+        let light_sync_reader: Vec<bool> = groups
+            .iter()
+            .map(|group| {
+                if group.node.is_async || group.chain.is_some() || group.version.native().is_some()
+                {
+                    return false;
+                }
+                let Some(module) = group.version.module() else {
+                    return false;
+                };
+                if module.typical_reads_params() {
+                    return false;
+                }
+                let typical = module.typical_work();
+                match group.node.domain {
+                    Some(DomainSpec::Literal(domain)) => {
+                        let count = domain.count() as u64;
+                        count <= 2_048 && count.saturating_mul(typical) <= 131_072
+                    }
+                    // Single-input inherited domain (`None`): when its sole
+                    // producer has `outputs_bytes <= SMALL_COMPARED` (<= 1024
+                    // 4-byte elements), `typical <= 128` is <= 131,072 ops
+                    // (~0.02 ms on GPU vs 0.5-2.5 ms for a sync flush).
+                    None => group.node.inputs.len() == 1 && typical <= 128,
+                    Some(DomainSpec::Expr(_)) => false,
+                }
+            })
+            .collect();
         let mark_host = |host_outputs: &mut [Vec<usize>], at: usize, slot: usize| {
             if !host_outputs[at].contains(&slot) {
                 host_outputs[at].push(slot);
@@ -516,6 +560,81 @@ impl Layout {
                 }
             }
         }
+        // Identify statically small (`<= FEW_ELEMENTS`) control groups in
+        // topological order, then propagate `prefer_host` backward through
+        // `<= FEW_ELEMENTS` control chains and mark tiny `<~` feedback slots
+        // for early async prefetch so downstream `native_host_inputs` (such as
+        // `native.trace@2` `instances`) never stall mid-frame on GPU readbacks.
+        let mut few_group = vec![false; groups.len()];
+        for (idx, group) in groups.iter().enumerate() {
+            few_group[idx] = match group.node.domain {
+                Some(DomainSpec::Literal(domain)) => {
+                    domain.count() as u64 <= entelechy_kernel::FEW_ELEMENTS
+                }
+                None if !group.node.inputs.is_empty()
+                    && group.version.native().is_none()
+                    && !matches!(group.manifest().mode, entelechy_ir::Mode::Reduce) =>
+                {
+                    group.node.inputs.values().all(|binding| match binding {
+                        Binding::Now(Source::Node { node, .. })
+                        | Binding::Previous {
+                            source: Source::Node { node, .. },
+                            ..
+                        } => runs_at.get(node).is_some_and(|&p| few_group[p]),
+                        _ => false,
+                    })
+                }
+                _ => false,
+            };
+        }
+        loop {
+            let mut changed = false;
+            for reader_at in (0..groups.len()).rev() {
+                if !prefer_host[reader_at] {
+                    continue;
+                }
+                for binding in groups[reader_at].node.inputs.values() {
+                    match binding {
+                        Binding::Now(Source::Node {
+                            node: producer,
+                            port,
+                        }) => {
+                            if let Some((at, slot)) = output_slot(producer, port)
+                                && few_group[at]
+                            {
+                                mark_host(&mut host_outputs, at, slot);
+                                if !prefer_host[at] {
+                                    prefer_host[at] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Binding::Previous {
+                            source:
+                                Source::Node {
+                                    node: producer,
+                                    port,
+                                },
+                            ..
+                        } => {
+                            if let Some((at, slot)) = output_slot(producer, port) {
+                                if at != reader_at {
+                                    mark_host(&mut state_few_prefetch, at, slot);
+                                }
+                                if few_group[at] && !prefer_host[at] {
+                                    prefer_host[at] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let compiled = CompiledPlan::new(graph, groups, &runs_at);
         Self {
             runs_at,
@@ -532,11 +651,14 @@ impl Layout {
             fused_at,
             fused: Arc::new(fused),
             readers_at,
+            now_producers_at: deps,
+            light_sync_reader,
             moving,
             dynamic,
             chill_after,
             host_outputs,
             prefer_host,
+            state_few_prefetch,
             static_few_outputs,
             slot_readers,
             compiled,

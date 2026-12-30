@@ -11778,3 +11778,261 @@ fn gpu_phase_g1_zero_fail_lut_and_compile_notes_match_cpu() {
         .expect("fail GPU compile note");
     assert_eq!(fail_note.loss.as_deref(), Some("can_fail_sync"));
 }
+
+#[test]
+fn gpu_phase_g2_vectorized_structs_and_float_fast_paths_match_cpu() {
+    let Some(gpu) = GpuBackend::new().ok() else {
+        return;
+    };
+    // 1) Compact 8-word input struct -> wide 12-word output struct
+    //    (`3x vec4<u32>`), exercising vectorized struct stores and all
+    //    bit-exact non-NaN / constant-edge float fast-paths (`smoothstep_const`,
+    //    `smoothstep_const_mul`, `smoothstep_fast`, `smoothstep_fast_mul`,
+    //    `clamp`, `min`, `max`, `step`, `pow`, `i32`).
+    let module = compile(
+        "kernel test.gpu_g2_vec_fast@1 {
+            requires { field.read; field.write; }
+            input surf: Rows<Surf>;
+            output out: Rows<WideOut>;
+            struct Surf {
+                pos: Vec4;
+                nrm: Vec3;
+                tag: Int;
+            }
+            struct WideOut {
+                a: Vec4;
+                b: Vec4;
+                c: Vec4;
+            }
+            compute {
+                let s = sample(surf);
+                let x = s.pos.x;
+                let y = s.pos.y;
+                // Constant-edge smoothstep on potentially-NaN input (`smoothstep_const` + `_mul`)
+                let sm_gen = smoothstep(0.15, 0.85, x);
+                let sm_rev_pow2 = smoothstep(1.5, 1.0, y);
+                // Non-NaN chain (`clamp` -> `smoothstep_fast`, `pow`, `step`, `min`, `max`, `to_int`)
+                let cx = clamp(x, 0.25, 4.0);
+                let sm_fast = smoothstep(0.25, 2.25, cx);
+                let sm_fast_nonpow2 = smoothstep(0.3, 1.7, cx);
+                let p = pow(cx, 2.2);
+                let st = step(1.5, cx);
+                let mx = max(cx, 1.0);
+                let mn = min(cx, 2.0);
+                let sat_nn = clamp(sm_gen, 0.0, 1.0);
+                let sat_f = clamp(cx - 1.0, 0.0, 1.0);
+                let qi = int(clamp(x, -100.0, 100.0));
+                return WideOut {
+                    a: vec4(sm_gen, sm_rev_pow2, sm_fast, sm_fast_nonpow2),
+                    b: vec4(p, st, mx, mn),
+                    c: vec4(sat_nn, sat_f, float(qi + s.tag), s.nrm.x + s.nrm.y + s.nrm.z)
+                };
+            }
+        }",
+    )
+    .expect("compile g2 test");
+
+    let wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&module));
+    assert!(
+        wgsl.contains("var<storage, read_write> out0: array<vec4<u32>>"),
+        "12-word struct output must bind as array<vec4<u32>>:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("smoothstep_const(")
+            && wgsl.contains("smoothstep_const_mul(")
+            && wgsl.contains("smoothstep_fast_mul(")
+            && wgsl.contains("smoothstep_fast("),
+        "constant-edge smoothstep fast paths should emit:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("pow_pos_const("),
+        "strictly positive finite pow base should emit native pow():\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("fn to_int("),
+        "in-range clamp float cast should emit direct i32() and prune to_int:\n{wgsl}"
+    );
+
+    // 2) Verify whole-struct 8-word (`2x vec4<u32>`) and 6-word (`3x vec2<u32>`)
+    //    struct bindings vectorize both inputs and outputs cleanly.
+    let vec4_mod = compile(
+        "kernel test.gpu_g2_vec4@1 {
+            requires { field.read; field.write; }
+            input src: Rows<Surf>;
+            output out: Rows<Surf>;
+            struct Surf {
+                pos: Vec4;
+                nrm: Vec3;
+                tag: Int;
+            }
+            compute {
+                return sample(src);
+            }
+        }",
+    )
+    .expect("compile vec4 struct test");
+    let wgsl4 = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&vec4_mod));
+    assert!(
+        wgsl4.contains("var<storage, read> in0: array<vec4<u32>>")
+            && wgsl4.contains("var<storage, read_write> out0: array<vec4<u32>>"),
+        "8-word struct must bind as array<vec4<u32>>:\n{wgsl4}"
+    );
+
+    let vec2_mod = compile(
+        "kernel test.gpu_g2_vec2@1 {
+            requires { field.read; field.write; }
+            input src: Rows<Six>;
+            output out: Rows<Six>;
+            struct Six {
+                a: Vec3;
+                b: Vec3;
+            }
+            compute {
+                return sample(src);
+            }
+        }",
+    )
+    .expect("compile vec2 struct test");
+    let wgsl2 = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&vec2_mod));
+    assert!(
+        wgsl2.contains("var<storage, read> in0: array<vec2<u32>>")
+            && wgsl2.contains("var<storage, read_write> out0: array<vec2<u32>>"),
+        "6-word struct must bind as array<vec2<u32>>:\n{wgsl2}"
+    );
+
+    // 3) Run on GPU vs CPU across adversarial IEEE-754 inputs (`NaN`, `±Inf`,
+    //    `-0.0`, `+0.0`, negatives, boundaries, huge values).
+    let edge_xs = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0f32,
+        0.0f32,
+        -1000.0f32,
+        -1.0f32,
+        0.15f32,
+        0.25f32,
+        0.5f32,
+        0.85f32,
+        1.0f32,
+        1.5f32,
+        2.25f32,
+        4.0f32,
+        1e20f32,
+    ];
+    let mut in_words = Vec::with_capacity(edge_xs.len() * 8);
+    for (idx, &x) in edge_xs.iter().enumerate() {
+        let y = edge_xs[(idx * 5 + 3) % edge_xs.len()];
+        in_words.extend_from_slice(&[
+            x.to_bits(),
+            y.to_bits(),
+            0.5f32.to_bits(),
+            1.0f32.to_bits(),
+            (idx as f32 * 0.25).to_bits(),
+            (-0.5f32).to_bits(),
+            0.75f32.to_bits(),
+            (idx as i32 - 4) as u32,
+        ]);
+    }
+    let schema = module.manifest.inputs[0].ty.schema.clone();
+    let in_field = entelechy_abi::FieldData::from_storage(
+        schema,
+        Domain::Rows(edge_xs.len() as u32),
+        in_words,
+    )
+    .expect("surf field");
+
+    let run = |m: &entelechy_ir::Validated,
+               field: &entelechy_abi::FieldData,
+               use_gpu: bool|
+     -> Vec<u32> {
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let h_in = host.adopt(field.clone()).expect("adopt");
+        let caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let inv = Invocation {
+            inputs: vec![h_in],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: field.domain(),
+        };
+        let outs = {
+            let mut scope = Scope::new(&mut host, caps);
+            if use_gpu {
+                let prep = gpu.prepare(m).expect("gpu prep");
+                gpu.execute(prep.as_ref(), m, &inv, &mut scope)
+                    .expect("gpu exec")
+            } else {
+                entelechy_cpu::CpuBackend
+                    .execute(m, &inv, &mut scope)
+                    .expect("cpu exec")
+            }
+        };
+        if use_gpu {
+            let h = outs[0];
+            let byte_len = host
+                .schema(h)
+                .unwrap()
+                .storage_words(host.domain(h).unwrap().count())
+                * 4;
+            let dev = host.resident(h).unwrap().expect("resident");
+            Backend::download(&gpu, dev, byte_len).expect("download")
+        } else {
+            host.data(outs[0]).unwrap().storage().to_vec()
+        }
+    };
+    // Verify 8-word (`array<vec4<u32>>`) and 6-word (`array<vec2<u32>>`)
+    // vectorized struct round-trips are bit-identical on GPU vs CPU.
+    assert_eq!(
+        run(&vec4_mod, &in_field, true),
+        run(&vec4_mod, &in_field, false)
+    );
+    let six_words: Vec<u32> = (0..(edge_xs.len() * 6))
+        .map(|i| (i as f32 * 0.375 - 2.0).to_bits())
+        .collect();
+    let six_field = entelechy_abi::FieldData::from_storage(
+        vec2_mod.manifest.inputs[0].ty.schema.clone(),
+        Domain::Rows(edge_xs.len() as u32),
+        six_words,
+    )
+    .expect("six field");
+    assert_eq!(
+        run(&vec2_mod, &six_field, true),
+        run(&vec2_mod, &six_field, false)
+    );
+
+    let gpu_words = run(&module, &in_field, true);
+    let cpu_words = run(&module, &in_field, false);
+    assert_eq!(gpu_words.len(), cpu_words.len());
+    for (i, (&gw, &cw)) in gpu_words.iter().zip(cpu_words.iter()).enumerate() {
+        let gf = f32::from_bits(gw);
+        let cf = f32::from_bits(cw);
+        if cf.is_nan() {
+            assert!(gf.is_nan(), "word {i}: expected NaN, got {gf} ({gw:#x})");
+        } else if (i % 12) == 4 {
+            // Hardware `pow(cx, 2.2)` allows <= 2 ULP transcendental tolerance.
+            assert!(
+                (gf - cf).abs() <= 1e-5 * cf.abs().max(1.0),
+                "word {i}: pow mismatch gpu={gf} cpu={cf}"
+            );
+        } else if ((i % 12) == 0 || (i % 12) == 3) && cf > 0.0 && cf < 1.0 {
+            // Non-power-of-2 hardware fdiv `(x - l) / d` inside `(lo, hi)` has
+            // up to 2.5 ULP WGSL tolerance; outside `(lo, hi)` and on NaN/±Inf
+            // it must remain strictly bit-exact below.
+            assert!(
+                gw.abs_diff(cw) <= 2,
+                "word {i} (elem {}, lane {}): smoothstep ULP mismatch gpu={gf} ({gw:#x}) cpu={cf} ({cw:#x})",
+                i / 12,
+                i % 12
+            );
+        } else {
+            assert_eq!(
+                gw,
+                cw,
+                "word {i} (elem {}, lane {}): bit mismatch gpu={gf} ({gw:#x}) cpu={cf} ({cw:#x})",
+                i / 12,
+                i % 12
+            );
+        }
+    }
+}

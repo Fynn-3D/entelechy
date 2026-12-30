@@ -53,13 +53,16 @@ pub(crate) fn emit_function(
     let mut const_safe_div = std::collections::HashSet::new();
     let mut const_nonzero_int = std::collections::HashSet::new();
     let mut const_vals = std::collections::HashMap::new();
+    let mut float_facts = std::collections::HashMap::new();
     types_and_consts_in(
+        module,
         &function.body,
         &mut types,
         &mut const_f32s,
         &mut const_safe_div,
         &mut const_nonzero_int,
         &mut const_vals,
+        &mut float_facts,
     );
     let total_uses = if outline.is_enabled() {
         count_function_uses(function)
@@ -72,6 +75,7 @@ pub(crate) fn emit_function(
         const_safe_div,
         const_nonzero_int,
         const_vals,
+        float_facts,
         out: &mut fn_buf,
         luts: &mut luts,
         fn_name: name,
@@ -281,6 +285,9 @@ pub(crate) struct Emitter<'a> {
     /// Compile-time constant scalar/vector values by id, for pure-constant
     /// `Op::Match` lookup table lowering.
     const_vals: std::collections::HashMap<u32, Value>,
+    /// Bit-level sound IEEE-754 float facts (`FF_*` flags) that hold even under
+    /// adversarial `NaN`/`±Inf` float inputs and parameters.
+    float_facts: std::collections::HashMap<u32, u8>,
     /// Whether a Long is a pair of words, every operation on it a helper
     /// (`LONG_PAIR_HELPERS`).
     pairs: bool,
@@ -316,16 +323,67 @@ pub(crate) fn meets(body: &[Instruction]) -> bool {
     })
 }
 
+/// Bit-level sound IEEE-754 float domain flags (valid even when raw `f32`/`f16`
+/// inputs and parameters carry arbitrary `NaN` or `±Inf` bit patterns).
+const FF_NON_NAN: u8 = 1 << 0;
+const FF_FINITE: u8 = 1 << 1;
+const FF_POS: u8 = 1 << 2;
+const FF_NON_NEG: u8 = 1 << 3;
+const FF_IN_I32: u8 = 1 << 4;
+
+fn f32_lanes_facts(lanes: &[f32]) -> u8 {
+    if !lanes.iter().all(|f| !f.is_nan()) {
+        return 0;
+    }
+    let mut flags = FF_NON_NAN;
+    if lanes.iter().all(|f| f.is_finite()) {
+        flags |= FF_FINITE;
+        if lanes
+            .iter()
+            .all(|f| (-2_147_483_648.0f32..=2_147_483_520.0f32).contains(f))
+        {
+            flags |= FF_IN_I32;
+        }
+    }
+    if lanes.iter().all(|f| *f > 0.0) {
+        flags |= FF_POS | FF_NON_NEG;
+    } else if lanes
+        .iter()
+        .all(|f| *f >= 0.0 && f.to_bits() != (-0.0f32).to_bits())
+    {
+        flags |= FF_NON_NEG;
+    }
+    flags
+}
+
+fn const_f32_lanes(
+    const_f32s: &std::collections::HashMap<u32, ([f32; 4], u8)>,
+    id: ValueId,
+    n: usize,
+) -> Option<[f32; 4]> {
+    let &(lanes, count) = const_f32s.get(&id.0)?;
+    if count == 1 {
+        Some([lanes[0]; 4])
+    } else if count as usize == n {
+        Some(lanes)
+    } else {
+        None
+    }
+}
+
 /// Every value `body` defines, with its type, constant float lanes (including
-/// constant vector constructions), and safe constant-divisor properties, in
-/// nested blocks too.
+/// constant vector constructions), safe constant-divisor properties, and
+/// bit-level sound IEEE-754 float facts, in nested blocks too.
+#[allow(clippy::too_many_arguments)]
 fn types_and_consts_in(
+    module: &Module,
     body: &[entelechy_ir::Instruction],
     types: &mut std::collections::HashMap<u32, Type>,
     const_f32s: &mut std::collections::HashMap<u32, ([f32; 4], u8)>,
     const_safe_div: &mut std::collections::HashSet<u32>,
     const_nonzero_int: &mut std::collections::HashSet<u32>,
     const_vals: &mut std::collections::HashMap<u32, Value>,
+    float_facts: &mut std::collections::HashMap<u32, u8>,
 ) {
     let safe_signed = |n: i32| n != 0 && n != -1;
     for instruction in body {
@@ -391,15 +449,232 @@ fn types_and_consts_in(
             }
             _ => {}
         }
+        // Recurse into nested blocks first so `If`/`Match` arm yields have
+        // their float facts populated before computing the enclosing op's facts.
         for block in instruction.op.blocks() {
             types_and_consts_in(
+                module,
                 &block.body,
                 types,
                 const_f32s,
                 const_safe_div,
                 const_nonzero_int,
                 const_vals,
+                float_facts,
             );
+        }
+        if float_lanes(instruction.ty) {
+            let n = usize::from(instruction.ty.components().unwrap_or(1));
+            let get_ff = |id: ValueId| float_facts.get(&id.0).copied().unwrap_or(0);
+            let ff = if let Some(&(lanes, count)) = const_f32s.get(&instruction.id.0) {
+                f32_lanes_facts(&lanes[..usize::from(count)])
+            } else {
+                match &instruction.op {
+                    Op::Coord | Op::Domain | Op::Size(_) | Op::Window | Op::Scale => {
+                        FF_NON_NAN | FF_FINITE | FF_NON_NEG
+                    }
+                    Op::Sample(i)
+                    | Op::At(i, _)
+                    | Op::AtLinear(i, _)
+                    | Op::AtFiltered { input: i, .. } => {
+                        match module
+                            .manifest
+                            .inputs
+                            .get(*i as usize)
+                            .and_then(|p| p.ty.schema.uniform_encoding())
+                        {
+                            Some(
+                                Encoding::Unorm8 | Encoding::Unorm16 | Encoding::U8 | Encoding::U16,
+                            ) => FF_NON_NAN | FF_FINITE | FF_NON_NEG | FF_IN_I32,
+                            Some(Encoding::Snorm8 | Encoding::I8 | Encoding::I16) => {
+                                FF_NON_NAN | FF_FINITE | FF_IN_I32
+                            }
+                            _ => 0,
+                        }
+                    }
+                    Op::Unary(UnaryOp::Neg, a) => get_ff(*a) & (FF_NON_NAN | FF_FINITE),
+                    Op::Binary(op, a, b) => {
+                        let fa = get_ff(*a);
+                        let fb = get_ff(*b);
+                        match op {
+                            BinaryOp::Add => {
+                                let mut f = if (fa & fb & FF_FINITE) != 0 {
+                                    FF_NON_NAN
+                                } else {
+                                    0
+                                };
+                                if (fa & fb & FF_NON_NEG) != 0 {
+                                    f |= FF_NON_NAN | FF_NON_NEG;
+                                    if ((fa | fb) & FF_POS) != 0 {
+                                        f |= FF_POS;
+                                    }
+                                }
+                                f
+                            }
+                            BinaryOp::Sub => {
+                                if (fa & fb & FF_FINITE) != 0 {
+                                    FF_NON_NAN
+                                } else {
+                                    0
+                                }
+                            }
+                            BinaryOp::Mul => {
+                                let mut f = if (fa & fb & FF_FINITE) != 0 {
+                                    FF_NON_NAN
+                                } else {
+                                    0
+                                };
+                                if (fa & fb & FF_POS) != 0 {
+                                    f |= FF_NON_NAN | FF_POS | FF_NON_NEG;
+                                } else if (fa & fb & FF_FINITE) != 0 && (fa & fb & FF_NON_NEG) != 0
+                                {
+                                    f |= FF_NON_NEG;
+                                }
+                                f
+                            }
+                            _ => 0,
+                        }
+                    }
+                    Op::Construct(parts) => parts.iter().fold(
+                        FF_NON_NAN | FF_FINITE | FF_POS | FF_NON_NEG | FF_IN_I32,
+                        |acc, p| acc & get_ff(*p),
+                    ),
+                    Op::Extract(src, _) => get_ff(*src),
+                    Op::If {
+                        then, otherwise, ..
+                    } => get_ff(then.result) & get_ff(otherwise.result),
+                    Op::Match {
+                        arms, otherwise, ..
+                    } => arms.iter().fold(get_ff(otherwise.result), |acc, (_, b)| {
+                        acc & get_ff(b.result)
+                    }),
+                    Op::Intrinsic(intr, args) => match (intr, args.as_slice()) {
+                        (Intrinsic::StopGrad, [a]) => get_ff(*a),
+                        (Intrinsic::Step | Intrinsic::Smoothstep, _) => {
+                            FF_NON_NAN | FF_FINITE | FF_NON_NEG | FF_IN_I32
+                        }
+                        (Intrinsic::ToFloat, [a]) => match types.get(&a.0).copied() {
+                            Some(Type::Bool) => FF_NON_NAN | FF_FINITE | FF_NON_NEG | FF_IN_I32,
+                            Some(ty) if ty.is_int_kind() => FF_NON_NAN | FF_FINITE,
+                            _ => 0,
+                        },
+                        (Intrinsic::Abs, [a]) => {
+                            let fa = get_ff(*a);
+                            if (fa & FF_NON_NAN) != 0 {
+                                FF_NON_NAN | FF_NON_NEG | (fa & (FF_FINITE | FF_POS))
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Exp | Intrinsic::Exp2, [a]) => {
+                            if (get_ff(*a) & FF_NON_NAN) != 0 {
+                                FF_NON_NAN | FF_NON_NEG
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Tanh | Intrinsic::Atan, [a]) => {
+                            if (get_ff(*a) & FF_NON_NAN) != 0 {
+                                FF_NON_NAN | FF_FINITE | FF_IN_I32
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Sin | Intrinsic::Cos, [a]) => {
+                            if (get_ff(*a) & FF_FINITE) != 0 {
+                                FF_NON_NAN | FF_FINITE | FF_IN_I32
+                            } else {
+                                0
+                            }
+                        }
+                        (
+                            Intrinsic::Floor
+                            | Intrinsic::Ceil
+                            | Intrinsic::Round
+                            | Intrinsic::Trunc,
+                            [a],
+                        ) => get_ff(*a) & (FF_NON_NAN | FF_FINITE | FF_IN_I32),
+                        (Intrinsic::Sqrt, [a]) => {
+                            let fa = get_ff(*a);
+                            if (fa & FF_NON_NEG) != 0 {
+                                FF_NON_NAN | FF_NON_NEG | (fa & (FF_FINITE | FF_POS | FF_IN_I32))
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Max, [a, b]) => {
+                            let fa = get_ff(*a);
+                            let fb = get_ff(*b);
+                            let mut f = (fa & fb) & (FF_NON_NAN | FF_FINITE | FF_IN_I32);
+                            if ((fa & fb) & FF_NON_NAN) != 0 && ((fa | fb) & FF_POS) != 0 {
+                                f |= FF_POS | FF_NON_NEG;
+                            } else if ((fa & fb) & FF_NON_NAN) != 0 && ((fa | fb) & FF_NON_NEG) != 0
+                            {
+                                f |= FF_NON_NEG;
+                            }
+                            for c_id in [*a, *b] {
+                                if let Some(lanes) = const_f32_lanes(const_f32s, c_id, n) {
+                                    let cf = f32_lanes_facts(&lanes[..n]);
+                                    if (cf & FF_NON_NAN) != 0 {
+                                        f |= FF_NON_NAN | (cf & (FF_POS | FF_NON_NEG));
+                                    }
+                                }
+                            }
+                            f
+                        }
+                        (Intrinsic::Min, [a, b]) => {
+                            let fa = get_ff(*a);
+                            let fb = get_ff(*b);
+                            let mut f = (fa & fb)
+                                & (FF_NON_NAN | FF_FINITE | FF_POS | FF_NON_NEG | FF_IN_I32);
+                            for c_id in [*a, *b] {
+                                if let Some(lanes) = const_f32_lanes(const_f32s, c_id, n) {
+                                    let cf = f32_lanes_facts(&lanes[..n]);
+                                    if (cf & FF_NON_NAN) != 0 {
+                                        f |= FF_NON_NAN;
+                                    }
+                                }
+                            }
+                            f
+                        }
+                        (Intrinsic::Clamp, [_, lo, hi]) => {
+                            if let (Some(lo_l), Some(hi_l)) = (
+                                const_f32_lanes(const_f32s, *lo, n),
+                                const_f32_lanes(const_f32s, *hi, n),
+                            ) && (0..n).all(|k| {
+                                !lo_l[k].is_nan() && !hi_l[k].is_nan() && lo_l[k] <= hi_l[k]
+                            }) {
+                                let lo_f = f32_lanes_facts(&lo_l[..n]);
+                                let hi_f = f32_lanes_facts(&hi_l[..n]);
+                                FF_NON_NAN
+                                    | (lo_f & (FF_POS | FF_NON_NEG))
+                                    | (lo_f & hi_f & (FF_FINITE | FF_IN_I32))
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Fma, [a, b, c]) => {
+                            if (get_ff(*a) & get_ff(*b) & get_ff(*c) & FF_FINITE) != 0 {
+                                FF_NON_NAN
+                            } else {
+                                0
+                            }
+                        }
+                        (Intrinsic::Mix, [a, b, t]) => {
+                            if (get_ff(*a) & get_ff(*b) & get_ff(*t) & FF_FINITE) != 0 {
+                                FF_NON_NAN
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            };
+            if ff != 0 {
+                float_facts.insert(instruction.id.0, ff);
+            }
         }
     }
 }
@@ -1751,9 +2026,13 @@ impl Emitter<'_> {
         unreachable!("k >= 4 terminates at rem == 1")
     }
 
+    fn float_fact(&self, id: ValueId) -> u8 {
+        self.float_facts.get(&id.0).copied().unwrap_or(0)
+    }
+
     /// Emits the tightest IEEE 754-2019 exact float `min` or `max` expression
-    /// for two operands `a` and `b`, using `max_zero`/`min_zero` or
-    /// `max_const`/`min_const` whenever either operand is a known constant.
+    /// for two operands `a` and `b`, eliding NaN/signed-zero helpers whenever
+    /// bit-level sound `float_facts` prove native WGSL `min`/`max` is identical.
     fn float_minmax_expr(
         &self,
         is_max: bool,
@@ -1763,11 +2042,13 @@ impl Emitter<'_> {
         b: (ValueId, &str),
     ) -> String {
         let n = usize::from(ty.components().unwrap_or(1));
-        let (zero_fn, const_fn, ref_fn) = if is_max {
-            ("max_zero", "max_const", "max_ref")
+        let (native_fn, zero_fn, const_fn, ref_fn) = if is_max {
+            ("max", "max_zero", "max_const", "max_ref")
         } else {
-            ("min_zero", "min_const", "min_ref")
+            ("min", "min_zero", "min_const", "min_ref")
         };
+        let fa = self.float_fact(a.0);
+        let fb = self.float_fact(b.0);
         let classify = |id: ValueId| -> Option<bool> {
             let lanes = self.const_lanes(id, n)?;
             if lanes[..n].iter().all(|f| f.to_bits() == 0) {
@@ -1780,17 +2061,40 @@ impl Emitter<'_> {
         };
         if let Some(is_pos_zero) = classify(b.0) {
             return if is_pos_zero {
-                format!("{zero_fn}{suffix}({})", a.1)
+                if (fa & FF_NON_NEG) != 0 {
+                    if is_max {
+                        a.1.to_owned()
+                    } else {
+                        b.1.to_owned()
+                    }
+                } else {
+                    format!("{zero_fn}{suffix}({})", a.1)
+                }
+            } else if (fa & FF_NON_NAN) != 0 {
+                format!("{native_fn}({}, {})", a.1, b.1)
             } else {
                 format!("{const_fn}{suffix}({}, {})", a.1, b.1)
             };
         }
         if let Some(is_pos_zero) = classify(a.0) {
             return if is_pos_zero {
-                format!("{zero_fn}{suffix}({})", b.1)
+                if (fb & FF_NON_NEG) != 0 {
+                    if is_max {
+                        b.1.to_owned()
+                    } else {
+                        a.1.to_owned()
+                    }
+                } else {
+                    format!("{zero_fn}{suffix}({})", b.1)
+                }
+            } else if (fb & FF_NON_NAN) != 0 {
+                format!("{native_fn}({}, {})", b.1, a.1)
             } else {
                 format!("{const_fn}{suffix}({}, {})", b.1, a.1)
             };
+        }
+        if (fa & fb & FF_NON_NAN) != 0 && ((fa | fb) & FF_POS) != 0 {
+            return format!("{native_fn}({}, {})", a.1, b.1);
         }
         format!("{ref_fn}{suffix}({}, {})", a.1, b.1)
     }
@@ -1859,10 +2163,13 @@ impl Emitter<'_> {
                 Some(n) => format!("sign_i64x{n}({list})"),
                 None => format!("sign_i64({list})"),
             },
-            // Saturating (`to_int` in the preamble); a Bool converts
-            // directly.
+            // Saturating (`to_int` in the preamble); a Bool or float proved
+            // inside `[-2^31, 2^31 - 128]` converts directly via `i32(...)`.
             Intrinsic::ToInt => match (self.type_of(args[0]), ty) {
                 (Type::Bool, _) => format!("{}({list})", wgsl_type(ty)),
+                _ if (self.float_fact(args[0]) & FF_IN_I32) != 0 => {
+                    format!("{}({list})", wgsl_type(ty))
+                }
                 (_, Type::IVec2) => format!("to_int2({list})"),
                 (_, Type::IVec3) => format!("to_int3({list})"),
                 (_, Type::IVec4) => format!("to_int4({list})"),
@@ -1870,8 +2177,9 @@ impl Emitter<'_> {
             },
             // Positive integer constant exponents (`1..=128`) expand directly to
             // minimal binary-exponentiation multiplies; finite positive non-integer
-            // constant exponents use branchless `pow_pos_const`; general exponents
-            // fall back to `pow_ref`. All three match IEEE 754 on `±0`, `±inf`,
+            // constant exponents use direct `pow` when the base is proved strictly
+            // positive & finite, else branchless `pow_pos_const`; general exponents
+            // fall back to `pow_ref`. All paths match IEEE 754 on `±0`, `±inf`,
             // `NaN`, and negative bases.
             Intrinsic::Pow => {
                 let base = splat(&args[0], ty);
@@ -1890,6 +2198,10 @@ impl Emitter<'_> {
                         .iter()
                         .all(|f| f.is_finite() && *f > 0.0 && f.fract() != 0.0)
                     {
+                        let fb = self.float_fact(args[0]);
+                        if (fb & (FF_POS | FF_FINITE)) == (FF_POS | FF_FINITE) {
+                            return format!("pow({base}, {})", splat(&args[1], ty));
+                        }
                         return format!(
                             "{}({}, {})",
                             suffix("pow_pos_const"),
@@ -1932,10 +2244,30 @@ impl Emitter<'_> {
                         self.float_minmax_expr(true, ty, suffix, (args[0], &a[0]), (args[1], &a[1]))
                     }
                     _ => {
+                        let fx = self.float_fact(args[0]);
                         if let (Some(lo), Some(hi)) =
                             (self.const_lanes(args[1], n), self.const_lanes(args[2], n))
                         {
                             if (0..n).all(|k| lo[k].to_bits() == 0 && hi[k] == 1.0) {
+                                let one = if n == 1 {
+                                    "1.0".to_owned()
+                                } else {
+                                    format!("{}(1.0)", wgsl_type(ty))
+                                };
+                                if (fx & FF_NON_NEG) != 0 {
+                                    return format!("min({}, {one})", a[0]);
+                                }
+                                if (fx & FF_NON_NAN) != 0 {
+                                    let zero = if n == 1 {
+                                        "0.0".to_owned()
+                                    } else {
+                                        format!("{}(0.0)", wgsl_type(ty))
+                                    };
+                                    return format!(
+                                        "select(min({}, {one}), {zero}, {} <= {zero})",
+                                        a[0], a[0]
+                                    );
+                                }
                                 return format!("saturate_ref{suffix}({})", a[0]);
                             }
                             if (0..n).all(|k| {
@@ -1945,6 +2277,11 @@ impl Emitter<'_> {
                                     && lo[k].to_bits() != (-0.0f32).to_bits()
                                     && hi[k] != 0.0
                             }) {
+                                if (fx & FF_NON_NAN) != 0
+                                    && (0..n).all(|k| lo[k] != 0.0 || (fx & FF_NON_NEG) != 0)
+                                {
+                                    return format!("clamp({}, {}, {})", a[0], a[1], a[2]);
+                                }
                                 return format!(
                                     "clamp_const{suffix}({}, {}, {})",
                                     a[0], a[1], a[2]
@@ -1963,6 +2300,13 @@ impl Emitter<'_> {
                                 return format!("min_zero{suffix}({lower})");
                             }
                             if hi[..n].iter().all(|f| !f.is_nan() && *f != 0.0) {
+                                if (fx & FF_NON_NAN) != 0
+                                    || self
+                                        .const_lanes(args[1], n)
+                                        .is_some_and(|lo| lo[..n].iter().all(|f| !f.is_nan()))
+                                {
+                                    return format!("min({lower}, {})", a[2]);
+                                }
                                 return format!("min_const{suffix}({lower}, {})", a[2]);
                             }
                         }
@@ -2016,10 +2360,23 @@ impl Emitter<'_> {
             ),
             Intrinsic::Step => {
                 let n = usize::from(ty.components().unwrap_or(1));
-                let helper = if self
+                let edge_non_nan = self
                     .const_lanes(args[0], n)
-                    .is_some_and(|lanes| lanes[..n].iter().all(|f| !f.is_nan()))
-                {
+                    .is_some_and(|lanes| lanes[..n].iter().all(|f| !f.is_nan()));
+                if edge_non_nan && (self.float_fact(args[1]) & FF_NON_NAN) != 0 {
+                    let (f0, f1) = if n == 1 {
+                        ("0.0".to_owned(), "1.0".to_owned())
+                    } else {
+                        let ft = wgsl_type(ty);
+                        (format!("{ft}(0.0)"), format!("{ft}(1.0)"))
+                    };
+                    return format!(
+                        "select({f0}, {f1}, {} >= {})",
+                        splat(&args[1], ty),
+                        splat(&args[0], ty)
+                    );
+                }
+                let helper = if edge_non_nan {
                     "step_const"
                 } else {
                     "step_ref"
@@ -2031,20 +2388,68 @@ impl Emitter<'_> {
                     splat(&args[1], ty)
                 )
             }
-            // The interpreter's rule, defined where `low >= high`; see
-            // `smoothstep_ref` in the preamble.
-            Intrinsic::Smoothstep => format!(
-                "smoothstep_ref{}({}, {}, {})",
-                match ty {
+            // The interpreter's rule, defined where `low >= high`; constant
+            // distinct edges skip the zero-width guard (and use native
+            // `saturate` / exact power-of-2 reciprocal multiply when sound).
+            Intrinsic::Smoothstep => {
+                let n = usize::from(ty.components().unwrap_or(1));
+                let sfx = match ty {
                     Type::Vec2 => "2",
                     Type::Vec3 => "3",
                     Type::Vec4 => "4",
                     _ => "",
-                },
-                splat(&args[0], ty),
-                splat(&args[1], ty),
-                v(&args[2])
-            ),
+                };
+                let l_expr = splat(&args[0], ty);
+                let x_expr = v(&args[2]);
+                if let (Some(lo), Some(hi)) =
+                    (self.const_lanes(args[0], n), self.const_lanes(args[1], n))
+                    && (0..n).all(|k| {
+                        let d = hi[k] - lo[k];
+                        lo[k].is_finite() && hi[k].is_finite() && d.is_finite() && d != 0.0
+                    })
+                {
+                    let non_nan_x = (self.float_fact(args[2]) & FF_NON_NAN) != 0;
+                    let ds: [f32; 4] = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], hi[3] - lo[3]];
+                    let exact_pow2 = (0..n).all(|k| {
+                        let d = ds[k];
+                        let a = d.abs();
+                        d.is_normal()
+                            && (d.to_bits() & 0x007F_FFFF) == 0
+                            && (1.0 / 65536.0..=65536.0).contains(&a)
+                    });
+                    let fmt_vec = |vals: &[f32]| -> String {
+                        if n == 1 {
+                            literal(&Value::Float(vals[0]))
+                        } else {
+                            let parts = vals
+                                .iter()
+                                .map(|&f| literal(&Value::Float(f)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{}({parts})", wgsl_type(ty))
+                        }
+                    };
+                    if exact_pow2 {
+                        let invs: Vec<f32> = ds[..n].iter().map(|&d| 1.0 / d).collect();
+                        let helper = if non_nan_x {
+                            "smoothstep_fast_mul"
+                        } else {
+                            "smoothstep_const_mul"
+                        };
+                        return format!("{helper}{sfx}({l_expr}, {}, {x_expr})", fmt_vec(&invs));
+                    }
+                    let helper = if non_nan_x {
+                        "smoothstep_fast"
+                    } else {
+                        "smoothstep_const"
+                    };
+                    return format!("{helper}{sfx}({l_expr}, {}, {x_expr})", fmt_vec(&ds[..n]));
+                }
+                format!(
+                    "smoothstep_ref{sfx}({l_expr}, {}, {x_expr})",
+                    splat(&args[1], ty)
+                )
+            }
             other => format!("{}({list})", other.name()),
         }
     }
