@@ -20,12 +20,12 @@
 //!   the exact count completed so the caller's scalar entry replays from that
 //!   element and reports the exact first failing `(x, y)` coordinate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, BlockArg, FuncRef, InstBuilder, MemFlags, Signature, StackSlot,
-    StackSlotData, StackSlotKind, Value, types,
+    AbiParam, AtomicRmwOp, BlockArg, ConstantData, Endianness, FuncRef, InstBuilder, MemFlags,
+    Signature, StackSlot, StackSlotData, StackSlotKind, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -35,30 +35,12 @@ use entelechy_ir::{
     BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op, UnaryOp, Validated,
 };
 
-use crate::codegen::{CompileFailure, Imports, frame_bytes, word_types};
+use crate::codegen::{
+    CompileFailure, Imports, frame_bytes, inst_is_row_invariant, pure_row_inv_functions, word_types,
+};
 use crate::frame;
 use crate::layout::{byte_size, field_offset, holds_wide};
 use crate::offsets;
-
-/// Operation tags for `entelechy_jit_unary4f`.
-pub(crate) const UNARY4_SIN: i64 = 0;
-pub(crate) const UNARY4_COS: i64 = 1;
-pub(crate) const UNARY4_TAN: i64 = 2;
-pub(crate) const UNARY4_ASIN: i64 = 3;
-pub(crate) const UNARY4_ACOS: i64 = 4;
-pub(crate) const UNARY4_ATAN: i64 = 5;
-pub(crate) const UNARY4_EXP: i64 = 6;
-pub(crate) const UNARY4_LOG: i64 = 7;
-pub(crate) const UNARY4_EXP2: i64 = 8;
-pub(crate) const UNARY4_LOG2: i64 = 9;
-pub(crate) const UNARY4_SINH: i64 = 10;
-pub(crate) const UNARY4_COSH: i64 = 11;
-pub(crate) const UNARY4_TANH: i64 = 12;
-
-/// Operation tags for `entelechy_jit_binary4f`.
-pub(crate) const BINARY4_POW: i64 = 0;
-pub(crate) const BINARY4_ATAN2: i64 = 1;
-pub(crate) const BINARY4_FMOD: i64 = 2;
 
 /// Runtime toggle (`ENTELECHY_JIT_SIMD=0` disables 4-wide SIMD for A/B tests).
 pub(crate) fn simd_enabled() -> bool {
@@ -151,44 +133,69 @@ fn has_divergent_wide_loop(module: &Module, body: &[Instruction]) -> bool {
     false
 }
 
-/// Returns whether a short branch body is cheaper to execute branchlessly
-/// under `active_mask` + `bitselect` than to guard with a `vany_true` jump.
+/// Returns whether a short pure, fault-free branch body (including nested
+/// short-circuit `&&`/`||` and `if`/`else if` selects) is cheaper to execute
+/// branchlessly under `active_mask` + `bitselect` than with `vany_true` jumps.
 fn is_tiny_branchless(body: &[Instruction]) -> bool {
-    if body.len() > 3 {
-        return false;
-    }
-    body.iter().all(|inst| {
-        !matches!(
-            inst.op,
-            Op::Loop { .. }
+    fn check(body: &[Instruction], depth: usize, budget: &mut usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        for inst in body {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            match &inst.op {
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    if !check(&then.body, depth + 1, budget)
+                        || !check(&otherwise.body, depth + 1, budget)
+                    {
+                        return false;
+                    }
+                }
+                Op::At(..) | Op::Sample(..) | Op::Part { .. } if depth == 0 && body.len() <= 3 => {}
+                Op::Loop { .. }
                 | Op::Call(..)
-                | Op::If { .. }
                 | Op::Match { .. }
+                | Op::At(..)
+                | Op::Sample(..)
+                | Op::Part { .. }
                 | Op::AtLinear(..)
+                | Op::AtFiltered { .. }
                 | Op::Subscript(..)
+                | Op::Spend(_)
+                | Op::Look
                 | Op::Binary(BinaryOp::Div | BinaryOp::Rem, _, _)
                 | Op::Intrinsic(
                     Intrinsic::Sin
-                        | Intrinsic::Cos
-                        | Intrinsic::Tan
-                        | Intrinsic::Asin
-                        | Intrinsic::Acos
-                        | Intrinsic::Atan
-                        | Intrinsic::Exp
-                        | Intrinsic::Log
-                        | Intrinsic::Exp2
-                        | Intrinsic::Log2
-                        | Intrinsic::Sinh
-                        | Intrinsic::Cosh
-                        | Intrinsic::Tanh
-                        | Intrinsic::Pow
-                        | Intrinsic::Atan2
-                        | Intrinsic::Udiv
-                        | Intrinsic::Urem,
-                    _
-                )
-        )
-    })
+                    | Intrinsic::Cos
+                    | Intrinsic::Tan
+                    | Intrinsic::Asin
+                    | Intrinsic::Acos
+                    | Intrinsic::Atan
+                    | Intrinsic::Exp
+                    | Intrinsic::Log
+                    | Intrinsic::Exp2
+                    | Intrinsic::Log2
+                    | Intrinsic::Sinh
+                    | Intrinsic::Cosh
+                    | Intrinsic::Tanh
+                    | Intrinsic::Pow
+                    | Intrinsic::Atan2
+                    | Intrinsic::Udiv
+                    | Intrinsic::Urem,
+                    _,
+                ) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+    let mut budget = 16usize;
+    check(body, 0, &mut budget)
 }
 
 fn exact_small_int_f32(v: f32) -> Option<i32> {
@@ -411,8 +418,14 @@ struct SimdFx<'a, 'b> {
     typed: FuncRef,
     button: FuncRef,
     half: FuncRef,
-    unary4f: FuncRef,
-    binary4f: FuncRef,
+    unary4: Vec<(Intrinsic, FuncRef)>,
+    pow4f: FuncRef,
+    atan2_4f: FuncRef,
+    fmod4f: FuncRef,
+    scalar_unary: Vec<(Intrinsic, FuncRef)>,
+    scalar_powf: FuncRef,
+    scalar_atan2f: FuncRef,
+    scalar_fmodf: FuncRef,
     settled_views: Vec<SimdViewOnce>,
     hoisted_ctx: Option<SimdHoistedCtx>,
     hoisted_params: HashMap<u32, Vec<Value>>,
@@ -433,15 +446,14 @@ struct SimdFx<'a, 'b> {
     work_ptr: Option<Value>,
     ran: HashMap<u32, Value>,
     may_fail: bool,
-    /// Two 16-byte stack slots for 4-lane batch math calls, plus scalar scratch.
+    /// Two 16-byte stack slots for in-place 4-lane batch math calls, plus scalar scratch.
     math_a: StackSlot,
     math_b: StackSlot,
-    math_out: StackSlot,
     scratch: StackSlot,
     flags: MemFlags,
     settled: MemFlags,
     /// Stack slots holding vectorized arrays (`N * S * 16` bytes) for `Op::Subscript`.
-    indexed: std::collections::HashSet<u32>,
+    indexed: HashSet<u32>,
     stored: HashMap<u32, Value>,
     /// Static stencil-offset analysis for `coord() + vec2(dx, dy)` fast-path
     /// contiguous 128-bit vector loads.
@@ -450,6 +462,12 @@ struct SimdFx<'a, 'b> {
     coord_x_off: HashMap<u32, i32>,
     coord_y_off: HashMap<u32, i32>,
     coord_vec2_off: HashMap<u32, (i32, i32)>,
+    /// SSA ids of `Op::Coord` values, lane-invariant (`uniform`) SSA values,
+    /// and `Vec2` values whose `.y` lane is uniform across all 4 quad lanes.
+    coord_ids: HashSet<u32>,
+    uniform_vals: HashSet<u32>,
+    uniform_y_vec2: HashSet<u32>,
+    pure_row_inv_fns: Vec<bool>,
 }
 
 impl<'a, 'b> SimdFx<'a, 'b> {
@@ -476,13 +494,26 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let typed = import(jit, &mut b, imports.typed);
         let button = import(jit, &mut b, imports.button);
         let half = import(jit, &mut b, imports.half);
-        let unary4f = import(jit, &mut b, imports.unary4f);
-        let binary4f = import(jit, &mut b, imports.binary4f);
+        let unary4 = imports
+            .unary4
+            .iter()
+            .map(|(intr, id)| (*intr, import(jit, &mut b, *id)))
+            .collect();
+        let pow4f = import(jit, &mut b, imports.pow4f);
+        let atan2_4f = import(jit, &mut b, imports.atan2_4f);
+        let fmod4f = import(jit, &mut b, imports.fmod4f);
+        let scalar_unary = imports
+            .unary
+            .iter()
+            .map(|(intr, id)| (*intr, import(jit, &mut b, *id)))
+            .collect();
+        let scalar_powf = import(jit, &mut b, imports.powf);
+        let scalar_atan2f = import(jit, &mut b, imports.atan2f);
+        let scalar_fmodf = import(jit, &mut b, imports.fmodf);
+        let pure_row_inv_fns = pure_row_inv_functions(module);
         let math_a =
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
         let math_b =
-            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-        let math_out =
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
         let scratch = b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -513,8 +544,14 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             typed,
             button,
             half,
-            unary4f,
-            binary4f,
+            unary4,
+            pow4f,
+            atan2_4f,
+            fmod4f,
+            scalar_unary,
+            scalar_powf,
+            scalar_atan2f,
+            scalar_fmodf,
             settled_views: Vec::new(),
             hoisted_ctx: None,
             hoisted_params: HashMap::new(),
@@ -529,17 +566,20 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             may_fail: false,
             math_a,
             math_b,
-            math_out,
             scratch,
             flags: MemFlags::trusted(),
             settled: MemFlags::trusted().with_readonly(),
-            indexed: std::collections::HashSet::new(),
+            indexed: HashSet::new(),
             stored: HashMap::new(),
             const_f32_int: HashMap::new(),
             const_vec2_int: HashMap::new(),
             coord_x_off: HashMap::new(),
             coord_y_off: HashMap::new(),
             coord_vec2_off: HashMap::new(),
+            coord_ids: HashSet::new(),
+            uniform_vals: HashSet::new(),
+            uniform_y_vec2: HashSet::new(),
+            pure_row_inv_fns,
         }
     }
 
@@ -674,6 +714,18 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             self.may_fail = true;
         }
 
+        // Process complete 4-element groups: `limit4 = count & !3`.
+        let limit4 = self.b.ins().band_imm(count, !3i64);
+        let exit = self.b.create_block();
+        self.b.append_block_param(exit, types::I32);
+        let setup_blk = self.b.create_block();
+        let has_quad = self.b.ins().icmp_imm(IntCC::NotEqual, limit4, 0);
+        self.b
+            .ins()
+            .brif(has_quad, setup_blk, &[], exit, &[zero_i32.into()]);
+        self.b.switch_to_block(setup_blk);
+        self.b.seal_block(setup_blk);
+
         self.settle_views(y, z);
         self.hoist_invariants(&function.body);
         let hoisted = self.hoisted_ctx.expect("hoisted ctx");
@@ -688,8 +740,11 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let row_base = self.b.ins().imul(row, hoisted.width);
         let row_base_v4 = self.b.ins().splat(types::I32X4, row_base);
 
-        // Process complete 4-element groups: `limit4 = count & !3`.
-        let limit4 = self.b.ins().band_imm(count, !3i64);
+        // Hoist pure, fault-free, row-invariant uniform computations ONCE per
+        // scanline before the 4-wide x-loop (camera trig, uniform `at(state, 0)`,
+        // `at(step, 0)`, `coord().y` row math, etc.).
+        let row_hoisted = self.hoist_row_invariants(&function.body, y_v4_f, z_v4_f);
+
         let out_words: usize = self
             .module
             .manifest
@@ -702,10 +757,8 @@ impl<'a, 'b> SimdFx<'a, 'b> {
 
         let header = self.b.create_block();
         let body_block = self.b.create_block();
-        let exit = self.b.create_block();
         self.b.append_block_param(header, types::I32);
         self.b.append_block_param(header, self.ptr);
-        self.b.append_block_param(exit, types::I32);
 
         self.b.ins().jump(header, &[zero_i32.into(), out0.into()]);
         self.b.switch_to_block(header);
@@ -734,7 +787,16 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             self.b.def_var(wv, zv);
         }
 
-        self.block(&function.body);
+        if row_hoisted.is_empty() {
+            self.block(&function.body);
+        } else {
+            for instruction in &function.body {
+                if row_hoisted.contains(&instruction.id.0) {
+                    continue;
+                }
+                self.lower_and_record(instruction);
+            }
+        }
 
         let results: Vec<Value> = function
             .results
@@ -816,11 +878,10 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             self.b.seal_block(after_hand);
         }
 
-        // Write 4 adjacent elements to `out`.
-        if results.len() == 1 {
-            // Fast path for single-word outputs (e.g. Grid<Float>, Grid<Int>):
-            // one 128-bit contiguous vector store writes all 4 pixels!
-            self.b.ins().store(self.flags, results[0], out, 0);
+        // Write 4 adjacent elements to `out` via SIMD transpose + 128-bit
+        // vector stores for 1..=4 word outputs (`Float`, `Vec2`, `Vec3`, `Image`).
+        if (1..=4).contains(&results.len()) {
+            self.store_contiguous_v4(out, &results);
         } else {
             let stride = out_stride_bytes as i32;
             for (word_idx, vec_val) in results.iter().enumerate() {
@@ -1043,26 +1104,176 @@ impl<'a, 'b> SimdFx<'a, 'b> {
 
     fn block(&mut self, instructions: &[Instruction]) {
         for instruction in instructions {
-            self.types[instruction.id.0 as usize] = instruction.ty;
-            self.note_stencil_offset(instruction);
-            let words = self.instruction(instruction);
-            self.values[instruction.id.0 as usize] = words;
-            let id = instruction.id.0;
-            if self.indexed.contains(&id) && !self.stored.contains_key(&id) {
-                let addr = self.store_v4_array(instruction.id);
-                self.stored.insert(id, addr);
-            }
+            self.lower_and_record(instruction);
         }
     }
 
-    /// Tracks compile-time integer `(dx, dy)` offsets from `Op::Coord` so 2D
-    /// stencil `Op::At(grid, coord() ± (dx, dy))` reads lower to one 128-bit
-    /// contiguous vector load instead of 4-way gather + floor/clamp.
-    fn note_stencil_offset(&mut self, inst: &Instruction) {
+    fn lower_and_record(&mut self, instruction: &Instruction) {
+        self.types[instruction.id.0 as usize] = instruction.ty;
+        self.note_value_facts(instruction);
+        let words = self.instruction(instruction);
+        self.values[instruction.id.0 as usize] = words;
+        let id = instruction.id.0;
+        if let Op::If {
+            condition,
+            then,
+            otherwise,
+        } = &instruction.op
+            && self.uniform_vals.contains(&condition.0)
+            && self.uniform_vals.contains(&then.result.0)
+            && self.uniform_vals.contains(&otherwise.result.0)
+        {
+            self.uniform_vals.insert(id);
+        }
+        if self.indexed.contains(&id) && !self.stored.contains_key(&id) {
+            let addr = self.store_v4_array(instruction.id);
+            self.stored.insert(id, addr);
+        }
+    }
+
+    /// Computes and emits top-level pure, fault-free, row-invariant uniform
+    /// instructions once before the 4-wide scanline loop.
+    fn hoist_row_invariants(
+        &mut self,
+        body: &[Instruction],
+        y_v4_f: Value,
+        z_v4_f: Value,
+    ) -> HashSet<u32> {
+        let mut row_inv = HashSet::<u32>::new();
+        let mut coord_ids = HashSet::<u32>::new();
+        let mut coord_yz = HashMap::<u32, u32>::new();
+        let mut hoisted = HashSet::<u32>::new();
+        let mut total_words = 0usize;
+        const MAX_INST_WORDS: usize = 24;
+        const MAX_TOTAL_WORDS: usize = 96;
+
+        for inst in body {
+            let id = inst.id.0;
+            if matches!(inst.op, Op::Coord) {
+                coord_ids.insert(id);
+                continue;
+            }
+            if let Op::Extract(src, field @ (1 | 2)) = inst.op
+                && coord_ids.contains(&src.0)
+                && total_words < MAX_TOTAL_WORDS
+            {
+                row_inv.insert(id);
+                coord_yz.insert(id, field);
+                total_words += 1;
+                continue;
+            }
+            let nwords = word_types(self.module, inst.ty).len();
+            if nwords > MAX_INST_WORDS || total_words + nwords > MAX_TOTAL_WORDS {
+                continue;
+            }
+            if inst_is_row_invariant(inst, &row_inv, &self.pure_row_inv_fns) {
+                row_inv.insert(id);
+                total_words += nwords;
+            }
+        }
+        self.coord_ids.extend(coord_ids.iter().copied());
+        if row_inv.is_empty() {
+            return hoisted;
+        }
+        for inst in body {
+            let id = inst.id.0;
+            if !row_inv.contains(&id) {
+                continue;
+            }
+            if let Some(&field) = coord_yz.get(&id) {
+                self.types[id as usize] = inst.ty;
+                self.uniform_vals.insert(id);
+                self.values[id as usize] = vec![if field == 1 { y_v4_f } else { z_v4_f }];
+                hoisted.insert(id);
+                continue;
+            }
+            self.lower_and_record(inst);
+            self.uniform_vals.insert(id);
+            hoisted.insert(id);
+        }
+        hoisted
+    }
+
+    /// Tracks lane-invariant (`uniform_vals`), uniform-`y` `Vec2` addresses
+    /// (`uniform_y_vec2`), and static integer `(dx, dy)` stencil offsets from
+    /// `Op::Coord` so 2D stencils and uniform reads hit zero-gather fast paths.
+    fn note_value_facts(&mut self, inst: &Instruction) {
+        let id = inst.id.0;
+        let is_uniform = match &inst.op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Domain
+            | Op::Size(_)
+            | Op::Count(_)
+            | Op::Time
+            | Op::Clock
+            | Op::Rate
+            | Op::Queued
+            | Op::Pointer
+            | Op::Wheel
+            | Op::Pads
+            | Op::Window
+            | Op::Scale
+            | Op::PointerDown
+            | Op::Index => true,
+            Op::Extract(src, 1 | 2) if self.coord_ids.contains(&src.0) => true,
+            Op::Stick(which) | Op::Key(which) | Op::Button(which) | Op::Typed(which) => {
+                self.uniform_vals.contains(&which.0)
+            }
+            Op::Unary(_, a) | Op::Extract(a, _) => self.uniform_vals.contains(&a.0),
+            Op::Binary(_, a, b) | Op::Subscript(a, b) => {
+                self.uniform_vals.contains(&a.0) && self.uniform_vals.contains(&b.0)
+            }
+            Op::Intrinsic(_, args) | Op::Construct(args) => {
+                args.iter().all(|a| self.uniform_vals.contains(&a.0))
+            }
+            Op::At(_, addr) | Op::AtLinear(_, addr) => self.uniform_vals.contains(&addr.0),
+            Op::Part {
+                at: Some(addr),
+                path,
+                ..
+            } => {
+                self.uniform_vals.contains(&addr.0)
+                    && path.iter().all(|s| match s {
+                        entelechy_ir::Step::Field(_) => true,
+                        entelechy_ir::Step::Index(i) => self.uniform_vals.contains(&i.0),
+                    })
+            }
+            _ => false,
+        };
+        if is_uniform {
+            self.uniform_vals.insert(id);
+            if inst.ty == Type::Vec2 {
+                self.uniform_y_vec2.insert(id);
+            }
+        }
+        match &inst.op {
+            Op::Coord => {
+                self.coord_ids.insert(id);
+                if inst.ty == Type::Vec2 {
+                    self.uniform_y_vec2.insert(id);
+                }
+            }
+            Op::Construct(parts) if inst.ty == Type::Vec2 && parts.len() == 2 => {
+                if self.uniform_vals.contains(&parts[1].0) {
+                    self.uniform_y_vec2.insert(id);
+                }
+            }
+            Op::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div, a, b)
+                if inst.ty == Type::Vec2 =>
+            {
+                let a_uy = self.uniform_y_vec2.contains(&a.0) || self.uniform_vals.contains(&a.0);
+                let b_uy = self.uniform_y_vec2.contains(&b.0) || self.uniform_vals.contains(&b.0);
+                if a_uy && b_uy {
+                    self.uniform_y_vec2.insert(id);
+                }
+            }
+            _ => {}
+        }
+
         if self.coords.is_none() {
             return;
         }
-        let id = inst.id.0;
         match &inst.op {
             Op::Coord if inst.ty == Type::Vec2 => {
                 self.coord_vec2_off.insert(id, (0, 0));
@@ -1138,84 +1349,400 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         }
     }
 
-    /// Fast path for 2D stencil `Op::At(input, coord() + (dx, dy))` on wide
-    /// 1..=2 word grids: collapses floor/clamp/4-way gather into a single
-    /// 128-bit contiguous load (1-word) or fixed-offset loads (2-word) for
-    /// interior pixels, falling back to exact gather only on the 1-quad border.
+    /// 32-bit lane shuffle of two 128-bit vectors (`lanes` in `0..8`), lowered
+    /// to native NEON `zip`/`uzp`/`trn` or x86 SSE `shufps`/`unpck`.
+    fn shuffle32(&mut self, a: Value, b: Value, lanes: [u8; 4], out_ty: types::Type) -> Value {
+        let mut mask = [0u8; 16];
+        for (i, &lane) in lanes.iter().enumerate() {
+            let base = lane * 4;
+            mask[i * 4] = base;
+            mask[i * 4 + 1] = base + 1;
+            mask[i * 4 + 2] = base + 2;
+            mask[i * 4 + 3] = base + 3;
+        }
+        let imm = self
+            .b
+            .func
+            .dfg
+            .immediates
+            .push(ConstantData::from(mask.as_slice()));
+        let endian = if cfg!(target_endian = "big") {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
+        let cast_flags = MemFlags::new().with_endianness(endian);
+        let a8 = self.b.ins().bitcast(types::I8X16, cast_flags, a);
+        let b8 = self.b.ins().bitcast(types::I8X16, cast_flags, b);
+        let res8 = self.b.ins().shuffle(a8, b8, imm);
+        self.b.ins().bitcast(out_ty, cast_flags, res8)
+    }
+
+    /// Loads 4 contiguous wide elements of `1..=4` words from `addr` using
+    /// 128-bit vector loads + in-register AoS->SoA SIMD transpose.
+    fn load_contiguous_v4(&mut self, addr: Value, tys: &[types::Type]) -> Vec<Value> {
+        let vtys: Vec<types::Type> = tys.iter().map(|&t| v4_type(t)).collect();
+        match tys.len() {
+            1 => vec![self.b.ins().load(vtys[0], self.settled, addr, 0)],
+            2 => {
+                let p01 = self.b.ins().load(types::I32X4, self.settled, addr, 0);
+                let p23 = self.b.ins().load(types::I32X4, self.settled, addr, 16);
+                let v0 = self.shuffle32(p01, p23, [0, 2, 4, 6], vtys[0]);
+                let v1 = self.shuffle32(p01, p23, [1, 3, 5, 7], vtys[1]);
+                vec![v0, v1]
+            }
+            3 => {
+                let q0 = self.b.ins().load(types::I32X4, self.settled, addr, 0);
+                let q1 = self.b.ins().load(types::I32X4, self.settled, addr, 16);
+                let q2 = self.b.ins().load(types::I32X4, self.settled, addr, 32);
+                let x012 = self.shuffle32(q0, q1, [0, 3, 6, 6], types::I32X4);
+                let v0 = self.shuffle32(x012, q2, [0, 1, 2, 5], vtys[0]);
+                let y012 = self.shuffle32(q0, q1, [1, 4, 7, 7], types::I32X4);
+                let v1 = self.shuffle32(y012, q2, [0, 1, 2, 6], vtys[1]);
+                let z01 = self.shuffle32(q0, q1, [2, 5, 5, 5], types::I32X4);
+                let v2 = self.shuffle32(z01, q2, [0, 1, 4, 7], vtys[2]);
+                vec![v0, v1, v2]
+            }
+            4 => {
+                let p0 = self.b.ins().load(types::I32X4, self.settled, addr, 0);
+                let p1 = self.b.ins().load(types::I32X4, self.settled, addr, 16);
+                let p2 = self.b.ins().load(types::I32X4, self.settled, addr, 32);
+                let p3 = self.b.ins().load(types::I32X4, self.settled, addr, 48);
+                let t0 = self.shuffle32(p0, p1, [0, 4, 1, 5], types::I32X4);
+                let t1 = self.shuffle32(p0, p1, [2, 6, 3, 7], types::I32X4);
+                let t2 = self.shuffle32(p2, p3, [0, 4, 1, 5], types::I32X4);
+                let t3 = self.shuffle32(p2, p3, [2, 6, 3, 7], types::I32X4);
+                let v0 = self.shuffle32(t0, t2, [0, 1, 4, 5], vtys[0]);
+                let v1 = self.shuffle32(t0, t2, [2, 3, 6, 7], vtys[1]);
+                let v2 = self.shuffle32(t1, t3, [0, 1, 4, 5], vtys[2]);
+                let v3 = self.shuffle32(t1, t3, [2, 3, 6, 7], vtys[3]);
+                vec![v0, v1, v2, v3]
+            }
+            _ => unreachable!("load_contiguous_v4 expects 1..=4 words"),
+        }
+    }
+
+    /// Stores 4 contiguous wide elements of `1..=4` words to `addr` using
+    /// in-register SoA->AoS SIMD transpose + 128-bit vector stores.
+    fn store_contiguous_v4(&mut self, addr: Value, vecs: &[Value]) {
+        match vecs.len() {
+            1 => {
+                self.b.ins().store(self.flags, vecs[0], addr, 0);
+            }
+            2 => {
+                let p01 = self.shuffle32(vecs[0], vecs[1], [0, 4, 1, 5], types::I32X4);
+                let p23 = self.shuffle32(vecs[0], vecs[1], [2, 6, 3, 7], types::I32X4);
+                self.b.ins().store(self.flags, p01, addr, 0);
+                self.b.ins().store(self.flags, p23, addr, 16);
+            }
+            3 => {
+                let (vx, vy, vz) = (vecs[0], vecs[1], vecs[2]);
+                let t0 = self.shuffle32(vx, vy, [0, 4, 1, 5], types::I32X4);
+                let s0 = self.shuffle32(vz, vx, [0, 5, 0, 0], types::I32X4);
+                let q0 = self.shuffle32(t0, s0, [0, 1, 4, 5], types::I32X4);
+                let t1 = self.shuffle32(vy, vz, [1, 5, 2, 6], types::I32X4);
+                let s1 = self.shuffle32(vx, vy, [2, 6, 0, 0], types::I32X4);
+                let q1 = self.shuffle32(t1, s1, [0, 1, 4, 5], types::I32X4);
+                let t2 = self.shuffle32(vz, vx, [2, 7, 3, 7], types::I32X4);
+                let s2 = self.shuffle32(vy, vz, [3, 7, 0, 0], types::I32X4);
+                let q2 = self.shuffle32(t2, s2, [0, 1, 4, 5], types::I32X4);
+                self.b.ins().store(self.flags, q0, addr, 0);
+                self.b.ins().store(self.flags, q1, addr, 16);
+                self.b.ins().store(self.flags, q2, addr, 32);
+            }
+            4 => {
+                let (v0, v1, v2, v3) = (vecs[0], vecs[1], vecs[2], vecs[3]);
+                let t0 = self.shuffle32(v0, v1, [0, 4, 1, 5], types::I32X4);
+                let t1 = self.shuffle32(v0, v1, [2, 6, 3, 7], types::I32X4);
+                let t2 = self.shuffle32(v2, v3, [0, 4, 1, 5], types::I32X4);
+                let t3 = self.shuffle32(v2, v3, [2, 6, 3, 7], types::I32X4);
+                let p0 = self.shuffle32(t0, t2, [0, 1, 4, 5], types::I32X4);
+                let p1 = self.shuffle32(t0, t2, [2, 3, 6, 7], types::I32X4);
+                let p2 = self.shuffle32(t1, t3, [0, 1, 4, 5], types::I32X4);
+                let p3 = self.shuffle32(t1, t3, [2, 3, 6, 7], types::I32X4);
+                self.b.ins().store(self.flags, p0, addr, 0);
+                self.b.ins().store(self.flags, p1, addr, 16);
+                self.b.ins().store(self.flags, p2, addr, 32);
+                self.b.ins().store(self.flags, p3, addr, 48);
+            }
+            _ => unreachable!("store_contiguous_v4 expects 1..=4 words"),
+        }
+    }
+
+    /// Scalar clamped axis helper for uniform `Op::At`/`Op::Part` and 2D stencils.
+    fn clamp_axis_scalar(&mut self, v: Value, last: Value) -> Value {
+        let fl = self.b.ins().floor(v);
+        let whole = self.b.ins().fcvt_to_uint_sat(types::I32, fl);
+        self.b.ins().umin(whole, last)
+    }
+
+    /// Loads one element at a lane-invariant (`uniform`) address and splats
+    /// each word across all 4 lanes (4× fewer memory loads than 4-way gather).
+    fn load_uniform_at(
+        &mut self,
+        id: entelechy_ir::ValueId,
+        input: u32,
+        address: &entelechy_ir::ValueId,
+        within_scalar: Option<Value>,
+        tys: &[types::Type],
+    ) -> Vec<Value> {
+        let view = self.settled_views.get(input as usize).copied();
+        let addr_words = self.words(address);
+        let idx = match self.ty(address) {
+            Type::Int => {
+                let s = self.b.ins().extractlane(addr_words[0], 0);
+                if !self.predicated && self.safety.in_bounds_rows_at.contains(&id) {
+                    s
+                } else {
+                    let last = match view {
+                        Some(v) => self.b.ins().extractlane(v.last_v4, 0),
+                        None => {
+                            let vp = self.view_ptr(input);
+                            let w = self.b.ins().load(
+                                types::I32,
+                                self.settled,
+                                vp,
+                                offsets::VIEW_WIDTH,
+                            );
+                            let h = self.b.ins().load(
+                                types::I32,
+                                self.settled,
+                                vp,
+                                offsets::VIEW_HEIGHT,
+                            );
+                            let d = self.b.ins().load(
+                                types::I32,
+                                self.settled,
+                                vp,
+                                offsets::VIEW_DEPTH,
+                            );
+                            let wh = self.b.ins().imul(w, h);
+                            let cnt = self.b.ins().imul(wh, d);
+                            self.b.ins().iadd_imm(cnt, -1)
+                        }
+                    };
+                    let zero = self.i32c(0);
+                    let lo = self.b.ins().smax(s, zero);
+                    self.b.ins().smin(lo, last)
+                }
+            }
+            addr_ty => {
+                let (width, height, last_x, last_y, last_z) = match view {
+                    Some(v) => (
+                        v.width,
+                        self.b.ins().extractlane(v.height_v4, 0),
+                        v.last_x,
+                        v.last_y,
+                        self.b.ins().extractlane(v.last_z_v4, 0),
+                    ),
+                    None => {
+                        let vp = self.view_ptr(input);
+                        let w =
+                            self.b
+                                .ins()
+                                .load(types::I32, self.settled, vp, offsets::VIEW_WIDTH);
+                        let h =
+                            self.b
+                                .ins()
+                                .load(types::I32, self.settled, vp, offsets::VIEW_HEIGHT);
+                        let d =
+                            self.b
+                                .ins()
+                                .load(types::I32, self.settled, vp, offsets::VIEW_DEPTH);
+                        let lx = self.b.ins().iadd_imm(w, -1);
+                        let ly = self.b.ins().iadd_imm(h, -1);
+                        let lz = self.b.ins().iadd_imm(d, -1);
+                        (w, h, lx, ly, lz)
+                    }
+                };
+                let sx = self.b.ins().extractlane(addr_words[0], 0);
+                let sy = self.b.ins().extractlane(addr_words[1], 0);
+                let cx = self.clamp_axis_scalar(sx, last_x);
+                let cy = self.clamp_axis_scalar(sy, last_y);
+                let row = if addr_ty == Type::Vec2 {
+                    cy
+                } else {
+                    let sz = self.b.ins().extractlane(addr_words[2], 0);
+                    let cz = self.clamp_axis_scalar(sz, last_z);
+                    let layer = self.b.ins().imul(cz, height);
+                    self.b.ins().iadd(layer, cy)
+                };
+                let scaled = self.b.ins().imul(row, width);
+                self.b.ins().iadd(scaled, cx)
+            }
+        };
+        let (words, element) = match view {
+            Some(v) => (v.words, v.element),
+            None => {
+                let vp = self.view_ptr(input);
+                (
+                    self.b
+                        .ins()
+                        .load(self.ptr, self.settled, vp, offsets::VIEW_WORDS),
+                    self.b
+                        .ins()
+                        .load(types::I32, self.settled, vp, offsets::VIEW_BYTES),
+                )
+            }
+        };
+        let mut bytes = self.b.ins().imul(idx, element);
+        if let Some(w) = within_scalar {
+            bytes = self.b.ins().iadd(bytes, w);
+        }
+        let off = self.b.ins().uextend(self.ptr, bytes);
+        let base = self.b.ins().iadd(words, off);
+        let scalars = self.load_scalar_elem(input, base, tys);
+        scalars
+            .into_iter()
+            .zip(tys)
+            .map(|(s, &t)| self.b.ins().splat(v4_type(t), s))
+            .collect()
+    }
+
+    /// Fast path for 2D stencil `Op::At(input, addr)` on wide `1..=4` word grids:
+    /// 1) Static integer offset `coord() ± (dx, dy)` (zero per-lane floor).
+    /// 2) Generalized lane-invariant-`y` `Vec2` address (e.g. Jump Flood
+    ///    `coord() + offset_var`, blur taps, dynamic offsets): checks unit
+    ///    horizontal stride `[ix0, ix0+1, ix0+2, ix0+3]` in-bounds and loads
+    ///    all 4 elements via 128-bit vector loads + SIMD register transpose.
     fn try_stencil_at(
         &mut self,
         input: u32,
         address: &entelechy_ir::ValueId,
         tys: &[types::Type],
     ) -> Option<Vec<Value>> {
-        let &(dx, dy) = self.coord_vec2_off.get(&address.0)?;
         let (x, y, _, _, _, _, _) = self.coords?;
         let view = *self.settled_views.get(input as usize)?;
         let wide = self.module.manifest.inputs[input as usize]
             .ty
             .schema
             .is_wide();
-        if !wide || tys.is_empty() || tys.len() > 2 {
+        if !wide || tys.is_empty() || tys.len() > 4 {
             return None;
         }
-        // Check `x + dx >= 0 && x + dx + 3 <= last_x` (all 4 horizontal lanes
-        // lie strictly inside `[0, width - 1]` with unit stride!).
-        let x_start = if dx == 0 {
-            x
-        } else {
-            self.b.ins().iadd_imm(x, i64::from(dx))
-        };
-        let x_end = self.b.ins().iadd_imm(x_start, 3);
-        let ge0 = self
+        let vtys: Vec<types::Type> = tys.iter().map(|&t| v4_type(t)).collect();
+        let elem_bytes = (tys.len() * 4) as i64;
+
+        // Path 1: Compile-time constant integer offset `(dx, dy)` from `coord()`.
+        if let Some(&(dx, dy)) = self.coord_vec2_off.get(&address.0) {
+            let x_start = if dx == 0 {
+                x
+            } else {
+                self.b.ins().iadd_imm(x, i64::from(dx))
+            };
+            let x_end = self.b.ins().iadd_imm(x_start, 3);
+            let ge0 = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::SignedGreaterThanOrEqual, x_start, 0);
+            let le_last = self
+                .b
+                .ins()
+                .icmp(IntCC::SignedLessThanOrEqual, x_end, view.last_x);
+            let in_row = self.b.ins().band(ge0, le_last);
+
+            let fast_blk = self.b.create_block();
+            let slow_blk = self.b.create_block();
+            let join_blk = self.b.create_block();
+            for &vt in &vtys {
+                self.b.append_block_param(join_blk, vt);
+            }
+            self.b.ins().brif(in_row, fast_blk, &[], slow_blk, &[]);
+
+            self.b.switch_to_block(fast_blk);
+            self.b.seal_block(fast_blk);
+            let y_off = if dy == 0 {
+                y
+            } else {
+                self.b.ins().iadd_imm(y, i64::from(dy))
+            };
+            let zero = self.i32c(0);
+            let y_lo = self.b.ins().smax(y_off, zero);
+            let cy = self.b.ins().smin(y_lo, view.last_y);
+            let row_start = self.b.ins().imul(cy, view.width);
+            let idx0 = self.b.ins().iadd(row_start, x_start);
+            let off_b = self.b.ins().imul_imm(idx0, elem_bytes);
+            let off = self.b.ins().uextend(self.ptr, off_b);
+            let addr = self.b.ins().iadd(view.words, off);
+            let fast_args: Vec<BlockArg> = self
+                .load_contiguous_v4(addr, tys)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            self.b.ins().jump(join_blk, &fast_args);
+
+            self.b.switch_to_block(slow_blk);
+            self.b.seal_block(slow_blk);
+            let idx_v4 = self.address_index_v4(input, address);
+            let slow_args: Vec<BlockArg> = self
+                .gather_elements(input, idx_v4, None, tys)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            self.b.ins().jump(join_blk, &slow_args);
+
+            self.b.switch_to_block(join_blk);
+            self.b.seal_block(join_blk);
+            return Some(self.b.block_params(join_blk).to_vec());
+        }
+
+        // Path 2: Generalized lane-invariant-`y` 2D address (e.g. Jump Flood
+        // `coord() + dynamic_offset`, blur kernels, non-integer uniform shifts).
+        // Verifies exact bit-identical unit horizontal stride `[ix0..=ix0+3]`
+        // and non-NaN non-negative lane 0 so edge/border/NaN quads stay exact.
+        if self.ty(address) != Type::Vec2 || !self.uniform_y_vec2.contains(&address.0) {
+            return None;
+        }
+        let lane_ramp = self.hoisted_ctx?.lane_ramp;
+        let addr_words = self.words(address);
+        let ax_v4 = addr_words[0];
+        let ay_v4 = addr_words[1];
+        let ax0 = self.b.ins().extractlane(ax_v4, 0);
+        let zero_f = self.f32c(0.0);
+        // `fcmp >= 0.0` is false for both negative numbers AND NaN.
+        let ge0 = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, ax0, zero_f);
+        let fl_v4 = self.b.ins().floor(ax_v4);
+        let ix_v4 = self.b.ins().fcvt_to_sint_sat(types::I32X4, fl_v4);
+        let ix0 = self.b.ins().extractlane(ix_v4, 0);
+        let ix0_v4 = self.b.ins().splat(types::I32X4, ix0);
+        let expected_v4 = self.b.ins().iadd(ix0_v4, lane_ramp);
+        let eq_v4 = self.b.ins().icmp(IntCC::Equal, ix_v4, expected_v4);
+        let unit_stride = self.b.ins().vall_true(eq_v4);
+        let has_4 = self
             .b
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, x_start, 0);
-        let le_last = self
+            .icmp_imm(IntCC::SignedGreaterThanOrEqual, view.last_x, 3);
+        let max_start = self.b.ins().iadd_imm(view.last_x, -3);
+        let le_end = self
             .b
             .ins()
-            .icmp(IntCC::SignedLessThanOrEqual, x_end, view.last_x);
-        let in_row = self.b.ins().band(ge0, le_last);
+            .icmp(IntCC::SignedLessThanOrEqual, ix0, max_start);
+        let ok0 = self.b.ins().band(ge0, unit_stride);
+        let ok1 = self.b.ins().band(has_4, le_end);
+        let fast_ok = self.b.ins().band(ok0, ok1);
 
         let fast_blk = self.b.create_block();
         let slow_blk = self.b.create_block();
         let join_blk = self.b.create_block();
-        let vtys: Vec<types::Type> = tys.iter().map(|&t| v4_type(t)).collect();
         for &vt in &vtys {
             self.b.append_block_param(join_blk, vt);
         }
-        self.b.ins().brif(in_row, fast_blk, &[], slow_blk, &[]);
+        self.b.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
 
         self.b.switch_to_block(fast_blk);
         self.b.seal_block(fast_blk);
-        let y_off = if dy == 0 {
-            y
-        } else {
-            self.b.ins().iadd_imm(y, i64::from(dy))
-        };
-        let zero = self.i32c(0);
-        let y_lo = self.b.ins().smax(y_off, zero);
-        let cy = self.b.ins().smin(y_lo, view.last_y);
+        let y0 = self.b.ins().extractlane(ay_v4, 0);
+        let cy = self.clamp_axis_scalar(y0, view.last_y);
         let row_start = self.b.ins().imul(cy, view.width);
-        let idx0 = self.b.ins().iadd(row_start, x_start);
-        let elem_bytes = (tys.len() * 4) as i64;
+        let idx0 = self.b.ins().iadd(row_start, ix0);
         let off_b = self.b.ins().imul_imm(idx0, elem_bytes);
         let off = self.b.ins().uextend(self.ptr, off_b);
         let addr = self.b.ins().iadd(view.words, off);
-        let fast_args: Vec<BlockArg> = if tys.len() == 1 {
-            let v = self.b.ins().load(vtys[0], self.settled, addr, 0);
-            vec![v.into()]
-        } else {
-            let mut v0 = self.zero_vec_for(vtys[0]);
-            let mut v1 = self.zero_vec_for(vtys[1]);
-            for lane in 0..4u8 {
-                let l_off = i32::from(lane) * 8;
-                let s0 = self.b.ins().load(tys[0], self.settled, addr, l_off);
-                let s1 = self.b.ins().load(tys[1], self.settled, addr, l_off + 4);
-                v0 = self.b.ins().insertlane(v0, s0, lane);
-                v1 = self.b.ins().insertlane(v1, s1, lane);
-            }
-            vec![v0.into(), v1.into()]
-        };
+        let fast_args: Vec<BlockArg> = self
+            .load_contiguous_v4(addr, tys)
+            .into_iter()
+            .map(Into::into)
+            .collect();
         self.b.ins().jump(join_blk, &fast_args);
 
         self.b.switch_to_block(slow_blk);
@@ -1323,6 +1850,29 @@ impl<'a, 'b> SimdFx<'a, 'b> {
 
     /// Gathers 4 elements at `idx_v4: I32X4` (+ optional per-lane `within_v4`
     /// byte offset) into `tys.len()` SIMD registers (`F32X4`/`I32X4`).
+    fn scale_element_bytes(&mut self, input: u32, idx: Value, fallback: Value) -> Value {
+        let schema = &self.module.manifest.inputs[input as usize].ty.schema;
+        let stride = if schema.is_wide() {
+            Some((schema.value_words() * 4) as u64)
+        } else {
+            schema
+                .uniform_encoding()
+                .map(|enc| (schema.scalars().len() * enc.bytes()) as u64)
+        };
+        if let Some(stride) = stride
+            && stride > 0
+        {
+            if stride.is_power_of_two() {
+                return self
+                    .b
+                    .ins()
+                    .ishl_imm(idx, i64::from(stride.trailing_zeros()));
+            }
+            return self.b.ins().imul_imm(idx, stride as i64);
+        }
+        self.b.ins().imul(idx, fallback)
+    }
+
     fn gather_elements(
         &mut self,
         input: u32,
@@ -1356,7 +1906,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             .collect();
         for lane in 0..4u8 {
             let idx = self.b.ins().extractlane(idx_v4, lane);
-            let mut bytes = self.b.ins().imul(idx, element);
+            let mut bytes = self.scale_element_bytes(input, idx, element);
             if let Some(w_v4) = within_v4 {
                 let w = self.b.ins().extractlane(w_v4, lane);
                 bytes = self.b.ins().iadd(bytes, w);
@@ -1372,10 +1922,9 @@ impl<'a, 'b> SimdFx<'a, 'b> {
     }
 
     fn clamp_axis_v4(&mut self, v: Value, last_v4: Value) -> Value {
-        let zero = self.f32x4c(0.0);
-        let nan = self.b.ins().fcmp(FloatCC::Unordered, v, v);
-        let clean = self.fselect(nan, zero, v);
-        let fl = self.b.ins().floor(clean);
+        // `floor(NaN)` is `NaN`, and `fcvt_to_uint_sat` maps `NaN`, `-Inf`,
+        // and negatives to `0`, saturating values past `last` to `u32::MAX`.
+        let fl = self.b.ins().floor(v);
         let whole = self.b.ins().fcvt_to_uint_sat(types::I32X4, fl);
         self.b.ins().umin(whole, last_v4)
     }
@@ -1572,15 +2121,109 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 out
             }
         };
+        // For separable/row-aligned 2D sampling (`uniform_y_vec2`, e.g. blur,
+        // rescale, 1:1 resample), zero-weight corner skipping + contiguous
+        // 128-bit vector corner loads avoid up to 75% of bilinear gathers.
+        // For arbitrary warped coordinates (e.g. fluid advection), run straight
+        // branchless gathers to avoid per-corner branch mispredictions.
+        let use_row_linear_fast = pos_ty == Type::Vec2 && self.uniform_y_vec2.contains(&position.0);
+        if !use_row_linear_fast {
+            let mut sums = vec![zero; tys.len()];
+            for (idx_v4, weight) in corners {
+                let vals = self.gather_elements(input, idx_v4, None, tys);
+                let active = self.b.ins().fcmp(FloatCC::NotEqual, weight, zero);
+                for (sum, val) in sums.iter_mut().zip(vals) {
+                    let prod = self.b.ins().fmul(val, weight);
+                    let added = self.b.ins().fadd(*sum, prod);
+                    *sum = self.fselect(active, added, *sum);
+                }
+            }
+            return sums;
+        }
+        let wide = self.module.manifest.inputs[input as usize]
+            .ty
+            .schema
+            .is_wide();
+        let lane_ramp = self.hoisted_ctx.map(|c| c.lane_ramp);
+        let settled_view = self.settled_views.get(input as usize).copied();
         let mut sums = vec![zero; tys.len()];
         for (idx_v4, weight) in corners {
-            let vals = self.gather_elements(input, idx_v4, None, tys);
             let active = self.b.ins().fcmp(FloatCC::NotEqual, weight, zero);
-            for (sum, val) in sums.iter_mut().zip(vals) {
-                let prod = self.b.ins().fmul(val, weight);
-                let added = self.b.ins().fadd(*sum, prod);
-                *sum = self.fselect(active, added, *sum);
+            // Skip any corner whose bilinear/trilinear weight is 0 across all
+            // 4 lanes (100% bit-exact since `fselect(active, ...)` ignores it;
+            // cuts 1:1 blur/resample reads by 4×!).
+            let any = self.b.ins().vany_true(active);
+            let run_blk = self.b.create_block();
+            let join_blk = self.b.create_block();
+            for _ in 0..tys.len() {
+                self.b.append_block_param(join_blk, types::F32X4);
             }
+            let skip_args: Vec<BlockArg> = sums.iter().map(|&v| v.into()).collect();
+            self.b.ins().brif(any, run_blk, &[], join_blk, &skip_args);
+
+            self.b.switch_to_block(run_blk);
+            self.b.seal_block(run_blk);
+            let vals = if wide
+                && (1..=4).contains(&tys.len())
+                && let (Some(ramp), Some(view)) = (lane_ramp, settled_view)
+            {
+                // All 4 `idx_v4` elements are already clamped in-bounds. When
+                // they form a contiguous run `[i0, i0+1, i0+2, i0+3]`, load all
+                // 4 elements via 128-bit vector loads + SIMD register transpose!
+                let i0 = self.b.ins().extractlane(idx_v4, 0);
+                let i0_v4 = self.b.ins().splat(types::I32X4, i0);
+                let exp_v4 = self.b.ins().iadd(i0_v4, ramp);
+                let eq_v4 = self.b.ins().icmp(IntCC::Equal, idx_v4, exp_v4);
+                let contig = self.b.ins().vall_true(eq_v4);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let load_join = self.b.create_block();
+                for &t in tys {
+                    self.b.append_block_param(load_join, v4_type(t));
+                }
+                self.b.ins().brif(contig, fast_blk, &[], slow_blk, &[]);
+
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let off_b = self.scale_element_bytes(input, i0, view.element);
+                let off = self.b.ins().uextend(self.ptr, off_b);
+                let addr = self.b.ins().iadd(view.words, off);
+                let fast_args: Vec<BlockArg> = self
+                    .load_contiguous_v4(addr, tys)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                self.b.ins().jump(load_join, &fast_args);
+
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let slow_args: Vec<BlockArg> = self
+                    .gather_elements(input, idx_v4, None, tys)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                self.b.ins().jump(load_join, &slow_args);
+
+                self.b.switch_to_block(load_join);
+                self.b.seal_block(load_join);
+                self.b.block_params(load_join).to_vec()
+            } else {
+                self.gather_elements(input, idx_v4, None, tys)
+            };
+            let updated: Vec<BlockArg> = sums
+                .iter()
+                .zip(vals)
+                .map(|(&sum, val)| {
+                    let prod = self.b.ins().fmul(val, weight);
+                    let added = self.b.ins().fadd(sum, prod);
+                    self.fselect(active, added, sum).into()
+                })
+                .collect();
+            self.b.ins().jump(join_blk, &updated);
+
+            self.b.switch_to_block(join_blk);
+            self.b.seal_block(join_blk);
+            sums = self.b.block_params(join_blk).to_vec();
         }
         sums
     }
@@ -1634,26 +2277,54 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         self.fselect(a_nan, b, m)
     }
 
-    fn unary_math4(&mut self, tag: i64, v: Value) -> Value {
-        let in_ptr = self.b.ins().stack_addr(self.ptr, self.math_a, 0);
-        let out_ptr = self.b.ins().stack_addr(self.ptr, self.math_out, 0);
+    fn unary_math4(
+        &mut self,
+        intrinsic: Intrinsic,
+        arg: &entelechy_ir::ValueId,
+        v: Value,
+    ) -> Value {
+        if self.uniform_vals.contains(&arg.0)
+            && let Some(&(_, func)) = self.scalar_unary.iter().find(|(i, _)| *i == intrinsic)
+        {
+            let s = self.b.ins().extractlane(v, 0);
+            let call = self.b.ins().call(func, &[s]);
+            let res = self.b.inst_results(call)[0];
+            return self.b.ins().splat(types::F32X4, res);
+        }
+        let (_, func) = self
+            .unary4
+            .iter()
+            .copied()
+            .find(|(i, _)| *i == intrinsic)
+            .expect("imported 4-lane unary math");
+        let ptr = self.b.ins().stack_addr(self.ptr, self.math_a, 0);
         self.b.ins().stack_store(v, self.math_a, 0);
-        let tag_v = self.i32c(tag);
-        self.b.ins().call(self.unary4f, &[tag_v, in_ptr, out_ptr]);
-        self.b.ins().stack_load(types::F32X4, self.math_out, 0)
+        self.b.ins().call(func, &[ptr]);
+        self.b.ins().stack_load(types::F32X4, self.math_a, 0)
     }
 
-    fn binary_math4(&mut self, tag: i64, a: Value, b: Value) -> Value {
+    fn binary_math4(
+        &mut self,
+        scalar_func: FuncRef,
+        vec_func: FuncRef,
+        arg_a: &entelechy_ir::ValueId,
+        arg_b: &entelechy_ir::ValueId,
+        a: Value,
+        b: Value,
+    ) -> Value {
+        if self.uniform_vals.contains(&arg_a.0) && self.uniform_vals.contains(&arg_b.0) {
+            let sa = self.b.ins().extractlane(a, 0);
+            let sb = self.b.ins().extractlane(b, 0);
+            let call = self.b.ins().call(scalar_func, &[sa, sb]);
+            let res = self.b.inst_results(call)[0];
+            return self.b.ins().splat(types::F32X4, res);
+        }
         let a_ptr = self.b.ins().stack_addr(self.ptr, self.math_a, 0);
         let b_ptr = self.b.ins().stack_addr(self.ptr, self.math_b, 0);
-        let out_ptr = self.b.ins().stack_addr(self.ptr, self.math_out, 0);
         self.b.ins().stack_store(a, self.math_a, 0);
         self.b.ins().stack_store(b, self.math_b, 0);
-        let tag_v = self.i32c(tag);
-        self.b
-            .ins()
-            .call(self.binary4f, &[tag_v, a_ptr, b_ptr, out_ptr]);
-        self.b.ins().stack_load(types::F32X4, self.math_out, 0)
+        self.b.ins().call(vec_func, &[a_ptr, b_ptr]);
+        self.b.ins().stack_load(types::F32X4, self.math_a, 0)
     }
 
     fn zip2(
@@ -2190,27 +2861,11 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                     let off_b = self.b.ins().imul_imm(idx0, elem_bytes);
                     let off = self.b.ins().uextend(self.ptr, off_b);
                     let addr = self.b.ins().iadd(view.words, off);
-                    let fast_args: Vec<BlockArg> = if tys.len() == 1 {
-                        let vec_val = self.b.ins().load(vtys[0], self.settled, addr, 0);
-                        vec![vec_val.into()]
-                    } else {
-                        let stride = elem_bytes as i32;
-                        let mut out_vecs: Vec<Value> =
-                            vtys.iter().map(|&vt| self.zero_vec_for(vt)).collect();
-                        for lane in 0..4u8 {
-                            let l_off = i32::from(lane) * stride;
-                            for (k, (&t, slot)) in tys.iter().zip(out_vecs.iter_mut()).enumerate() {
-                                let s = self.b.ins().load(
-                                    t,
-                                    self.settled,
-                                    addr,
-                                    l_off + (k * 4) as i32,
-                                );
-                                *slot = self.b.ins().insertlane(*slot, s, lane);
-                            }
-                        }
-                        out_vecs.into_iter().map(Into::into).collect()
-                    };
+                    let fast_args: Vec<BlockArg> = self
+                        .load_contiguous_v4(addr, &tys)
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
                     self.b.ins().jump(join_blk, &fast_args);
 
                     self.b.switch_to_block(slow_blk);
@@ -2236,6 +2891,9 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             }
             Op::At(input, address) => {
                 let tys = word_types(self.module, ty);
+                if self.uniform_vals.contains(&address.0) {
+                    return self.load_uniform_at(id, *input, address, None, &tys);
+                }
                 if let Some(fast) = self.try_stencil_at(*input, address, &tys) {
                     return fast;
                 }
@@ -2256,6 +2914,115 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                     .schema
                     .uniform_encoding()
                     .map_or(4, |encoding| encoding.bytes() as i64);
+                let path_uniform = path.iter().all(|s| match s {
+                    entelechy_ir::Step::Field(_) => true,
+                    entelechy_ir::Step::Index(i) => self.uniform_vals.contains(&i.0),
+                });
+                if let Some(addr) = at
+                    && self.uniform_vals.contains(&addr.0)
+                    && path_uniform
+                {
+                    let within_v4 = self.part_offset_v4(*input, path, tys.len(), unit);
+                    let within_s = self.b.ins().extractlane(within_v4, 0);
+                    return self.load_uniform_at(id, *input, addr, Some(within_s), &tys);
+                }
+                let wide = self.module.manifest.inputs[*input as usize]
+                    .ty
+                    .schema
+                    .is_wide();
+                if at.is_none()
+                    && wide
+                    && path
+                        .iter()
+                        .all(|s| matches!(s, entelechy_ir::Step::Field(_)))
+                    && let Some((x, _, _, x_v4, _, _, _)) = self.coords
+                    && let Some(view) = self.settled_views.get(*input as usize).copied()
+                {
+                    let parent_words = self.module.manifest.inputs[*input as usize]
+                        .ty
+                        .schema
+                        .value_words();
+                    let elem_ty = self.module.manifest.inputs[*input as usize].element();
+                    if let Some(layout) =
+                        entelechy_ir::part_layout(&self.module.structs, elem_ty, path)
+                    {
+                        let static_word = layout.base.min(parent_words.saturating_sub(tys.len()));
+                        let static_off = (static_word * 4) as i32;
+                        let x_plus_3 = self.b.ins().iadd_imm(x, 3);
+                        let in_row = self.b.ins().icmp(
+                            IntCC::UnsignedLessThanOrEqual,
+                            x_plus_3,
+                            view.last_x,
+                        );
+                        let fast_blk = self.b.create_block();
+                        let slow_blk = self.b.create_block();
+                        let join_blk = self.b.create_block();
+                        let vtys: Vec<types::Type> = tys.iter().map(|&t| v4_type(t)).collect();
+                        for &vt in &vtys {
+                            self.b.append_block_param(join_blk, vt);
+                        }
+                        self.b.ins().brif(in_row, fast_blk, &[], slow_blk, &[]);
+
+                        self.b.switch_to_block(fast_blk);
+                        self.b.seal_block(fast_blk);
+                        let idx0 = self.b.ins().iadd(view.row, x);
+                        let elem_bytes = (parent_words * 4) as i64;
+                        let off_b = self.b.ins().imul_imm(idx0, elem_bytes);
+                        let off = self.b.ins().uextend(self.ptr, off_b);
+                        let base0 = self.b.ins().iadd(view.words, off);
+                        let fast_vals: Vec<Value> = if tys.len() == parent_words && tys.len() <= 4 {
+                            self.load_contiguous_v4(base0, &tys)
+                        } else if parent_words == 2 && tys.len() == 1 {
+                            let p01 = self.b.ins().load(types::I32X4, self.settled, base0, 0);
+                            let p23 = self.b.ins().load(types::I32X4, self.settled, base0, 16);
+                            let lanes = if static_word == 0 {
+                                [0, 2, 4, 6]
+                            } else {
+                                [1, 3, 5, 7]
+                            };
+                            vec![self.shuffle32(p01, p23, lanes, vtys[0])]
+                        } else {
+                            let stride = elem_bytes as i32;
+                            let mut out_vecs: Vec<Value> =
+                                vtys.iter().map(|&vt| self.zero_vec_for(vt)).collect();
+                            for lane in 0..4u8 {
+                                let l_off = i32::from(lane) * stride + static_off;
+                                for (k, (&t, slot)) in
+                                    tys.iter().zip(out_vecs.iter_mut()).enumerate()
+                                {
+                                    let s = self.b.ins().load(
+                                        t,
+                                        self.settled,
+                                        base0,
+                                        l_off + (k * 4) as i32,
+                                    );
+                                    *slot = self.b.ins().insertlane(*slot, s, lane);
+                                }
+                            }
+                            out_vecs
+                        };
+                        let fast_args: Vec<BlockArg> =
+                            fast_vals.into_iter().map(Into::into).collect();
+                        self.b.ins().jump(join_blk, &fast_args);
+
+                        self.b.switch_to_block(slow_blk);
+                        self.b.seal_block(slow_blk);
+                        let within_v4 = self.i32x4c(i64::from(static_off));
+                        let cx_v4 = self.b.ins().umin(x_v4, view.last_x_v4);
+                        let row_v4 = self.b.ins().splat(types::I32X4, view.row);
+                        let idx_v4 = self.b.ins().iadd(row_v4, cx_v4);
+                        let slow_args: Vec<BlockArg> = self
+                            .gather_elements(*input, idx_v4, Some(within_v4), &tys)
+                            .into_iter()
+                            .map(Into::into)
+                            .collect();
+                        self.b.ins().jump(join_blk, &slow_args);
+
+                        self.b.switch_to_block(join_blk);
+                        self.b.seal_block(join_blk);
+                        return self.b.block_params(join_blk).to_vec();
+                    }
+                }
                 let within_v4 = self.part_offset_v4(*input, path, tys.len(), unit);
                 let idx_v4 = match at {
                     Some(addr) => {
@@ -2343,6 +3110,44 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         otherwise: &entelechy_ir::Block,
     ) -> Vec<Value> {
         let cond_word = self.words(condition)[0];
+        let res_tys = v4_types(self.module, ty);
+        // Fast path: when `condition` is lane-invariant (`uniform`), all 4
+        // lanes take the exact same arm — emit a single scalar branch with
+        // zero `vany_true`, zero `vbitselect`, and zero inactive-lane work.
+        if self.uniform_vals.contains(&condition.0) {
+            let c0 = self.b.ins().extractlane(cond_word, 0);
+            let take_then = self.b.ins().icmp_imm(IntCC::NotEqual, c0, 0);
+            let then_blk = self.b.create_block();
+            let else_blk = self.b.create_block();
+            let join_blk = self.b.create_block();
+            for &t in &res_tys {
+                self.b.append_block_param(join_blk, t);
+            }
+            self.b.ins().brif(take_then, then_blk, &[], else_blk, &[]);
+            self.b.switch_to_block(then_blk);
+            self.b.seal_block(then_blk);
+            self.block(&then.body);
+            let then_args: Vec<BlockArg> = self
+                .words(&then.result)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            self.b.ins().jump(join_blk, &then_args);
+
+            self.b.switch_to_block(else_blk);
+            self.b.seal_block(else_blk);
+            self.block(&otherwise.body);
+            let else_args: Vec<BlockArg> = self
+                .words(&otherwise.result)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            self.b.ins().jump(join_blk, &else_args);
+
+            self.b.switch_to_block(join_blk);
+            self.b.seal_block(join_blk);
+            return self.b.block_params(join_blk).to_vec();
+        }
         let zero = self.i32x4c(0);
         let cond_mask = self.b.ins().icmp(IntCC::NotEqual, cond_word, zero);
         let saved_mask = self.active_mask;
@@ -2350,7 +3155,6 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         self.predicated = true;
         let then_mask = self.b.ins().band(saved_mask, cond_mask);
         let else_mask = self.b.ins().band_not(saved_mask, cond_mask);
-        let res_tys = v4_types(self.module, ty);
 
         // Coherent branch skipping for heavy arms; tiny pure arms run
         // branchlessly under `active_mask` + `bitselect` to avoid branch
@@ -2434,10 +3238,57 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         otherwise: &entelechy_ir::Block,
     ) -> Vec<Value> {
         let val = self.words(scrutinee)[0];
+        let res_tys = v4_types(self.module, ty);
+        // Fast path: when `scrutinee` is lane-invariant (`uniform`), all 4
+        // lanes take the exact same arm via a scalar branch chain with zero
+        // `vany_true` / `vselect` overhead and unchanged `predicated` state.
+        if self.uniform_vals.contains(&scrutinee.0) {
+            let s0 = self.b.ins().extractlane(val, 0);
+            let join_blk = self.b.create_block();
+            for &t in &res_tys {
+                self.b.append_block_param(join_blk, t);
+            }
+            for (patterns, arm) in arms {
+                let mut hit: Option<Value> = None;
+                for &pat in patterns {
+                    let eq = self.b.ins().icmp_imm(IntCC::Equal, s0, i64::from(pat));
+                    hit = Some(match hit {
+                        Some(prev) => self.b.ins().bor(prev, eq),
+                        None => eq,
+                    });
+                }
+                let Some(matched) = hit else {
+                    continue;
+                };
+                let arm_blk = self.b.create_block();
+                let next_blk = self.b.create_block();
+                self.b.ins().brif(matched, arm_blk, &[], next_blk, &[]);
+                self.b.switch_to_block(arm_blk);
+                self.b.seal_block(arm_blk);
+                self.block(&arm.body);
+                let args: Vec<BlockArg> = self
+                    .words(&arm.result)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                self.b.ins().jump(join_blk, &args);
+                self.b.switch_to_block(next_blk);
+                self.b.seal_block(next_blk);
+            }
+            self.block(&otherwise.body);
+            let def_args: Vec<BlockArg> = self
+                .words(&otherwise.result)
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            self.b.ins().jump(join_blk, &def_args);
+            self.b.switch_to_block(join_blk);
+            self.b.seal_block(join_blk);
+            return self.b.block_params(join_blk).to_vec();
+        }
         let saved_mask = self.active_mask;
         let saved_pred = self.predicated;
         self.predicated = true;
-        let res_tys = v4_types(self.module, ty);
         let mut remaining = saved_mask;
         let mut acc: Vec<Value> = res_tys.iter().map(|&t| self.zero_vec_for(t)).collect();
 
@@ -2572,10 +3423,78 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         until: Option<&entelechy_ir::Block>,
         body: &entelechy_ir::Block,
     ) -> Vec<Value> {
+        let counting = self.budget.is_some();
+        let carried_tys = v4_types(self.module, ty);
+        let init_words = self.words(init);
+
+        // Fast path: uniform fixed/bounded loop with no `until` condition
+        // (e.g. Jump Flood `loop 9`, Gaussian blur, 3DGS composite, fixed
+        // raymarch). All active lanes execute identical iteration counts,
+        // eliminating per-iteration `loop_mask`, `vselect` merging, `vany_true`,
+        // and keeping `predicated` unchanged so Octagon safety facts survive!
+        let uniform_bound = bound.is_none_or(|b| self.uniform_vals.contains(&b.0));
+        if until.is_none() && uniform_bound {
+            let zero_i = self.i32c(0);
+            let limit = match bound {
+                Some(b_id) => {
+                    let bv = self.words(b_id)[0];
+                    let s = self.b.ins().extractlane(bv, 0);
+                    let max_c = self.i32c(i64::from(count));
+                    let lo = self.b.ins().smax(s, zero_i);
+                    self.b.ins().smin(lo, max_c)
+                }
+                None => self.i32c(i64::from(count)),
+            };
+            let header = self.b.create_block();
+            let exit = self.b.create_block();
+            for &t in &carried_tys {
+                self.b.append_block_param(header, t);
+                self.b.append_block_param(exit, t);
+            }
+            self.b.append_block_param(header, types::I32);
+
+            let mut init_args: Vec<BlockArg> = init_words.iter().map(|&v| v.into()).collect();
+            let exit_init_args = init_args.clone();
+            init_args.push(zero_i.into());
+            let runs = self.b.ins().icmp(IntCC::SignedGreaterThan, limit, zero_i);
+            self.b
+                .ins()
+                .brif(runs, header, &init_args, exit, &exit_init_args);
+
+            self.b.switch_to_block(header);
+            let hparams = self.b.block_params(header).to_vec();
+            let n = carried_tys.len();
+            let carried = hparams[..n].to_vec();
+            let iter = hparams[n];
+            let iter_v4 = self.b.ins().splat(types::I32X4, iter);
+            self.loops.push((carried, iter_v4));
+            self.block(&body.body);
+            let body_next = self.words(&body.result);
+            self.loops.pop();
+
+            let next_iter = self.b.ins().iadd_imm(iter, 1);
+            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next_iter, limit);
+            let exit_args: Vec<BlockArg> = body_next.iter().map(|&v| v.into()).collect();
+            let mut again_args = exit_args.clone();
+            again_args.push(next_iter.into());
+            self.b
+                .ins()
+                .brif(more, header, &again_args, exit, &exit_args);
+            self.b.seal_block(header);
+
+            self.b.switch_to_block(exit);
+            self.b.seal_block(exit);
+            if counting {
+                let lim_v4 = self.b.ins().splat(types::I32X4, limit);
+                let masked = self.b.ins().band(lim_v4, self.active_mask);
+                self.ran.insert(id.0, masked);
+            }
+            return self.b.block_params(exit).to_vec();
+        }
+
         let saved_mask = self.active_mask;
         let saved_pred = self.predicated;
         self.predicated = true;
-        let counting = self.budget.is_some();
         let zero_v = self.i32x4c(0);
         let count_v = self.i32x4c(i64::from(count));
         let limit_v = match bound {
@@ -2588,8 +3507,6 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         };
         let runs_v = self.b.ins().icmp(IntCC::SignedGreaterThan, limit_v, zero_v);
         let init_mask = self.b.ins().band(saved_mask, runs_v);
-        let carried_tys = v4_types(self.module, ty);
-        let init_words = self.words(init);
 
         let header = self.b.create_block();
         let body_blk = self.b.create_block();
@@ -2732,25 +3649,66 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 fx.trap_if_mask(ov_mask);
                 diff
             }),
-            BinaryOp::Mul if int_like => self.zip2(&wa, &wb, |fx, x, y| {
-                let mut res = fx.i32x4c(0);
-                let mut any_ov = fx.i32c(0);
-                for lane in 0..4u8 {
-                    let sx = fx.b.ins().extractlane(x, lane);
-                    let sy = fx.b.ins().extractlane(y, lane);
-                    let sm = fx.b.ins().extractlane(fx.active_mask, lane);
-                    let (v, ov) = fx.b.ins().smul_overflow(sx, sy);
-                    let ov_i = fx.b.ins().uextend(types::I32, ov);
-                    let masked_ov = fx.b.ins().band(ov_i, sm);
-                    any_ov = fx.b.ins().bor(any_ov, masked_ov);
-                    res = fx.b.ins().insertlane(res, v, lane);
-                }
-                fx.trap_if_scalar(any_ov);
-                res
-            }),
+            BinaryOp::Mul if int_like => {
+                let both_uniform =
+                    self.uniform_vals.contains(&a.0) && self.uniform_vals.contains(&b.0);
+                self.zip2(&wa, &wb, |fx, x, y| {
+                    if both_uniform {
+                        let sx = fx.b.ins().extractlane(x, 0);
+                        let sy = fx.b.ins().extractlane(y, 0);
+                        let (v, ov) = fx.b.ins().smul_overflow(sx, sy);
+                        let any_act = fx.b.ins().vany_true(fx.active_mask);
+                        let bad = fx.b.ins().band(ov, any_act);
+                        let bad_i = fx.b.ins().uextend(types::I32, bad);
+                        fx.trap_if_scalar(bad_i);
+                        return fx.b.ins().splat(types::I32X4, v);
+                    }
+                    let mut res = fx.i32x4c(0);
+                    let mut any_ov = fx.i32c(0);
+                    for lane in 0..4u8 {
+                        let sx = fx.b.ins().extractlane(x, lane);
+                        let sy = fx.b.ins().extractlane(y, lane);
+                        let sm = fx.b.ins().extractlane(fx.active_mask, lane);
+                        let (v, ov) = fx.b.ins().smul_overflow(sx, sy);
+                        let ov_i = fx.b.ins().uextend(types::I32, ov);
+                        let masked_ov = fx.b.ins().band(ov_i, sm);
+                        any_ov = fx.b.ins().bor(any_ov, masked_ov);
+                        res = fx.b.ins().insertlane(res, v, lane);
+                    }
+                    fx.trap_if_scalar(any_ov);
+                    res
+                })
+            }
             BinaryOp::Div | BinaryOp::Rem if int_like => {
                 let safe = !self.predicated && self.safety.safe_div_rem.contains(&id);
+                let both_uniform =
+                    self.uniform_vals.contains(&a.0) && self.uniform_vals.contains(&b.0);
                 self.zip2(&wa, &wb, |fx, x, y| {
+                    if both_uniform {
+                        let sx = fx.b.ins().extractlane(x, 0);
+                        let sy = fx.b.ins().extractlane(y, 0);
+                        let divisor = if safe {
+                            sy
+                        } else {
+                            let one = fx.i32c(1);
+                            let zero = fx.b.ins().icmp_imm(IntCC::Equal, sy, 0);
+                            let is_min = fx.b.ins().icmp_imm(IntCC::Equal, sx, i64::from(i32::MIN));
+                            let minus1 = fx.b.ins().icmp_imm(IntCC::Equal, sy, -1);
+                            let ov = fx.b.ins().band(is_min, minus1);
+                            let bad = fx.b.ins().bor(zero, ov);
+                            let any_act = fx.b.ins().vany_true(fx.active_mask);
+                            let masked = fx.b.ins().band(bad, any_act);
+                            let bad_i = fx.b.ins().uextend(types::I32, masked);
+                            fx.trap_if_scalar(bad_i);
+                            fx.b.ins().select(bad, one, sy)
+                        };
+                        let q = if op == BinaryOp::Div {
+                            fx.b.ins().sdiv(sx, divisor)
+                        } else {
+                            fx.b.ins().srem(sx, divisor)
+                        };
+                        return fx.b.ins().splat(types::I32X4, q);
+                    }
                     let mut res = fx.i32x4c(0);
                     let mut any_bad = fx.i32c(0);
                     let one = fx.i32c(1);
@@ -2792,7 +3750,9 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                     _ => fx.b.ins().fdiv(x, y),
                 })
             }
-            BinaryOp::Rem => self.zip2(&wa, &wb, |fx, x, y| fx.binary_math4(BINARY4_FMOD, x, y)),
+            BinaryOp::Rem => self.zip2(&wa, &wb, |fx, x, y| {
+                fx.binary_math4(fx.scalar_fmodf, fx.fmod4f, a, b, x, y)
+            }),
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
                 let cmp = if ta.is_int_kind() {
                     let cc = match op {
@@ -2839,21 +3799,36 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             BinaryOp::BitAnd => self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().band(x, y)),
             BinaryOp::BitOr => self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().bor(x, y)),
             BinaryOp::BitXor => self.zip2(&wa, &wb, |fx, x, y| fx.b.ins().bxor(x, y)),
-            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => self.zip2(&wa, &wb, |fx, x, y| {
-                let mut res = fx.i32x4c(0);
-                for lane in 0..4u8 {
-                    let sx = fx.b.ins().extractlane(x, lane);
-                    let sy = fx.b.ins().extractlane(y, lane);
-                    let c = fx.b.ins().band_imm(sy, 31);
-                    let r = match op {
-                        BinaryOp::Shl => fx.b.ins().ishl(sx, c),
-                        BinaryOp::Shr => fx.b.ins().sshr(sx, c),
-                        _ => fx.b.ins().ushr(sx, c),
-                    };
-                    res = fx.b.ins().insertlane(res, r, lane);
-                }
-                res
-            }),
+            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => {
+                let both_uniform =
+                    self.uniform_vals.contains(&a.0) && self.uniform_vals.contains(&b.0);
+                self.zip2(&wa, &wb, |fx, x, y| {
+                    if both_uniform {
+                        let sx = fx.b.ins().extractlane(x, 0);
+                        let sy = fx.b.ins().extractlane(y, 0);
+                        let c = fx.b.ins().band_imm(sy, 31);
+                        let r = match op {
+                            BinaryOp::Shl => fx.b.ins().ishl(sx, c),
+                            BinaryOp::Shr => fx.b.ins().sshr(sx, c),
+                            _ => fx.b.ins().ushr(sx, c),
+                        };
+                        return fx.b.ins().splat(types::I32X4, r);
+                    }
+                    let mut res = fx.i32x4c(0);
+                    for lane in 0..4u8 {
+                        let sx = fx.b.ins().extractlane(x, lane);
+                        let sy = fx.b.ins().extractlane(y, lane);
+                        let c = fx.b.ins().band_imm(sy, 31);
+                        let r = match op {
+                            BinaryOp::Shl => fx.b.ins().ishl(sx, c),
+                            BinaryOp::Shr => fx.b.ins().sshr(sx, c),
+                            _ => fx.b.ins().ushr(sx, c),
+                        };
+                        res = fx.b.ins().insertlane(res, r, lane);
+                    }
+                    res
+                })
+            }
         }
     }
 
@@ -3006,24 +3981,31 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 let rest = fx.b.ins().fsub(three, twice);
                 fx.b.ins().fmul(tt, rest)
             }),
-            Intrinsic::Sin => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_SIN, v)),
-            Intrinsic::Cos => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_COS, v)),
-            Intrinsic::Tan => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_TAN, v)),
-            Intrinsic::Asin => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_ASIN, v)),
-            Intrinsic::Acos => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_ACOS, v)),
-            Intrinsic::Atan => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_ATAN, v)),
-            Intrinsic::Exp => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_EXP, v)),
-            Intrinsic::Log => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_LOG, v)),
-            Intrinsic::Exp2 => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_EXP2, v)),
-            Intrinsic::Log2 => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_LOG2, v)),
-            Intrinsic::Sinh => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_SINH, v)),
-            Intrinsic::Cosh => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_COSH, v)),
-            Intrinsic::Tanh => map1(self, &mut |fx, v| fx.unary_math4(UNARY4_TANH, v)),
-            Intrinsic::Pow => {
-                self.zip2(&w[0], &w[1], |fx, x, y| fx.binary_math4(BINARY4_POW, x, y))
-            }
+            Intrinsic::Sin
+            | Intrinsic::Cos
+            | Intrinsic::Tan
+            | Intrinsic::Asin
+            | Intrinsic::Acos
+            | Intrinsic::Atan
+            | Intrinsic::Exp
+            | Intrinsic::Log
+            | Intrinsic::Exp2
+            | Intrinsic::Log2
+            | Intrinsic::Sinh
+            | Intrinsic::Cosh
+            | Intrinsic::Tanh => map1(self, &mut |fx, v| fx.unary_math4(intrinsic, &args[0], v)),
+            Intrinsic::Pow => self.zip2(&w[0], &w[1], |fx, x, y| {
+                fx.binary_math4(fx.scalar_powf, fx.pow4f, &args[0], &args[1], x, y)
+            }),
             Intrinsic::Atan2 => {
-                vec![self.binary_math4(BINARY4_ATAN2, w[0][0], w[1][0])]
+                vec![self.binary_math4(
+                    self.scalar_atan2f,
+                    self.atan2_4f,
+                    &args[0],
+                    &args[1],
+                    w[0][0],
+                    w[1][0],
+                )]
             }
             Intrinsic::ToDouble | Intrinsic::ToLong => unreachable!("filtered by can_vectorize"),
         }

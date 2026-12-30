@@ -2419,112 +2419,71 @@ extern "C" fn entelechy_jit_half(h: u32) -> u32 {
     entelechy_abi::encoding::f16_to_f32(h)
 }
 
-/// 4-lane batched unary transcendental helper matching `entelechy-cpu`
-/// bit-for-bit with 4× fewer ABI transitions.
 #[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn entelechy_jit_unary4f(op: u32, input: *const f32, output: *mut f32) {
-    let inp = unsafe { &*(input as *const [f32; 4]) };
-    let out = unsafe { &mut *(output as *mut [f32; 4]) };
-    match op as i64 {
-        simd::UNARY4_SIN => {
-            for k in 0..4 {
-                out[k] = inp[k].sin();
+macro_rules! unary_math4 {
+    ($($name:ident => $method:ident),* $(,)?) => {
+        $(
+            /// Direct in-place 4-lane `f32` math matching `entelechy-cpu`
+            /// bit-for-bit with one pointer argument and zero tag dispatch.
+            unsafe extern "C" fn $name(lanes: *mut f32) {
+                let v = unsafe { &mut *(lanes as *mut [f32; 4]) };
+                v[0] = v[0].$method();
+                v[1] = v[1].$method();
+                v[2] = v[2].$method();
+                v[3] = v[3].$method();
             }
-        }
-        simd::UNARY4_COS => {
-            for k in 0..4 {
-                out[k] = inp[k].cos();
-            }
-        }
-        simd::UNARY4_TAN => {
-            for k in 0..4 {
-                out[k] = inp[k].tan();
-            }
-        }
-        simd::UNARY4_ASIN => {
-            for k in 0..4 {
-                out[k] = inp[k].asin();
-            }
-        }
-        simd::UNARY4_ACOS => {
-            for k in 0..4 {
-                out[k] = inp[k].acos();
-            }
-        }
-        simd::UNARY4_ATAN => {
-            for k in 0..4 {
-                out[k] = inp[k].atan();
-            }
-        }
-        simd::UNARY4_EXP => {
-            for k in 0..4 {
-                out[k] = inp[k].exp();
-            }
-        }
-        simd::UNARY4_LOG => {
-            for k in 0..4 {
-                out[k] = inp[k].ln();
-            }
-        }
-        simd::UNARY4_EXP2 => {
-            for k in 0..4 {
-                out[k] = inp[k].exp2();
-            }
-        }
-        simd::UNARY4_LOG2 => {
-            for k in 0..4 {
-                out[k] = inp[k].log2();
-            }
-        }
-        simd::UNARY4_SINH => {
-            for k in 0..4 {
-                out[k] = inp[k].sinh();
-            }
-        }
-        simd::UNARY4_COSH => {
-            for k in 0..4 {
-                out[k] = inp[k].cosh();
-            }
-        }
-        simd::UNARY4_TANH => {
-            for k in 0..4 {
-                out[k] = inp[k].tanh();
-            }
-        }
-        _ => *out = [0.0; 4],
-    }
+        )*
+    };
 }
 
-/// 4-lane batched binary transcendental helper matching `entelechy-cpu`
-/// bit-for-bit.
 #[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn entelechy_jit_binary4f(
-    op: u32,
-    a: *const f32,
-    b: *const f32,
-    output: *mut f32,
-) {
-    let va = unsafe { &*(a as *const [f32; 4]) };
+unary_math4! {
+    entelechy_jit_sin4f => sin,
+    entelechy_jit_cos4f => cos,
+    entelechy_jit_tan4f => tan,
+    entelechy_jit_asin4f => asin,
+    entelechy_jit_acos4f => acos,
+    entelechy_jit_atan4f => atan,
+    entelechy_jit_exp4f => exp,
+    entelechy_jit_log4f => ln,
+    entelechy_jit_exp2_4f => exp2,
+    entelechy_jit_log2_4f => log2,
+    entelechy_jit_sinh4f => sinh,
+    entelechy_jit_cosh4f => cosh,
+    entelechy_jit_tanh4f => tanh,
+}
+
+/// Direct in-place 4-lane `powf` matching `entelechy-cpu` bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
+    let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
-    let out = unsafe { &mut *(output as *mut [f32; 4]) };
-    match op as i64 {
-        simd::BINARY4_POW => {
-            for k in 0..4 {
-                out[k] = va[k].powf(vb[k]);
-            }
-        }
-        simd::BINARY4_ATAN2 => {
-            for k in 0..4 {
-                out[k] = va[k].atan2(vb[k]);
-            }
-        }
-        simd::BINARY4_FMOD => {
-            for k in 0..4 {
-                out[k] = va[k] % vb[k];
-            }
-        }
-        _ => *out = [0.0; 4],
-    }
+    va[0] = va[0].powf(vb[0]);
+    va[1] = va[1].powf(vb[1]);
+    va[2] = va[2].powf(vb[2]);
+    va[3] = va[3].powf(vb[3]);
+}
+
+/// Direct in-place 4-lane `atan2f` matching `entelechy-cpu` bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
+    let va = unsafe { &mut *(a as *mut [f32; 4]) };
+    let vb = unsafe { &*(b as *const [f32; 4]) };
+    va[0] = va[0].atan2(vb[0]);
+    va[1] = va[1].atan2(vb[1]);
+    va[2] = va[2].atan2(vb[2]);
+    va[3] = va[3].atan2(vb[3]);
+}
+
+/// Direct in-place 4-lane float remainder matching `entelechy-cpu` bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn entelechy_jit_fmod4f(a: *mut f32, b: *const f32) {
+    let va = unsafe { &mut *(a as *mut [f32; 4]) };
+    let vb = unsafe { &*(b as *const [f32; 4]) };
+    va[0] %= vb[0];
+    va[1] %= vb[1];
+    va[2] %= vb[2];
+    va[3] %= vb[3];
 }
 
 /// The helpers by symbol name, for the JIT to import.
@@ -2568,12 +2527,40 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
         ("entelechy_jit_fmodf", entelechy_jit_fmodf as *const u8),
         ("entelechy_jit_half", entelechy_jit_half as *const u8),
         #[cfg(not(target_arch = "wasm32"))]
-        ("entelechy_jit_unary4f", entelechy_jit_unary4f as *const u8),
+        ("entelechy_jit_sin4f", entelechy_jit_sin4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_cos4f", entelechy_jit_cos4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_tan4f", entelechy_jit_tan4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_asin4f", entelechy_jit_asin4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_acos4f", entelechy_jit_acos4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_atan4f", entelechy_jit_atan4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_exp4f", entelechy_jit_exp4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_log4f", entelechy_jit_log4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_exp2_4f", entelechy_jit_exp2_4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_log2_4f", entelechy_jit_log2_4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_sinh4f", entelechy_jit_sinh4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_cosh4f", entelechy_jit_cosh4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_tanh4f", entelechy_jit_tanh4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_pow4f", entelechy_jit_pow4f as *const u8),
         #[cfg(not(target_arch = "wasm32"))]
         (
-            "entelechy_jit_binary4f",
-            entelechy_jit_binary4f as *const u8,
+            "entelechy_jit_atan2_4f",
+            entelechy_jit_atan2_4f as *const u8,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_fmod4f", entelechy_jit_fmod4f as *const u8),
         ("entelechy_jit_sin", entelechy_jit_sin as *const u8),
         ("entelechy_jit_cos", entelechy_jit_cos as *const u8),
         ("entelechy_jit_tan", entelechy_jit_tan as *const u8),
@@ -2878,6 +2865,163 @@ mod tests {
                 y: 2,
                 error: ArithmeticError::Overflow
             }
+        );
+    }
+
+    #[test]
+    fn phase5_simd_fast_paths_match_cpu_bit_for_bit() {
+        let jit = JitBackend::new().expect("jit");
+        // Exercises every Phase 5 fast path together on odd + edge dimensions:
+        // - Row-invariant hoisting (y-dependent trig, uniform At from Rows<Float>)
+        // - Uniform If, Match, and non-until Loop with uniform bound
+        // - Generalized lane-invariant-y Vec4 2D stencil (dynamic offset + OOB + NaN)
+        // - 4x4 AoS<->SoA SIMD transpose loads & stores (Vec4 + Vec3 + Vec2)
+        // - Row-aligned AtLinear zero-weight corner skipping + contiguous loads
+        // - Direct in-place 4-lane transcendentals (exp, sin, cos, pow, atan2, %)
+        let module = valid(
+            "kernel test.phase5_simd@1 {
+                requires { field.read; field.write; }
+                input grid4: Grid<Vec4>;
+                input state: Rows<Float>;
+                param mode: Int = 1;
+                param step: Float = 3.0;
+                output out4: Grid<Vec4>;
+                output out3: Grid<Vec3>;
+                fn row_gain(y: Float, s: Float) -> Float {
+                    return sin(y * 0.25 + s) * 0.5 + cos(s);
+                }
+                compute {
+                    let c = coord();
+                    let s0 = at(state, 0);
+                    let g = row_gain(c.y, s0);
+                    let mode_scale = match mode {
+                        0 => 0.5,
+                        1 => 1.25,
+                        _ => 2.0,
+                    };
+                    let branch_bias = if mode == 1 { g * mode_scale } else { -g };
+                    // Uniform-bound fixed loop with dynamic step stencil (Jump Flood style).
+                    let rounds = if mode == 0 { 2 } else { 3 };
+                    let acc = loop rounds with cur = sample(grid4) {
+                        let i = index();
+                        let off = vec2(step * float(i - 1), float(i - 1));
+                        let nb = at(grid4, c + off);
+                        let lin = at_linear(grid4, vec2(c.x + 0.5, c.y + 0.5));
+                        // Exercise edge/OOB/NaN lane clamping on dynamic uniform-y address.
+                        let bad_x = if int(c.x) == 5 { 0.0 / 0.0 } else { c.x - 2.0 };
+                        let edge = at(grid4, vec2(bad_x, c.y));
+                        cur * 0.5 + (nb + lin + edge) * 0.16
+                    };
+                    let r = exp(acc.x * 0.1) + sin(c.x * 0.3) + branch_bias;
+                    let gr = pow(abs(acc.y) + 0.25, 0.75) + cos(c.x * 0.2);
+                    let b = atan2(acc.z, acc.w + 0.5) + (c.x % 3.5);
+                    let a = acc.w + g;
+                    return { out4: vec4(r, gr, b, a), out3: vec3(r - b, gr * 0.5, a) };
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        // Width 19 exercises 4 full 4-wide quads (incl. border quads x=0..3 and
+        // x=12..15) PLUS 3 scalar tail elements (x=16..18).
+        let domain = Domain::Grid(19, 11);
+        let grid4_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]);
+        let rows_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]);
+        let grid4_words: Vec<u32> = (0..19 * 11 * 4)
+            .map(|i| (((i * 31 + 7) % 101) as f32 * 0.02 - 1.0).to_bits())
+            .collect();
+        let state_words = vec![0.37_f32.to_bits(), 1.25_f32.to_bits()];
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+
+        let mut host = entelechy_abi::Host::new(1 << 22);
+        let h_grid4 = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(grid4_schema, domain, grid4_words)
+                    .expect("grid4"),
+            )
+            .expect("adopt grid4");
+        let h_state = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(rows_schema, Domain::Rows(2), state_words)
+                    .expect("state"),
+            )
+            .expect("adopt state");
+
+        for (mode, step) in [(0, 1.0_f32), (1, 3.0_f32), (2, -2.0_f32)] {
+            let inv = Invocation {
+                inputs: vec![h_grid4, h_state],
+                params: vec![
+                    entelechy_abi::Value::Int(mode),
+                    entelechy_abi::Value::Float(step),
+                ],
+                context: entelechy_abi::Context::default(),
+                domain,
+            };
+            let j_outs = {
+                let mut scope = Scope::new(&mut host, all_caps);
+                jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                    .expect("jit run")
+            };
+            let c_outs = {
+                let mut scope = Scope::new(&mut host, all_caps);
+                entelechy_cpu::CpuBackend
+                    .execute(&module, &inv, &mut scope)
+                    .expect("cpu run")
+            };
+            for (jh, ch) in j_outs.into_iter().zip(c_outs) {
+                let jw = host.data(jh).expect("j").storage().to_vec();
+                let cw = host.data(ch).expect("c").storage().to_vec();
+                assert_eq!(jw, cw, "mode={mode} step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_uniform_key_and_button_queries_stay_lane_accurate() {
+        let jit = JitBackend::new().expect("jit");
+        let module = valid(
+            "kernel test.non_uniform_input@1 {
+                requires { field.write; input.read; }
+                output out: Grid<Int>;
+                compute {
+                    let ix = int(coord().x);
+                    let k = if key(ix) { 10 } else { 0 };
+                    let b = if button(ix) { 1 } else { 0 };
+                    return k + b;
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let domain = Domain::Grid(16, 2);
+        let mut ctx = entelechy_abi::Context::default();
+        ctx.input.set_key(1, true);
+        ctx.input.set_key(7, true);
+        ctx.input.set_key(13, true);
+        ctx.input.set_button(0, true);
+        ctx.input.set_button(2, true);
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let inv = Invocation {
+            inputs: vec![],
+            params: vec![],
+            context: ctx,
+            domain,
+        };
+        let j_out = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                .expect("jit run")[0]
+        };
+        let c_out = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            entelechy_cpu::CpuBackend
+                .execute(&module, &inv, &mut scope)
+                .expect("cpu run")[0]
+        };
+        assert_eq!(
+            host.data(j_out).expect("j").storage(),
+            host.data(c_out).expect("c").storage()
         );
     }
 }

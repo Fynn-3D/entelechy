@@ -49,8 +49,10 @@ pub(crate) struct Imports {
     pub(crate) atan2f: FuncId,
     pub(crate) fmodf: FuncId,
     pub(crate) half: FuncId,
-    pub(crate) unary4f: FuncId,
-    pub(crate) binary4f: FuncId,
+    pub(crate) unary4: Vec<(Intrinsic, FuncId)>,
+    pub(crate) pow4f: FuncId,
+    pub(crate) atan2_4f: FuncId,
+    pub(crate) fmod4f: FuncId,
     /// The same math on doubles.
     pub(crate) unary64: Vec<(Intrinsic, FuncId)>,
     pub(crate) pow: FuncId,
@@ -240,8 +242,8 @@ fn compile_once(
     let binary_sig = sig(&[f, f], &[f]);
     let unary64_sig = sig(&[types::F64], &[types::F64]);
     let binary64_sig = sig(&[types::F64, types::F64], &[types::F64]);
-    let unary4_sig = sig(&[i, ptr, ptr], &[]);
-    let binary4_sig = sig(&[i, ptr, ptr, ptr], &[]);
+    let unary4_sig = sig(&[ptr], &[]);
+    let binary4_sig = sig(&[ptr, ptr], &[]);
     let imports = Imports {
         linear: declare(&mut jit, "entelechy_jit_linear", &linear_sig)?,
         filtered: declare(&mut jit, "entelechy_jit_filtered", &filtered_sig)?,
@@ -273,8 +275,27 @@ fn compile_once(
         atan2f: declare(&mut jit, "entelechy_jit_atan2f", &binary_sig)?,
         fmodf: declare(&mut jit, "entelechy_jit_fmodf", &binary_sig)?,
         half: declare(&mut jit, "entelechy_jit_half", &sig(&[i], &[i]))?,
-        unary4f: declare(&mut jit, "entelechy_jit_unary4f", &unary4_sig)?,
-        binary4f: declare(&mut jit, "entelechy_jit_binary4f", &binary4_sig)?,
+        unary4: [
+            (Intrinsic::Sin, "entelechy_jit_sin4f"),
+            (Intrinsic::Cos, "entelechy_jit_cos4f"),
+            (Intrinsic::Tan, "entelechy_jit_tan4f"),
+            (Intrinsic::Asin, "entelechy_jit_asin4f"),
+            (Intrinsic::Acos, "entelechy_jit_acos4f"),
+            (Intrinsic::Atan, "entelechy_jit_atan4f"),
+            (Intrinsic::Exp, "entelechy_jit_exp4f"),
+            (Intrinsic::Log, "entelechy_jit_log4f"),
+            (Intrinsic::Exp2, "entelechy_jit_exp2_4f"),
+            (Intrinsic::Log2, "entelechy_jit_log2_4f"),
+            (Intrinsic::Sinh, "entelechy_jit_sinh4f"),
+            (Intrinsic::Cosh, "entelechy_jit_cosh4f"),
+            (Intrinsic::Tanh, "entelechy_jit_tanh4f"),
+        ]
+        .into_iter()
+        .map(|(intrinsic, name)| declare(&mut jit, name, &unary4_sig).map(|id| (intrinsic, id)))
+        .collect::<Result<Vec<_>, _>>()?,
+        pow4f: declare(&mut jit, "entelechy_jit_pow4f", &binary4_sig)?,
+        atan2_4f: declare(&mut jit, "entelechy_jit_atan2_4f", &binary4_sig)?,
+        fmod4f: declare(&mut jit, "entelechy_jit_fmod4f", &binary4_sig)?,
         unary64: [
             (Intrinsic::Sin, "entelechy_jit_sin"),
             (Intrinsic::Cos, "entelechy_jit_cos"),
@@ -1232,9 +1253,18 @@ impl<'a, 'b> Fx<'a, 'b> {
             entelechy_ir::Mode::Group { size } => Some(size),
             _ => None,
         };
+        let exit = self.b.create_block();
+        let mut row_hoisted = std::collections::HashSet::new();
         if group.is_none() {
+            // Skip pre-loop setup and row-invariant hoisting when `count == 0`.
+            let setup_block = self.b.create_block();
+            let non_empty = self.b.ins().icmp_imm(IntCC::NotEqual, count, 0);
+            self.b.ins().brif(non_empty, setup_block, &[], exit, &[]);
+            self.b.switch_to_block(setup_block);
+            self.b.seal_block(setup_block);
             self.settle_views(y, z);
             self.hoist_map_invariants(&function.body);
+            row_hoisted = self.hoist_row_invariants(&function.body, y, z);
         } else {
             self.may_fail = true;
         }
@@ -1243,7 +1273,6 @@ impl<'a, 'b> Fx<'a, 'b> {
         }
         let header = self.b.create_block();
         let body_block = self.b.create_block();
-        let exit = self.b.create_block();
         self.b.append_block_param(header, types::I32);
         self.b.append_block_param(header, self.ptr);
         // Where each input's first element is, for the run's first `x`.
@@ -1285,7 +1314,16 @@ impl<'a, 'b> Fx<'a, 'b> {
         if let Some(size) = group {
             self.open_lanes(size);
         }
-        self.block(&function.body);
+        if row_hoisted.is_empty() {
+            self.block(&function.body);
+        } else {
+            for instruction in &function.body {
+                if row_hoisted.contains(&instruction.id.0) {
+                    continue;
+                }
+                self.lower_and_record(instruction);
+            }
+        }
         let mut offset = 0i32;
         for result in &function.results {
             for word in self.values[result.0 as usize].clone() {
@@ -1365,20 +1403,94 @@ impl<'a, 'b> Fx<'a, 'b> {
 
     fn block(&mut self, instructions: &[Instruction]) {
         for instruction in instructions {
-            self.types[instruction.id.0 as usize] = instruction.ty;
-            let words = self.instruction(instruction);
-            self.values[instruction.id.0 as usize] = words;
-            self.note_constant(instruction);
-            let id = instruction.id.0;
-            // In memory already: a table, a constant record, or stored.
-            let in_memory = self.pointers.contains_key(&id)
-                || self.stored.contains_key(&id)
-                || (self.constants.contains_key(&id) && matches!(instruction.ty, Type::Struct(_)));
-            if self.indexed.contains(&id) && !in_memory {
-                let address = self.store_words(instruction.id);
-                self.stored.insert(id, address);
+            self.lower_and_record(instruction);
+        }
+    }
+
+    fn lower_and_record(&mut self, instruction: &Instruction) {
+        self.types[instruction.id.0 as usize] = instruction.ty;
+        let words = self.instruction(instruction);
+        self.values[instruction.id.0 as usize] = words;
+        self.note_constant(instruction);
+        let id = instruction.id.0;
+        // In memory already: a table, a constant record, or stored.
+        let in_memory = self.pointers.contains_key(&id)
+            || self.stored.contains_key(&id)
+            || (self.constants.contains_key(&id) && matches!(instruction.ty, Type::Struct(_)));
+        if self.indexed.contains(&id) && !in_memory {
+            let address = self.store_words(instruction.id);
+            self.stored.insert(id, address);
+        }
+    }
+
+    /// Computes and emits top-level pure, fault-free `x`-invariant instructions
+    /// once before `map_run`'s scanline loop (e.g. `at(state, 0)`, camera basis
+    /// `sin`/`cos`/`cross`/`normalize`, `coord().y`/`coord().z` row math).
+    fn hoist_row_invariants(
+        &mut self,
+        body: &[Instruction],
+        y: Value,
+        z: Value,
+    ) -> std::collections::HashSet<u32> {
+        let pure_fns = pure_row_inv_functions(self.module);
+        let mut row_inv = std::collections::HashSet::<u32>::new();
+        let mut coord_ids = std::collections::HashSet::<u32>::new();
+        let mut coord_yz = HashMap::<u32, u32>::new();
+        let mut hoisted = std::collections::HashSet::<u32>::new();
+        let mut total_words = 0usize;
+        const MAX_INST_WORDS: usize = 32;
+        const MAX_TOTAL_WORDS: usize = 128;
+
+        for inst in body {
+            let id = inst.id.0;
+            if matches!(inst.op, Op::Coord) {
+                coord_ids.insert(id);
+                continue;
+            }
+            if let Op::Extract(src, field @ (1 | 2)) = inst.op
+                && coord_ids.contains(&src.0)
+                && total_words < MAX_TOTAL_WORDS
+            {
+                row_inv.insert(id);
+                coord_yz.insert(id, field);
+                total_words += 1;
+                continue;
+            }
+            let nwords = word_types(self.module, inst.ty).len();
+            if nwords > MAX_INST_WORDS || total_words + nwords > MAX_TOTAL_WORDS {
+                continue;
+            }
+            if inst_is_row_invariant(inst, &row_inv, &pure_fns) {
+                row_inv.insert(id);
+                total_words += nwords;
             }
         }
+
+        if row_inv.is_empty() {
+            return hoisted;
+        }
+        let mut y_f32: Option<Value> = None;
+        let mut z_f32: Option<Value> = None;
+        for inst in body {
+            let id = inst.id.0;
+            if !row_inv.contains(&id) {
+                continue;
+            }
+            if let Some(&field) = coord_yz.get(&id) {
+                self.types[id as usize] = inst.ty;
+                let v = if field == 1 {
+                    *y_f32.get_or_insert_with(|| self.u32_to_f32(y))
+                } else {
+                    *z_f32.get_or_insert_with(|| self.u32_to_f32(z))
+                };
+                self.values[id as usize] = vec![v];
+                hoisted.insert(id);
+                continue;
+            }
+            self.lower_and_record(inst);
+            hoisted.insert(id);
+        }
+        hoisted
     }
 
     /// A value's words stored in a stack slot of their own, and its
@@ -1831,6 +1943,31 @@ impl<'a, 'b> Fx<'a, 'b> {
         self.settled_views.get(input as usize).copied().flatten()
     }
 
+    /// Multiplies element `index` by the input's byte stride using a
+    /// compile-time shift (`ishl_imm`) or constant multiply when known.
+    fn scale_element_bytes(&mut self, input: u32, index: Value, fallback: Value) -> Value {
+        let schema = &self.module.manifest.inputs[input as usize].ty.schema;
+        let stride = if schema.is_wide() {
+            Some((schema.value_words() * 4) as u64)
+        } else {
+            schema
+                .uniform_encoding()
+                .map(|enc| (schema.scalars().len() * enc.bytes()) as u64)
+        };
+        if let Some(stride) = stride
+            && stride > 0
+        {
+            if stride.is_power_of_two() {
+                return self
+                    .b
+                    .ins()
+                    .ishl_imm(index, i64::from(stride.trailing_zeros()));
+            }
+            return self.b.ins().imul_imm(index, stride as i64);
+        }
+        self.b.ins().imul(index, fallback)
+    }
+
     /// One element of an input, loaded inline: extent and stride from the
     /// view, the element clamped exactly as `entelechy_jit_sample` and
     /// `entelechy_jit_read_rows` clamp.
@@ -1856,7 +1993,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 (words, bytes)
             }
         };
-        let bytes = self.b.ins().imul(index, element);
+        let bytes = self.scale_element_bytes(input, index, element);
         let offset = self.b.ins().uextend(self.ptr, bytes);
         let at = self.b.ins().iadd(words, offset);
         self.field_loads(input, at, ty, tys)
@@ -1960,7 +2097,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 (words, bytes)
             }
         };
-        let bytes = self.b.ins().imul(index, element);
+        let bytes = self.scale_element_bytes(input, index, element);
         let total = self.b.ins().iadd(bytes, within);
         let offset = self.b.ins().uextend(self.ptr, total);
         let at = self.b.ins().iadd(words, offset);
@@ -2055,11 +2192,10 @@ impl<'a, 'b> Fx<'a, 'b> {
             }
         };
         let axis = |fx: &mut Self, v: Value, last: Value| {
-            let zero = fx.f32c(0.0);
-            let nan = fx.is_nan(v);
-            let v = fx.b.ins().select(nan, zero, v);
+            // `floor(NaN)` is `NaN`, and `fcvt_to_uint_sat` maps `NaN`, `-Inf`,
+            // and negative values to `0`, and values past `last` saturate to
+            // `u32::MAX` then clamp to `last` via `umin`.
             let floored = fx.b.ins().floor(v);
-            // Saturating: below zero is zero, past the largest the largest.
             let whole = fx.b.ins().fcvt_to_uint_sat(types::I32, floored);
             fx.b.ins().umin(whole, last)
         };
@@ -2462,6 +2598,21 @@ impl<'a, 'b> Fx<'a, 'b> {
             } => {
                 let cond_word = self.words(condition)[0];
                 let cond = self.cond_of(cond_word);
+                // Convert tiny pure, fault-free `if`/`else` chains (including
+                // DDA raymarch selects and short-circuit `&&`/`||` checks)
+                // into straight-line `select` (`csel`/`fcsel`/`cmov`) to
+                // eliminate branch mispredictions inside tight loops.
+                if scalar_if_is_select_safe(&then.body, &otherwise.body) {
+                    self.block(&then.body);
+                    let then_words = self.words(&then.result);
+                    self.block(&otherwise.body);
+                    let else_words = self.words(&otherwise.result);
+                    return then_words
+                        .into_iter()
+                        .zip(else_words)
+                        .map(|(t, e)| self.b.ins().select(cond, t, e))
+                        .collect();
+                }
                 let then_block = self.b.create_block();
                 let else_block = self.b.create_block();
                 let join = self.b.create_block();
@@ -3409,6 +3560,197 @@ fn instruction_reads_wide(fx: &Fx<'_, '_>, op: &Op) -> bool {
     match op {
         Op::Extract(source, _) => holds_wide(fx.module, fx.ty(source)),
         _ => false,
+    }
+}
+
+/// Whether both arms of a scalar `Op::If` are leaf-only, tiny (`<= 2` ops
+/// per arm), strictly pure, fault-free, memory-free, and call-free so lowering
+/// to `select` (`csel`/`fcsel`/`cmov`) avoids branch mispredictions without
+/// ever executing dead heavy work on coherent outer branches.
+fn scalar_if_is_select_safe(then_body: &[Instruction], else_body: &[Instruction]) -> bool {
+    if then_body.len() > 2 || else_body.len() > 2 {
+        return false;
+    }
+    let arm_safe = |body: &[Instruction]| {
+        body.iter().all(|inst| {
+            !op_can_fail(inst.ty, &inst.op)
+                && matches!(
+                    &inst.op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Arg(_)
+                        | Op::Carried
+                        | Op::Index
+                        | Op::Unary(..)
+                        | Op::Binary(..)
+                        | Op::Construct(_)
+                        | Op::Extract(..)
+                        | Op::Intrinsic(
+                            Intrinsic::Abs
+                                | Intrinsic::Sign
+                                | Intrinsic::Floor
+                                | Intrinsic::Ceil
+                                | Intrinsic::Round
+                                | Intrinsic::Trunc
+                                | Intrinsic::Fract
+                                | Intrinsic::Min
+                                | Intrinsic::Max
+                                | Intrinsic::Clamp
+                                | Intrinsic::Mix
+                                | Intrinsic::Step
+                                | Intrinsic::Fma
+                                | Intrinsic::ToFloat
+                                | Intrinsic::ToInt
+                                | Intrinsic::ToDouble
+                                | Intrinsic::ToLong
+                                | Intrinsic::Bits
+                                | Intrinsic::FromBits
+                                | Intrinsic::AddWrap
+                                | Intrinsic::SubWrap
+                                | Intrinsic::MulWrap
+                                | Intrinsic::Ult
+                                | Intrinsic::StopGrad,
+                            _,
+                        )
+                )
+        })
+    };
+    arm_safe(then_body) && arm_safe(else_body)
+}
+
+/// Whether an instruction can trigger a runtime arithmetic fault.
+pub(crate) fn op_can_fail(ty: Type, op: &Op) -> bool {
+    match op {
+        Op::Unary(UnaryOp::Neg, _) => ty.is_int_kind(),
+        Op::Binary(
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+            _,
+            _,
+        ) => ty.is_int_kind(),
+        Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => true,
+        _ => false,
+    }
+}
+
+/// Computes which helper functions in `module.functions` are pure, fault-free,
+/// loop-free, and independent of per-element `x` coordinates (`Coord`/`Element`/
+/// `Sample`/`Part{at:None}`), so calls with row-invariant arguments can hoist
+/// out of `map_run`'s scanline loop.
+pub(crate) fn pure_row_inv_functions(module: &Module) -> Vec<bool> {
+    fn body_pure(body: &[Instruction], pure_fns: &[bool]) -> bool {
+        for inst in body {
+            if op_can_fail(inst.ty, &inst.op) {
+                return false;
+            }
+            match &inst.op {
+                Op::Coord
+                | Op::Element
+                | Op::Sample(_)
+                | Op::Part { at: None, .. }
+                | Op::Lane
+                | Op::Carried
+                | Op::Index
+                | Op::Put(..)
+                | Op::Emit(_)
+                | Op::Spend(_)
+                | Op::Look
+                | Op::Exchange(..)
+                | Op::Loop { .. }
+                | Op::Each { .. }
+                | Op::Lanes { .. } => return false,
+                Op::Call(callee, _) => {
+                    if !pure_fns.get(*callee as usize).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                op => {
+                    if !op.blocks().iter().all(|b| body_pure(&b.body, pure_fns)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    let mut pure = Vec::with_capacity(module.functions.len());
+    for func in &module.functions {
+        let ok = body_pure(&func.body, &pure);
+        pure.push(ok);
+    }
+    pure
+}
+
+/// Whether `inst` is pure, fault-free, and depends only on values in `known`
+/// (safe to evaluate once per scanline before `map_run`'s `x` loop).
+pub(crate) fn inst_is_row_invariant(
+    inst: &Instruction,
+    known: &std::collections::HashSet<u32>,
+    pure_fns: &[bool],
+) -> bool {
+    fn block_ok(
+        block: &entelechy_ir::Block,
+        outer: &std::collections::HashSet<u32>,
+        pure_fns: &[bool],
+    ) -> bool {
+        let mut local = outer.clone();
+        for inner in &block.body {
+            if !inst_is_row_invariant(inner, &local, pure_fns) {
+                return false;
+            }
+            local.insert(inner.id.0);
+        }
+        local.contains(&block.result.0)
+    }
+    if op_can_fail(inst.ty, &inst.op) {
+        return false;
+    }
+    match &inst.op {
+        Op::Coord
+        | Op::Element
+        | Op::Sample(_)
+        | Op::Part { at: None, .. }
+        | Op::Lane
+        | Op::Carried
+        | Op::Index
+        | Op::Put(..)
+        | Op::Emit(_)
+        | Op::Spend(_)
+        | Op::Look
+        | Op::Exchange(..)
+        | Op::Loop { .. }
+        | Op::Each { .. }
+        | Op::Lanes { .. } => false,
+        Op::Call(callee, args) => {
+            pure_fns.get(*callee as usize).copied().unwrap_or(false)
+                && args.iter().all(|a| known.contains(&a.0))
+        }
+        Op::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            known.contains(&condition.0)
+                && block_ok(then, known, pure_fns)
+                && block_ok(otherwise, known, pure_fns)
+        }
+        Op::Match {
+            scrutinee,
+            arms,
+            otherwise,
+        } => {
+            known.contains(&scrutinee.0)
+                && arms.iter().all(|(_, b)| block_ok(b, known, pure_fns))
+                && block_ok(otherwise, known, pure_fns)
+        }
+        op => {
+            let mut all_known = true;
+            op.for_each_operand(|v| {
+                if !known.contains(&v.0) {
+                    all_known = false;
+                }
+            });
+            all_known
+        }
     }
 }
 
