@@ -1,0 +1,1928 @@
+use std::collections::HashMap;
+
+use super::dispatch::{execute_protocol_line, execute_protocol_line_with_history};
+use super::fields::FieldVal;
+use super::meta::node_port_counts;
+use super::*;
+use entelechy_session::{Limits, Memory};
+
+const TARGET_SCENE: &str = r#"
+param gain: Float = 0.25;
+
+node main: kernel {
+    requires { field.write; }
+    param gain: Float = gain;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute {
+        return vec4(gain, 0.5, 0.75, 1.0);
+    }
+}
+output result <- main.result;
+"#;
+
+const SHELL_SCENE: &str = r#"
+struct ParamRow {
+    index: Int;
+    valid: Bool;
+    value: Float;
+}
+
+struct StatusRow {
+    loaded: Bool;
+    param_count: Int;
+    node_count: Int;
+}
+
+input world: Image = stage;
+input params: Rows<ParamRow> = "__world__/params.json";
+input status: Rows<StatusRow> = "__world__/status.json";
+input reply: Rows<Int> = protocol;
+input cmd_text: Rows<Int> = text "{\"id\":1,\"op\":\"param\",\"name\":\"gain\",\"value\":0.75}";
+
+node c: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    input params: Rows<ParamRow> <- params;
+    input status: Rows<StatusRow> <- status;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute {
+        let p = sample(world);
+        let first_val = at(params, 0).value;
+        let pcount = float(at(status, 0).param_count);
+        let xy = coord();
+        if xy.x < 0.5 && xy.y < 0.5 {
+            return vec4(p.x, first_val, pcount, 1.0);
+        }
+        return p;
+    }
+}
+
+node r: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 6;
+    compute {
+        let i = element();
+        if i == 0 { return 1.0; }
+        if i == 1 { return 0.0; }
+        if i == 2 { return 10.0; }
+        if i == 3 { return 20.0; }
+        if i == 4 { return 640.0; }
+        return 480.0;
+    }
+}
+
+node cmd: kernel {
+    requires { field.read; field.write; }
+    input reply: Rows<Int> <- reply;
+    input payload: Rows<Int> <- cmd_text;
+    output result: Rows<Int>;
+    domain = count(payload) + 1;
+    compute {
+        let i = element();
+        if at(reply, 0) != 0 || i >= size(payload) {
+            return 0;
+        }
+        return at(payload, i);
+    }
+}
+
+output result <- c.result;
+output route <- r.result to stage;
+output protocol_cmd <- cmd.result to protocol;
+"#;
+
+fn make_memory_scene(path: &str, text: &str) -> Arc<Memory> {
+    let mem = Arc::new(Memory::default());
+    mem.put(Path::new(path), text.as_bytes().to_vec());
+    mem
+}
+
+#[test]
+fn shell_bridges_picture_virtual_tables_routing_and_protocol_mutation() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+    assert!(target.graph().is_some(), "target scene must load");
+
+    let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open shell");
+    assert!(
+        bridge.session().graph().is_some(),
+        "shell scene must load: {:?} / {:?}",
+        bridge.session().why_no_scene(),
+        bridge.last_error
+    );
+
+    let ctx = Context::default();
+    let view = View {
+        window: [800.0, 600.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    // Frame 1: target renders gain=0.25 -> Shell sees 0.25 + params.json + status.json,
+    // emits route, and emits `param` mutation setting gain=0.75.
+    let r1 = target.evaluate(&ctx).expect("target frame 1");
+    let p1 = target.picture_of(&r1).expect("target picture 1");
+    let step1 = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p1),
+        &ctx,
+        TargetMeta {
+            world_size: (8, 8),
+            ..Default::default()
+        },
+    );
+    match step1 {
+        ShellStepOutcome::Rendered {
+            picture, mutated, ..
+        } => {
+            assert!(mutated, "shell must have mutated target param");
+            let img = bridge.session_mut().picture(picture).expect("shell img 1");
+            let px = img.pixels()[0];
+            assert!((px[0] - 0.25).abs() < 1e-4, "stage image red = {}", px[0]);
+            assert!((px[1] - 0.25).abs() < 1e-4, "params.json value = {}", px[1]);
+            assert!(
+                (px[2] - 1.0).abs() < 1e-4,
+                "status.json param_count = {}",
+                px[2]
+            );
+        }
+        ShellStepOutcome::Fallback { new_error } => {
+            panic!("unexpected fallback on frame 1: {new_error:?}")
+        }
+        ShellStepOutcome::Inactive => panic!("unexpected inactive"),
+    }
+
+    // Verify `to stage` routing and coordinate remapping.
+    let route = bridge.route();
+    assert!(route.capture_pointer);
+    assert!(!route.capture_keyboard);
+    assert_eq!(route.viewport, Some([10.0, 20.0, 640.0, 480.0]));
+    assert_eq!(bridge.map_target_pointer(110.0, 120.0), (100.0, 100.0));
+    assert_eq!(bridge.target_view(view).window, [640.0, 480.0]);
+
+    // Frame 2: target now evaluates with gain=0.75! Shell receives updated stage image
+    // AND updated `__world__/params.json`, and stops emitting command since reply arrived.
+    let r2 = target.evaluate(&ctx).expect("target frame 2");
+    let p2 = target.picture_of(&r2).expect("target picture 2");
+    let step2 = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p2),
+        &ctx,
+        TargetMeta {
+            world_size: (8, 8),
+            ..Default::default()
+        },
+    );
+    match step2 {
+        ShellStepOutcome::Rendered {
+            picture, mutated, ..
+        } => {
+            assert!(!mutated, "reply arrived so commander must stop emitting");
+            let img = bridge.session_mut().picture(picture).expect("shell img 2");
+            let px = img.pixels()[0];
+            assert!((px[0] - 0.75).abs() < 1e-4, "updated stage red = {}", px[0]);
+            assert!(
+                (px[1] - 0.75).abs() < 1e-4,
+                "updated params.json = {}",
+                px[1]
+            );
+        }
+        other => panic!(
+            "expected rendered frame 2, got {}",
+            matches!(other, ShellStepOutcome::Inactive)
+        ),
+    }
+}
+
+#[test]
+fn shell_fault_falls_back_atomically_and_releases_routing() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let broken_store = make_memory_scene("/broken/scene.esn", "this is not valid esn {{{");
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, broken_store, Path::new("/broken/scene.esn"), None)
+            .expect("open broken shell");
+    // Seed a non-default route to ensure fallback resets it cleanly.
+    bridge.route = ShellRoute {
+        capture_pointer: true,
+        capture_keyboard: true,
+        viewport: Some([0.0, 0.0, 320.0, 240.0]),
+        cursor: 4,
+    };
+
+    let ctx = Context::default();
+    let view = View {
+        window: [800.0, 600.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let r = target.evaluate(&ctx).expect("target frame");
+    let p = target.picture_of(&r).expect("target picture");
+    let outcome = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p),
+        &ctx,
+        TargetMeta::default(),
+    );
+    assert!(matches!(
+        outcome,
+        ShellStepOutcome::Fallback { new_error: Some(_) }
+    ));
+    assert_eq!(bridge.route(), ShellRoute::default());
+}
+
+#[test]
+fn shell_gpu_stage_image_transfers_zero_copy_without_host_readback() {
+    let limits = Limits {
+        small: 0,
+        ..Limits::default()
+    };
+    let Ok(warm) = Warm::open("gpu", limits) else {
+        return;
+    };
+    const GPU_TARGET: &str = r#"
+param gain: Float = 0.25;
+
+node main: kernel {
+    requires { field.write; }
+    param gain: Float = gain;
+    output result: Image;
+    domain = vec2(256, 256);
+    compute {
+        return vec4(gain, 0.5, 0.75, 1.0);
+    }
+}
+output result <- main.result;
+"#;
+    let target_store = make_memory_scene("/target/scene.esn", GPU_TARGET);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    const GPU_SHELL: &str = r#"
+input world: Image = stage;
+node inv: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    output result: Image;
+    domain = vec2(256, 256);
+    compute {
+        let p = sample(world);
+        return vec4(1.0 - p.x, p.y, p.z, 1.0);
+    }
+}
+output result <- inv.result;
+"#;
+    let shell_store = make_memory_scene("/gpu_shell/scene.esn", GPU_SHELL);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/gpu_shell/scene.esn"), None)
+            .expect("open gpu shell");
+
+    let ctx = Context::default();
+    let view = View {
+        window: [64.0, 64.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let r = target.evaluate(&ctx).expect("gpu target frame");
+    let p = target.picture_of(&r).expect("gpu target picture");
+
+    // Confirm target picture is resident on GPU (not in Host RAM).
+    assert!(
+        target.on_device(p).is_some(),
+        "target output must live on GPU"
+    );
+    assert!(
+        target.runtime().host().data(p).is_err(),
+        "target output must not be downloaded to Host RAM before shell step"
+    );
+
+    let step = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p),
+        &ctx,
+        TargetMeta::default(),
+    );
+    let shell_pic = match step {
+        ShellStepOutcome::Rendered { picture, .. } => picture,
+        ShellStepOutcome::Fallback { new_error } => {
+            panic!("unexpected gpu shell fallback: {new_error:?}")
+        }
+        ShellStepOutcome::Inactive => panic!("unexpected inactive"),
+    };
+
+    // Target output STILL must NOT have been downloaded to Host RAM!
+    assert!(
+        target.runtime().host().data(p).is_err(),
+        "zero-copy GPU stage handoff must NOT trigger Host readback on target"
+    );
+    // Shell output should also be GPU-resident and contain inverted target pixel!
+    assert!(
+        bridge.session().on_device(shell_pic).is_some(),
+        "shell output must stay GPU-resident"
+    );
+    let img = bridge
+        .session_mut()
+        .picture(shell_pic)
+        .expect("read shell output for assertion");
+    let px = img.pixels()[0];
+    assert!(
+        (px[0] - 0.75).abs() < 1e-4,
+        "expected 1.0 - 0.25, got {}",
+        px[0]
+    );
+    assert!((px[1] - 0.5).abs() < 1e-4, "expected 0.5, got {}", px[1]);
+}
+
+#[test]
+fn shell_pause_protocol_command_controls_live_play_clock() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let mut play = Play::new(|| 1.0);
+    assert!(!play.paused());
+    let view = View {
+        window: [640.0, 360.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    let reply1 = execute_protocol_line(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":1,"op":"pause"}"#,
+    );
+    assert!(reply1.contains(r#""paused":true"#), "reply1 = {reply1}");
+    assert!(play.paused());
+
+    let t0 = play.time();
+    let reply2 = execute_protocol_line(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":2,"op":"pause","step":2}"#,
+    );
+    assert!(reply2.contains(r#""paused":true"#), "reply2 = {reply2}");
+    assert!(
+        (play.time() - (t0 + 2.0 * entelechy_stage::STEP)).abs() < 1e-6,
+        "expected +2 steps, got {} vs {}",
+        play.time(),
+        t0
+    );
+}
+
+#[test]
+fn shell_mutates_bundled_capsule_params_without_panicking() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let source_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut source = Session::open_in(
+        source_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = source.sync();
+    let bundle = source.bundle_default_fonts().expect("compile bundle");
+    let (mut bundled, _) =
+        Session::open_bundle_on(warm.runtime(), bundle, false).expect("open bundle");
+
+    let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open shell");
+
+    let ctx = Context::default();
+    let view = View {
+        window: [640.0, 360.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    // Frame 1: Shell reads bundled world's picture + params.json and sends `param` op.
+    let r1 = bundled.evaluate(&ctx).expect("bundled frame 1");
+    let p1 = bundled.picture_of(&r1).expect("bundled pic 1");
+    let step1 = bridge.step(
+        &mut bundled,
+        None,
+        view,
+        Some(p1),
+        &ctx,
+        TargetMeta::default(),
+    );
+    assert!(matches!(
+        step1,
+        ShellStepOutcome::Rendered { mutated: true, .. }
+    ));
+
+    // Frame 2: Bundled world must now reflect updated gain=0.75!
+    let r2 = bundled.evaluate(&ctx).expect("bundled frame 2");
+    let p2 = bundled.picture_of(&r2).expect("bundled pic 2");
+    let img = bundled.picture(p2).expect("bundled img 2");
+    assert!(
+        (img.pixels()[0][0] - 0.75).abs() < 1e-4,
+        "expected bundled gain=0.75, got {}",
+        img.pixels()[0][0]
+    );
+}
+
+#[test]
+fn target_view_floors_fractional_shell_viewport_for_window_domain() {
+    const FRACTIONAL_SHELL: &str = r#"
+input world: Image = stage;
+node route: test.frac_route@1 { domain = 6; }
+output result <- world;
+output stage_route <- route.result to stage;
+
+kernel test.frac_route@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        return match i {
+            0 => 0.0,
+            1 => 0.0,
+            2 => 10.7,
+            3 => 0.0,
+            4 => 793.6,
+            _ => 388.8
+        };
+    }
+}
+"#;
+    const WINDOW_TARGET: &str = r#"
+node view: test.win_view@1 { domain = window(); }
+output result <- view.result;
+
+kernel test.win_view@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.2, 0.4, 0.6, 1.0); }
+}
+"#;
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", WINDOW_TARGET);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let shell_store = make_memory_scene("/shell/scene.esn", FRACTIONAL_SHELL);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open shell");
+
+    let full_view = View {
+        window: [1280.0, 720.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let mut ctx = Context {
+        window: full_view.window,
+        ..Context::default()
+    };
+    let r0 = target.evaluate(&ctx).expect("target initial frame");
+    let p0 = target.picture_of(&r0).expect("target initial pic");
+    let _ = bridge.step(
+        &mut target,
+        None,
+        full_view,
+        Some(p0),
+        &ctx,
+        TargetMeta::default(),
+    );
+
+    let docked = bridge.target_view(full_view);
+    assert_eq!(docked.window, [793.0, 388.0]);
+    assert_eq!(bridge.map_target_pointer(20.0, 15.0), (10.0, 15.0));
+
+    // Target world with `domain = window()` must evaluate cleanly at the floored size.
+    ctx.window = docked.window;
+    let r1 = target
+        .evaluate(&ctx)
+        .expect("target evaluates with floored integer window");
+    assert!(target.picture_of(&r1).is_some());
+}
+
+#[test]
+fn shell_projects_ports_and_kernels_and_composes_graph_live() {
+    const TWO_NODE_TARGET: &str = r#"
+kernel demo.gen@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.2, 0.3, 0.4, 1.0); }
+}
+
+kernel demo.tint@1 {
+    requires { field.read; field.write; }
+    input src: Image;
+    output result: Image;
+    compute {
+        let c = at(src, icoord());
+        return vec4(c.rgb * 2.0, 1.0);
+    }
+}
+
+node a: demo.gen@1 { domain = vec2(8, 8); }
+node b: demo.tint@1 { src <- a.result; domain = vec2(8, 8); }
+output result <- b.result;
+"#;
+
+    const COMPOSE_SHELL: &str = r#"
+struct PortRow {
+    index: Int;
+    valid: Bool;
+    node: Int;
+    slot: Int;
+    is_output: Bool;
+    previous: Bool;
+    wired_from: Int;
+    name: [Int; 16];
+    type_name: [Int; 24];
+}
+
+struct KernelRow {
+    index: Int;
+    valid: Bool;
+    id: [Int; 24];
+    inputs: Int;
+    outputs: Int;
+    out_is_image: Bool;
+    in0: [Int; 16];
+    in0_type: [Int; 24];
+    out0: [Int; 16];
+}
+
+input world: Image = stage;
+input ports: Rows<PortRow> = "__world__/ports.json";
+input kernels: Rows<KernelRow> = "__world__/kernels.json";
+input add_cmd: Rows<Int> = text "{\"id\":7,\"op\":\"compose\",\"edits\":[{\"text\":\"node c: demo.tint@1 { src <- b.result; domain = vec2(8, 8); }\"},{\"output\":\"result\",\"text\":\"output result <- c.result;\"}]}";
+
+node probe: test.port_probe@1 {
+    ports <- ports;
+    kernels <- kernels;
+    domain = 2;
+}
+node emit: test.emit_add@1 {
+    ports <- ports;
+    add_cmd <- add_cmd;
+    domain = 256;
+}
+output result <- world;
+output probe_out <- probe.result;
+output proto_cmd <- emit.result to protocol;
+
+kernel test.port_probe@1 {
+    requires { field.read; field.write; }
+    input ports: Rows<PortRow>;
+    input kernels: Rows<KernelRow>;
+    output result: Rows<Int>;
+    compute {
+        return if element() == 0 { size(ports) } else { size(kernels) };
+    }
+}
+
+kernel test.emit_add@1 {
+    requires { field.read; field.write; }
+    input ports: Rows<PortRow>;
+    input add_cmd: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        if size(ports) == 3 && i < size(add_cmd) {
+            return at(add_cmd, i);
+        }
+        return 0;
+    }
+}
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TWO_NODE_TARGET);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let shell_store = make_memory_scene("/shell/scene.esn", COMPOSE_SHELL);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open compose shell");
+
+    let ctx = Context::default();
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    // Frame 1: Shell sees 3 ports (`a.result`, `b.src`, `b.result`) & 2 kernels (`demo.gen@1`, `demo.tint@1`)
+    // and emits a `compose` edit adding node `c` + rewiring `output result <- c.result`.
+    let r0 = target.evaluate(&ctx).expect("target frame 1");
+    let p0 = target.picture_of(&r0).expect("target pic 1");
+    let step1 = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p0),
+        &ctx,
+        TargetMeta::default(),
+    );
+    assert!(matches!(
+        step1,
+        ShellStepOutcome::Rendered { mutated: true, .. }
+    ));
+    assert_eq!(target.graph().expect("graph").nodes.len(), 3);
+
+    // Frame 2: Target evaluates with node `c` (double tint: 0.2 * 2 * 2 = 0.8) and ports.json updates to 5 ports!
+    let r1 = target.evaluate(&ctx).expect("target frame 2");
+    let p1 = target.picture_of(&r1).expect("target pic 2");
+    let img = target.picture(p1).expect("target img 2");
+    assert!((img.pixels()[0][0] - 0.8).abs() < 1e-4);
+
+    let step2 = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(p1),
+        &ctx,
+        TargetMeta::default(),
+    );
+    let ShellStepOutcome::Rendered { report, .. } = step2 else {
+        panic!("expected Rendered on frame 2");
+    };
+    let probe_h = report
+        .outputs
+        .iter()
+        .find(|(name, _)| name == "probe_out")
+        .map(|(_, h)| *h)
+        .expect("probe handle");
+    let probe_f = bridge.session_mut().field(probe_h).expect("probe field");
+    assert_eq!(probe_f.storage()[0] as i32, 5); // a.result + b.(src,result) + c.(src,result)
+    assert_eq!(probe_f.storage()[1] as i32, 2); // demo.gen@1, demo.tint@1
+}
+
+#[test]
+fn shell_projects_annotations_node_params_swatches_preview_and_undo() {
+    const RICH_WORLD: &str = r#"
+param size_px: Int = 64;
+param color_idx: Int = 0;
+param brush_px: Int = 2;
+
+require min_sz: size_px >= 8;
+require max_sz: size_px <= 256;
+
+@domain(2)
+kernel rich.pal@1 {
+    requires { field.write; }
+    @color
+    param tint: Vec3 = vec3(0.25, 0.50, 0.75);
+    output result: Rows<Vec4>;
+    compute {
+        if element() == 0 { return vec4(tint, 1.0); }
+        return vec4(1.0, 0.8, 0.2, 1.0);
+    }
+}
+
+@tool(category = "paint")
+kernel rich.draw@1 {
+    requires { field.read; field.write; }
+    @palette(param = "color_idx")
+    input pal: Rows<Vec4>;
+    param color_idx: Int = 0;
+    @param(min = 1, max = 8, step = 1)
+    param brush_px: Int = 2;
+    output result: Image;
+    compute {
+        let c = at(pal, clamp(color_idx, 0, count(pal) - 1));
+        return c;
+    }
+}
+
+node pal: rich.pal@1 { domain = 2; tint = vec3(0.25, 0.50, 0.75); }
+node draw: rich.draw@1 {
+    domain = vec2(8, 8);
+    pal <- pal.result;
+    color_idx = color_idx;
+    brush_px = brush_px;
+}
+output picture <- draw.result;
+"#;
+
+    const WORKBENCH_SHELL: &str = r#"
+struct StatusRow {
+    loaded: Bool;
+    editable: Bool;
+    can_undo: Bool;
+    can_redo: Bool;
+    preview_node: Int;
+    node_count: Int;
+    node_param_count: Int;
+    swatch_count: Int;
+}
+struct ParamRow {
+    index: Int;
+    valid: Bool;
+    name: [Int; 16];
+    kind: Int;
+    widget: Int;
+    min: Float;
+    max: Float;
+}
+struct NodeParamRow {
+    index: Int;
+    valid: Bool;
+    node: Int;
+    scene_param: Int;
+    kind: Int;
+    widget: Int;
+    x: Float;
+    y: Float;
+    z: Float;
+}
+struct SwatchRow {
+    index: Int;
+    valid: Bool;
+    kind: Int;
+    param_index: Int;
+    slot: Int;
+    r: Float;
+    g: Float;
+    b: Float;
+}
+struct KernelRow {
+    index: Int;
+    valid: Bool;
+    category: [Int; 12];
+    domain_expr: [Int; 32];
+}
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+input params: Rows<ParamRow> = "__world__/params.json";
+input node_params: Rows<NodeParamRow> = "__world__/node_params.json";
+input swatches: Rows<SwatchRow> = "__world__/swatches.json";
+input kernels: Rows<KernelRow> = "__world__/kernels.json";
+input cmd_preview: Rows<Int> = text "{\"id\":1,\"op\":\"preview\",\"node\":\"pal\"}";
+input cmd_add: Rows<Int> = text "{\"id\":2,\"op\":\"compose\",\"edits\":[{\"text\":\"node extra: rich.pal@1 { domain = 2; }\"}]}";
+input cmd_undo: Rows<Int> = text "{\"id\":3,\"op\":\"undo\"}";
+input cmd_redo: Rows<Int> = text "{\"id\":4,\"op\":\"redo\"}";
+
+kernel wb.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return sample(prev) + 1; }
+}
+kernel wb.cmd@1 {
+    requires { field.read; field.write; }
+    input step: Rows<Int>;
+    input c1: Rows<Int>;
+    input c2: Rows<Int>;
+    input c3: Rows<Int>;
+    input c4: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let s = at(step, 0);
+        let i = element();
+        if s == 1 { return if i < size(c1) { at(c1, i) } else { 0 }; }
+        if s == 2 { return if i < size(c2) { at(c2, i) } else { 0 }; }
+        if s == 3 { return if i < size(c3) { at(c3, i) } else { 0 }; }
+        if s == 4 { return if i < size(c4) { at(c4, i) } else { 0 }; }
+        return 0;
+    }
+}
+kernel wb.probe@1 {
+    requires { field.read; field.write; }
+    input st: Rows<StatusRow>;
+    input ps: Rows<ParamRow>;
+    input nps: Rows<NodeParamRow>;
+    input sw: Rows<SwatchRow>;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let s = at(st, 0);
+        if i == 0 { return at(ps, 0).min; }             // size_px min = 8
+        if i == 1 { return at(ps, 0).max; }             // size_px max = 256
+        if i == 2 { return float(at(ps, 1).widget); }   // color_idx widget = 1 (palette)
+        if i == 3 { return at(ps, 2).max; }             // brush_px max = 8
+        if i == 4 { return float(at(nps, 0).widget); }  // pal.tint widget = 3 (color)
+        if i == 5 { return at(sw, 0).r; }               // live swatch[0].r = 0.25
+        if i == 6 { return float(s.preview_node); }     // preview_node idx
+        if i == 7 { return float(s.node_count); }       // node_count
+        if i == 8 { return if s.can_undo { 1.0 } else { 0.0 }; }
+        return if s.can_redo { 1.0 } else { 0.0 };
+    }
+}
+kernel wb.view@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+node z: Rows<Int> { domain = 1; value = 0; }
+node step: wb.step@1 { prev <~ step.result from z.result; domain = 1; }
+node cmd: wb.cmd@1 {
+    step <- step.result;
+    c1 <- cmd_preview;
+    c2 <- cmd_add;
+    c3 <- cmd_undo;
+    c4 <- cmd_redo;
+    domain = 128;
+}
+node probe: wb.probe@1 {
+    st <- status;
+    ps <- params;
+    nps <- node_params;
+    sw <- swatches;
+    domain = 10;
+}
+node view: wb.view@1 { world <- world; domain = vec2(8, 8); }
+output result <- view.result;
+output proto <- cmd.result to protocol;
+output probe_out <- probe.result;
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let target_store = make_memory_scene("/world/scene.esn", RICH_WORLD);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/world/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    target.sync();
+    assert!(target.graph().is_some(), "rich world loaded");
+    let mut play = Play::new(|| 0.0);
+
+    let shell_store = make_memory_scene("/shell/scene.esn", WORKBENCH_SHELL);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open workbench shell");
+
+    let ctx = Context::default();
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    let run_step = |bridge: &mut ShellBridge, target: &mut Session, play: &mut Play| -> Vec<f32> {
+        let r = target.evaluate(&ctx).expect("target eval");
+        let p = target.picture_of(&r).expect("target pic");
+        let ShellStepOutcome::Rendered { report, .. } = bridge.step(
+            target,
+            Some(play),
+            view,
+            Some(p),
+            &ctx,
+            TargetMeta::default(),
+        ) else {
+            panic!("expected Rendered");
+        };
+        let h = report
+            .outputs
+            .iter()
+            .find(|(n, _)| n == "probe_out")
+            .map(|(_, h)| *h)
+            .expect("probe_out");
+        let f = bridge.session_mut().field(h).expect("probe field");
+        f.storage()
+            .iter()
+            .take(10)
+            .copied()
+            .map(f32::from_bits)
+            .collect()
+    };
+
+    // Step 1: verifies annotations/bounds/node_params/swatches AND triggers non-destructive `preview`!
+    let p1 = run_step(&mut bridge, &mut target, &mut play);
+    assert_eq!(p1[0], 8.0); // require min_sz
+    assert_eq!(p1[1], 256.0); // require max_sz
+    assert_eq!(p1[2], 1.0); // @palette widget
+    assert_eq!(p1[3], 8.0); // @param(max = 8)
+    assert_eq!(p1[4], 3.0); // @color widget on pal.tint
+    assert!((p1[5] - 0.25).abs() < 1e-4); // live evaluated swatch[0].r
+    assert_eq!(play.preview_node().map(|n| n.0.as_str()), Some("pal"));
+
+    // Step 2: observes `preview_node == 0` AND emits `compose` adding node `extra` (3 nodes)!
+    let p2 = run_step(&mut bridge, &mut target, &mut play);
+    assert_eq!(p2[6], 0.0); // preview_node projected as index 0
+    assert_eq!(target.graph().expect("g").nodes.len(), 3);
+
+    // Step 3: observes `can_undo == 1` & `node_count == 3`, AND triggers `undo` -> back to 2 nodes!
+    let p3 = run_step(&mut bridge, &mut target, &mut play);
+    assert_eq!(p3[7], 3.0);
+    assert_eq!(p3[8], 1.0);
+    assert_eq!(target.graph().expect("g").nodes.len(), 2);
+
+    // Step 4: observes `can_redo == 1` & `node_count == 2`, AND triggers `redo` -> back to 3 nodes!
+    let p4 = run_step(&mut bridge, &mut target, &mut play);
+    assert_eq!(p4[7], 2.0);
+    assert_eq!(p4[9], 1.0);
+    assert_eq!(target.graph().expect("g").nodes.len(), 3);
+}
+
+#[test]
+fn shell_projects_zero_json_typed_fields_and_toggleable_thumbs() {
+    const IMG_WORLD: &str = r#"
+kernel img.gold@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.95, 0.72, 0.20, 1.0); }
+}
+node gold: img.gold@1 { domain = vec2(16, 16); }
+output picture <- gold.result;
+"#;
+
+    const THUMB_SHELL: &str = r#"
+struct StatusRow {
+    loaded: Bool;
+    thumbs_enabled: Bool;
+    node_count: Int;
+}
+struct NodeRow {
+    index: Int;
+    valid: Bool;
+    thumb_slot: Int;
+}
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+input nodes: Rows<NodeRow> = "__world__/nodes.json";
+input thumbs: Image = "__world__/thumbs.png";
+input cmd_on: Rows<Int> = text "{\"id\":1,\"op\":\"thumbs\",\"enabled\":true}";
+input cmd_off: Rows<Int> = text "{\"id\":2,\"op\":\"thumbs\",\"enabled\":false}";
+
+kernel th.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return sample(prev) + 1; }
+}
+kernel th.cmd@1 {
+    requires { field.read; field.write; }
+    input step: Rows<Int>;
+    input c_on: Rows<Int>;
+    input c_off: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let s = at(step, 0);
+        let i = element();
+        if s == 1 { return if i < size(c_on) { at(c_on, i) } else { 0 }; }
+        if s == 2 { return if i < size(c_off) { at(c_off, i) } else { 0 }; }
+        return 0;
+    }
+}
+kernel th.probe@1 {
+    requires { field.read; field.write; }
+    input st: Rows<StatusRow>;
+    input nd: Rows<NodeRow>;
+    input th: Image;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let s = at(st, 0);
+        let n = at(nd, 0);
+        let px = at(th, ivec2(32, 24));
+        if i == 0 { return if s.thumbs_enabled { 1.0 } else { 0.0 }; }
+        if i == 1 { return float(n.thumb_slot); }
+        if i == 2 { return px.x; }
+        return px.y;
+    }
+}
+kernel th.view@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+node z: Rows<Int> { domain = 1; value = 0; }
+node step: th.step@1 { prev <~ step.result from z.result; domain = 1; }
+node cmd: th.cmd@1 { step <- step.result; c_on <- cmd_on; c_off <- cmd_off; domain = 64; }
+node probe: th.probe@1 { st <- status; nd <- nodes; th <- thumbs; domain = 4; }
+node view: th.view@1 { world <- world; domain = vec2(8, 8); }
+output result <- view.result;
+output proto <- cmd.result to protocol;
+output probe_out <- probe.result;
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let target_store = make_memory_scene("/world/scene.esn", IMG_WORLD);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/world/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    target.sync();
+
+    let shell_store = make_memory_scene("/shell/scene.esn", THUMB_SHELL);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open thumb shell");
+    // Snapshot the startup overlay store — live steps must NEVER rewrite `Kept` JSON/PNG files!
+    let snapshot_overlay = |bridge: &ShellBridge| -> Vec<(&'static str, Vec<u8>)> {
+        ["status.json", "nodes.json", "params.json", "thumbs.png"]
+            .into_iter()
+            .map(|name| {
+                let bytes = bridge
+                    .overlay
+                    .read(&bridge.virtual_dir.join(name))
+                    .unwrap_or_default();
+                (name, bytes)
+            })
+            .collect()
+    };
+    let seed_snapshot = snapshot_overlay(&bridge);
+
+    let ctx = Context::default();
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    let run_step = |bridge: &mut ShellBridge, target: &mut Session| -> Vec<f32> {
+        let r = target.evaluate(&ctx).expect("target eval");
+        let p = target.picture_of(&r).expect("target pic");
+        let ShellStepOutcome::Rendered { report, .. } =
+            bridge.step(target, None, view, Some(p), &ctx, TargetMeta::default())
+        else {
+            panic!("expected Rendered");
+        };
+        let h = report
+            .outputs
+            .iter()
+            .find(|(n, _)| n == "probe_out")
+            .map(|(_, h)| *h)
+            .expect("probe_out");
+        let f = bridge.session_mut().field(h).expect("probe field");
+        f.storage()
+            .iter()
+            .take(4)
+            .copied()
+            .map(f32::from_bits)
+            .collect()
+    };
+
+    // Frame 1: thumbs start OFF (`thumb_slot == -1`), command turns them ON!
+    let f1 = run_step(&mut bridge, &mut target);
+    assert_eq!(f1[0], 0.0);
+    assert_eq!(f1[1], -1.0);
+    assert_eq!(
+        snapshot_overlay(&bridge),
+        seed_snapshot,
+        "zero Kept JSON/PNG writes on live frames"
+    );
+
+    // Frame 2: thumbs are ON (`thumb_slot == 0`), slot 0 holds live golden pixels `(0.95, 0.72)`!
+    let f2 = run_step(&mut bridge, &mut target);
+    assert_eq!(f2[0], 1.0);
+    assert_eq!(f2[1], 0.0);
+    assert!(
+        (f2[2] - 0.95).abs() < 0.03,
+        "expected golden thumb R ~0.95, got {}",
+        f2[2]
+    );
+    assert!(
+        (f2[3] - 0.72).abs() < 0.03,
+        "expected golden thumb G ~0.72, got {}",
+        f2[3]
+    );
+    assert_eq!(
+        snapshot_overlay(&bridge),
+        seed_snapshot,
+        "zero Kept JSON/PNG writes on live frames"
+    );
+
+    // Frame 3: thumbs toggled back OFF -> `thumb_slot == -1` and atlas cleared!
+    let f3 = run_step(&mut bridge, &mut target);
+    assert_eq!(f3[0], 0.0);
+    assert_eq!(f3[1], -1.0);
+}
+
+#[test]
+fn shell_route_reads_optional_seventh_cursor_hint_slot() {
+    let warm = Warm::open("cpu", Limits::default()).expect("cpu warm");
+    let target_store = Arc::new(Memory::default());
+    target_store.put(
+        Path::new("/w/scene.esn"),
+        br#"
+                kernel w.pic@1 {
+                    requires { field.write; }
+                    output result: Image;
+                    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+                }
+                node p: w.pic@1 { domain = vec2(4, 4); }
+                output result <- p.result;
+            "#
+        .to_vec(),
+    );
+    let mut target = Session::open_in(
+        Arc::clone(&target_store) as Arc<dyn Store>,
+        Path::new("/w/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let shell_store = Arc::new(Memory::default());
+    shell_store.put(
+        Path::new("/s/scene.esn"),
+        br#"
+                input world: Image = stage;
+                kernel s.view@1 {
+                    requires { field.read; field.write; }
+                    input world: Image;
+                    output result: Image;
+                    compute { return at(world, ivec2(0, 0)); }
+                }
+                kernel s.route@1 {
+                    requires { field.write; }
+                    output result: Rows<Float>;
+                    compute {
+                        return match element() {
+                            0 => 1.0,
+                            1 => 1.0,
+                            2 => 0.0,
+                            3 => 0.0,
+                            4 => 4.0,
+                            5 => 4.0,
+                            _ => 4.0
+                        };
+                    }
+                }
+                node v: s.view@1 { world <- world; domain = vec2(4, 4); }
+                node r: s.route@1 { domain = 7; }
+                output result <- v.result;
+                output stage_route <- r.result to stage;
+            "#
+        .to_vec(),
+    );
+    let mut bridge = ShellBridge::open_on_warm(
+        &warm,
+        Arc::clone(&shell_store) as Arc<dyn Store>,
+        Path::new("/s/scene.esn"),
+        None,
+    )
+    .expect("shell");
+    let ctx = Context::default();
+    let view = View {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let tr = target.evaluate(&ctx).expect("target");
+    let tp = target.picture_of(&tr).expect("pic");
+    let _ = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(tp),
+        &ctx,
+        TargetMeta::default(),
+    );
+    let route = bridge.route();
+    assert!(route.capture_pointer);
+    assert!(route.capture_keyboard);
+    assert_eq!(route.viewport, Some([0.0, 0.0, 4.0, 4.0]));
+    assert_eq!(route.cursor, 4);
+}
+
+#[test]
+fn shell_working_buffer_isolates_edits_until_save_and_supports_undo_revert() {
+    let warm = Warm::open("cpu", Limits::default()).expect("cpu warm");
+    let base_store = Arc::new(Memory::default());
+    let orig_scene = r#"
+            kernel demo.gen@1 {
+                requires { field.write; }
+                param v: Float = 0.25;
+                output result: Image;
+                compute { return vec4(v, 0.2, 0.3, 1.0); }
+            }
+            node a: demo.gen@1 { domain = vec2(4, 4); }
+            output result <- a.result;
+        "#;
+    let scene_path = PathBuf::from("/wb/scene.esn");
+    base_store
+        .write(&scene_path, orig_scene.as_bytes())
+        .expect("seed base scene");
+
+    let mut target = Session::open_in(
+        Arc::clone(&base_store) as Arc<dyn Store>,
+        &scene_path,
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync_settled();
+    let mut play = Play::new(|| 0.0);
+    let ctx = Context::default();
+    let view = View {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    assert!(target.enable_working_buffer());
+    assert!(!target.is_dirty());
+
+    let mut undo_stack = Vec::new();
+    let mut redo_stack = Vec::new();
+    let mut thumbs = false;
+
+    // 1. Compose adds a node in memory ONLY: base_store stays completely untouched!
+    let add_req = r#"{"id":1,"op":"compose","edits":[{"text":"node b: demo.gen@1 { domain = vec2(4, 4); }"}]}"#;
+    let r1 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        add_req,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r1).is_none(), "add reply: {r1}");
+    assert_eq!(target.graph().expect("g").nodes.len(), 2);
+    assert!(target.is_dirty(), "working buffer must be marked dirty");
+    assert_eq!(
+        String::from_utf8(base_store.read(&scene_path).expect("base unchanged")).unwrap(),
+        orig_scene,
+        "base store must NEVER be mutated before explicit save"
+    );
+
+    // 2. Undo restores 1 node AND clears dirty because working text matches base again!
+    let r2 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":2,"op":"undo"}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r2).is_none(), "undo reply: {r2}");
+    assert_eq!(target.graph().expect("g").nodes.len(), 1);
+    assert!(
+        !target.is_dirty(),
+        "undoing back to disk bytes must clear dirty flag"
+    );
+
+    // 3. Redo restores 2 nodes + dirty; explicit Save flushes to base_store and clears dirty!
+    let r3 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":3,"op":"redo"}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r3).is_none(), "redo reply: {r3}");
+    assert_eq!(target.graph().expect("g").nodes.len(), 2);
+    assert!(target.is_dirty());
+
+    let r4 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":4,"op":"save"}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r4).is_none(), "save reply: {r4}");
+    assert!(!target.is_dirty(), "save must clear dirty flag");
+    assert!(
+        String::from_utf8(base_store.read(&scene_path).expect("base saved"))
+            .unwrap()
+            .contains("node b:"),
+        "explicit save must persist edits to base store"
+    );
+
+    // 4. Another unsaved edit + Revert discards back to last saved state cleanly!
+    let r5 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":5,"op":"compose","edits":[{"text":"node c: demo.gen@1 { domain = vec2(4, 4); }"}]}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r5).is_none(), "add c: {r5}");
+    assert_eq!(target.graph().expect("g").nodes.len(), 3);
+    assert!(target.is_dirty());
+
+    let r6 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":6,"op":"revert"}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(extract_reply_error(&r6).is_none(), "revert reply: {r6}");
+    assert_eq!(target.graph().expect("g").nodes.len(), 2);
+    assert!(!target.is_dirty());
+    assert!(undo_stack.is_empty());
+    let _ = target.evaluate(&ctx).expect("clean evaluate after revert");
+}
+
+#[test]
+fn shell_preserves_unwired_manifest_ports_and_raw_out_type() {
+    const WORLD: &str = r#"
+kernel demo.gen@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(1.0, 0.5, 0.2, 1.0); }
+}
+kernel demo.mix@1 {
+    requires { field.read; field.write; }
+    input a: Image;
+    input b: Image;
+    output result: Image;
+    compute { return sample(a) * 0.5 + sample(b) * 0.5; }
+}
+node bg_base: demo.gen@1 { domain = vec2(8, 8); }
+node bg_final: demo.mix@1 { a <- bg_base.result; b <- bg_base.result; domain = vec2(8, 8); }
+node n_1: demo.mix@1 { domain = vec2(8, 8); }
+node n_2: demo.mix@1 { domain = vec2(8, 8); }
+node viewport: demo.mix@1 { a <- bg_final.result; b <- bg_base.result; domain = vec2(8, 8); }
+output result <- viewport.result;
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let store = make_memory_scene("/world/scene.esn", WORLD);
+    let mut target = Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+
+    // Unwired draft node `n_1` (index 2) MUST still report full declared manifest inputs (2),
+    // exact contiguous `first_port`/`port_span` (3), raw IR `out_type` ("Image"), and 2 unwired `PortRow`s!
+    let node_rows = build_nodes_rows(&target, &HashMap::new());
+    let port_rows = build_ports_rows(&target);
+    assert_eq!(node_rows.len(), 5);
+    assert_eq!(
+        node_rows[2].get("out_type"),
+        Some(&FieldVal::Str("Image".to_owned()))
+    );
+    assert_eq!(node_rows[2].get("first_port"), Some(&FieldVal::Int(4)));
+    assert_eq!(node_rows[2].get("port_span"), Some(&FieldVal::Int(3)));
+    let total_ports: i32 = [1, 3, 3, 3, 3].iter().sum();
+    assert_eq!(port_rows.len(), total_ports as usize);
+
+    let n1_ports = node_port_counts(&target, &target.graph().unwrap().nodes[2]);
+    assert_eq!(n1_ports, (2, 1));
+}
+
+#[test]
+fn shell_projects_vec4_rgba_color_params_and_updates_scene_and_node_colors() {
+    const WORLD: &str = r#"
+param sky_tint: Vec4 = vec4(0.2, 0.4, 0.8, 0.65);
+
+kernel demo.tint@1 {
+    requires { field.write; }
+    param sky: Vec4 = vec4(0.0, 0.0, 0.0, 1.0);
+    @color
+    param accent_rgba: Vec4 = vec4(1.0, 0.5, 0.25, 0.75);
+    output result: Image;
+    compute {
+        return mix(sky, accent_rgba, accent_rgba.w);
+    }
+}
+
+node main: demo.tint@1 {
+    sky = sky_tint;
+    domain = vec2(8, 8);
+}
+output result <- main.result;
+"#;
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let store = make_memory_scene("/world/scene.esn", WORLD);
+    let mut target = Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+    assert!(target.enable_working_buffer());
+
+    let mut meta = CachedGraphMeta::default();
+    meta.rebuild(&target);
+
+    // Unannotated `sky_tint` projects raw Vec4 facts (`kind=5, widget=0, x/y/z/w`) —
+    // zero Host-side name heuristics; Shells decide widget choice in `.ent`.
+    let p_rows = build_params_rows(&target, &meta);
+    assert_eq!(p_rows.len(), 1);
+    assert_eq!(p_rows[0].get("kind"), Some(&FieldVal::Int(5)));
+    assert_eq!(p_rows[0].get("widget"), Some(&FieldVal::Int(0)));
+    assert_eq!(p_rows[0].get("w"), Some(&FieldVal::Float(0.65)));
+
+    // Explicit `@color` annotation projects `widget = 3` alongside raw Vec4 lanes.
+    let np_rows = build_node_params_rows(&target, &meta);
+    assert_eq!(np_rows.len(), 2);
+    assert_eq!(np_rows[1].get("kind"), Some(&FieldVal::Int(5)));
+    assert_eq!(np_rows[1].get("widget"), Some(&FieldVal::Int(3)));
+    assert_eq!(np_rows[1].get("w"), Some(&FieldVal::Float(0.75)));
+
+    let mut play = Play::new(|| 0.0);
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let mut undo_stack = Vec::new();
+    let mut redo_stack = Vec::new();
+    let mut thumbs = false;
+    let r1 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":1,"op":"param","name":"sky_tint","value":[0.9,0.3,0.1,0.5]}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(
+        extract_reply_error(&r1).is_none(),
+        "param Vec4 failed: {r1}"
+    );
+    let r2 = execute_protocol_line_with_history(
+        &mut target,
+        Some(&mut play),
+        view,
+        None,
+        r#"{"id":2,"op":"compose","edits":[{"node":"main","member":"accent_rgba","text":"accent_rgba = vec4(0.10, 0.80, 0.95, 0.40);"}]}"#,
+        &mut undo_stack,
+        &mut redo_stack,
+        &mut thumbs,
+    );
+    assert!(
+        extract_reply_error(&r2).is_none(),
+        "compose Vec4 failed: {r2}"
+    );
+
+    let p_after = build_params_rows(&target, &meta);
+    assert_eq!(p_after[0].get("x"), Some(&FieldVal::Float(0.9)));
+    assert_eq!(p_after[0].get("w"), Some(&FieldVal::Float(0.5)));
+
+    let np_after = build_node_params_rows(&target, &meta);
+    assert_eq!(np_after[1].get("z"), Some(&FieldVal::Float(0.95)));
+    assert_eq!(np_after[1].get("w"), Some(&FieldVal::Float(0.4)));
+}
+
+#[test]
+fn proto_log_projects_newest_first_across_shell_agent_and_disk_origins() {
+    let mut entries = VecDeque::new();
+    assert_eq!(build_proto_log_rows(&entries).len(), 1);
+    assert_eq!(
+        build_proto_log_rows(&entries)[0].get("valid"),
+        Some(&FieldVal::Bool(false))
+    );
+
+    let now = clock::now();
+    entries.push_back(ProtoLogEntry {
+        seq: 1,
+        origin: 0,
+        op: "status".to_owned(),
+        channel: "shell".to_owned(),
+        ok: true,
+        ms: 0.4,
+        req: r#"{"id":1,"op":"status"}"#.to_owned(),
+        rep: r#"{"id":1,"ok":true}"#.to_owned(),
+        target_key: None,
+        recorded_at: now,
+    });
+    entries.push_back(ProtoLogEntry {
+        seq: 2,
+        origin: 1,
+        op: "compose".to_owned(),
+        channel: "websocket 1".to_owned(),
+        ok: false,
+        ms: 3.2,
+        req: r#"{"id":2,"op":"compose"}"#.to_owned(),
+        rep: r#"{"id":2,"ok":false,"error":{"message":"bad syntax"}}"#.to_owned(),
+        target_key: None,
+        recorded_at: now,
+    });
+    entries.push_back(ProtoLogEntry {
+        seq: 3,
+        origin: 2,
+        op: "publish".to_owned(),
+        channel: "disk".to_owned(),
+        ok: true,
+        ms: 0.0,
+        req: "shader.ent -> demo.main@1".to_owned(),
+        rep: r#"{"ok":true,"gen":2}"#.to_owned(),
+        target_key: None,
+        recorded_at: now,
+    });
+
+    let rows = build_proto_log_rows(&entries);
+    assert_eq!(rows.len(), 3);
+    // Newest-first ordering: index 0 is seq 3 (disk), index 1 is seq 2 (agent), index 2 is seq 1 (shell).
+    assert_eq!(rows[0].get("seq"), Some(&FieldVal::Int(3)));
+    assert_eq!(rows[0].get("origin"), Some(&FieldVal::Int(2)));
+    assert_eq!(
+        rows[0].get("op"),
+        Some(&FieldVal::Str("publish".to_owned()))
+    );
+    assert_eq!(rows[1].get("seq"), Some(&FieldVal::Int(2)));
+    assert_eq!(rows[1].get("origin"), Some(&FieldVal::Int(1)));
+    assert_eq!(rows[1].get("ok"), Some(&FieldVal::Bool(false)));
+    assert_eq!(rows[2].get("seq"), Some(&FieldVal::Int(1)));
+    assert_eq!(rows[2].get("origin"), Some(&FieldVal::Int(0)));
+}
+
+#[test]
+fn shell_coalesces_param_drag_logs_and_compose_drag_undo_snapshots() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+    let mut bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/shell/scene.esn"), None)
+            .expect("open shell");
+
+    // Record an external AI event, then 5 rapid Shell `param` drags on `gain`.
+    bridge.record_protocol_event(
+        1,
+        "socket 1",
+        "status",
+        r#"{"id":1,"op":"status"}"#,
+        r#"{"id":1,"ok":true}"#,
+        0.2,
+    );
+    for k in 1..=5 {
+        let req = format!(r#"{{"id":{k},"op":"param","name":"gain","value":0.{k}}}"#);
+        bridge.record_protocol_event(0, "shell", "param", &req, r#"{"ok":true}"#, 0.1);
+    }
+    // All 5 `gain` drags coalesce into ONE entry, preserving the earlier AI event!
+    assert_eq!(bridge.proto_log_len(), 2);
+    let rows = build_proto_log_rows(&bridge.proto_log);
+    assert_eq!(rows[0].get("origin"), Some(&FieldVal::Int(0)));
+    assert_eq!(
+        rows[0].get("req"),
+        Some(&FieldVal::Str(
+            r#"{"id":5,"op":"param","name":"gain","value":0.5}"#.to_owned()
+        ))
+    );
+    assert_eq!(rows[1].get("origin"), Some(&FieldVal::Int(1)));
+
+    // Rapid node-local `compose` drags on the same `(node, member)` push only 1 Undo snapshot.
+    let mem = Arc::new(Memory::default());
+    mem.put(
+            Path::new("/drag/k.ent"),
+            b"kernel drag.fill@1 { requires { field.write; } param gain: Float = 0.2; output result: Image; compute { return vec4(gain, 0.2, 0.3, 1.0); } }".to_vec(),
+        );
+    mem.put(
+            Path::new("/drag/scene.esn"),
+            b"use \"k.ent\";\nnode main: drag.fill@1 { domain = vec2(4, 4); gain = 0.2; }\noutput result <- main.result;\n".to_vec(),
+        );
+    let mut drag_target = Session::open_in(mem, Path::new("/drag/scene.esn"), None, warm.runtime());
+    let _ = drag_target.sync();
+    let mut undo_stack = Vec::new();
+    let mut redo_stack = Vec::new();
+    let mut thumbs = false;
+    let mut drag_slot = None;
+    let view = View {
+        window: [64.0, 64.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    drag_target.enable_working_buffer();
+    for k in 1..=4 {
+        let line = format!(
+            r#"{{"id":{k},"op":"compose","edits":[{{"node":"main","member":"gain","text":"gain = 0.{k};"}}]}}"#
+        );
+        let rep = execute_protocol_line_with_state(
+            &mut drag_target,
+            None,
+            view,
+            None,
+            &line,
+            &mut undo_stack,
+            &mut redo_stack,
+            &mut thumbs,
+            Some(&mut drag_slot),
+        );
+        assert!(extract_reply_error(&rep).is_none(), "compose failed: {rep}");
+    }
+    assert_eq!(
+        undo_stack.len(),
+        1,
+        "continuous node-local drag should capture one pre-drag undo snapshot"
+    );
+}
+
+#[test]
+fn gpu_protocol_output_prefers_ordered_backend_without_device_readback() {
+    let Ok(warm) = Warm::open("gpu", Limits::default()) else {
+        return;
+    };
+    const PROTO_SHELL: &str = r#"
+input tpl: Rows<Int> = text "{\"id\":1,\"op\":\"status\"}";
+node emit_cmd: kernel {
+    requires { field.read; field.write; }
+    input tpl: Rows<Int> <- tpl;
+    output result: Rows<Int>;
+    domain = 640;
+    compute {
+        let i = element();
+        return if i < size(tpl) { at(tpl, i) } else { 0 };
+    }
+}
+node pic: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(64, 64);
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+output result <- pic.result;
+output proto_cmd <- emit_cmd.result to protocol;
+"#;
+    let store = make_memory_scene("/proto_shell/scene.esn", PROTO_SHELL);
+    let mut session = Session::open_in(
+        store,
+        Path::new("/proto_shell/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = session.sync();
+    let report = session.evaluate(&Context::default()).expect("evaluate");
+    let cmd_handle = session
+        .presented(&report, "protocol")
+        .expect("protocol output");
+    assert!(
+        session.runtime().host().data(cmd_handle).is_ok(),
+        "640-element `to protocol` output should already live in Host RAM via prefer_host"
+    );
+    assert_eq!(
+        session.protocol_request_of(&report).as_deref(),
+        Some(r#"{"id":1,"op":"status"}"#)
+    );
+}
+
+#[test]
+fn graph_stamp_invalidates_on_kernel_republish_and_avoids_pointer_aba() {
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let mem = Arc::new(Memory::default());
+    mem.put(
+        Path::new("/world/k.ent"),
+        r#"
+kernel demo.k@1 {
+    requires { field.write; }
+    @param(min = 0, max = 2, step = 0.1)
+    param gain: Float = 0.5;
+    output result: Image;
+    compute { return vec4(gain, 0.0, 0.0, 1.0); }
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    mem.put(
+        Path::new("/world/scene.esn"),
+        r#"
+use "k.ent";
+param gain: Float = 0.5;
+node main: demo.k@1 { gain = gain; domain = vec2(4, 4); }
+output result <- main.result;
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let store: Arc<dyn Store> = Arc::clone(&mem) as Arc<dyn Store>;
+    let mut target = Session::open_in(store, Path::new("/world/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+
+    let stamp_before = GraphStamp::capture(&target);
+    assert!(stamp_before.matches(&target));
+    let mut meta = CachedGraphMeta::default();
+    meta.rebuild(&target);
+    assert!(meta.matches(&target));
+    let before_rows = build_params_rows(&target, &meta);
+    assert_eq!(before_rows[0].get("max"), Some(&FieldVal::Float(2.0)));
+
+    // Pure `.ent` Kernel hot-reload keeps the scene's `Arc<Graph>` untouched
+    // while bumping `runtime.revision()`: GraphStamp MUST invalidate!
+    mem.put(
+        Path::new("/world/k.ent"),
+        r#"
+kernel demo.k@1 {
+    requires { field.write; }
+    @param(min = 0, max = 10, step = 0.5)
+    param gain: Float = 0.5;
+    output result: Image;
+    compute { return vec4(gain, 0.0, 0.0, 1.0); }
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let _ = target.sync();
+    assert!(
+        !stamp_before.matches(&target),
+        "GraphStamp must invalidate on Kernel republish even when Arc<Graph> is unchanged"
+    );
+    assert!(!meta.matches(&target));
+    meta.rebuild(&target);
+    assert!(meta.matches(&target));
+    let after_rows = build_params_rows(&target, &meta);
+    assert_eq!(after_rows[0].get("max"), Some(&FieldVal::Float(10.0)));
+
+    // Replacing the scene graph drops the old strong `Arc<Graph>` while the
+    // old `GraphStamp` retains a `Weak<Graph>` so its address cannot ABA-collide.
+    let stamp_mid = GraphStamp::capture(&target);
+    mem.put(
+        Path::new("/world/scene.esn"),
+        r#"
+use "k.ent";
+param gain: Float = 0.75;
+node main: demo.k@1 { gain = gain; domain = vec2(4, 4); }
+output result <- main.result;
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let _ = target.sync();
+    assert!(
+        !stamp_mid.matches(&target),
+        "GraphStamp must invalidate when scene Arc<Graph> is replaced"
+    );
+}
+
+#[test]
+fn open_on_warm_with_turns_prepares_and_evaluates_cleanly() {
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+    let target_ctx = Context {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        ..Context::default()
+    };
+    let target_report = target.evaluate(&target_ctx).expect("eval target");
+    let target_pic = target.picture_of(&target_report).expect("target pic");
+
+    let shell_store = make_memory_scene("/shell/scene.esn", SHELL_SCENE);
+    let mut bridge = ShellBridge::open_on_warm_with_turns(
+        &warm,
+        shell_store,
+        Path::new("/shell/scene.esn"),
+        None,
+        true,
+    )
+    .expect("open turn-based shell");
+    for _ in 0..16 {
+        if bridge.preparing_left() == 0 {
+            break;
+        }
+        bridge.sync_turn().expect("shell sync turn");
+    }
+    assert_eq!(bridge.preparing_left(), 0);
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    match bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(target_pic),
+        &target_ctx,
+        TargetMeta::default(),
+    ) {
+        ShellStepOutcome::Rendered { .. } => {}
+        ShellStepOutcome::Fallback { new_error } => panic!("unexpected fallback: {new_error:?}"),
+        ShellStepOutcome::Inactive => panic!("expected active shell"),
+    }
+}
+
+#[test]
+fn respond_line_with_play_handles_window_pause_and_preview_uniformly() {
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(store, Path::new("/target/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+    let mut play = Play::new(|| 0.0);
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    let (r1, quit1) = crate::respond_line_with_play(
+        &mut target,
+        &mut play,
+        view,
+        None,
+        r#"{"id":1,"op":"pause"}"#,
+    );
+    assert!(!quit1);
+    let v1: Json = serde_json::from_str(&r1).unwrap();
+    assert_eq!(v1["ok"]["paused"], json!(true), "{r1}");
+
+    let (r2, _) = crate::respond_line_with_play(
+        &mut target,
+        &mut play,
+        view,
+        None,
+        r#"{"id":2,"op":"preview","node":"main"}"#,
+    );
+    let v2: Json = serde_json::from_str(&r2).unwrap();
+    assert_eq!(v2["ok"]["preview"], json!("main"), "{r2}");
+    assert_eq!(play.preview_node().map(|n| n.0.as_str()), Some("main"));
+
+    // Sending the same node again toggles preview back off.
+    let (r3, _) = crate::respond_line_with_play(
+        &mut target,
+        &mut play,
+        view,
+        None,
+        r#"{"id":3,"op":"preview","node":"main"}"#,
+    );
+    let v3: Json = serde_json::from_str(&r3).unwrap();
+    assert_eq!(v3["ok"]["preview"], Json::Null, "{r3}");
+    assert!(play.preview_node().is_none());
+}

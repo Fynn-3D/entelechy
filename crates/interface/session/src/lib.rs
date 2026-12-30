@@ -409,6 +409,9 @@ pub struct PublishingBatch {
 pub struct Loaded {
     /// The session, its scene loaded.
     pub session: Session,
+    /// Shared backend pool so a self-hosted Shell can mount on the same device
+    /// with zero-copy resident sharing.
+    pub warm: Warm,
     /// The device's display, when the backend has one.
     pub display: Option<entelechy_gpu::present::Display>,
     /// What reading the scene said.
@@ -433,6 +436,10 @@ pub struct ShadowOpen {
 pub struct LoadedBundle {
     /// The session, its bundle loaded or preparing in turns.
     pub session: Session,
+    /// Shared backend pool so a self-hosted Shell can mount over a bundle or
+    /// signed `.entc` capsule on the same device with zero-copy resident sharing.
+    #[cfg(feature = "documents")]
+    pub warm: Warm,
     /// The device's display, when the backend has one.
     pub display: Option<entelechy_gpu::present::Display>,
     /// What opening the bundle said.

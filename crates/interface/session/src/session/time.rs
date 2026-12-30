@@ -55,6 +55,14 @@ impl Session {
         })
     }
 
+    /// Total number of refused attempts remembered by this session (O(1), zero allocation).
+    pub fn attempt_count(&self) -> usize {
+        self.world
+            .backing
+            .try_docs()
+            .map_or(0, |docs| docs.history.attempt_count())
+    }
+
     /// Why no scene is loaded, when none is: the scene document's last
     /// refusal the history keeps, or that it has not loaded.
     pub fn why_no_scene(&self) -> Option<String> {

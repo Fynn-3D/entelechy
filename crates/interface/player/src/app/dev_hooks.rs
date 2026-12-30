@@ -899,6 +899,14 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
             }
             return Some((entelechy_protocol::envelope(id, result), false));
         }
+        if op == "preview" {
+            let answer = entelechy_protocol::handle_window_preview(
+                &mut self.0.session,
+                &mut self.0.play,
+                request,
+            );
+            return Some((entelechy_protocol::envelope(id, Ok(answer)), false));
+        }
         if op == "pause" {
             if let Err(error) = entelechy_protocol::ops::check(request) {
                 return Some((entelechy_protocol::envelope(id, Err(error)), false));

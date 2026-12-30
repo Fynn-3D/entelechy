@@ -30,7 +30,6 @@ mod prove;
 mod request;
 mod run;
 pub mod shell;
-mod shell_fields;
 mod solve;
 mod transport;
 mod trial;
@@ -79,9 +78,33 @@ pub fn respond_line(session: &mut Session, line: &str) -> (String, bool) {
     respond_parsed(session, &parse_request(line))
 }
 
+/// Applies a live-window non-destructive `preview` request to `play`, toggling
+/// off when `node` matches the currently previewed node or is omitted/empty.
+pub fn handle_window_preview(
+    session: &mut Session,
+    play: &mut entelechy_stage::Play,
+    request: &Json,
+) -> Json {
+    let req_node = request
+        .get("node")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty());
+    let next = match req_node {
+        None => None,
+        Some(name) if play.preview_node().map(|n| n.0.as_str()) == Some(name) => None,
+        Some(name) => Some(entelechy_graph::NodeId::from(name)),
+    };
+    play.set_preview_node(session, next);
+    play.wake();
+    json!({
+        "preview": play.preview_node().map(ToString::to_string),
+    })
+}
+
 /// Answers one request line with live [`entelechy_stage::Play`] window
-/// context so `attention` probes, crops, and targeting reticles work inside
-/// embedded hosts (such as browser WASM FFI) just like `entelechy-player`.
+/// context so `attention` probes, `pause`, non-destructive `preview`, crops,
+/// and targeting reticles work uniformly across `entelechy-player`, self-hosted
+/// Shells, and browser WASM FFI.
 pub fn respond_line_with_play(
     session: &mut Session,
     play: &mut entelechy_stage::Play,
@@ -97,6 +120,28 @@ pub fn respond_line_with_play(
                     attention::handle_window(session, play, view, displayed, &request)
                 });
                 return (envelope(&id, res), false);
+            }
+            if op == Some("pause") {
+                let res = ops::check(&request).map(|()| {
+                    if let Some(step) = request.get("step").and_then(Json::as_i64) {
+                        play.step(step.clamp(-100_000, 100_000) as i32);
+                    } else if let Some(paused) = request.get("paused").and_then(Json::as_bool) {
+                        play.pause(paused);
+                    } else {
+                        play.pause(!play.paused());
+                    }
+                    json!({
+                        "paused": play.paused(),
+                        "time": play.time(),
+                    })
+                });
+                return (envelope(&id, res), false);
+            }
+            if op == Some("preview") {
+                return (
+                    envelope(&id, Ok(handle_window_preview(session, play, &request))),
+                    false,
+                );
             }
             let quit = op == Some("quit");
             (envelope(&id, handle(session, &request)), quit)

@@ -139,17 +139,35 @@ impl Session {
         let mut passed_over = Vec::new();
         let mut last = String::new();
         for name in named {
-            let built = match Self::build(name, limits, wait) {
-                Ok(built) => built,
-                Err(why) if named.len() > 1 => {
-                    passed_over.push(format!("{name}: {why}"));
-                    continue;
-                }
-                Err(why) => return Err(why),
+            #[cfg(feature = "documents")]
+            let (warm, mut runtime, display) = {
+                let (main, ordered, display) = match Self::opened(name, wait) {
+                    Ok(opened) => opened,
+                    Err(why) if named.len() > 1 => {
+                        passed_over.push(format!("{name}: {why}"));
+                        continue;
+                    }
+                    Err(why) => return Err(why),
+                };
+                let warm = crate::Warm::over(main, ordered, limits);
+                let runtime = warm.runtime();
+                (warm, runtime, display)
+            };
+            #[cfg(not(feature = "documents"))]
+            let (mut runtime, display) = {
+                let built = match Self::build(name, limits, wait) {
+                    Ok(built) => built,
+                    Err(why) if named.len() > 1 => {
+                        passed_over.push(format!("{name}: {why}"));
+                        continue;
+                    }
+                    Err(why) => return Err(why),
+                };
+                (built.runtime, built.display)
             };
             if let Err(why) = validated
                 .iter()
-                .try_for_each(|m| built.runtime.granted(m).map_err(|e| e.to_string()))
+                .try_for_each(|m| runtime.granted(m).map_err(|e| e.to_string()))
             {
                 last = why.clone();
                 if named.len() > 1 {
@@ -158,7 +176,6 @@ impl Session {
                 }
                 return Err(why);
             }
-            let mut runtime = built.runtime;
             let (nodes, links) = shape_progress(&graph);
             runtime.progress().shape(nodes, links);
             if !turns {
@@ -190,7 +207,9 @@ impl Session {
             let said = session.take_bundle_said();
             return Ok(crate::LoadedBundle {
                 session,
-                display: built.display,
+                #[cfg(feature = "documents")]
+                warm,
+                display,
                 said,
                 passed_over,
             });

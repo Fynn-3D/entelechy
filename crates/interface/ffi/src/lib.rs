@@ -210,10 +210,21 @@ struct Held {
     /// card so idle empty stages settle at 0 Hz.
     #[cfg(feature = "full")]
     blank_stage_sig: Option<(u32, u32, u64)>,
+    /// Shared backend pool so a self-hosted Shell mounts on the exact same
+    /// GPU/JIT device as `session` with zero-copy `= stage` handoff.
+    #[cfg(feature = "full")]
+    warm: Option<entelechy_session::Warm>,
+    /// Optional mounted self-hosted Shell (`entelechy_shell_attach`).
+    #[cfg(feature = "full")]
+    shell: Option<shell::ShellHost>,
 }
 
 mod play;
 pub use play::*;
+#[cfg(feature = "full")]
+mod shell;
+#[cfg(feature = "full")]
+pub use shell::*;
 
 /// Where a presented picture landed (`None`: the canvas took no frame)
 /// and its size.
@@ -355,6 +366,57 @@ impl Held {
         )
     }
 
+    /// Shared WebGL2/WebGPU canvas presentation helper for a device-resident
+    /// pixel field, used identically by both the target world and an active
+    /// self-hosted Shell.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[allow(clippy::too_many_arguments)]
+    fn present_device_on(
+        display: &entelechy_gpu::present::Display,
+        presenter_slot: &mut Option<(String, entelechy_gpu::present::Presenter)>,
+        canvas: &str,
+        device: &(dyn std::any::Any + Send + Sync),
+        width: u32,
+        height: u32,
+        encoding: entelechy_kernel::Encoding,
+        overlay: Option<entelechy_gpu::present::Overlay<'_>>,
+    ) -> Result<Presented, String> {
+        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
+            if presenter_slot.as_ref().is_none_or(|(id, _)| id != canvas) {
+                let presenter = display
+                    .webgl_presenter(canvas)
+                    .expect("webgl_canvas_size answered");
+                *presenter_slot = Some((canvas.to_owned(), presenter));
+            }
+            let (_, presenter) = presenter_slot.as_mut().expect("just made");
+            let placed = display.present(
+                presenter,
+                device,
+                width,
+                height,
+                encoding,
+                window_width,
+                window_height,
+                overlay,
+            )?;
+            return Ok((placed, (width, height)));
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, presenter_slot, canvas)?;
+        let (_, presenter) = presenter_slot.as_mut().expect("just made");
+        let placed = display.present(
+            presenter,
+            device,
+            width,
+            height,
+            encoding,
+            window_width,
+            window_height,
+            overlay,
+        )?;
+        Ok((placed, (width, height)))
+    }
+
     /// Draws `handle` from the GPU on the page's canvas `canvas`, with
     /// `overlay` over its corner. `None` when it is no picture the device
     /// holds; else where it landed (`None` when the canvas took no frame)
@@ -372,40 +434,17 @@ impl Held {
         let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
             return Ok(None);
         };
-        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
-            if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
-                let presenter = display
-                    .webgl_presenter(canvas)
-                    .expect("webgl_canvas_size answered");
-                self.presenter = Some((canvas.to_owned(), presenter));
-            }
-            let (_, presenter) = self.presenter.as_mut().expect("just made");
-            let placed = display.present(
-                presenter,
-                device,
-                width,
-                height,
-                encoding,
-                window_width,
-                window_height,
-                overlay,
-            )?;
-            return Ok(Some((placed, (width, height))));
-        }
-        let (window_width, window_height) =
-            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
-        let (_, presenter) = self.presenter.as_mut().expect("just made");
-        let placed = display.present(
-            presenter,
+        Self::present_device_on(
+            display,
+            &mut self.presenter,
+            canvas,
             device,
             width,
             height,
             encoding,
-            window_width,
-            window_height,
             overlay,
-        )?;
-        Ok(Some((placed, (width, height))))
+        )
+        .map(Some)
     }
 
     /// Presents all active Multiverse Stage tiles directly from the WebGPU
@@ -487,6 +526,52 @@ impl Held {
                 presented_sizes,
             ))),
         }
+    }
+
+    /// Presents an active Shell frame directly from the shared GPU device with
+    /// zero GPU-to-CPU readback (identical to desktop `player`).
+    #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn present_shell_on(
+        &mut self,
+        canvas: &str,
+        handle: Handle,
+    ) -> Result<Option<Presented>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        let Some(shell) = self.shell.as_ref() else {
+            return Ok(None);
+        };
+        let Some((device, width, height, encoding)) = shell.bridge.session().on_device(handle)
+        else {
+            return Ok(None);
+        };
+        Self::present_device_on(
+            display,
+            &mut self.presenter,
+            canvas,
+            device,
+            width,
+            height,
+            encoding,
+            None,
+        )
+        .map(Some)
+    }
+
+    #[cfg(all(
+        feature = "full",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(crate) fn present_shell_on(
+        &mut self,
+        _canvas: &str,
+        _handle: Handle,
+    ) -> Result<Option<Presented>, String> {
+        Err(
+            "a picture is presented on a page's canvas; a program reads it with entelechy_output"
+                .into(),
+        )
     }
 
     /// Outside a page there is no canvas: an error.
@@ -653,6 +738,7 @@ fn waiting() -> entelechy_session::Wait {
 
 fn new_session(
     session: Session,
+    #[cfg(feature = "full")] warm: Option<entelechy_session::Warm>,
     display: Option<entelechy_gpu::present::Display>,
     play: entelechy_stage::Play,
 ) -> *mut EntelechySession {
@@ -709,6 +795,10 @@ fn new_session(
             last_pointer: (0.0, 0.0),
             #[cfg(feature = "full")]
             blank_stage_sig: None,
+            #[cfg(feature = "full")]
+            warm,
+            #[cfg(feature = "full")]
+            shell: None,
         }),
     }))
 }
@@ -1921,10 +2011,17 @@ unsafe fn open_bundle_inner(
         for line in loaded.said {
             play.say(line);
         }
-        Ok::<_, String>((loaded.session, loaded.display, play))
+        #[cfg(feature = "full")]
+        let out = (loaded.session, Some(loaded.warm), loaded.display, play);
+        #[cfg(not(feature = "full"))]
+        let out = (loaded.session, loaded.display, play);
+        Ok::<_, String>(out)
     }));
     drop(guard);
     match made {
+        #[cfg(feature = "full")]
+        Ok(Ok((session, warm, display, play))) => new_session(session, warm, display, play),
+        #[cfg(not(feature = "full"))]
         Ok(Ok((session, display, play))) => new_session(session, display, play),
         Ok(Err(message)) => set_error(message),
         Err(_) => set_error("a panic inside Entelechy while opening".to_owned()),
@@ -2015,8 +2112,12 @@ fn opened(
             waiting(),
             true,
         )?;
-        let (mut session, display, passed_over) =
-            (loaded.session, loaded.display, loaded.passed_over);
+        let (mut session, warm, display, passed_over) = (
+            loaded.session,
+            loaded.warm,
+            loaded.display,
+            loaded.passed_over,
+        );
         // The first load publishes inline (in a page, it waits for its
         // Kernels, which prepare in turns); later replacements are prepared
         // off the caller's thread so frames go on.
@@ -2029,10 +2130,10 @@ fn opened(
             entelechy_session::replay::allow_on(replay, &mut session)?;
             play.replay(replay, &mut session);
         }
-        Ok((session, display, play))
+        Ok((session, warm, display, play))
     }));
     match made {
-        Ok(Ok((session, display, play))) => new_session(session, display, play),
+        Ok(Ok((session, warm, display, play))) => new_session(session, Some(warm), display, play),
         Ok(Err(message)) => set_error(message),
         Err(_) => set_error("a panic inside Entelechy while opening".to_owned()),
     }
@@ -2559,6 +2660,7 @@ pub unsafe extern "C" fn entelechy_request(
             queued: s.queued,
         };
         let displayed = s.shown.map(|(picture, _)| picture);
+        let t0 = entelechy_kernel::clock::now();
         let (response, _quit) = entelechy_protocol::respond_line_with_play(
             &mut s.session,
             &mut s.play,
@@ -2566,7 +2668,23 @@ pub unsafe extern "C" fn entelechy_request(
             displayed,
             &line,
         );
+        let elapsed_ms = entelechy_kernel::clock::since(t0).as_secs_f32() * 1000.0;
         s.session.act_for(before);
+        if let Some(shell) = s.shell.as_mut() {
+            let op_name = entelechy_protocol::parse_request(&line)
+                .ok()
+                .and_then(|(_, req)| req.get("op").and_then(|v| v.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "raw".to_owned());
+            shell.bridge.record_protocol_event(
+                1,
+                "entelechy_request",
+                &op_name,
+                &line,
+                &response,
+                elapsed_ms,
+            );
+            shell.play.wake();
+        }
         s.play.wake();
         s.response = c_string(&response);
         0
@@ -3274,5 +3392,393 @@ output picture <- paint.result;
         assert!(att.contains("\"universe\":\"blue\""), "{att}");
 
         unsafe { entelechy_close(sess) };
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn shell_attaches_renders_routes_protocol_and_detaches_over_ffi() {
+        let target_files = entelechy_files();
+        let target_path = CString::new("/world/scene.esn").unwrap();
+        let target_scene = r#"
+param gain: Float = 0.25;
+node main: kernel {
+    requires { field.write; }
+    param gain: Float = gain;
+    output result: Image;
+    domain = window();
+    compute { return vec4(gain, 0.0, 0.0, 1.0); }
+}
+output result <- main.result;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    target_files,
+                    target_path.as_ptr(),
+                    target_scene.as_ptr(),
+                    target_scene.len(),
+                ),
+                0
+            );
+        }
+        let backend = CString::new("cpu").unwrap();
+        let sess =
+            unsafe { entelechy_open_files(target_files, target_path.as_ptr(), backend.as_ptr()) };
+        assert!(!sess.is_null(), "open target scene over FFI failed");
+
+        // Before attaching a Shell, target renders pure red at gain=0.25 (~64).
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            0
+        );
+        let px_before = unsafe { entelechy_play_pixels(sess, 16, 16) };
+        assert!(!px_before.is_null());
+        let p0 = unsafe { std::slice::from_raw_parts(px_before, 16 * 16) }[0];
+        let (r0, g0, b0) = ((p0 >> 16) & 255, (p0 >> 8) & 255, p0 & 255);
+        assert!(
+            r0 > 40 && r0 < 100 && g0 == 0 && b0 == 0,
+            "before shell: 0x{p0:06x}"
+        );
+        assert_eq!(unsafe { entelechy_shell_active(sess) }, 0);
+
+        // Attach a self-hosted Shell over the live session's shared Warm backend:
+        // it tints `= stage` green (+0.5), emits cursor hint 4 (`ew-resize`),
+        // and sends `{"id":1,"op":"param","name":"gain","value":0.85}` over `to protocol`.
+        let shell_files = entelechy_files();
+        let shell_path = CString::new("/shell/scene.esn").unwrap();
+        let shell_scene = r#"
+input world: Image = stage;
+input cmd_text: Rows<Int> = text "{\"id\":1,\"op\":\"param\",\"name\":\"gain\",\"value\":0.85}";
+
+node view: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    output result: Image;
+    domain = window();
+    compute {
+        let c = sample(world);
+        return vec4(c.r, 0.5, 0.25, 1.0);
+    }
+}
+
+node route: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 7;
+    compute {
+        let i = element();
+        if i == 0 { return 1.0; }
+        if i == 6 { return 4.0; }
+        return 0.0;
+    }
+}
+
+node cmd: kernel {
+    requires { field.read; field.write; }
+    input src: Rows<Int> <- cmd_text;
+    output result: Rows<Int>;
+    domain = count(src);
+    compute { return at(src, element()); }
+}
+
+output result <- view.result;
+output stage_route <- route.result to stage;
+output proto_cmd <- cmd.result to protocol;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    shell_files,
+                    shell_path.as_ptr(),
+                    shell_scene.as_ptr(),
+                    shell_scene.len(),
+                ),
+                0
+            );
+            // Invalid NULL or empty scene path must fail cleanly and populate `entelechy_error()`.
+            assert_eq!(
+                entelechy_shell_attach(sess, shell_files, std::ptr::null()),
+                -1
+            );
+            assert!(
+                !CStr::from_ptr(entelechy_error(sess)).to_bytes().is_empty(),
+                "NULL scene path must populate entelechy_error()"
+            );
+            let empty_scene = CString::new("").unwrap();
+            assert_eq!(
+                entelechy_shell_attach(sess, shell_files, empty_scene.as_ptr()),
+                -1
+            );
+            assert!(
+                !CStr::from_ptr(entelechy_error(sess)).to_bytes().is_empty(),
+                "empty scene path must populate entelechy_error()"
+            );
+            assert_eq!(
+                entelechy_shell_attach(sess, shell_files, shell_path.as_ptr()),
+                0,
+                "attach shell failed: {:?}",
+                CStr::from_ptr(entelechy_error(sess))
+            );
+        }
+        assert_eq!(unsafe { entelechy_shell_active(sess) }, 1);
+        assert_eq!(
+            unsafe { entelechy_play_resting(sess) },
+            0,
+            "newly attached shell has not rendered its initial frame yet"
+        );
+
+        // Frame 1: Shell composites green=0.5 & blue=0.25 over stage, sets cursor=4,
+        // and executes `to protocol` mutating `gain` -> 0.85.
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            0
+        );
+        let said = unsafe { CStr::from_ptr(entelechy_play_said(sess)) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            unsafe { entelechy_shell_cursor(sess) },
+            4,
+            "shell cursor mismatch (said: {said})"
+        );
+        let px_shell1 = unsafe { entelechy_play_pixels(sess, 16, 16) };
+        assert!(!px_shell1.is_null());
+        let p1 = unsafe { std::slice::from_raw_parts(px_shell1, 16 * 16) }[0];
+        let (r1, g1, b1) = ((p1 >> 16) & 255, (p1 >> 8) & 255, p1 & 255);
+        assert!(
+            g1 > 100 && b1 > 40 && r1 > 40,
+            "frame 1 shell composite: 0x{p1:06x}"
+        );
+
+        // Frame 2: Target re-evaluates with `gain = 0.85`, flowing zero-copy into `= stage`.
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            0
+        );
+        let px_shell2 = unsafe { entelechy_play_pixels(sess, 16, 16) };
+        assert!(!px_shell2.is_null());
+        let p2 = unsafe { std::slice::from_raw_parts(px_shell2, 16 * 16) }[0];
+        let r2 = (p2 >> 16) & 255;
+        assert!(
+            r2 > 200,
+            "target gain=0.85 should flow into shell stage: 0x{p2:06x}"
+        );
+
+        // Frame 3 settles the pure target & Shell to true 0 Hz idle rest.
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            0
+        );
+        assert_eq!(
+            unsafe { entelechy_play_resting(sess) },
+            1,
+            "pure target and settled shell must reach 0 Hz idle rest"
+        );
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            1,
+            "idle frame with active resting shell must return Wait (1), not busy-loop"
+        );
+
+        // Moving pointer wakes ONLY the capturing Shell, renders one frame, and settles back to 0 Hz.
+        unsafe { entelechy_play_pointer(sess, 8.0, 8.0) };
+        assert_eq!(
+            unsafe { entelechy_play_resting(sess) },
+            0,
+            "pointer motion must wake the active shell from rest"
+        );
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            0
+        );
+        assert_eq!(unsafe { entelechy_play_resting(sess) }, 1);
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 16.0, 16.0, 1.0, 0.0) },
+            1
+        );
+
+        // Window resize wakes the Shell cleanly from rest.
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 24.0, 24.0, 1.0, 0.0) },
+            0
+        );
+
+        // External `entelechy_request` supports unified window `pause` & `preview`,
+        // and feeds the mounted Shell's `proto_log`.
+        let preview_req = CString::new(r#"{"id":7,"op":"preview","node":"main"}"#).unwrap();
+        let preview_ans = unsafe {
+            CStr::from_ptr(entelechy_request(sess, preview_req.as_ptr()))
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert!(preview_ans.contains(r#""preview":"main""#), "{preview_ans}");
+
+        // Pressing and releasing F12 toggles Shell off and resets cursor hint to 0.
+        let f12 = CString::new("F12").unwrap();
+        assert_eq!(unsafe { entelechy_play_key(sess, f12.as_ptr(), 1) }, 0);
+        assert_eq!(unsafe { entelechy_play_key(sess, f12.as_ptr(), 0) }, 0);
+        assert_eq!(unsafe { entelechy_shell_active(sess) }, 0);
+        assert_eq!(unsafe { entelechy_shell_cursor(sess) }, 0);
+
+        // Re-enabling via `entelechy_shell_set_active` and detaching works cleanly.
+        assert_eq!(unsafe { entelechy_shell_set_active(sess, 1) }, 1);
+        assert_eq!(unsafe { entelechy_shell_active(sess) }, 1);
+        assert_eq!(unsafe { entelechy_shell_detach(sess) }, 0);
+        assert_eq!(unsafe { entelechy_shell_active(sess) }, 0);
+
+        unsafe {
+            entelechy_close(sess);
+            entelechy_files_free(shell_files);
+            entelechy_files_free(target_files);
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn shell_mounts_cleanly_over_sandboxed_capsule_with_unclamped_warm() {
+        let world_files = entelechy_files();
+        let world_path = CString::new("/world/scene.esn").unwrap();
+        let world_scene = r#"
+node main: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.9, 0.1, 0.1, 1.0); }
+}
+output result <- main.result;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    world_files,
+                    world_path.as_ptr(),
+                    world_scene.as_ptr(),
+                    world_scene.len(),
+                ),
+                0
+            );
+        }
+        let cpu = CString::new("cpu").unwrap();
+        let authoring =
+            unsafe { entelechy_open_files(world_files, world_path.as_ptr(), cpu.as_ptr()) };
+        assert!(!authoring.is_null());
+
+        // Pack and PQ-sign a real `.entc` capsule.
+        let suite = CString::new("ml-dsa-65").unwrap();
+        let title = CString::new("sandbox-shell-test").unwrap();
+        let seed = [0x5Au8; 32];
+        let mut cap_len = 0usize;
+        let cap_ptr = unsafe {
+            entelechy_pack_capsule(
+                authoring,
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                title.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut cap_len,
+            )
+        };
+        assert!(
+            !cap_ptr.is_null() && cap_len > 0,
+            "pack capsule failed: {:?}",
+            unsafe { CStr::from_ptr(entelechy_open_error()) }
+        );
+        let capsule_bytes = unsafe { std::slice::from_raw_parts(cap_ptr, cap_len) }.to_vec();
+        unsafe {
+            entelechy_close(authoring);
+            entelechy_files_free(world_files);
+        }
+
+        // Open under zero-trust sandbox and verify trust certificate exists.
+        let cap_sess = unsafe {
+            entelechy_open_capsule(capsule_bytes.as_ptr(), capsule_bytes.len(), cpu.as_ptr())
+        };
+        assert!(!cap_sess.is_null(), "open capsule failed: {:?}", unsafe {
+            CStr::from_ptr(entelechy_open_error())
+        });
+        assert!(!unsafe { entelechy_capsule_trust_json(cap_sess) }.is_null());
+
+        // Attach a trusted self-hosted Shell over the live sandboxed capsule.
+        let shell_files = entelechy_files();
+        let shell_path = CString::new("/shell/scene.esn").unwrap();
+        let shell_scene = r#"
+input world: Image = stage;
+node view: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute {
+        let c = sample(world);
+        return vec4(c.r, 0.75, c.b, 1.0);
+    }
+}
+output result <- view.result;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    shell_files,
+                    shell_path.as_ptr(),
+                    shell_scene.as_ptr(),
+                    shell_scene.len(),
+                ),
+                0
+            );
+            assert_eq!(
+                entelechy_shell_attach(cap_sess, shell_files, shell_path.as_ptr()),
+                0,
+                "attach shell over capsule failed: {:?}",
+                CStr::from_ptr(entelechy_error(cap_sess))
+            );
+        }
+
+        // Verify the security boundary: the capsule's own runtime stays strictly clamped
+        // by zero-trust bounds, while the trusted Shell gets full host limits.
+        {
+            let held = unsafe { enter(cap_sess) }.expect("capsule session live");
+            let host_defaults = entelechy_session::Limits::default();
+            let cap_host = held.session.runtime().host();
+            let shell_host = held
+                .shell
+                .as_ref()
+                .expect("shell mounted")
+                .bridge
+                .session()
+                .runtime()
+                .host();
+            assert_eq!(shell_host.budget_words(), host_defaults.words);
+            assert_eq!(shell_host.work(), host_defaults.work);
+            assert!(
+                cap_host.budget_words() < shell_host.budget_words()
+                    || cap_host.work() < shell_host.work(),
+                "capsule runtime must stay sandbox-clamped (cap: {}w/{}, shell: {}w/{})",
+                cap_host.budget_words(),
+                cap_host.work(),
+                shell_host.budget_words(),
+                shell_host.work(),
+            );
+        }
+
+        // Rendering composites the capsule's red pixels zero-copy into the Shell's green tint.
+        assert_eq!(
+            unsafe { entelechy_play_frame(cap_sess, 8.0, 8.0, 1.0, 0.0) },
+            0
+        );
+        let px = unsafe { entelechy_play_pixels(cap_sess, 8, 8) };
+        assert!(!px.is_null());
+        let p = unsafe { std::slice::from_raw_parts(px, 64) }[0];
+        let (r, g) = ((p >> 16) & 255, (p >> 8) & 255);
+        assert!(
+            r > 200 && g > 160,
+            "capsule red should composite into shell green: 0x{p:06x}"
+        );
+
+        unsafe {
+            entelechy_close(cap_sess);
+            entelechy_files_free(shell_files);
+        }
     }
 }

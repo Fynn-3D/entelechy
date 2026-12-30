@@ -275,6 +275,11 @@ impl History {
         self.attempts.iter().filter(move |a| a.revision >= since)
     }
 
+    /// Total number of refused attempts currently remembered (O(1), zero allocation).
+    pub fn attempt_count(&self) -> usize {
+        self.attempts.len()
+    }
+
     /// A source still remembered, by digest.
     pub(crate) fn source(&self, hash: u64) -> Option<&str> {
         self.sources.get(&hash).map(|(text, _)| text.as_str())

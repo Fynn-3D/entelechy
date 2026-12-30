@@ -109,15 +109,16 @@ impl Session {
         let mut passed_over = Vec::new();
         let mut last = String::new();
         for name in named {
-            let built = match Self::build(name, limits, wait) {
-                Ok(built) => built,
+            let (main, ordered, display) = match Self::opened(name, wait) {
+                Ok(opened) => opened,
                 Err(why) if named.len() > 1 => {
                     passed_over.push(format!("{name}: {why}"));
                     continue;
                 }
                 Err(why) => return Err(why),
             };
-            let mut session = Self::open_in(Arc::clone(&store), scene, library, built.runtime);
+            let warm = crate::Warm::over(main, ordered, limits);
+            let mut session = Self::open_in(Arc::clone(&store), scene, library, warm.runtime());
             if hold_reads {
                 session.restrict_reads()?;
             }
@@ -135,7 +136,8 @@ impl Session {
             if session.graph().is_some() || (turns && session.scene_waiting() && !refused) {
                 return Ok(crate::Loaded {
                     session,
-                    display: built.display,
+                    warm,
+                    display,
                     events,
                     passed_over,
                 });

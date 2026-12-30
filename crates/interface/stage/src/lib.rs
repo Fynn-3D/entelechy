@@ -547,6 +547,27 @@ impl Play {
         self.resting = false;
     }
 
+    /// Probes for disk/memory hot-reload changes at the normal `SYNC_EVERY`
+    /// cadence while resting without evaluating a frame. Returns `true` (and
+    /// wakes the play) only when a document reload or pending preparation
+    /// occurred.
+    pub fn poll_idle_sync(&mut self, session: &mut Session) -> bool {
+        let now = (self.clock)();
+        let due =
+            session.preparing_left() > 0 || self.synced.is_none_or(|at| now - at >= SYNC_EVERY);
+        if !due {
+            return false;
+        }
+        self.synced = Some(now);
+        let lines = session.sync_lines();
+        if lines.is_empty() && session.preparing_left() == 0 && !session.scene_waiting() {
+            return false;
+        }
+        self.said.extend(lines);
+        self.resting = false;
+        true
+    }
+
     /// Advances the play's scene clock by `seconds` (as after a `warp` on a
     /// served window), waking it to show the new state.
     pub fn advance_clock(&mut self, seconds: f64) {

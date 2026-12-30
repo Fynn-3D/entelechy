@@ -12,10 +12,10 @@
 //! downsampling for high-res renders.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use entelechy_graph::Source;
-use entelechy_kernel::{Domain, FieldData, Handle, Image, Scalar};
+use entelechy_kernel::{Domain, FieldData, Handle, Image, Scalar, clock};
 use entelechy_session::{Session, TableElement};
 
 /// Number of horizontal thumbnail tiles in the live node thumbnail atlas.
@@ -381,7 +381,7 @@ impl ThumbAtlasState {
             budget
         };
 
-        let start = Instant::now();
+        let start = clock::now();
         let mut refreshed = 0usize;
         let mut dirty = first_alloc;
 
@@ -409,7 +409,7 @@ impl ThumbAtlasState {
             refreshed += 1;
             dirty = true;
             self.cursor = (slot + 1) % MAX_THUMB_SLOTS;
-            if refreshed >= 1 && start.elapsed() >= eff_budget {
+            if refreshed >= 1 && clock::since(start) >= eff_budget {
                 break;
             }
         }
