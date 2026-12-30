@@ -46,6 +46,8 @@ pub struct View {
     width: u32,
     height: u32,
     depth: u32,
+    /// Precomputed element count (`width * height * depth`).
+    count: u32,
     /// The Kernel's words per element.
     stride: u32,
     /// Bytes an element takes in memory: `stride * 4` when it is wide.
@@ -57,6 +59,9 @@ pub struct View {
     schema: *const entelechy_abi::Schema,
     /// For a memory, the pages its writes have changed; null for an input.
     changed: *mut Changed,
+    /// Pre-sized dirty-page bitset (`1` bit per `PAGE_WORDS` storage words)
+    /// for inline wide & narrow `Op::Put`; null for read-only inputs.
+    changed_bits: *mut u64,
     /// Heap-allocated cached mipmap pyramid (`Box<MipPyramid>` inside the
     /// Host's `FieldData`, stable even when `Host::slots` reallocates); null
     /// when this input needs no mipmaps or is a mutable scan memory.
@@ -70,6 +75,9 @@ pub struct View {
 /// word, and makes the memory's change unknown.
 struct Changed {
     pages: entelechy_abi::Pages,
+    /// Flat bitset updated directly by inline wide `Op::Put` and drained into
+    /// `pages` once at the end of `run_scan`.
+    page_bits: Vec<u64>,
     known: bool,
 }
 
@@ -921,35 +929,51 @@ fn shared(
         let layout = scope.schema(*handle)?;
         let stride = layout.value_words() as u32;
         let bytes = layout.element_bytes() as u32;
-        let (words, len, changed, pyramid) = if module.manifest.memories.contains(&port.name) {
-            // A working copy the steps write: the bound Field stays as it is.
-            let mut copy = scope.working(*handle)?;
-            let len = copy.len();
-            let pointer = copy.as_mut_ptr();
-            let mut changed = Box::new(Changed {
-                pages: entelechy_abi::Pages::new(),
-                known: true,
-            });
-            let changed_at: *mut Changed = &mut *changed;
-            memories.push((index, copy, changed));
-            (pointer.cast_const(), len, changed_at, std::ptr::null())
-        } else {
-            let pyramid_ptr = if mipmapped_inputs.get(index).copied().unwrap_or(false) {
-                scope
-                    .field_data(*handle)?
-                    .mip_pyramid()
-                    .map_or(std::ptr::null(), |p| p as *const entelechy_abi::MipPyramid)
+        let (words, len, changed, changed_bits, pyramid) =
+            if module.manifest.memories.contains(&port.name) {
+                // A working copy the steps write: the bound Field stays as it is.
+                let mut copy = scope.working(*handle)?;
+                let len = copy.len();
+                let pointer = copy.as_mut_ptr();
+                let num_pages = len.div_ceil(entelechy_abi::PAGE_WORDS);
+                let page_bits = vec![0u64; num_pages.div_ceil(64)];
+                let mut changed = Box::new(Changed {
+                    pages: entelechy_abi::Pages::new(),
+                    page_bits,
+                    known: true,
+                });
+                let changed_bits = if !changed.page_bits.is_empty() {
+                    changed.page_bits.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let changed_at: *mut Changed = &mut *changed;
+                memories.push((index, copy, changed));
+                (
+                    pointer.cast_const(),
+                    len,
+                    changed_at,
+                    changed_bits,
+                    std::ptr::null(),
+                )
             } else {
-                std::ptr::null()
+                let pyramid_ptr = if mipmapped_inputs.get(index).copied().unwrap_or(false) {
+                    scope
+                        .field_data(*handle)?
+                        .mip_pyramid()
+                        .map_or(std::ptr::null(), |p| p as *const entelechy_abi::MipPyramid)
+                } else {
+                    std::ptr::null()
+                };
+                let words = scope.storage(*handle)?;
+                (
+                    words.as_ptr(),
+                    words.len(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    pyramid_ptr,
+                )
             };
-            let words = scope.storage(*handle)?;
-            (
-                words.as_ptr(),
-                words.len(),
-                std::ptr::null_mut(),
-                pyramid_ptr,
-            )
-        };
         let shape = match extent.shape() {
             entelechy_abi::Shape::Rows => 0,
             entelechy_abi::Shape::Grid => 1,
@@ -963,16 +987,21 @@ fn shared(
             let pointer: *const entelechy_abi::Schema = schemas.last().expect("just pushed");
             pointer
         };
+        let width = extent.width();
+        let height = extent.height();
+        let depth = extent.depth();
         views.push(View {
             words,
-            width: extent.width(),
-            height: extent.height(),
-            depth: extent.depth(),
+            width,
+            height,
+            depth,
+            count: width.wrapping_mul(height).wrapping_mul(depth),
             stride,
             bytes,
             len,
             schema,
             changed,
+            changed_bits,
             pyramid,
             shape,
         });
@@ -1985,7 +2014,18 @@ fn run_scan(
     // Each memory as the steps left it, given to the Host as made from the
     // bound Field but on the pages they changed, where those are known.
     let Shared { memories, .. } = shared;
-    for (input, words, changed) in memories {
+    for (input, words, mut changed) in memories {
+        if changed.known && !changed.page_bits.is_empty() {
+            for (word_idx, &bits) in changed.page_bits.iter().enumerate() {
+                let mut b = bits;
+                while b != 0 {
+                    let tz = b.trailing_zeros() as usize;
+                    let page = word_idx * 64 + tz;
+                    changed.pages.mark(page * entelechy_abi::PAGE_WORDS);
+                    b &= b - 1;
+                }
+            }
+        }
         let port = &module.manifest.inputs[input];
         let base = invocation.inputs[input];
         let schema = port.ty.schema.clone();
@@ -2046,13 +2086,32 @@ unsafe fn copy_in(view: &View, index: usize, value: *const u32) {
         unsafe { std::ptr::copy_nonoverlapping(value, words.add(at), stride) };
         return;
     }
-    if !view.changed.is_null() {
-        unsafe { &mut *view.changed }.known = false;
-    }
     let schema = unsafe { &*view.schema };
     let storage = unsafe { std::slice::from_raw_parts_mut(words, view.len) };
-    for k in 0..stride {
-        schema.store(storage, index, k, unsafe { *value.add(k) });
+    let elem_bytes = schema.element_bytes();
+    let first_word = (index * elem_bytes) / 4;
+    let last_word = (index * elem_bytes + elem_bytes.saturating_sub(1)) / 4;
+    let span_words = last_word.saturating_sub(first_word) + 1;
+    if !view.changed.is_null() && span_words <= 64 && last_word < view.len {
+        let mut before = [0u32; 64];
+        before[..span_words].copy_from_slice(&storage[first_word..=last_word]);
+        for k in 0..stride {
+            schema.store(storage, index, k, unsafe { *value.add(k) });
+        }
+        if storage[first_word..=last_word] != before[..span_words] {
+            unsafe { &mut *view.changed }
+                .pages
+                .mark_words(first_word, span_words);
+        }
+    } else {
+        for k in 0..stride {
+            schema.store(storage, index, k, unsafe { *value.add(k) });
+        }
+        if !view.changed.is_null() && elem_bytes > 0 {
+            unsafe { &mut *view.changed }
+                .pages
+                .mark_words(first_word, span_words);
+        }
     }
 }
 
@@ -2613,6 +2672,10 @@ pub(crate) mod offsets {
     pub const VIEW_WIDTH: i32 = std::mem::offset_of!(View, width) as i32;
     pub const VIEW_HEIGHT: i32 = std::mem::offset_of!(View, height) as i32;
     pub const VIEW_DEPTH: i32 = std::mem::offset_of!(View, depth) as i32;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const VIEW_COUNT: i32 = std::mem::offset_of!(View, count) as i32;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const VIEW_CHANGED_BITS: i32 = std::mem::offset_of!(View, changed_bits) as i32;
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3023,6 +3086,157 @@ mod tests {
             host.data(j_out).expect("j").storage(),
             host.data(c_out).expect("c").storage()
         );
+    }
+
+    #[test]
+    fn inline_scan_put_wide_and_narrow_preserve_exact_values_and_dirty_pages() {
+        let jit = JitBackend::new().expect("jit");
+        let module = valid(
+            "kernel test.inline_scan_put@1 {
+                budget 200000;
+                requires { field.read; field.write; }
+                input steps: Rows<Int>;
+                memory ram_u8: Rows<Int as u8>;
+                memory ram_i16: Rows<Int as i16>;
+                memory bus: Rows<Int>;
+                memory vecs: Rows<Vec2>;
+                output result: Rows<Int>;
+                fn read_u8(ram_u8: Rows<Int as u8>, addr: Int) -> Int {
+                    return at(ram_u8, addr) & 0xFF;
+                }
+                fn step_hw(
+                    ram_u8: Rows<Int as u8>,
+                    ram_i16: Rows<Int as i16>,
+                    bus: Rows<Int>,
+                    vecs: Rows<Vec2>,
+                    k: Int
+                ) -> Int {
+                    // In-bounds writes across multiple 4096-word pages plus OOB writes.
+                    let addr8 = k * 5000;
+                    put(ram_u8, addr8, k * 13 + 7);
+                    put(ram_u8, -1, 99);
+                    put(ram_u8, 40000, 99);
+                    // No-op rewrite of identical value must keep pages clean.
+                    put(ram_u8, 1, read_u8(ram_u8, 1));
+                    put(ram_i16, k * 2500, -1000 + k * 37);
+                    put(bus, k * 4100, k * 101 + 3);
+                    put(bus, -5, 777);
+                    put(vecs, k * 2100, vec2(float(k), float(k) * 0.5));
+                    return read_u8(ram_u8, addr8) + at(bus, k * 4100);
+                }
+                scan over steps with acc = 0 {
+                    let s = step_hw(ram_u8, ram_i16, bus, vecs, index());
+                    return acc + s;
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+
+        let run_frames = |use_jit: bool| -> Vec<Vec<u32>> {
+            let mut host = entelechy_abi::Host::new(1 << 23);
+            let h_steps = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                        Domain::Rows(6),
+                        vec![0, 1, 2, 3, 4, 5],
+                    )
+                    .expect("steps"),
+                )
+                .expect("adopt steps");
+            let u8_schema = entelechy_abi::Schema::encoded(
+                vec![entelechy_abi::Scalar::Int],
+                vec![entelechy_abi::Encoding::U8],
+            )
+            .expect("u8 schema");
+            let i16_schema = entelechy_abi::Schema::encoded(
+                vec![entelechy_abi::Scalar::Int],
+                vec![entelechy_abi::Encoding::I16],
+            )
+            .expect("i16 schema");
+            let int_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]);
+            let vec2_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 2]);
+
+            let mut h_u8 = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        u8_schema.clone(),
+                        Domain::Rows(32000),
+                        vec![0u32; u8_schema.storage_words(32000)],
+                    )
+                    .expect("u8"),
+                )
+                .expect("adopt u8");
+            let mut h_i16 = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        i16_schema.clone(),
+                        Domain::Rows(16000),
+                        vec![0u32; i16_schema.storage_words(16000)],
+                    )
+                    .expect("i16"),
+                )
+                .expect("adopt i16");
+            let mut h_bus = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        int_schema,
+                        Domain::Rows(25000),
+                        vec![0u32; 25000],
+                    )
+                    .expect("bus"),
+                )
+                .expect("adopt bus");
+            let mut h_vecs = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        vec2_schema,
+                        Domain::Rows(12000),
+                        vec![0u32; 24000],
+                    )
+                    .expect("vecs"),
+                )
+                .expect("adopt vecs");
+
+            // Run 3 consecutive frames releasing prior buffers to exercise
+            // `Host::working` spare-buffer page-diff reuse on both wide & narrow!
+            let mut last_outs = Vec::new();
+            for _ in 0..3 {
+                let inv = Invocation {
+                    inputs: vec![h_steps, h_u8, h_i16, h_bus, h_vecs],
+                    params: vec![],
+                    context: entelechy_abi::Context::default(),
+                    domain: Domain::Rows(6),
+                };
+                let outs = {
+                    let mut scope = Scope::new(&mut host, all_caps);
+                    if use_jit {
+                        jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                            .expect("jit run")
+                    } else {
+                        entelechy_cpu::CpuBackend
+                            .execute(&module, &inv, &mut scope)
+                            .expect("cpu run")
+                    }
+                };
+                for old in [h_u8, h_i16, h_bus, h_vecs] {
+                    host.release(old).expect("release prior");
+                }
+                h_u8 = outs[1];
+                h_i16 = outs[2];
+                h_bus = outs[3];
+                h_vecs = outs[4];
+                last_outs = outs;
+            }
+            last_outs
+                .into_iter()
+                .map(|h| host.data(h).expect("out").storage().to_vec())
+                .collect()
+        };
+
+        assert_eq!(run_frames(true), run_frames(false));
     }
 }
 

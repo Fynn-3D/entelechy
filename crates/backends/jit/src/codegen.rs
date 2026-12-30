@@ -85,8 +85,11 @@ pub(crate) fn frame_bytes(context: &cranelift_codegen::Context) -> Option<usize>
 /// What the function being translated is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A function: the context, its result's slot, its arguments' words.
-    Function,
+    /// A module helper function: context, optional output pointer (when not
+    /// returning in registers), then its arguments' words.
+    Function(usize),
+    /// A scan's `init`: context and output pointer (called from Rust FFI).
+    Init,
     /// A map's entry: the context, the run's first `x`, its `y` and
     /// `z`, its length, and where its words go.
     Map,
@@ -318,16 +321,24 @@ fn compile_once(
         atan2: declare(&mut jit, "entelechy_jit_atan2", &binary64_sig)?,
         fmod: declare(&mut jit, "entelechy_jit_fmod", &binary64_sig)?,
     };
-    // Every function takes the context, a pointer for its result's
-    // words, then its arguments' words. Entries take the signatures of
-    // `Kind`; a scan's `init` takes no arguments.
+    // Single-word helpers return directly in a CPU register (no stack slot or
+    // output pointer); multi-word helpers write through an output pointer.
+    let fn_uses_work = functions_use_work(module);
+    let mut fn_reg_return = Vec::with_capacity(module.functions.len());
     let mut functions = Vec::with_capacity(module.functions.len());
     for (index, function) in module.functions.iter().enumerate() {
-        let mut params = vec![ptr, ptr];
+        let ret_tys = word_types(module, function.result_type());
+        let reg_ret = ret_tys.len() == 1;
+        fn_reg_return.push(reg_ret);
+        let mut params = if reg_ret { vec![ptr] } else { vec![ptr, ptr] };
         for arg in &function.args {
             params.extend(word_types(module, *arg));
         }
-        let signature = sig(&params, &[]);
+        let signature = if reg_ret {
+            sig(&params, &ret_tys)
+        } else {
+            sig(&params, &[])
+        };
         let id = jit
             .declare_function(&format!("f{index}"), Linkage::Local, &signature)
             .map_err(|error| map_module_err(&function.name, error))?;
@@ -396,10 +407,12 @@ fn compile_once(
                 builder,
                 &imports,
                 &functions,
+                &fn_reg_return,
+                &fn_uses_work,
                 ptr,
                 max_stride,
             )
-            .function(function, Kind::Function, &format!("f{index}"))?;
+            .function(function, Kind::Function(index), &format!("f{index}"))?;
         }
         jit.define_function(functions[index].0, &mut context)
             .map_err(|error| map_module_err(&function.name, error))?;
@@ -417,10 +430,12 @@ fn compile_once(
                 builder,
                 &imports,
                 &functions,
+                &fn_reg_return,
+                &fn_uses_work,
                 ptr,
                 max_stride,
             )
-            .function(init, Kind::Function, "init")?;
+            .function(init, Kind::Init, "init")?;
         }
         jit.define_function(init_id, &mut context)
             .map_err(|error| map_module_err("init", error))?;
@@ -438,6 +453,8 @@ fn compile_once(
                 builder,
                 &imports,
                 &functions,
+                &fn_reg_return,
+                &fn_uses_work,
                 ptr,
                 max_stride,
             )
@@ -458,6 +475,8 @@ fn compile_once(
             builder,
             &imports,
             &functions,
+            &fn_reg_return,
+            &fn_uses_work,
             ptr,
             max_stride,
         )
@@ -542,6 +561,8 @@ struct ViewOnce {
     /// The first element of the row this run is on, clamped into the
     /// Field as `sample` clamps.
     row: Value,
+    /// Precomputed total elements (`width * height * depth`).
+    count: Value,
     /// The last element, for an address over rows.
     last: Value,
     /// Where this element's words are, carried from element to element:
@@ -549,6 +570,19 @@ struct ViewOnce {
     at: Option<Value>,
     /// The last element of the row, as an address: where `at` stops.
     end: Value,
+}
+
+/// Compact hoisted input view for `Kind::Scan` and `Kind::Function` where
+/// hot `Rows` reads and inline `Op::Put` memory writes dominate (e.g. CPU/bus
+/// simulators). Keeps register pressure minimal (`words`, `count`, `last`, and
+/// dirty-tracking pointer only for writable memories).
+#[derive(Clone, Copy)]
+struct LightView {
+    words: Value,
+    element: Value,
+    count: Value,
+    last: Value,
+    changed_bits: Option<Value>,
 }
 
 /// One function being translated.
@@ -593,6 +627,8 @@ struct Fx<'a, 'b> {
     /// The entry's coordinates and output pointer.
     coords: Option<(Value, Value, Value, Value)>,
     calls: Vec<FuncRef>,
+    fn_reg_return: &'a [bool],
+    fn_uses_work: &'a [bool],
     linear: FuncRef,
     filtered: FuncRef,
     key: FuncRef,
@@ -615,6 +651,10 @@ struct Fx<'a, 'b> {
     /// bytes, last `x`, and the run's row start. A read is then a clamp,
     /// a multiply and an add.
     settled_views: Vec<Option<ViewOnce>>,
+    /// Compact hoisted views for hot inputs in `Kind::Scan` and `Kind::Function`.
+    light_views: Vec<Option<LightView>>,
+    /// Hoisted `ctx.views` pointer for `Kind::Scan` / `Kind::Function`.
+    hoisted_views: Option<Value>,
     /// Run-invariant context values hoisted before `map_run`'s element loop.
     hoisted_ctx: Option<HoistedCtx>,
     /// Run-invariant `Op::Param(index)` values hoisted before `map_run`'s loop.
@@ -685,6 +725,8 @@ impl<'a, 'b> Fx<'a, 'b> {
         mut b: FunctionBuilder<'b>,
         imports: &Imports,
         functions: &[(FuncId, Signature)],
+        fn_reg_return: &'a [bool],
+        fn_uses_work: &'a [bool],
         ptr: types::Type,
         max_stride: usize,
     ) -> Self {
@@ -751,6 +793,8 @@ impl<'a, 'b> Fx<'a, 'b> {
             ctx,
             coords: None,
             calls,
+            fn_reg_return,
+            fn_uses_work,
             linear,
             filtered,
             key,
@@ -769,6 +813,8 @@ impl<'a, 'b> Fx<'a, 'b> {
             atan2,
             fmod,
             settled_views: Vec::new(),
+            light_views: Vec::new(),
+            hoisted_views: None,
             hoisted_ctx: None,
             hoisted_params: HashMap::new(),
             may_fail: false,
@@ -1192,10 +1238,17 @@ impl<'a, 'b> Fx<'a, 'b> {
         self.indexed = indexed(&function.body);
         let block = self.b.current_block().expect("entry block");
         let params: Vec<Value> = self.b.block_params(block).to_vec();
-        self.begin_count();
+        let needs_work = match kind {
+            Kind::Function(index) => self.fn_uses_work[index],
+            _ => true,
+        };
+        if needs_work {
+            self.begin_count();
+        }
         if kind == Kind::Map {
             return self.map_run(function, &params);
         }
+        let mut reg_return = false;
         let out = match kind {
             Kind::Map => unreachable!("a map's entry walks its run"),
             Kind::Scan => {
@@ -1206,36 +1259,51 @@ impl<'a, 'b> Fx<'a, 'b> {
                 let carried_types = word_types(self.module, function.result_type());
                 let carried = self.loads(&carried_types, self.flags, params[2], 0);
                 self.scan = Some((carried, params[1]));
-                params[3]
+                self.settle_light_views(&function.body, true);
+                Some(params[3])
             }
-            Kind::Function => {
-                let mut cursor = 2;
+            Kind::Function(index) => {
+                reg_return = self.fn_reg_return[index];
+                let mut cursor = if reg_return { 1 } else { 2 };
                 for arg in &function.args {
                     let n = word_types(self.module, *arg).len();
                     self.args.push(params[cursor..cursor + n].to_vec());
                     cursor += n;
                 }
-                params[1]
+                self.settle_light_views(&function.body, false);
+                if reg_return { None } else { Some(params[1]) }
             }
+            Kind::Init => Some(params[1]),
             Kind::Merge => {
                 for (arg, pointer) in function.args.iter().zip([params[1], params[2]]) {
                     let tys = word_types(self.module, *arg);
                     let words = self.loads(&tys, self.flags, pointer, 0);
                     self.args.push(words);
                 }
-                params[3]
+                Some(params[3])
             }
         };
         self.block(&function.body);
-        let mut offset = 0i32;
-        for result in &function.results {
-            for word in self.values[result.0 as usize].clone() {
-                self.b.ins().store(self.flags, word, out, offset);
-                offset += self.b.func.dfg.value_type(word).bytes() as i32;
+        if reg_return {
+            let ret: Vec<Value> = function
+                .results
+                .iter()
+                .flat_map(|r| self.values[r.0 as usize].iter().copied())
+                .collect();
+            self.store_count();
+            self.b.ins().return_(&ret);
+        } else {
+            let out = out.expect("non-register-return function has output pointer");
+            let mut offset = 0i32;
+            for result in &function.results {
+                for word in self.values[result.0 as usize].clone() {
+                    self.b.ins().store(self.flags, word, out, offset);
+                    offset += self.b.func.dfg.value_type(word).bytes() as i32;
+                }
             }
+            self.store_count();
+            self.b.ins().return_(&[]);
         }
-        self.store_count();
-        self.b.ins().return_(&[]);
         self.b.finalize();
         match self.failed {
             Some(err) => Err(err),
@@ -1435,7 +1503,8 @@ impl<'a, 'b> Fx<'a, 'b> {
         let pure_fns = pure_row_inv_functions(self.module);
         let mut row_inv = std::collections::HashSet::<u32>::new();
         let mut coord_ids = std::collections::HashSet::<u32>::new();
-        let mut coord_yz = HashMap::<u32, u32>::new();
+        let mut icoord_ids = std::collections::HashSet::<u32>::new();
+        let mut coord_yz = HashMap::<u32, (u32, bool)>::new();
         let mut hoisted = std::collections::HashSet::<u32>::new();
         let mut total_words = 0usize;
         const MAX_INST_WORDS: usize = 32;
@@ -1447,12 +1516,19 @@ impl<'a, 'b> Fx<'a, 'b> {
                 coord_ids.insert(id);
                 continue;
             }
+            if let Op::Intrinsic(Intrinsic::ToInt, ref args) = inst.op
+                && args.len() == 1
+                && coord_ids.contains(&args[0].0)
+            {
+                icoord_ids.insert(id);
+                continue;
+            }
             if let Op::Extract(src, field @ (1 | 2)) = inst.op
-                && coord_ids.contains(&src.0)
+                && (coord_ids.contains(&src.0) || icoord_ids.contains(&src.0))
                 && total_words < MAX_TOTAL_WORDS
             {
                 row_inv.insert(id);
-                coord_yz.insert(id, field);
+                coord_yz.insert(id, (field, icoord_ids.contains(&src.0)));
                 total_words += 1;
                 continue;
             }
@@ -1471,17 +1547,29 @@ impl<'a, 'b> Fx<'a, 'b> {
         }
         let mut y_f32: Option<Value> = None;
         let mut z_f32: Option<Value> = None;
+        let mut y_i32: Option<Value> = None;
+        let mut z_i32: Option<Value> = None;
         for inst in body {
             let id = inst.id.0;
             if !row_inv.contains(&id) {
                 continue;
             }
-            if let Some(&field) = coord_yz.get(&id) {
+            if let Some(&(field, is_int)) = coord_yz.get(&id) {
                 self.types[id as usize] = inst.ty;
                 let v = if field == 1 {
-                    *y_f32.get_or_insert_with(|| self.u32_to_f32(y))
+                    let yf = *y_f32.get_or_insert_with(|| self.u32_to_f32(y));
+                    if is_int {
+                        *y_i32.get_or_insert_with(|| self.b.ins().fcvt_to_sint_sat(types::I32, yf))
+                    } else {
+                        yf
+                    }
                 } else {
-                    *z_f32.get_or_insert_with(|| self.u32_to_f32(z))
+                    let zf = *z_f32.get_or_insert_with(|| self.u32_to_f32(z));
+                    if is_int {
+                        *z_i32.get_or_insert_with(|| self.b.ins().fcvt_to_sint_sat(types::I32, zf))
+                    } else {
+                        zf
+                    }
                 };
                 self.values[id as usize] = vec![v];
                 hoisted.insert(id);
@@ -1616,19 +1704,30 @@ impl<'a, 'b> Fx<'a, 'b> {
     }
 
     /// Records the first integer failure when `cond` holds.
+    /// Routes the rare failure store through a cold out-of-line block so the
+    /// hot non-failing path executes zero memory traffic to `ctx.error` and
+    /// breaks cross-instruction store-to-load forwarding stalls across `+`/`-`/`*`.
     fn fail_if(&mut self, cond: Value, code: i64) {
         self.may_fail = true;
+        let fail_blk = self.b.create_block();
+        let cont_blk = self.b.create_block();
+        self.b.set_cold_block(fail_blk);
+        self.b.ins().brif(cond, fail_blk, &[], cont_blk, &[]);
+        self.b.switch_to_block(fail_blk);
+        self.b.seal_block(fail_blk);
         let current = self
             .b
             .ins()
             .load(types::I32, self.flags, self.ctx, offsets::ERROR);
         let none = self.b.ins().icmp_imm(IntCC::Equal, current, 0);
-        let set = self.b.ins().band(none, cond);
-        let code = self.i32c(code);
-        let next = self.b.ins().select(set, code, current);
+        let code_v = self.i32c(code);
+        let next = self.b.ins().select(none, code_v, current);
         self.b
             .ins()
             .store(self.flags, next, self.ctx, offsets::ERROR);
+        self.b.ins().jump(cont_blk, &[]);
+        self.b.switch_to_block(cont_blk);
+        self.b.seal_block(cont_blk);
     }
 
     /// `float`, `int`, `double` or `long` where a 64-bit kind is on
@@ -1905,6 +2004,7 @@ impl<'a, 'b> Fx<'a, 'b> {
             let width = field(self, offsets::VIEW_WIDTH);
             let height = field(self, offsets::VIEW_HEIGHT);
             let depth = field(self, offsets::VIEW_DEPTH);
+            let count = field(self, offsets::VIEW_COUNT);
             let element = field(self, offsets::VIEW_BYTES);
             let last_x = self.b.ins().iadd_imm(width, -1);
             let last_y = self.b.ins().iadd_imm(height, -1);
@@ -1914,8 +2014,6 @@ impl<'a, 'b> Fx<'a, 'b> {
             let layer = self.b.ins().imul(cz, height);
             let row = self.b.ins().iadd(layer, cy);
             let row = self.b.ins().imul(row, width);
-            let rows = self.b.ins().imul(width, height);
-            let count = self.b.ins().imul(rows, depth);
             let last = self.b.ins().iadd_imm(count, -1);
             let end_index = self.b.ins().iadd(row, last_x);
             let end_bytes = self.b.ins().imul(end_index, element);
@@ -1930,12 +2028,137 @@ impl<'a, 'b> Fx<'a, 'b> {
                 last_y,
                 last_z,
                 row,
+                count,
                 last,
                 at: None,
                 end,
             }));
         }
         self.settled_views = settled;
+    }
+
+    /// Hoists compact `LightView` fields (`words`, `count`, `last`, and dirty
+    /// pointers for writable memories) once at the entry of `Kind::Scan` and
+    /// `Kind::Function` for hot referenced inputs so `at`/`put`/`count` avoid
+    /// repeating `ctx->views->w*h*d` loads across thousands of bus operations.
+    fn settle_light_views(&mut self, body: &[Instruction], hoist_all_used: bool) {
+        let n_inputs = self.module.manifest.inputs.len();
+        if n_inputs == 0 {
+            return;
+        }
+        fn tally(
+            body: &[Instruction],
+            in_loop: bool,
+            counts: &mut [u32],
+            puts: &mut [bool],
+            in_loops: &mut [bool],
+        ) {
+            for inst in body {
+                match &inst.op {
+                    Op::At(i, _)
+                    | Op::Count(i)
+                    | Op::Size(i)
+                    | Op::Sample(i)
+                    | Op::Part { input: i, .. }
+                    | Op::AtLinear(i, _)
+                    | Op::AtFiltered { input: i, .. } => {
+                        let idx = *i as usize;
+                        if idx < counts.len() {
+                            counts[idx] = counts[idx].saturating_add(1);
+                            if in_loop {
+                                in_loops[idx] = true;
+                            }
+                        }
+                    }
+                    Op::Put(i, _, _) => {
+                        let idx = *i as usize;
+                        if idx < counts.len() {
+                            counts[idx] = counts[idx].saturating_add(2);
+                            puts[idx] = true;
+                            if in_loop {
+                                in_loops[idx] = true;
+                            }
+                        }
+                    }
+                    Op::Loop { until, body, .. } => {
+                        if let Some(u) = until {
+                            tally(&u.body, true, counts, puts, in_loops);
+                        }
+                        tally(&body.body, true, counts, puts, in_loops);
+                    }
+                    Op::Each { body, .. } => {
+                        tally(&body.body, true, counts, puts, in_loops);
+                    }
+                    op => {
+                        for b in op.blocks() {
+                            tally(&b.body, in_loop, counts, puts, in_loops);
+                        }
+                    }
+                }
+            }
+        }
+        let mut counts = vec![0u32; n_inputs];
+        let mut puts = vec![false; n_inputs];
+        let mut in_loops = vec![false; n_inputs];
+        tally(body, false, &mut counts, &mut puts, &mut in_loops);
+
+        let any_used = counts.iter().any(|&c| c > 0);
+        if !any_used {
+            return;
+        }
+        let views_ptr = self
+            .b
+            .ins()
+            .load(self.ptr, self.settled, self.ctx, offsets::VIEWS);
+        self.hoisted_views = Some(views_ptr);
+
+        let mut light = vec![None; n_inputs];
+        for i in 0..n_inputs {
+            let hot = if hoist_all_used {
+                counts[i] > 0
+            } else {
+                counts[i] >= 2 || puts[i] || in_loops[i]
+            };
+            if !hot {
+                continue;
+            }
+            let vp = self
+                .b
+                .ins()
+                .iadd_imm(views_ptr, offsets::VIEW_SIZE * i as i64);
+            let words = self
+                .b
+                .ins()
+                .load(self.ptr, self.settled, vp, offsets::VIEW_WORDS);
+            let element = self
+                .b
+                .ins()
+                .load(types::I32, self.settled, vp, offsets::VIEW_BYTES);
+            let count = self
+                .b
+                .ins()
+                .load(types::I32, self.settled, vp, offsets::VIEW_COUNT);
+            let last = self.b.ins().iadd_imm(count, -1);
+            let port = &self.module.manifest.inputs[i];
+            let is_mem = puts[i] && self.module.manifest.memories.contains(&port.name);
+            let changed_bits = is_mem.then(|| {
+                self.b
+                    .ins()
+                    .load(self.ptr, self.settled, vp, offsets::VIEW_CHANGED_BITS)
+            });
+            light[i] = Some(LightView {
+                words,
+                element,
+                count,
+                last,
+                changed_bits,
+            });
+        }
+        self.light_views = light;
+    }
+
+    fn light_view(&self, input: u32) -> Option<LightView> {
+        self.light_views.get(input as usize).copied().flatten()
     }
 
     /// An input's view as read before the run, if it was.
@@ -1978,20 +2201,21 @@ impl<'a, 'b> Fx<'a, 'b> {
         ty: Type,
         tys: &[types::Type],
     ) -> Vec<Value> {
-        let (words, element) = match self.settled_view(input) {
-            Some(view) => (view.words, view.element),
-            None => {
-                let view = self.view(input);
-                let words = self
-                    .b
-                    .ins()
-                    .load(self.ptr, self.settled, view, offsets::VIEW_WORDS);
-                let bytes = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_BYTES);
-                (words, bytes)
-            }
+        let (words, element) = if let Some(view) = self.settled_view(input) {
+            (view.words, view.element)
+        } else if let Some(view) = self.light_view(input) {
+            (view.words, view.element)
+        } else {
+            let view = self.view(input);
+            let words = self
+                .b
+                .ins()
+                .load(self.ptr, self.settled, view, offsets::VIEW_WORDS);
+            let bytes = self
+                .b
+                .ins()
+                .load(types::I32, self.settled, view, offsets::VIEW_BYTES);
+            (words, bytes)
         };
         let bytes = self.scale_element_bytes(input, index, element);
         let offset = self.b.ins().uextend(self.ptr, bytes);
@@ -2082,20 +2306,21 @@ impl<'a, 'b> Fx<'a, 'b> {
         ty: Type,
         tys: &[types::Type],
     ) -> Vec<Value> {
-        let (words, element) = match self.settled_view(input) {
-            Some(view) => (view.words, view.element),
-            None => {
-                let view = self.view(input);
-                let words = self
-                    .b
-                    .ins()
-                    .load(self.ptr, self.settled, view, offsets::VIEW_WORDS);
-                let bytes = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_BYTES);
-                (words, bytes)
-            }
+        let (words, element) = if let Some(view) = self.settled_view(input) {
+            (view.words, view.element)
+        } else if let Some(view) = self.light_view(input) {
+            (view.words, view.element)
+        } else {
+            let view = self.view(input);
+            let words = self
+                .b
+                .ins()
+                .load(self.ptr, self.settled, view, offsets::VIEW_WORDS);
+            let bytes = self
+                .b
+                .ins()
+                .load(types::I32, self.settled, view, offsets::VIEW_BYTES);
+            (words, bytes)
         };
         let bytes = self.scale_element_bytes(input, index, element);
         let total = self.b.ins().iadd(bytes, within);
@@ -2374,27 +2599,18 @@ impl<'a, 'b> Fx<'a, 'b> {
     /// An `Int` address into a Field, clamped to its elements: what `at`
     /// reads over rows.
     fn rows_index(&mut self, input: u32, address: Value) -> Value {
-        if let Some(view) = self.settled_view(input) {
-            let zero = self.i32c(0);
-            let floored = self.b.ins().smax(address, zero);
-            return self.b.ins().smin(floored, view.last);
-        }
-        let view = self.view(input);
-        let width = self
-            .b
-            .ins()
-            .load(types::I32, self.settled, view, offsets::VIEW_WIDTH);
-        let height = self
-            .b
-            .ins()
-            .load(types::I32, self.settled, view, offsets::VIEW_HEIGHT);
-        let depth = self
-            .b
-            .ins()
-            .load(types::I32, self.settled, view, offsets::VIEW_DEPTH);
-        let rows = self.b.ins().imul(width, height);
-        let count = self.b.ins().imul(rows, depth);
-        let last = self.b.ins().iadd_imm(count, -1);
+        let last = if let Some(view) = self.settled_view(input) {
+            view.last
+        } else if let Some(view) = self.light_view(input) {
+            view.last
+        } else {
+            let view = self.view(input);
+            let count = self
+                .b
+                .ins()
+                .load(types::I32, self.settled, view, offsets::VIEW_COUNT);
+            self.b.ins().iadd_imm(count, -1)
+        };
         let zero = self.i32c(0);
         let floored = self.b.ins().smax(address, zero);
         self.b.ins().smin(floored, last)
@@ -2402,12 +2618,14 @@ impl<'a, 'b> Fx<'a, 'b> {
 
     /// The address of an input's view.
     fn view(&mut self, input: u32) -> Value {
-        let views = match self.hoisted_ctx {
-            Some(c) => c.views,
-            None => self
-                .b
+        let views = if let Some(c) = self.hoisted_ctx {
+            c.views
+        } else if let Some(v) = self.hoisted_views {
+            v
+        } else {
+            self.b
                 .ins()
-                .load(self.ptr, self.settled, self.ctx, offsets::VIEWS),
+                .load(self.ptr, self.settled, self.ctx, offsets::VIEWS)
         };
         self.b
             .ins()
@@ -2572,23 +2790,43 @@ impl<'a, 'b> Fx<'a, 'b> {
             }
             Op::Call(callee, args) => {
                 self.may_fail = true;
-                // The callee writes its result's words to a slot of ours.
-                let tys = word_types(self.module, ty);
-                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    byte_size(&tys).max(4),
-                    3,
-                ));
-                let out = self.b.ins().stack_addr(self.ptr, slot, 0);
-                let mut passed = vec![self.ctx, out];
-                for arg in args {
-                    passed.extend(self.words(arg));
+                let callee_idx = *callee as usize;
+                let sync_work = self.fn_uses_work[callee_idx];
+                if self.fn_reg_return[callee_idx] {
+                    let mut passed = vec![self.ctx];
+                    for arg in args {
+                        passed.extend(self.words(arg));
+                    }
+                    if sync_work {
+                        self.store_count();
+                    }
+                    let call = self.b.ins().call(self.calls[callee_idx], &passed);
+                    if sync_work {
+                        self.load_count();
+                    }
+                    self.b.inst_results(call).to_vec()
+                } else {
+                    // Multi-word callees write their result's words to a stack slot.
+                    let tys = word_types(self.module, ty);
+                    let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        byte_size(&tys).max(4),
+                        3,
+                    ));
+                    let out = self.b.ins().stack_addr(self.ptr, slot, 0);
+                    let mut passed = vec![self.ctx, out];
+                    for arg in args {
+                        passed.extend(self.words(arg));
+                    }
+                    if sync_work {
+                        self.store_count();
+                    }
+                    self.b.ins().call(self.calls[callee_idx], &passed);
+                    if sync_work {
+                        self.load_count();
+                    }
+                    self.loads(&tys, self.flags, out, 0)
                 }
-                // The callee's loops count into the same element's work.
-                self.store_count();
-                self.b.ins().call(self.calls[*callee as usize], &passed);
-                self.load_count();
-                self.loads(&tys, self.flags, out, 0)
             }
             Op::Intrinsic(intrinsic, args) => self.intrinsic(*intrinsic, args),
             Op::If {
@@ -3030,21 +3268,17 @@ impl<'a, 'b> Fx<'a, 'b> {
                 vec![self.b.inst_results(call)[0]]
             }
             Op::Count(input) => {
-                let view = self.view(*input);
-                let w = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_WIDTH);
-                let h = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_HEIGHT);
-                let d = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_DEPTH);
-                let wh = self.b.ins().imul(w, h);
-                vec![self.b.ins().imul(wh, d)]
+                let count = if let Some(view) = self.settled_view(*input) {
+                    view.count
+                } else if let Some(view) = self.light_view(*input) {
+                    view.count
+                } else {
+                    let view = self.view(*input);
+                    self.b
+                        .ins()
+                        .load(types::I32, self.settled, view, offsets::VIEW_COUNT)
+                };
+                vec![count]
             }
             Op::Size(input) => {
                 let view = self.view(*input);
@@ -3210,10 +3444,184 @@ impl<'a, 'b> Fx<'a, 'b> {
                 words
             }
             Op::Put(input, address, value) => {
-                // The value's words go to the scratch slot; the helper
-                // resolves the address as the interpreter does and drops a
-                // write outside the memory. The result is the value written.
                 let words = self.words(value);
+                let port = &self.module.manifest.inputs[*input as usize];
+                let encoding = port.ty.schema.uniform_encoding().unwrap_or(Encoding::Word);
+                let is_memory = self.module.manifest.memories.contains(&port.name);
+                let all_32bit = words
+                    .iter()
+                    .all(|w| self.b.func.dfg.value_type(*w).bytes() == 4);
+                let inline_wide = encoding == Encoding::Word && words.len() <= 4 && all_32bit;
+                let inline_narrow = cfg!(target_endian = "little")
+                    && matches!(
+                        encoding,
+                        Encoding::U8 | Encoding::I8 | Encoding::U16 | Encoding::I16
+                    )
+                    && words.len() <= 4
+                    && all_32bit;
+
+                // Inline `Rows` memory writes to eliminate per-write C ABI
+                // transitions and register clobbers on tight scan loops (e.g.
+                // CPU/bus simulators writing bytes/words into persistent RAM)
+                // while preserving exact dirty-page lineage for zero-copy reuse.
+                if is_memory && self.ty(address) == Type::Int && (inline_wide || inline_narrow) {
+                    let idx = self.words(address)[0];
+                    let (base_words, count, element, changed_bits) = if let Some(lv) =
+                        self.light_view(*input)
+                    {
+                        (lv.words, lv.count, lv.element, lv.changed_bits)
+                    } else {
+                        let vp = self.view(*input);
+                        let bw = self
+                            .b
+                            .ins()
+                            .load(self.ptr, self.settled, vp, offsets::VIEW_WORDS);
+                        let cnt =
+                            self.b
+                                .ins()
+                                .load(types::I32, self.settled, vp, offsets::VIEW_COUNT);
+                        let elem =
+                            self.b
+                                .ins()
+                                .load(types::I32, self.settled, vp, offsets::VIEW_BYTES);
+                        let cb = Some(self.b.ins().load(
+                            self.ptr,
+                            self.settled,
+                            vp,
+                            offsets::VIEW_CHANGED_BITS,
+                        ));
+                        (bw, cnt, elem, cb)
+                    };
+                    // Unsigned `idx < count` checks both `idx >= 0` and `< count`.
+                    let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, count);
+                    let write_blk = self.b.create_block();
+                    let done_blk = self.b.create_block();
+                    self.b.ins().brif(in_bounds, write_blk, &[], done_blk, &[]);
+                    self.b.switch_to_block(write_blk);
+                    self.b.seal_block(write_blk);
+
+                    let byte_off = self.scale_element_bytes(*input, idx, element);
+                    let off_ptr = self.b.ins().uextend(self.ptr, byte_off);
+                    let dst = self.b.ins().iadd(base_words, off_ptr);
+
+                    const PAGE_SHIFT: i64 = entelechy_abi::PAGE_WORDS.trailing_zeros() as i64;
+                    let mark_page = |fx: &mut Self, cb: Value, word_idx: Value| {
+                        let page = fx.b.ins().ushr_imm(word_idx, PAGE_SHIFT);
+                        let slot = fx.b.ins().ushr_imm(page, 6);
+                        let slot_bytes = fx.b.ins().ishl_imm(slot, 3);
+                        let slot_off = if fx.ptr == types::I64 {
+                            slot_bytes
+                        } else {
+                            fx.b.ins().ireduce(fx.ptr, slot_bytes)
+                        };
+                        let bit_addr = fx.b.ins().iadd(cb, slot_off);
+                        let bit_pos = fx.b.ins().band_imm(page, 63);
+                        let one64 = fx.b.ins().iconst(types::I64, 1);
+                        let mask = fx.b.ins().ishl(one64, bit_pos);
+                        let prev = fx.b.ins().load(types::I64, fx.flags, bit_addr, 0);
+                        let next = fx.b.ins().bor(prev, mask);
+                        fx.b.ins().store(fx.flags, next, bit_addr, 0);
+                    };
+
+                    if inline_narrow {
+                        let unit = encoding.bytes() as i32;
+                        let mask_bits = if unit == 1 { 0xFFi64 } else { 0xFFFFi64 };
+                        let mut differs: Option<Value> = None;
+                        for (k, &w) in words.iter().enumerate() {
+                            let off = k as i32 * unit;
+                            let old_u = if unit == 1 {
+                                self.b.ins().uload8(types::I32, self.flags, dst, off)
+                            } else {
+                                self.b.ins().uload16(types::I32, self.flags, dst, off)
+                            };
+                            let new_u = self.b.ins().band_imm(w, mask_bits);
+                            let ne = self.b.ins().icmp(IntCC::NotEqual, old_u, new_u);
+                            differs = Some(match differs {
+                                Some(prev) => self.b.ins().bor(prev, ne),
+                                None => ne,
+                            });
+                        }
+                        let mark_blk = self.b.create_block();
+                        self.b.ins().brif(
+                            differs.expect("at least one scalar"),
+                            mark_blk,
+                            &[],
+                            done_blk,
+                            &[],
+                        );
+                        self.b.switch_to_block(mark_blk);
+                        self.b.seal_block(mark_blk);
+                        for (k, &w) in words.iter().enumerate() {
+                            let off = k as i32 * unit;
+                            if unit == 1 {
+                                self.b.ins().istore8(self.flags, w, dst, off);
+                            } else {
+                                self.b.ins().istore16(self.flags, w, dst, off);
+                            }
+                        }
+                        if let Some(cb) = changed_bits {
+                            let elem_bytes = (words.len() * encoding.bytes()) as i64;
+                            let byte_off64 = self.b.ins().uextend(types::I64, byte_off);
+                            let first_word = self.b.ins().ushr_imm(byte_off64, 2);
+                            mark_page(self, cb, first_word);
+                            if elem_bytes > 1 {
+                                let last_byte = self.b.ins().iadd_imm(byte_off64, elem_bytes - 1);
+                                let last_word = self.b.ins().ushr_imm(last_byte, 2);
+                                mark_page(self, cb, last_word);
+                            }
+                        }
+                        self.b.ins().jump(done_blk, &[]);
+                    } else {
+                        let mut differs: Option<Value> = None;
+                        for (k, &w) in words.iter().enumerate() {
+                            let off = (k * 4) as i32;
+                            let new_i = if self.b.func.dfg.value_type(w) == types::F32 {
+                                self.b.ins().bitcast(types::I32, MemFlags::new(), w)
+                            } else {
+                                w
+                            };
+                            let old_i = self.b.ins().load(types::I32, self.flags, dst, off);
+                            let ne = self.b.ins().icmp(IntCC::NotEqual, old_i, new_i);
+                            differs = Some(match differs {
+                                Some(prev) => self.b.ins().bor(prev, ne),
+                                None => ne,
+                            });
+                        }
+                        let mark_blk = self.b.create_block();
+                        self.b.ins().brif(
+                            differs.expect("at least one word"),
+                            mark_blk,
+                            &[],
+                            done_blk,
+                            &[],
+                        );
+                        self.b.switch_to_block(mark_blk);
+                        self.b.seal_block(mark_blk);
+                        for (k, &w) in words.iter().enumerate() {
+                            self.b.ins().store(self.flags, w, dst, (k * 4) as i32);
+                        }
+                        if let Some(cb) = changed_bits {
+                            let stride = words.len() as i64;
+                            let idx64 = self.b.ins().uextend(types::I64, idx);
+                            let first_word = if stride == 1 {
+                                idx64
+                            } else {
+                                self.b.ins().imul_imm(idx64, stride)
+                            };
+                            mark_page(self, cb, first_word);
+                            if stride > 1 {
+                                let last_word = self.b.ins().iadd_imm(first_word, stride - 1);
+                                mark_page(self, cb, last_word);
+                            }
+                        }
+                        self.b.ins().jump(done_blk, &[]);
+                    }
+                    self.b.switch_to_block(done_blk);
+                    self.b.seal_block(done_blk);
+                    return words;
+                }
+
+                // Fallback: store to scratch slot and call the C ABI helper.
                 let slot = self.scratch_addr();
                 self.stores(&words, self.flags, slot);
                 let index = self.i32c(*input as i64);
@@ -3630,6 +4038,35 @@ pub(crate) fn op_can_fail(ty: Type, op: &Op) -> bool {
         Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => true,
         _ => false,
     }
+}
+
+/// Computes which helper functions in `module.functions` read or update work
+/// accounting (`Op::Spend`, `Op::Look`, or transitive calls to such helpers).
+/// Leaf/loop-free helpers return `false` and skip `ctx.work`/`ctx.looked` sync.
+fn functions_use_work(module: &Module) -> Vec<bool> {
+    fn body_uses_work(body: &[Instruction], fn_work: &[bool]) -> bool {
+        for inst in body {
+            match &inst.op {
+                Op::Spend(_) | Op::Look => return true,
+                Op::Call(callee, _) => {
+                    if fn_work.get(*callee as usize).copied().unwrap_or(true) {
+                        return true;
+                    }
+                }
+                op => {
+                    if op.blocks().iter().any(|b| body_uses_work(&b.body, fn_work)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    let mut uses = Vec::with_capacity(module.functions.len());
+    for func in &module.functions {
+        uses.push(body_uses_work(&func.body, &uses));
+    }
+    uses
 }
 
 /// Computes which helper functions in `module.functions` are pure, fault-free,

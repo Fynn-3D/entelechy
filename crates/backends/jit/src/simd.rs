@@ -356,7 +356,7 @@ pub(crate) fn compile_into_module(
         return Ok(None);
     }
     if let (Some(simd_b), Some(scalar_b)) = (entry_bytes, scalar_entry_bytes)
-        && simd_b > scalar_b.saturating_mul(4).saturating_add(2048)
+        && simd_b > scalar_b.saturating_mul(4).saturating_add(4096)
     {
         return Ok(None);
     }
@@ -435,9 +435,13 @@ struct SimdFx<'a, 'b> {
     /// or inside a vectorized helper), so path-sensitive Octagon facts cannot
     /// skip hardware-trap/OOB guards on inactive lanes.
     predicated: bool,
-    /// Scalar `I32` trap variable (in `entry_simd`) or `*mut u32` pointer (in `vf*`).
+    /// Scalar `I32` + vector `I32X4` trap accumulators kept in registers so
+    /// SIMD integer ops never emit per-op `vany_true` transfers or memory
+    /// traffic; flushed once at quad end or `vf*` epilogue.
     trap_var: Option<Variable>,
+    trap_v4: Option<Variable>,
     trap_ptr: Option<Value>,
+    call_trap_slot: StackSlot,
     /// Per-lane work accounting when `module.accounted()` is true: budget,
     /// `work_v4` (`I32X4` variable in entry or `*mut [u32; 4]` in helper),
     /// and per-loop finished iteration counts (`I32X4`) keyed by loop `ValueId`.
@@ -462,9 +466,11 @@ struct SimdFx<'a, 'b> {
     coord_x_off: HashMap<u32, i32>,
     coord_y_off: HashMap<u32, i32>,
     coord_vec2_off: HashMap<u32, (i32, i32)>,
-    /// SSA ids of `Op::Coord` values, lane-invariant (`uniform`) SSA values,
-    /// and `Vec2` values whose `.y` lane is uniform across all 4 quad lanes.
+    /// SSA ids of `Op::Coord` values, `icoord()` (`ToInt(Coord)`) values,
+    /// lane-invariant (`uniform`) SSA values, and `Vec2` values whose `.y`
+    /// lane is uniform across all 4 quad lanes.
     coord_ids: HashSet<u32>,
+    icoord_ids: HashSet<u32>,
     uniform_vals: HashSet<u32>,
     uniform_y_vec2: HashSet<u32>,
     pure_row_inv_fns: Vec<bool>,
@@ -520,6 +526,8 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             (max_stride.max(4) * 4) as u32,
             2,
         ));
+        let call_trap_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
         b.switch_to_block(entry_block);
@@ -558,7 +566,9 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             active_mask,
             predicated: false,
             trap_var: None,
+            trap_v4: None,
             trap_ptr: None,
+            call_trap_slot,
             budget: module.accounted().then_some(module.manifest.budget),
             work_var: None,
             work_ptr: None,
@@ -577,6 +587,7 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             coord_y_off: HashMap::new(),
             coord_vec2_off: HashMap::new(),
             coord_ids: HashSet::new(),
+            icoord_ids: HashSet::new(),
             uniform_vals: HashSet::new(),
             uniform_y_vec2: HashSet::new(),
             pure_row_inv_fns,
@@ -622,35 +633,24 @@ impl<'a, 'b> SimdFx<'a, 'b> {
     }
 
     /// Marks the speculative trap flag when any currently active lane is non-zero
-    /// in `fault_mask` (`I32X4`).
+    /// in `fault_mask` (`I32X4`), staying purely in a NEON/SSE vector register.
     fn trap_if_mask(&mut self, fault_mask: Value) {
         self.may_fail = true;
         let active_fault = self.b.ins().band(self.active_mask, fault_mask);
-        let any = self.b.ins().vany_true(active_fault);
-        let any_i32 = self.b.ins().uextend(types::I32, any);
-        if let Some(var) = self.trap_var {
-            let cur = self.b.use_var(var);
-            let next = self.b.ins().bor(cur, any_i32);
-            self.b.def_var(var, next);
-        } else if let Some(ptr) = self.trap_ptr {
-            let cur = self.b.ins().load(types::I32, self.flags, ptr, 0);
-            let next = self.b.ins().bor(cur, any_i32);
-            self.b.ins().store(self.flags, next, ptr, 0);
-        }
+        let var = self.trap_v4.expect("trap_v4 var");
+        let cur = self.b.use_var(var);
+        let next = self.b.ins().bor(cur, active_fault);
+        self.b.def_var(var, next);
     }
 
-    /// Marks the trap flag from a scalar boolean condition (`I8` or `I32`).
+    /// Marks the trap flag from a scalar boolean condition (`I8` or `I32`),
+    /// staying purely in a GPR register.
     fn trap_if_scalar(&mut self, any_i32: Value) {
         self.may_fail = true;
-        if let Some(var) = self.trap_var {
-            let cur = self.b.use_var(var);
-            let next = self.b.ins().bor(cur, any_i32);
-            self.b.def_var(var, next);
-        } else if let Some(ptr) = self.trap_ptr {
-            let cur = self.b.ins().load(types::I32, self.flags, ptr, 0);
-            let next = self.b.ins().bor(cur, any_i32);
-            self.b.ins().store(self.flags, next, ptr, 0);
-        }
+        let var = self.trap_var.expect("trap_var");
+        let cur = self.b.use_var(var);
+        let next = self.b.ins().bor(cur, any_i32);
+        self.b.def_var(var, next);
     }
 
     fn make_lane_ramp(&mut self) -> Value {
@@ -671,7 +671,16 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let block = self.b.current_block().expect("entry block");
         let params: Vec<Value> = self.b.block_params(block).to_vec();
         let out = params[1];
-        self.trap_ptr = Some(params[2]);
+        let trap_out_ptr = params[2];
+        self.trap_ptr = Some(trap_out_ptr);
+        let trap = self.b.declare_var(types::I32);
+        let trap_v4 = self.b.declare_var(types::I32X4);
+        let zero_i32 = self.i32c(0);
+        let zero_v4 = self.i32x4c(0);
+        self.b.def_var(trap, zero_i32);
+        self.b.def_var(trap_v4, zero_v4);
+        self.trap_var = Some(trap);
+        self.trap_v4 = Some(trap_v4);
         self.work_ptr = Some(params[3]);
         self.active_mask = params[4];
         self.predicated = true;
@@ -682,6 +691,16 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             cursor += n;
         }
         self.block(&function.body);
+        if self.may_fail {
+            let tv = self.b.use_var(trap);
+            let tv4 = self.b.use_var(trap_v4);
+            let any4 = self.b.ins().vany_true(tv4);
+            let any4_i32 = self.b.ins().uextend(types::I32, any4);
+            let combined = self.b.ins().bor(tv, any4_i32);
+            let old = self.b.ins().load(types::I32, self.flags, trap_out_ptr, 0);
+            let next = self.b.ins().bor(old, combined);
+            self.b.ins().store(self.flags, next, trap_out_ptr, 0);
+        }
         let mut offset = 0i32;
         for result in &function.results {
             for vec_val in self.values[result.0 as usize].clone() {
@@ -703,9 +722,13 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         let (x0, y, z, count, out0) = (params[1], params[2], params[3], params[4], params[5]);
 
         let trap = self.b.declare_var(types::I32);
+        let trap_v4 = self.b.declare_var(types::I32X4);
         let zero_i32 = self.i32c(0);
+        let zero_v4 = self.i32x4c(0);
         self.b.def_var(trap, zero_i32);
+        self.b.def_var(trap_v4, zero_v4);
         self.trap_var = Some(trap);
+        self.trap_v4 = Some(trap_v4);
         if self.budget.is_some() {
             let wv = self.b.declare_var(types::I32X4);
             let zv = self.i32x4c(0);
@@ -781,7 +804,9 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         // Reset active mask, trap, and per-lane work counter for this 4-element group.
         self.active_mask = self.i32x4c(-1);
         let zero_trap = self.i32c(0);
+        let zero_trap_v4 = self.i32x4c(0);
         self.b.def_var(trap, zero_trap);
+        self.b.def_var(trap_v4, zero_trap_v4);
         if let Some(wv) = self.work_var {
             let zv = self.i32x4c(0);
             self.b.def_var(wv, zv);
@@ -809,7 +834,11 @@ impl<'a, 'b> SimdFx<'a, 'b> {
         // or storing outputs so scalar replay reports the exact failing `(x, y)`.
         if self.may_fail {
             let store_block = self.b.create_block();
-            let trapped = self.b.use_var(trap);
+            let tv = self.b.use_var(trap);
+            let tv4 = self.b.use_var(trap_v4);
+            let any4 = self.b.ins().vany_true(tv4);
+            let any4_i32 = self.b.ins().uextend(types::I32, any4);
+            let trapped = self.b.ins().bor(tv, any4_i32);
             let is_trapped = self.b.ins().icmp_imm(IntCC::NotEqual, trapped, 0);
             self.b
                 .ins()
@@ -1124,6 +1153,25 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             && self.uniform_vals.contains(&otherwise.result.0)
         {
             self.uniform_vals.insert(id);
+            if instruction.ty == Type::Vec2 {
+                self.uniform_y_vec2.insert(id);
+            }
+        }
+        if let Op::Match {
+            scrutinee,
+            arms,
+            otherwise,
+        } = &instruction.op
+            && self.uniform_vals.contains(&scrutinee.0)
+            && arms
+                .iter()
+                .all(|(_, b)| self.uniform_vals.contains(&b.result.0))
+            && self.uniform_vals.contains(&otherwise.result.0)
+        {
+            self.uniform_vals.insert(id);
+            if instruction.ty == Type::Vec2 {
+                self.uniform_y_vec2.insert(id);
+            }
         }
         if self.indexed.contains(&id) && !self.stored.contains_key(&id) {
             let addr = self.store_v4_array(instruction.id);
@@ -1141,7 +1189,8 @@ impl<'a, 'b> SimdFx<'a, 'b> {
     ) -> HashSet<u32> {
         let mut row_inv = HashSet::<u32>::new();
         let mut coord_ids = HashSet::<u32>::new();
-        let mut coord_yz = HashMap::<u32, u32>::new();
+        let mut icoord_ids = HashSet::<u32>::new();
+        let mut coord_yz = HashMap::<u32, (u32, bool)>::new();
         let mut hoisted = HashSet::<u32>::new();
         let mut total_words = 0usize;
         const MAX_INST_WORDS: usize = 24;
@@ -1153,12 +1202,19 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 coord_ids.insert(id);
                 continue;
             }
+            if let Op::Intrinsic(Intrinsic::ToInt, ref args) = inst.op
+                && args.len() == 1
+                && coord_ids.contains(&args[0].0)
+            {
+                icoord_ids.insert(id);
+                continue;
+            }
             if let Op::Extract(src, field @ (1 | 2)) = inst.op
-                && coord_ids.contains(&src.0)
+                && (coord_ids.contains(&src.0) || icoord_ids.contains(&src.0))
                 && total_words < MAX_TOTAL_WORDS
             {
                 row_inv.insert(id);
-                coord_yz.insert(id, field);
+                coord_yz.insert(id, (field, icoord_ids.contains(&src.0)));
                 total_words += 1;
                 continue;
             }
@@ -1172,18 +1228,35 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             }
         }
         self.coord_ids.extend(coord_ids.iter().copied());
+        self.icoord_ids.extend(icoord_ids.iter().copied());
         if row_inv.is_empty() {
             return hoisted;
         }
+        let mut y_v4_i: Option<Value> = None;
+        let mut z_v4_i: Option<Value> = None;
         for inst in body {
             let id = inst.id.0;
             if !row_inv.contains(&id) {
                 continue;
             }
-            if let Some(&field) = coord_yz.get(&id) {
+            if let Some(&(field, is_int)) = coord_yz.get(&id) {
                 self.types[id as usize] = inst.ty;
                 self.uniform_vals.insert(id);
-                self.values[id as usize] = vec![if field == 1 { y_v4_f } else { z_v4_f }];
+                let v = if field == 1 {
+                    if is_int {
+                        *y_v4_i.get_or_insert_with(|| {
+                            self.b.ins().fcvt_to_sint_sat(types::I32X4, y_v4_f)
+                        })
+                    } else {
+                        y_v4_f
+                    }
+                } else if is_int {
+                    *z_v4_i
+                        .get_or_insert_with(|| self.b.ins().fcvt_to_sint_sat(types::I32X4, z_v4_f))
+                } else {
+                    z_v4_f
+                };
+                self.values[id as usize] = vec![v];
                 hoisted.insert(id);
                 continue;
             }
@@ -1216,7 +1289,11 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             | Op::Scale
             | Op::PointerDown
             | Op::Index => true,
-            Op::Extract(src, 1 | 2) if self.coord_ids.contains(&src.0) => true,
+            Op::Extract(src, 1 | 2)
+                if self.coord_ids.contains(&src.0) || self.icoord_ids.contains(&src.0) =>
+            {
+                true
+            }
             Op::Stick(which) | Op::Key(which) | Op::Button(which) | Op::Typed(which) => {
                 self.uniform_vals.contains(&which.0)
             }
@@ -1226,6 +1303,13 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             }
             Op::Intrinsic(_, args) | Op::Construct(args) => {
                 args.iter().all(|a| self.uniform_vals.contains(&a.0))
+            }
+            Op::Call(callee, args) => {
+                self.pure_row_inv_fns
+                    .get(*callee as usize)
+                    .copied()
+                    .unwrap_or(false)
+                    && args.iter().all(|a| self.uniform_vals.contains(&a.0))
             }
             Op::At(_, addr) | Op::AtLinear(_, addr) => self.uniform_vals.contains(&addr.0),
             Op::Part {
@@ -1253,6 +1337,11 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                 if inst.ty == Type::Vec2 {
                     self.uniform_y_vec2.insert(id);
                 }
+            }
+            Op::Intrinsic(Intrinsic::ToInt, args)
+                if args.len() == 1 && self.coord_ids.contains(&args[0].0) =>
+            {
+                self.icoord_ids.insert(id);
             }
             Op::Construct(parts) if inst.ty == Type::Vec2 && parts.len() == 2 => {
                 if self.uniform_vals.contains(&parts[1].0) {
@@ -2518,18 +2607,16 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                     4,
                 ));
                 let out = self.b.ins().stack_addr(self.ptr, slot, 0);
-                // Pass a trap pointer; if inside `entry_simd`, sync through a tiny stack word.
-                let (trap_ptr, trap_slot) = if let Some(ptr) = self.trap_ptr {
-                    (ptr, None)
+                // Pass a trap pointer; inside `entry_simd`, reuse one 4-byte slot.
+                let (trap_ptr, sync_trap) = if let Some(ptr) = self.trap_ptr {
+                    (ptr, false)
                 } else {
-                    let ts = self.b.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        4,
-                        2,
-                    ));
-                    let cur = self.b.use_var(self.trap_var.expect("trap var"));
-                    self.b.ins().stack_store(cur, ts, 0);
-                    (self.b.ins().stack_addr(self.ptr, ts, 0), Some(ts))
+                    let zero_t = self.i32c(0);
+                    self.b.ins().stack_store(zero_t, self.call_trap_slot, 0);
+                    (
+                        self.b.ins().stack_addr(self.ptr, self.call_trap_slot, 0),
+                        true,
+                    )
                 };
                 // Pass a 16-byte per-lane work pointer when accounted.
                 let (work_ptr, work_slot) = if let Some(ptr) = self.work_ptr {
@@ -2551,9 +2638,12 @@ impl<'a, 'b> SimdFx<'a, 'b> {
                     passed.extend(self.words(arg));
                 }
                 self.b.ins().call(self.vcalls[*callee as usize], &passed);
-                if let Some(ts) = trap_slot {
-                    let updated = self.b.ins().stack_load(types::I32, ts, 0);
-                    self.b.def_var(self.trap_var.expect("trap var"), updated);
+                if sync_trap {
+                    let callee_trap = self.b.ins().stack_load(types::I32, self.call_trap_slot, 0);
+                    let tv = self.trap_var.expect("trap var");
+                    let cur = self.b.use_var(tv);
+                    let merged = self.b.ins().bor(cur, callee_trap);
+                    self.b.def_var(tv, merged);
                 }
                 if let Some(ws) = work_slot {
                     let updated = self.b.ins().stack_load(types::I32X4, ws, 0);
@@ -2777,20 +2867,10 @@ impl<'a, 'b> SimdFx<'a, 'b> {
             Op::Typed(k) => self.call_ctx_i32_v4(self.typed, self.words(k)[0]),
             Op::Count(input) => {
                 let view = self.view_ptr(*input);
-                let w = self
+                let count = self
                     .b
                     .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_WIDTH);
-                let h = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_HEIGHT);
-                let d = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.settled, view, offsets::VIEW_DEPTH);
-                let wh = self.b.ins().imul(w, h);
-                let count = self.b.ins().imul(wh, d);
+                    .load(types::I32, self.settled, view, offsets::VIEW_COUNT);
                 vec![self.b.ins().splat(types::I32X4, count)]
             }
             Op::Size(input) => {
