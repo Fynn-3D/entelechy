@@ -1,6 +1,6 @@
 [package]
 name = "entelechy-jit"
-description = "JIT backend: compiles Entelechy IR to native code through Cranelift, or to WebAssembly where Entelechy is WebAssembly, and runs it on the CPU"
+description = "JIT backend: first-party zero-dependency native machine-code JIT (AArch64 NEON, x86-64 AVX2/SSE4.1), WebAssembly JIT on wasm32, and optional Cranelift"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,8 +16,8 @@ categories.workspace = true
 doctest = false
 
 [features]
-default = ["cranelift", "native"]
-# Native Cranelift JIT compiler (maps executable memory at runtime).
+default = ["native"]
+# Optional Cranelift JIT compiler (maps executable memory at runtime).
 cranelift = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
@@ -25,7 +25,7 @@ cranelift = [
     "dep:cranelift-module",
     "dep:cranelift-native",
 ]
-# First-party zero-dependency native machine-code JIT (AArch64 + 4-wide NEON).
+# First-party zero-dependency native machine-code JIT (AArch64 4-wide NEON + x86-64 8-wide AVX2 / 4-wide SSE4.1).
 native = []
 # Ahead-of-time static native object emitter (`.o` via `cranelift-object`).
 aot-compile = ["cranelift", "dep:cranelift-object"]

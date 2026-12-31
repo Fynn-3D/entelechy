@@ -1271,6 +1271,14 @@ fn emit_float_grid_index(fx: &mut Fx<'_>, input: u32, vx: VReg, vy: VReg, vz: Op
             fx.asm.ldr(false, Reg::X5, Reg::SP, sv.height_off);
             fx.asm.ldr(false, Reg::X3, Reg::SP, sv.last_z_off);
         }
+    } else if let Some(g) = fx.light_views[input as usize].and_then(|lv| lv.grid) {
+        fx.asm.ldr(false, Reg::X4, Reg::SP, g.width_off);
+        fx.asm.ldr(false, Reg::X1, Reg::SP, g.last_x_off);
+        fx.asm.ldr(false, Reg::X2, Reg::SP, g.last_y_off);
+        if is_3d {
+            fx.asm.ldr(false, Reg::X5, Reg::SP, g.height_off);
+            fx.asm.ldr(false, Reg::X3, Reg::SP, g.last_z_off);
+        }
     } else {
         fx.load_view_ptr(Reg::X6, input);
         fx.asm.ldr(false, Reg::X4, Reg::X6, offsets::VIEW_WIDTH);

@@ -1,9 +1,9 @@
 //! First-party zero-dependency native machine-code JIT backend (`NativeJitBackend`).
 //!
 //! Compiles Entelechy IR directly to native machine code (AArch64 + 4-wide NEON
-//! and x86-64 + 4-wide SSE4.1/4.2) with **zero third-party compiler dependencies**
-//! (no Cranelift), reusing the shared multi-threaded work-stealing executors
-//! and C-ABI runtime helpers in `entelechy-jit`.
+//! and x86-64 + 8-wide AVX2 / 4-wide SSE4.1/4.2) with **zero third-party compiler
+//! dependencies** (no Cranelift), reusing the shared multi-threaded work-stealing
+//! executors and C-ABI runtime helpers in `entelechy-jit`.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -35,13 +35,6 @@ use crate::{
 use aarch64::compile::{NativeCode, compile_module};
 #[cfg(target_arch = "x86_64")]
 use x86_64::compile::{NativeCode, compile_module};
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-const SIMD_PATH_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
-    "neon_4wide"
-} else {
-    "sse41_4wide"
-};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 struct CompiledNative {
@@ -309,7 +302,7 @@ fn compile_checked(
         init,
         merge,
         path_suffix: if entry_simd.is_some() {
-            SIMD_PATH_SUFFIX
+            simd_outcome.pass.strip_prefix("native.").unwrap_or("simd")
         } else {
             "scalar"
         },
@@ -346,7 +339,7 @@ fn record_native_note(notes: &NoteLog, kernel_id: &str, tier: &str, compiled: &C
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Backend for NativeJitBackend {
     fn name(&self) -> &'static str {
-        "native"
+        "jit"
     }
 
     fn repeats_exactly(&self) -> bool {
@@ -514,7 +507,7 @@ impl Backend for NativeJitBackend {
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl Backend for NativeJitBackend {
     fn name(&self) -> &'static str {
-        "native"
+        "jit"
     }
 
     fn repeats_exactly(&self) -> bool {

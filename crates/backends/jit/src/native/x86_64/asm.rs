@@ -1305,6 +1305,291 @@ impl Asm {
         self.vex_fma3_128(false, 0xA8, dst, src1, src2);
     }
 
+    // -------------------------------------------------------------------------
+    // AVX / AVX2 / FMA3 256-bit (`YMM`) & 128-bit VEX Instructions
+    // -------------------------------------------------------------------------
+
+    /// 3-byte VEX prefix (`0xC4`) with no SIB index (`X_inv = 1`).
+    /// `map`: `1` = `0F`, `2` = `0F 38`, `3` = `0F 3A`.
+    /// `pp`: `0` = none, `1` = `66`, `2` = `F3`, `3` = `F2`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn vex3(&mut self, l256: bool, pp: u8, map: u8, w1: bool, reg: u8, vvvv: u8, rm: u8) {
+        let r_inv = u8::from(reg < 8);
+        let b_inv = u8::from(rm < 8);
+        let b1 = (r_inv << 7) | (1 << 6) | (b_inv << 5) | (map & 0x1F);
+        let b2 = (u8::from(w1) << 7) | ((!vvvv & 0xF) << 3) | (u8::from(l256) << 2) | (pp & 0x3);
+        self.emit_u8(0xC4);
+        self.emit_u8(b1);
+        self.emit_u8(b2);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn vex_rr(&mut self, l256: bool, pp: u8, map: u8, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        self.vex3(l256, pp, map, false, reg, vvvv, rm);
+        self.emit_u8(opcode);
+        self.modrm_rr(reg, rm);
+    }
+
+    /// `VZEROUPPER`: zeroes upper 128 bits of all `YMM0..YMM15` before C-ABI calls / epilogue.
+    pub(crate) fn vzeroupper(&mut self) {
+        self.emit_u8(0xC5);
+        self.emit_u8(0xF8);
+        self.emit_u8(0x77);
+    }
+
+    // --- 256-bit YMM load / store / move / broadcast / extract / insert ---
+
+    pub(crate) fn vmovdqu_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 2, 1, false, dst.0, 0, base.0);
+        self.emit_u8(0x6F);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vmovdqu_mr(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.vex3(true, 2, 1, false, src.0, 0, base.0);
+        self.emit_u8(0x7F);
+        self.modrm_mem(src.0, base, disp);
+    }
+    pub(crate) fn vmovdqu128_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(false, 2, 1, false, dst.0, 0, base.0);
+        self.emit_u8(0x6F);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vmovdqu128_mr(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.vex3(false, 2, 1, false, src.0, 0, base.0);
+        self.emit_u8(0x7F);
+        self.modrm_mem(src.0, base, disp);
+    }
+    pub(crate) fn vmovaps_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 0, 1, 0x28, dst.0, 0, src.0);
+    }
+    /// `VBROADCASTSS ymm, [RIP + target]`: broadcasts a 4-byte literal to all 8 lanes!
+    pub(crate) fn vbroadcastss_rip(&mut self, dst: Xmm, target: Label) {
+        self.vex3(true, 1, 2, false, dst.0, 0, 0);
+        self.emit_u8(0x18);
+        self.emit_u8(((dst.0 & 7) << 3) | 0b101);
+        let at = self.code.len();
+        self.emit_u32(0);
+        self.fixups.push(Fixup::Rel32 { at, target });
+    }
+    pub(crate) fn vpbroadcastd_xmm(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 1, 2, 0x58, dst.0, 0, src.0);
+    }
+    pub(crate) fn vpbroadcastd_m(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 1, 2, false, dst.0, 0, base.0);
+        self.emit_u8(0x58);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vpmovzxbd_256(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 1, 2, false, dst.0, 0, base.0);
+        self.emit_u8(0x31);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vpmovsxbd_256(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 1, 2, false, dst.0, 0, base.0);
+        self.emit_u8(0x21);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vpmovzxwd_256(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 1, 2, false, dst.0, 0, base.0);
+        self.emit_u8(0x33);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vpmovsxwd_256(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex3(true, 1, 2, false, dst.0, 0, base.0);
+        self.emit_u8(0x23);
+        self.modrm_mem(dst.0, base, disp);
+    }
+    pub(crate) fn vextracti128_rr(&mut self, dst_xmm: Xmm, src_ymm: Xmm, imm8: u8) {
+        self.vex_rr(true, 1, 3, 0x39, src_ymm.0, 0, dst_xmm.0);
+        self.emit_u8(imm8 & 1);
+    }
+    pub(crate) fn vinserti128_rr(&mut self, dst: Xmm, src1: Xmm, src2_xmm: Xmm, imm8: u8) {
+        self.vex_rr(true, 1, 3, 0x38, dst.0, src1.0, src2_xmm.0);
+        self.emit_u8(imm8 & 1);
+    }
+    pub(crate) fn vperm2f128(&mut self, dst: Xmm, src1: Xmm, src2: Xmm, imm8: u8) {
+        self.vex_rr(true, 1, 3, 0x06, dst.0, src1.0, src2.0);
+        self.emit_u8(imm8);
+    }
+
+    // --- 128-bit VEX scalar/lane ops (zero AVX/SSE transition penalty) ---
+
+    pub(crate) fn vmovd_xmm_r(&mut self, dst: Xmm, src: Reg) {
+        self.vex_rr(false, 1, 1, 0x6E, dst.0, 0, src.0);
+    }
+    pub(crate) fn vmovd_r_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.vex_rr(false, 1, 1, 0x7E, src.0, 0, dst.0);
+    }
+    pub(crate) fn vpinsrd(&mut self, dst: Xmm, src1: Xmm, src_r32: Reg, lane: u8) {
+        self.vex_rr(false, 1, 3, 0x22, dst.0, src1.0, src_r32.0);
+        self.emit_u8(lane & 3);
+    }
+    pub(crate) fn vpextrd(&mut self, dst_r32: Reg, src: Xmm, lane: u8) {
+        self.vex_rr(false, 1, 3, 0x16, src.0, 0, dst_r32.0);
+        self.emit_u8(lane & 3);
+    }
+    pub(crate) fn vpmaxud_128(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex_rr(false, 1, 2, 0x3F, dst.0, src1.0, src2.0);
+    }
+    pub(crate) fn vpshufd_128(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.vex_rr(false, 1, 1, 0x70, dst.0, 0, src.0);
+        self.emit_u8(imm);
+    }
+
+    // --- 256-bit YMM floating-point (8 × f32) ---
+
+    pub(crate) fn vaddps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x58, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vsubps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x5C, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vmulps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x59, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vdivps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x5E, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vminps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x5D, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vmaxps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x5F, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vsqrtps(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 0, 1, 0x51, dst.0, 0, src.0);
+    }
+    pub(crate) fn vroundps(&mut self, dst: Xmm, src: Xmm, mode: u8) {
+        self.vex_rr(true, 1, 3, 0x08, dst.0, 0, src.0);
+        self.emit_u8(mode);
+    }
+    pub(crate) fn vcmpps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm, pred: u8) {
+        self.vex_rr(true, 0, 1, 0xC2, dst.0, s1.0, s2.0);
+        self.emit_u8(pred);
+    }
+    /// `VBLENDVPS dst, false_src, true_src, mask`: `dst[i] = mask[i] < 0 ? true_src[i] : false_src[i]`.
+    pub(crate) fn vblendvps(&mut self, dst: Xmm, false_src: Xmm, true_src: Xmm, mask: Xmm) {
+        self.vex_rr(true, 1, 3, 0x4A, dst.0, false_src.0, true_src.0);
+        self.emit_u8(mask.0 << 4);
+    }
+    /// `VFMADD213PS ymm_dst, ymm_s1, ymm_s2`: 8-wide `dst = s1 * dst + s2`.
+    pub(crate) fn vfmadd213ps_256(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0xA8, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vcvtdq2ps(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 0, 1, 0x5B, dst.0, 0, src.0);
+    }
+    pub(crate) fn vcvttps2dq(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 2, 1, 0x5B, dst.0, 0, src.0);
+    }
+    pub(crate) fn vandps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x54, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vorps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x56, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vxorps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x57, dst.0, s1.0, s2.0);
+    }
+
+    // --- 256-bit YMM integer / bitwise / shifts / shuffles (8 × i32) ---
+
+    pub(crate) fn vpaddd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xFE, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpsubd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xFA, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpmulld(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x40, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpmuldq(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x28, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpmuludq(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xF4, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpminsd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x39, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpmaxsd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x3D, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpminud(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x3B, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpmaxud(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 2, 0x3F, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpabsd(&mut self, dst: Xmm, src: Xmm) {
+        self.vex_rr(true, 1, 2, 0x1E, dst.0, 0, src.0);
+    }
+    pub(crate) fn vpand(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xDB, dst.0, s1.0, s2.0);
+    }
+    /// `VPANDN dst, s1, s2`: `dst = (!s1) & s2`.
+    pub(crate) fn vpandn(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xDF, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpor(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xEB, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpxor(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0xEF, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpcmpeqd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0x76, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpcmpgtd(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 1, 1, 0x66, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vpslld_i(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.vex_rr(true, 1, 1, 0x72, 6, dst.0, src.0);
+        self.emit_u8(imm);
+    }
+    pub(crate) fn vpsrld_i(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.vex_rr(true, 1, 1, 0x72, 2, dst.0, src.0);
+        self.emit_u8(imm);
+    }
+    pub(crate) fn vpsrad_i(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.vex_rr(true, 1, 1, 0x72, 4, dst.0, src.0);
+        self.emit_u8(imm);
+    }
+    /// Per-lane 8-wide variable shift left (`dst[i] = src[i] << count[i]`), AVX2.
+    pub(crate) fn vpsllvd(&mut self, dst: Xmm, src: Xmm, count: Xmm) {
+        self.vex_rr(true, 1, 2, 0x47, dst.0, src.0, count.0);
+    }
+    /// Per-lane 8-wide variable logical shift right (`dst[i] = src[i] >>> count[i]`), AVX2.
+    pub(crate) fn vpsrlvd(&mut self, dst: Xmm, src: Xmm, count: Xmm) {
+        self.vex_rr(true, 1, 2, 0x45, dst.0, src.0, count.0);
+    }
+    /// Per-lane 8-wide variable arithmetic shift right (`dst[i] = src[i] >> count[i]`), AVX2.
+    pub(crate) fn vpsravd(&mut self, dst: Xmm, src: Xmm, count: Xmm) {
+        self.vex_rr(true, 1, 2, 0x46, dst.0, src.0, count.0);
+    }
+    pub(crate) fn vptest(&mut self, a: Xmm, b: Xmm) {
+        self.vex_rr(true, 1, 2, 0x17, a.0, 0, b.0);
+    }
+    pub(crate) fn vmovmskps(&mut self, dst: Reg, src: Xmm) {
+        self.vex_rr(true, 0, 1, 0x50, dst.0, 0, src.0);
+    }
+    pub(crate) fn vpshufd(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.vex_rr(true, 1, 1, 0x70, dst.0, 0, src.0);
+        self.emit_u8(imm);
+    }
+    pub(crate) fn vshufps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm, imm: u8) {
+        self.vex_rr(true, 0, 1, 0xC6, dst.0, s1.0, s2.0);
+        self.emit_u8(imm);
+    }
+    pub(crate) fn vunpcklps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x14, dst.0, s1.0, s2.0);
+    }
+    pub(crate) fn vunpckhps(&mut self, dst: Xmm, s1: Xmm, s2: Xmm) {
+        self.vex_rr(true, 0, 1, 0x15, dst.0, s1.0, s2.0);
+    }
+
     /// Broadcasts `imm32` into all 4 lanes of `dst` using scratch GPR `tmp`.
     pub(crate) fn splat_u32(&mut self, dst: Xmm, bits: u32, tmp: Reg) {
         if bits == 0 {
@@ -1419,5 +1704,54 @@ mod tests {
         assert_eq!(&bytes[56..60], &[0x44, 0x0F, 0x10, 0x3D]); // movups xmm15, [rip + rel32]
         // Verify runtime feature detection executes cleanly without crashing on any x86-64 host.
         let _ = CpuFeatures::host();
+    }
+
+    #[test]
+    fn x86_64_avx2_256bit_vex_encodings_match_intel_sdm() {
+        let mut a = Asm::new();
+        a.vzeroupper();
+        a.vmovdqu_rm(Xmm::XMM12, Reg::RSP, 32);
+        a.vmovdqu_mr(Reg::RSP, 64, Xmm::XMM13);
+        a.vaddps(Xmm::XMM0, Xmm::XMM1, Xmm::XMM2);
+        a.vaddps(Xmm::XMM14, Xmm::XMM15, Xmm::XMM8);
+        a.vblendvps(Xmm::XMM14, Xmm::XMM14, Xmm::XMM15, Xmm::XMM0);
+        a.vfmadd213ps_256(Xmm::XMM13, Xmm::XMM14, Xmm::XMM15);
+        a.vpsllvd(Xmm::XMM2, Xmm::XMM3, Xmm::XMM9);
+        a.vpsravd(Xmm::XMM10, Xmm::XMM11, Xmm::XMM12);
+        a.vpslld_i(Xmm::XMM14, Xmm::XMM15, 5);
+        a.vptest(Xmm::XMM10, Xmm::XMM11);
+        a.vmovmskps(Reg::R8, Xmm::XMM14);
+        a.vpbroadcastd_xmm(Xmm::XMM14, Xmm::XMM0);
+        a.vextracti128_rr(Xmm::XMM15, Xmm::XMM14, 1);
+        a.vinserti128_rr(Xmm::XMM14, Xmm::XMM14, Xmm::XMM15, 1);
+        a.vperm2f128(Xmm::XMM0, Xmm::XMM1, Xmm::XMM2, 0x20);
+        a.vpmovzxbd_256(Xmm::XMM14, Reg::RDX, 0);
+        let lit = a.label();
+        a.vbroadcastss_rip(Xmm::XMM14, lit);
+        a.align(4);
+        a.bind(lit);
+        a.emit_u32(0x3f80_0000);
+        let bytes = a.finish().expect("finish");
+
+        // Exact Intel SDM VEX256 byte verification:
+        assert_eq!(&bytes[0..3], &[0xC5, 0xF8, 0x77]); // vzeroupper
+        assert_eq!(&bytes[3..9], &[0xC4, 0x61, 0x7E, 0x6F, 0x64, 0x24]); // vmovdqu ymm12, [rsp+32] (+ disp8 0x20)
+        assert_eq!(bytes[9], 0x20);
+        assert_eq!(&bytes[10..17], &[0xC4, 0x61, 0x7E, 0x7F, 0x6C, 0x24, 0x40]); // vmovdqu [rsp+64], ymm13
+        assert_eq!(&bytes[17..22], &[0xC4, 0xE1, 0x74, 0x58, 0xC2]); // vaddps ymm0, ymm1, ymm2
+        assert_eq!(&bytes[22..27], &[0xC4, 0x41, 0x04, 0x58, 0xF0]); // vaddps ymm14, ymm15, ymm8
+        assert_eq!(&bytes[27..33], &[0xC4, 0x43, 0x0D, 0x4A, 0xF7, 0x00]); // vblendvps ymm14, ymm14, ymm15, ymm0
+        assert_eq!(&bytes[33..38], &[0xC4, 0x42, 0x0D, 0xA8, 0xEF]); // vfmadd213ps ymm13, ymm14, ymm15
+        assert_eq!(&bytes[38..43], &[0xC4, 0xC2, 0x65, 0x47, 0xD1]); // vpsllvd ymm2, ymm3, ymm9
+        assert_eq!(&bytes[43..48], &[0xC4, 0x42, 0x25, 0x46, 0xD4]); // vpsravd ymm10, ymm11, ymm12
+        assert_eq!(&bytes[48..54], &[0xC4, 0xC1, 0x0D, 0x72, 0xF7, 0x05]); // vpslld ymm14, ymm15, 5
+        assert_eq!(&bytes[54..59], &[0xC4, 0x42, 0x7D, 0x17, 0xD3]); // vptest ymm10, ymm11
+        assert_eq!(&bytes[59..64], &[0xC4, 0x41, 0x7C, 0x50, 0xC6]); // vmovmskps r8d, ymm14
+        assert_eq!(&bytes[64..69], &[0xC4, 0x62, 0x7D, 0x58, 0xF0]); // vpbroadcastd ymm14, xmm0
+        assert_eq!(&bytes[69..75], &[0xC4, 0x43, 0x7D, 0x39, 0xF7, 0x01]); // vextracti128 xmm15, ymm14, 1
+        assert_eq!(&bytes[75..81], &[0xC4, 0x43, 0x0D, 0x38, 0xF7, 0x01]); // vinserti128 ymm14, ymm14, xmm15, 1
+        assert_eq!(&bytes[81..87], &[0xC4, 0xE3, 0x75, 0x06, 0xC2, 0x20]); // vperm2f128 ymm0, ymm1, ymm2, 0x20
+        assert_eq!(&bytes[87..92], &[0xC4, 0x62, 0x7D, 0x31, 0x32]); // vpmovzxbd ymm14, [rdx]
+        assert_eq!(&bytes[92..97], &[0xC4, 0x62, 0x7D, 0x18, 0x35]); // vbroadcastss ymm14, [rip + rel32]
     }
 }

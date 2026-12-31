@@ -18,6 +18,11 @@ default-run = "entelechy"
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
 doctest = false
 
+[features]
+default = []
+# Optional third-party Cranelift JIT backend (`--backend cranelift`).
+cranelift = ["entelechy-session/cranelift"]
+
 [[bin]]
 name = "entelechy"
 path = "src/main.rs"

@@ -250,7 +250,7 @@ fn opened(replay: &replay::Replay, split: Option<Split>) -> Session {
             limits.words,
             Box::new(Owned {
                 name: "main",
-                inner: Box::new(entelechy_jit::JitBackend::new().unwrap()),
+                inner: Box::new(entelechy_jit::native::NativeJitBackend::new().unwrap()),
                 half,
                 device,
             }),

@@ -1497,24 +1497,45 @@ fn emit_clamp_rows_index(fx: &mut Fx<'_>, input: u32) {
 /// Clamps float coordinates `(XMM14=x, [scratch]=y, [scratch+4]=z)` into linear index `RAX`.
 fn emit_float_grid_index(fx: &mut Fx<'_>, input: u32, is_3d: bool) {
     // Scratch slots at `fx.scratch_off`: +0 = y_f32, +4 = z_f32, +8 = cx.
-    if let Some(sv) = fx.settled_views[input as usize] {
-        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.last_x_off);
+    let grid_slots = if let Some(sv) = fx.settled_views[input as usize] {
+        Some((
+            sv.width_off,
+            sv.height_off,
+            sv.last_x_off,
+            sv.last_y_off,
+            sv.last_z_off,
+        ))
+    } else {
+        fx.light_views[input as usize]
+            .and_then(|lv| lv.grid)
+            .map(|g| {
+                (
+                    g.width_off,
+                    g.height_off,
+                    g.last_x_off,
+                    g.last_y_off,
+                    g.last_z_off,
+                )
+            })
+    };
+    if let Some((width_off, height_off, last_x_off, last_y_off, last_z_off)) = grid_slots {
+        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, last_x_off);
         emit_clamp_float_axis(fx.asm, Xmm::XMM14, Reg::RCX, Reg::RAX); // cx
         fx.asm.mov_mr(false, Reg::RSP, fx.scratch_off + 8, Reg::RAX);
 
         fx.asm.movss_rm(Xmm::XMM14, Reg::RSP, fx.scratch_off);
-        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.last_y_off);
+        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, last_y_off);
         emit_clamp_float_axis(fx.asm, Xmm::XMM14, Reg::RCX, Reg::RDX); // cy
 
         if is_3d {
             fx.asm.movss_rm(Xmm::XMM14, Reg::RSP, fx.scratch_off + 4);
-            fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.last_z_off);
+            fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, last_z_off);
             emit_clamp_float_axis(fx.asm, Xmm::XMM14, Reg::RCX, Reg::RAX); // cz
-            fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.height_off);
+            fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, height_off);
             fx.asm.imul_rr(false, Reg::RAX, Reg::RCX);
             fx.asm.add_rr(false, Reg::RDX, Reg::RAX); // cz * h + cy
         }
-        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.width_off);
+        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, width_off);
         fx.asm.imul_rr(false, Reg::RDX, Reg::RCX);
         fx.asm.mov_rm(false, Reg::RAX, Reg::RSP, fx.scratch_off + 8);
         fx.asm.add_rr(false, Reg::RAX, Reg::RDX);

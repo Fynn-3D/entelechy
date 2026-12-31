@@ -1,5 +1,5 @@
-//! Full conformance matrix, fuzzing, 4-wide SIMD (`NEON` / `SSE4.1`), and inline
-//! scan-put bit-exact parity tests for the first-party zero-Cranelift native JIT.
+//! Full conformance matrix, fuzzing, SIMD (`NEON` 4-wide / `AVX2` 8-wide / `SSE4.1` 4-wide),
+//! and inline scan-put bit-exact parity tests for the first-party zero-Cranelift native JIT.
 
 #![cfg(all(
     not(target_arch = "wasm32"),
@@ -8,11 +8,20 @@
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 
-const EXPECTED_SIMD_PATH: &str = if cfg!(target_arch = "aarch64") {
-    "native.neon_4wide"
-} else {
-    "native.sse41_4wide"
-};
+fn expected_simd_path() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "native.neon_4wide"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            "native.avx2_8wide"
+        } else {
+            "native.sse41_4wide"
+        }
+    }
+}
 
 use entelechy_abi::{Capabilities, Capability, Domain, Host, Invocation, Scope};
 use entelechy_compiler::compile;
@@ -372,9 +381,10 @@ fn native_neon_4wide_lut_and_notes_match_cpu() {
         .iter()
         .find(|n| n.kernel == "demo.native_neon@1")
         .expect("native compile note recorded");
+    let expected = expected_simd_path();
     assert_eq!(
-        note.path, EXPECTED_SIMD_PATH,
-        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}), got {note:?}"
+        note.path, expected,
+        "expected SIMD ({expected}), got {note:?}"
     );
     assert!(note.elided_checks >= 3);
     assert!(note.const_match_tables >= 2);
@@ -628,9 +638,10 @@ fn native_neon_4wide_turbo_paths_match_cpu() {
         .iter()
         .find(|n| n.kernel == "test.native_turbo_neon@1")
         .expect("compile note");
+    let expected = expected_simd_path();
     assert_eq!(
-        note.path, EXPECTED_SIMD_PATH,
-        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for turbo kernel, got {note:?}"
+        note.path, expected,
+        "expected SIMD ({expected}) for turbo kernel, got {note:?}"
     );
 
     // 2. Speculative integer overflow in lane 13 (`i32::MAX + 1`): MUST trap & report
@@ -783,9 +794,10 @@ fn native_4wide_simd_edge_cases_match_cpu() {
         .iter()
         .find(|n| n.kernel == "test.native_simd_edges@1")
         .expect("compile note");
+    let expected = expected_simd_path();
     assert_eq!(
-        note.path, EXPECTED_SIMD_PATH,
-        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for edge kernel, got {note:?}"
+        note.path, expected,
+        "expected SIMD ({expected}) for edge kernel, got {note:?}"
     );
 
     // Division by zero in lane 11 -> must NOT SIGFPE; must match CpuBackend error!
@@ -951,9 +963,10 @@ fn native_4wide_simd_host_subscript_stencil_and_bitops_match_cpu() {
         .iter()
         .find(|n| n.kernel == "test.native_simd_full@1" && n.path.starts_with("native."))
         .expect("compile note");
+    let expected = expected_simd_path();
     assert_eq!(
-        note.path, EXPECTED_SIMD_PATH,
-        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for full kernel, got {note:?}"
+        note.path, expected,
+        "expected SIMD ({expected}) for full kernel, got {note:?}"
     );
 
     // Unsigned div-by-zero in lane 29: must NOT raise SIGFPE; must match CpuBackend!
@@ -1305,7 +1318,7 @@ fn native_overdrive_edge_cases_match_cpu() {
                 n.kernel == "test.native_simd_coalesce_and_ext@1" && n.path.starts_with("native.")
             })
             .expect("compile note");
-        assert_eq!(note.path, EXPECTED_SIMD_PATH);
+        assert_eq!(note.path, expected_simd_path());
     }
 
     // 3. 1D / 2D / 3D `Op::AtLinear` boundary torture (NaN, ±Inf, -0.0, negatives, >2^31,
@@ -1449,7 +1462,7 @@ fn native_overdrive_edge_cases_match_cpu() {
             .into_iter()
             .find(|n| n.kernel == "test.native_linear_torture@1" && n.path.starts_with("native."))
             .expect("compile note");
-        assert_eq!(note.path, EXPECTED_SIMD_PATH);
+        assert_eq!(note.path, expected_simd_path());
     }
 
     // 4. Nested 0-arg constant helper folding + overflowing constant helper trap preservation!
@@ -1511,6 +1524,332 @@ fn native_overdrive_edge_cases_match_cpu() {
             run_case(trap.clone(), true).unwrap_err(),
             run_case(trap, false).unwrap_err(),
             "overflowing const fn trap mismatch"
+        );
+    }
+}
+
+#[test]
+fn native_avx2_8wide_and_loop_promotion_torture_match_cpu() {
+    use entelechy_abi::{Encoding, FieldData, Scalar, Schema};
+    let native = NativeJitBackend::new().expect("native jit");
+
+    // 1. 8-wide Vec2/Vec4/5-word struct scatter, narrow U8/I8/U16/I16/Unorm8/Unorm16/Snorm8
+    //    contiguous & gathered loads, divergent variable shifts (including >= 32 and < 0!),
+    //    early-break `until` loop with PureThenHeavyElse + register-promoted control state,
+    //    helper call + transcendentals across non-multiple-of-8 widths!
+    {
+        let module = compile(
+            "kernel test.native_avx2_torture@1 {
+                budget 64;
+                requires { field.read; field.write; }
+                struct Wide5 { a: Float; b: Float; c: Float; d: Int; e: Int; }
+                input v2: Grid<Vec2>;
+                input v4: Grid<Vec4>;
+                input b_u8: Grid<Int as u8>;
+                input b_i8: Grid<Int as i8>;
+                input b_u16: Grid<Int as u16>;
+                input b_i16: Grid<Int as i16>;
+                input b_un8: Grid<Float as unorm8>;
+                input b_un16: Grid<Float as unorm16>;
+                input b_sn8: Grid<Float as snorm8>;
+                input shifts: Grid<Int>;
+                output out_v2: Grid<Vec2>;
+                output out_v4: Grid<Vec4>;
+                output out_w5: Grid<Wide5>;
+
+                fn mix_helper(x: Float, k: Int) -> Vec2 {
+                    let s = sin(x) + cos(x * 0.5);
+                    let w = if k > 0 { s * 1.25 } else { -s * 0.75 };
+                    return vec2(s, w);
+                }
+
+                compute {
+                    let p = coord();
+                    let a2 = sample(v2);
+                    let a4 = sample(v4);
+                    let sh = sample(shifts);
+                    let u8v = sample(b_u8);
+                    let i8v = sample(b_i8);
+                    let u16v = sample(b_u16);
+                    let i16v = sample(b_i16);
+                    let un8v = sample(b_un8);
+                    let un16v = sample(b_un16);
+                    let sn8v = sample(b_sn8);
+
+                    // Divergent shifts with counts in [0, 1, 15, 31, 32, 33, -1, 63, 100]:
+                    // must mask mod 32 identically to scalar (AVX2 vps*vd saturates >= 32!).
+                    let s_l = (u16v + 0x13579BDF) << sh;
+                    let s_a = (i16v * 10000 - 7) >> sh;
+                    let s_u = (u16v - 1000000) >>> sh;
+                    let bits = (s_l ^ s_a) ^ s_u;
+
+                    // Early-break `loop` exercising register-promoted LoopActive/LoopIdxVec/
+                    // LoopLimit + PureThenHeavyElse coalescing + helper call!
+                    let lim = (u8v & 7) + 1;
+                    let acc = loop lim with cur = 0.0 {
+                        let step = index();
+                        let h = mix_helper(a2.x + float(step) * 0.25, sh);
+                        if step == 3 && (u8v & 1) == 0 {
+                            break cur;
+                        }
+                        let nb = at(v4, vec2(p.x + 1.0, p.y));
+                        cur + h.x + h.y + nb.x * 0.125
+                    };
+
+                    let sum_n = un8v + un16v + sn8v + float(i8v) * 0.01;
+                    return {
+                        out_v2: vec2(a2.x + acc, a2.y + sum_n),
+                        out_v4: vec4(a4.x + sum_n, a4.y + acc, a4.z - un8v, a4.w + sn8v),
+                        out_w5: Wide5 {
+                            a: acc,
+                            b: sum_n,
+                            c: a4.x + a2.y,
+                            d: bits,
+                            e: u8v + i8v + u16v + i16v,
+                        },
+                    };
+                }
+            }",
+        )
+        .expect("compile avx2 torture");
+        let prep = native.prepare(&module).expect("prepare");
+
+        // Test every edge width around 4 & 8 lane boundaries!
+        for w in [1u32, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25] {
+            let h = 2u32;
+            let n = (w * h) as usize;
+            let mut host = Host::new(1 << 22);
+            let h_v2 = host
+                .adopt(
+                    FieldData::from_storage(
+                        Schema::new(vec![Scalar::Float; 2]),
+                        Domain::Grid(w, h),
+                        (0..n * 2)
+                            .map(|i| ((i as f32) * 0.13 - 2.0).to_bits())
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_v4 = host
+                .adopt(
+                    FieldData::from_storage(
+                        Schema::new(vec![Scalar::Float; 4]),
+                        Domain::Grid(w, h),
+                        (0..n * 4)
+                            .map(|i| ((i as f32) * 0.07 - 1.0).to_bits())
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_u8 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Int], vec![Encoding::U8]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((i * 37 + 11) & 0xFF) as u32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_i8 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Int], vec![Encoding::I8]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((((i * 53 + 128) & 0xFF) as i8) as i32) as u32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_u16 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Int], vec![Encoding::U16]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((i * 1021 + 7) & 0xFFFF) as u32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_i16 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Int], vec![Encoding::I16]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((((i as i32) * 3001 - 20000) as i16) as i32) as u32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_un8 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Float], vec![Encoding::Unorm8]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((((i * 29 + 5) & 0xFF) as f32) / 255.0).to_bits())
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_un16 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Float], vec![Encoding::Unorm16]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| ((((i * 2311 + 19) & 0xFFFF) as f32) / 65535.0).to_bits())
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let h_sn8 = host
+                .adopt(
+                    FieldData::from_values(
+                        Schema::encoded(vec![Scalar::Float], vec![Encoding::Snorm8]).unwrap(),
+                        Domain::Grid(w, h),
+                        &(0..n)
+                            .map(|i| {
+                                (((((i * 41) & 0xFF) as i8) as f32) / 127.0)
+                                    .clamp(-1.0, 1.0)
+                                    .to_bits()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let shift_cases: [i32; 9] = [0, 1, 15, 31, 32, 33, -1, 63, 100];
+            let h_sh = host
+                .adopt(
+                    FieldData::from_storage(
+                        Schema::new(vec![Scalar::Int]),
+                        Domain::Grid(w, h),
+                        (0..n)
+                            .map(|i| shift_cases[i % shift_cases.len()] as u32)
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let inv = Invocation {
+                inputs: vec![
+                    h_v2, h_v4, h_u8, h_i8, h_u16, h_i16, h_un8, h_un16, h_sn8, h_sh,
+                ],
+                params: vec![],
+                context: entelechy_abi::Context::default(),
+                domain: Domain::Grid(w, h),
+            };
+            let n_outs: Vec<Vec<u32>> = {
+                let mut scope = Scope::new(&mut host, all());
+                native
+                    .execute(prep.as_ref(), &module, &inv, &mut scope)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| host.data(h).unwrap().storage().to_vec())
+                    .collect()
+            };
+            let c_outs: Vec<Vec<u32>> = {
+                let mut scope = Scope::new(&mut host, all());
+                CpuBackend
+                    .execute(&module, &inv, &mut scope)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| host.data(h).unwrap().storage().to_vec())
+                    .collect()
+            };
+            assert_eq!(n_outs, c_outs, "width {w} AVX2/SIMD torture mismatch");
+        }
+        let note = native
+            .compile_notes()
+            .into_iter()
+            .find(|n| n.kernel == "test.native_avx2_torture@1" && n.path.starts_with("native."))
+            .expect("compile note");
+        assert_eq!(note.path, expected_simd_path());
+    }
+
+    // 2. High-half YMM trap (lane 7) and work-budget bailout (lane 6) must match CpuBackend!
+    {
+        let module = compile(
+            "kernel test.native_avx2_high_lane_trap@1 {
+                requires { field.read; field.write; }
+                budget 20;
+                input vals: Rows<Int>;
+                output out: Rows<Int>;
+                compute {
+                    let v = sample(vals);
+                    let b = if v > 64 { 1 } else { v };
+                    let s = loop b with cur = 0 {
+                        loop b with inner = cur {
+                            inner + 1
+                        }
+                    };
+                    return s + (v + 1);
+                }
+            }",
+        )
+        .expect("compile high lane trap");
+        let module = entelechy_ir::account(&module).expect("account");
+        let prep = native.prepare(&module).expect("prepare");
+        let run_case = |vals: Vec<i32>, use_native: bool| {
+            let mut host = Host::new(1 << 20);
+            let h = host
+                .adopt(
+                    FieldData::from_storage(
+                        Schema::new(vec![Scalar::Int]),
+                        Domain::Rows(vals.len() as u32),
+                        vals.into_iter().map(|v| v as u32).collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let inv = Invocation {
+                inputs: vec![h],
+                params: vec![],
+                context: entelechy_abi::Context::default(),
+                domain: Domain::Rows(16),
+            };
+            let mut scope = Scope::new(&mut host, all());
+            let res = if use_native {
+                native.execute(prep.as_ref(), &module, &inv, &mut scope)
+            } else {
+                CpuBackend.execute(&module, &inv, &mut scope)
+            };
+            res.map(|o| host.data(o[0]).unwrap().storage().to_vec())
+        };
+        // Clean run: 16 rows
+        let clean = vec![1, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1];
+        assert_eq!(
+            run_case(clean.clone(), true).unwrap(),
+            run_case(clean, false).unwrap()
+        );
+        // Overflow trap on lane 7 (upper 128-bit half of first 8-wide YMM vector!)
+        let mut trap7 = vec![1; 16];
+        trap7[7] = i32::MAX;
+        assert_eq!(
+            run_case(trap7.clone(), true).unwrap_err(),
+            run_case(trap7, false).unwrap_err(),
+            "lane-7 overflow trap mismatch"
+        );
+        // Work budget exceeded on lane 6 (upper 128-bit half; 25*25 = 625 > 16*20 = 320)!
+        let mut budget6 = vec![1; 16];
+        budget6[6] = 25;
+        assert_eq!(
+            run_case(budget6.clone(), true).unwrap_err(),
+            run_case(budget6, false).unwrap_err(),
+            "lane-6 work budget bailout mismatch"
         );
     }
 }

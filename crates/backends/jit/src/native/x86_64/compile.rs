@@ -83,6 +83,7 @@ pub(crate) struct Fx<'a> {
     pub(crate) loops: Vec<(Vec<(Loc, Lane)>, Loc)>,
     pub(crate) scan_state: Option<(Vec<(Loc, Lane)>, Loc)>,
     pub(crate) arg_locs: Vec<Vec<(Loc, Lane)>>,
+    pub(crate) direct_args: HashSet<u32>,
     pub(crate) settled_views: Vec<Option<SettledViewSlots>>,
     pub(crate) light_views: Vec<Option<LightViewSlots>>,
 
@@ -124,11 +125,21 @@ pub(crate) struct SettledViewSlots {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct LightGridSlots {
+    pub(crate) width_off: i32,
+    pub(crate) height_off: i32,
+    pub(crate) last_x_off: i32,
+    pub(crate) last_y_off: i32,
+    pub(crate) last_z_off: i32,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct LightViewSlots {
     pub(crate) words_off: i32,
     pub(crate) changed_bits_off: i32,
     pub(crate) count_off: i32,
     pub(crate) element_off: i32,
+    pub(crate) grid: Option<LightGridSlots>,
 }
 
 #[derive(Clone, Copy)]
@@ -368,7 +379,13 @@ fn compile_function(
     };
 
     // Scratch buffer (at least 16 bytes for `emit_float_grid_index`, `emit_put`, `emit`).
-    let scratch_off = alloc_slot((max_stride as u32 * 4).max(16), 8);
+    let scratch_off = if !matches!(kind, FnKind::Function(_))
+        || function_needs_scratch(module, &function.body, &types)
+    {
+        alloc_slot((max_stride as u32 * 4).max(16), 8)
+    } else {
+        0
+    };
 
     let (max_call_ret_bytes, max_call_ovf_bytes) = max_call_buffers(module, &function.body);
     let call_out_off = if max_call_ret_bytes > 0 {
@@ -479,45 +496,133 @@ fn compile_function(
 
     let mut light_views = vec![None; module.manifest.inputs.len()];
     if matches!(kind, FnKind::Scan | FnKind::Function(_)) {
-        let mut used_inputs = HashSet::new();
-        collect_read_inputs(&function.body, &mut used_inputs);
-        collect_put_inputs(&function.body, &mut used_inputs);
+        let mut input_uses = vec![0u32; module.manifest.inputs.len()];
+        let mut float_at_inputs = HashSet::new();
+        collect_input_access_counts(
+            &function.body,
+            &types,
+            &mut input_uses,
+            &mut float_at_inputs,
+        );
+        let hoist_all = kind == FnKind::Scan || body_has_loop(&function.body);
         for (i, slot) in light_views.iter_mut().enumerate() {
-            if used_inputs.contains(&(i as u32)) {
+            if input_uses[i] > 0 && (hoist_all || input_uses[i] >= 3) {
+                let words_off = alloc_slot(8, 8);
+                let changed_bits_off = alloc_slot(8, 8);
+                let count_off = alloc_slot(4, 4);
+                let element_off = alloc_slot(4, 4);
+                let grid = float_at_inputs
+                    .contains(&(i as u32))
+                    .then(|| LightGridSlots {
+                        width_off: alloc_slot(4, 4),
+                        height_off: alloc_slot(4, 4),
+                        last_x_off: alloc_slot(4, 4),
+                        last_y_off: alloc_slot(4, 4),
+                        last_z_off: alloc_slot(4, 4),
+                    });
                 *slot = Some(LightViewSlots {
-                    words_off: alloc_slot(8, 8),
-                    changed_bits_off: alloc_slot(8, 8),
-                    count_off: alloc_slot(4, 4),
-                    element_off: alloc_slot(4, 4),
+                    words_off,
+                    changed_bits_off,
+                    count_off,
+                    element_off,
+                    grid,
                 });
             }
         }
     }
 
     let mut arg_locs: Vec<Vec<(Loc, Lane)>> = Vec::new();
-    if matches!(kind, FnKind::Function(_) | FnKind::Merge) {
-        for &arg_ty in &function.args {
-            let lanes = layout::lanes(module, arg_ty);
-            let mut locs = Vec::with_capacity(lanes.len());
-            for lane in lanes {
-                let sz = lane.bytes();
-                let off = alloc_slot(sz, sz);
-                locs.push((Loc::Stack(off), lane));
+    let mut direct_args: HashSet<u32> = HashSet::new();
+    let mut direct_arg_id: Vec<Option<u32>> = Vec::new();
+    match kind {
+        FnKind::Function(_) => {
+            let mut arg_counts = vec![0u32; function.args.len()];
+            count_arg_ops(&function.body, &mut arg_counts);
+            let mut prefix_arg_id: Vec<Option<u32>> = vec![None; function.args.len()];
+            for inst in &function.body {
+                if let Op::Arg(idx) = inst.op {
+                    let i = idx as usize;
+                    if i < arg_counts.len() && arg_counts[i] == 1 {
+                        prefix_arg_id[i] = Some(inst.id.0);
+                    }
+                } else {
+                    break;
+                }
             }
-            arg_locs.push(locs);
+            direct_arg_id = vec![None; function.args.len()];
+            let mut next_g = 0usize;
+            let mut next_f = 0usize;
+            for (arg_idx, &arg_ty) in function.args.iter().enumerate() {
+                let lanes = layout::lanes(module, arg_ty);
+                let mut all_in_regs = true;
+                for &lane in &lanes {
+                    if lane.is_float() {
+                        if next_f < HELPER_ARG_XMMS.len() {
+                            next_f += 1;
+                        } else {
+                            all_in_regs = false;
+                        }
+                    } else if next_g < HELPER_ARG_GPRS.len() {
+                        next_g += 1;
+                    } else {
+                        all_in_regs = false;
+                    }
+                }
+                if all_in_regs
+                    && let Some(inst_id) = prefix_arg_id[arg_idx]
+                    && !plan.aliased[inst_id as usize]
+                {
+                    direct_arg_id[arg_idx] = Some(inst_id);
+                    direct_args.insert(inst_id);
+                    arg_locs.push(Vec::new());
+                } else {
+                    let mut locs = Vec::with_capacity(lanes.len());
+                    for lane in lanes {
+                        let sz = lane.bytes();
+                        let off = alloc_slot(sz, sz);
+                        locs.push((Loc::Stack(off), lane));
+                    }
+                    arg_locs.push(locs);
+                }
+            }
         }
+        FnKind::Merge => {
+            for &arg_ty in &function.args {
+                let lanes = layout::lanes(module, arg_ty);
+                let mut locs = Vec::with_capacity(lanes.len());
+                for lane in lanes {
+                    let sz = lane.bytes();
+                    let off = alloc_slot(sz, sz);
+                    locs.push((Loc::Stack(off), lane));
+                }
+                arg_locs.push(locs);
+            }
+        }
+        _ => {}
     }
 
-    // Callee-saved GPRs: always R12..R15 + allocated callee GPRs.
-    let mut saved_gprs: Vec<Reg> = vec![Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+    // Callee-saved GPRs: C-ABI entries save R12..R15; private helpers inherit
+    // R12..R14 untouched and only save R15 on multi-word returns.
+    let mut saved_gprs: Vec<Reg> = match kind {
+        FnKind::Function(fn_idx) => {
+            if fn_reg_return[fn_idx] {
+                Vec::new()
+            } else {
+                vec![Reg::R15]
+            }
+        }
+        _ => vec![Reg::R12, Reg::R13, Reg::R14, Reg::R15],
+    };
     saved_gprs.extend(plan.used_callee_gprs.iter().copied());
 
     // Callee-saved XMMs: on Win64 preserve scratch XMM14/XMM15 + allocated XMM6..XMM13.
     let mut saved_fprs: Vec<Xmm> = Vec::new();
     if cfg!(target_os = "windows") {
         saved_fprs.extend(plan.used_callee_fprs.iter().copied());
-        saved_fprs.push(Xmm::XMM14);
-        saved_fprs.push(Xmm::XMM15);
+        if !matches!(kind, FnKind::Function(_)) {
+            saved_fprs.push(Xmm::XMM14);
+            saved_fprs.push(Xmm::XMM15);
+        }
     }
 
     let xmm_save_off = if !saved_fprs.is_empty() {
@@ -526,17 +631,33 @@ fn compile_function(
         0
     };
 
+    let leaf_no_frame = matches!(kind, FnKind::Function(_))
+        && !plan.has_calls
+        && saved_gprs.is_empty()
+        && saved_fprs.is_empty()
+        && local_cursor == regalloc::OUTGOING_ARG_BYTES;
+
     // Maintain exact 16-byte RSP alignment:
     // Entry has RSP%16 == 8; `push rbp` -> 0; `n_push` pushes -> (n_push*8)%16.
     let push_bytes = (saved_gprs.len() as u32) * 8;
-    let mut sub_bytes = (local_cursor + 15) & !15;
-    if !(push_bytes + sub_bytes).is_multiple_of(16) {
+    let mut sub_bytes = if leaf_no_frame {
+        0
+    } else {
+        (local_cursor + 15) & !15
+    };
+    if !leaf_no_frame && !(push_bytes + sub_bytes).is_multiple_of(16) {
         sub_bytes += 8;
     }
-    let total_frame = (8 + push_bytes + sub_bytes) as usize;
+    let total_frame = if leaf_no_frame {
+        8
+    } else {
+        (8 + push_bytes + sub_bytes) as usize
+    };
     plan.local_bytes = local_cursor;
 
-    emit_prologue(asm, sub_bytes, &saved_gprs, &saved_fprs, xmm_save_off);
+    if !leaf_no_frame {
+        emit_prologue(asm, sub_bytes, &saved_gprs, &saved_fprs, xmm_save_off);
+    }
 
     // Pin invariants for C-ABI entry points (`Function` inherits R12..R14 from caller).
     if !matches!(kind, FnKind::Function(_)) {
@@ -570,6 +691,7 @@ fn compile_function(
         loops: Vec::new(),
         scan_state: None,
         arg_locs,
+        direct_args,
         settled_views,
         light_views,
         budget,
@@ -669,26 +791,30 @@ fn compile_function(
             // R12..R14 = ctx/views/params (preserved), RAX = out_ptr (if multi-word return),
             // RCX/RDX/R8/R9 = first 4 int/long lanes, XMM0..XMM5 = first 6 float/double lanes,
             // R11 = pointer to overflow arg buffer (if any).
-            fx.asm.mov_rr(true, Reg::R15, Reg::RAX);
+            if !fx.fn_reg_return[fn_idx] {
+                fx.asm.mov_rr(true, Reg::R15, Reg::RAX);
+            }
             let mut next_gpr = 0usize;
             let mut next_fpr = 0usize;
             let mut ovf_off = 0i32;
+            let mut gpr_moves: Vec<(Loc, Loc, Lane)> = Vec::new();
+            let mut fpr_moves: Vec<(Loc, Loc, Lane)> = Vec::new();
             let all_args = fx.arg_locs.clone();
-            for locs in &all_args {
-                for &(loc, lane) in locs {
-                    let Loc::Stack(dst_off) = loc else {
-                        unreachable!();
-                    };
+            for (arg_idx, _) in function.args.iter().enumerate() {
+                let target_locs = if let Some(inst_id) = direct_arg_id[arg_idx] {
+                    fx.plan.values[inst_id as usize].clone()
+                } else {
+                    all_args[arg_idx].clone()
+                };
+                for &(dst_loc, lane) in &target_locs {
                     if lane.is_float() {
                         if next_fpr < HELPER_ARG_XMMS.len() {
-                            let xr = HELPER_ARG_XMMS[next_fpr];
-                            if lane.is_wide() {
-                                fx.asm.movsd_mr(Reg::RSP, dst_off, xr);
-                            } else {
-                                fx.asm.movss_mr(Reg::RSP, dst_off, xr);
-                            }
+                            fpr_moves.push((dst_loc, Loc::Fpr(HELPER_ARG_XMMS[next_fpr]), lane));
                             next_fpr += 1;
                         } else {
+                            let Loc::Stack(dst_off) = dst_loc else {
+                                unreachable!("overflow arg uses stack arg_locs");
+                            };
                             if lane.is_wide() {
                                 ovf_off = (ovf_off + 7) & !7;
                                 fx.asm.movsd_rm(Xmm::XMM14, Reg::R11, ovf_off);
@@ -700,10 +826,12 @@ fn compile_function(
                             ovf_off += lane.bytes() as i32;
                         }
                     } else if next_gpr < HELPER_ARG_GPRS.len() {
-                        fx.asm
-                            .mov_mr(lane.is_wide(), Reg::RSP, dst_off, HELPER_ARG_GPRS[next_gpr]);
+                        gpr_moves.push((dst_loc, Loc::Gpr(HELPER_ARG_GPRS[next_gpr]), lane));
                         next_gpr += 1;
                     } else {
+                        let Loc::Stack(dst_off) = dst_loc else {
+                            unreachable!("overflow arg uses stack arg_locs");
+                        };
                         if lane.is_wide() {
                             ovf_off = (ovf_off + 7) & !7;
                         }
@@ -713,6 +841,8 @@ fn compile_function(
                     }
                 }
             }
+            emit_parallel_moves(fx.asm, &gpr_moves);
+            emit_parallel_moves(fx.asm, &fpr_moves);
             fx.load_light_views();
             if fx.fn_uses_work[fn_idx] {
                 fx.load_work_from_ctx();
@@ -737,7 +867,11 @@ fn compile_function(
 
     // Epilogue & Out-of-Line Cold Stubs + Rodata / Jump Tables.
     fx.asm.bind(fx.epilogue);
-    emit_epilogue(fx.asm, sub_bytes, &saved_gprs, &saved_fprs, xmm_save_off);
+    if leaf_no_frame {
+        fx.asm.ret();
+    } else {
+        emit_epilogue(fx.asm, sub_bytes, &saved_gprs, &saved_fprs, xmm_save_off);
+    }
 
     let stubs = std::mem::take(&mut fx.cold_stubs);
     for (stub_lbl, ret_lbl, code) in stubs {
@@ -1076,6 +1210,22 @@ impl Fx<'_> {
             self.asm
                 .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_BYTES);
             self.asm.mov_mr(false, Reg::RSP, v.element_off, Reg::RAX);
+            if let Some(g) = v.grid {
+                self.asm
+                    .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_WIDTH);
+                self.asm.mov_mr(false, Reg::RSP, g.width_off, Reg::RAX);
+                self.asm.sub_ri(false, Reg::RAX, 1);
+                self.asm.mov_mr(false, Reg::RSP, g.last_x_off, Reg::RAX);
+                self.asm
+                    .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_HEIGHT);
+                self.asm.mov_mr(false, Reg::RSP, g.height_off, Reg::RAX);
+                self.asm.sub_ri(false, Reg::RAX, 1);
+                self.asm.mov_mr(false, Reg::RSP, g.last_y_off, Reg::RAX);
+                self.asm
+                    .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_DEPTH);
+                self.asm.sub_ri(false, Reg::RAX, 1);
+                self.asm.mov_mr(false, Reg::RSP, g.last_z_off, Reg::RAX);
+            }
         }
     }
 
@@ -1364,6 +1514,9 @@ impl Fx<'_> {
             }
 
             Op::Arg(index) => {
+                if self.direct_args.contains(&id.0) {
+                    return;
+                }
                 let src = self.arg_locs[*index as usize].clone();
                 let moves: Vec<_> = dst_locs
                     .iter()
@@ -2572,6 +2725,91 @@ fn is_contiguous_stack(locs: &[(Loc, Lane)]) -> Option<i32> {
     Some(first)
 }
 
+fn collect_input_access_counts(
+    body: &[Instruction],
+    types: &[Type],
+    counts: &mut [u32],
+    float_at: &mut HashSet<u32>,
+) {
+    for inst in body {
+        match &inst.op {
+            Op::At(i, addr) => {
+                counts[*i as usize] = counts[*i as usize].saturating_add(1);
+                if types[addr.0 as usize] != Type::Int {
+                    float_at.insert(*i);
+                }
+            }
+            Op::Part { input: i, at, .. } => {
+                counts[*i as usize] = counts[*i as usize].saturating_add(1);
+                if let Some(addr) = at
+                    && types[addr.0 as usize] != Type::Int
+                {
+                    float_at.insert(*i);
+                }
+            }
+            Op::Sample(i) | Op::Count(i) | Op::Size(i) | Op::Put(i, _, _) => {
+                counts[*i as usize] = counts[*i as usize].saturating_add(1);
+            }
+            _ => {}
+        }
+        inst.op
+            .for_each_block(|b| collect_input_access_counts(&b.body, types, counts, float_at));
+    }
+}
+
+fn body_has_loop(body: &[Instruction]) -> bool {
+    for inst in body {
+        if matches!(
+            inst.op,
+            Op::Loop { .. } | Op::Each { .. } | Op::Lanes { .. }
+        ) {
+            return true;
+        }
+        if inst.op.any_block(|b| body_has_loop(&b.body)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_arg_ops(body: &[Instruction], counts: &mut [u32]) {
+    for inst in body {
+        if let Op::Arg(idx) = inst.op
+            && let Some(c) = counts.get_mut(idx as usize)
+        {
+            *c = c.saturating_add(1);
+        }
+        inst.op.for_each_block(|b| count_arg_ops(&b.body, counts));
+    }
+}
+
+fn function_needs_scratch(module: &Module, body: &[Instruction], types: &[Type]) -> bool {
+    for inst in body {
+        match &inst.op {
+            Op::AtLinear(..)
+            | Op::AtFiltered { .. }
+            | Op::Put(..)
+            | Op::Emit(..)
+            | Op::Part { .. } => return true,
+            Op::At(i, addr) => {
+                if types[addr.0 as usize] != Type::Int || port_encoding(module, *i) == Encoding::F16
+                {
+                    return true;
+                }
+            }
+            Op::Sample(i) if port_encoding(module, *i) == Encoding::F16 => return true,
+            _ => {}
+        }
+        if inst
+            .op
+            .any_block(|b| function_needs_scratch(module, &b.body, types))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_read_inputs(body: &[Instruction], out: &mut HashSet<u32>) {
     for inst in body {
         match &inst.op {
@@ -2586,15 +2824,6 @@ fn collect_read_inputs(body: &[Instruction], out: &mut HashSet<u32>) {
         }
         inst.op
             .for_each_block(|b| collect_read_inputs(&b.body, out));
-    }
-}
-
-fn collect_put_inputs(body: &[Instruction], out: &mut HashSet<u32>) {
-    for inst in body {
-        if let Op::Put(i, _, _) = &inst.op {
-            out.insert(*i);
-        }
-        inst.op.for_each_block(|b| collect_put_inputs(&b.body, out));
     }
 }
 

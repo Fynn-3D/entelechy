@@ -673,9 +673,10 @@ impl Session {
             }
             "jit" => Ok((Self::jit()?, None, None)),
             "native" => Ok((Self::native()?, None, None)),
+            "cranelift" => Ok((Self::cranelift()?, None, None)),
             "aot" => Ok((Self::aot()?, None, None)),
             other => Err(format!(
-                "unknown backend `{other}`; use cpu, gpu, jit, native, aot, or best"
+                "unknown backend `{other}`; use cpu, gpu, jit, native, cranelift, aot, or best"
             )),
         }
     }
@@ -687,6 +688,7 @@ impl Session {
         any(
             feature = "jit",
             feature = "native-jit",
+            feature = "cranelift",
             feature = "cpu",
             feature = "aot",
             target_os = "ios"
@@ -708,6 +710,7 @@ impl Session {
         any(
             feature = "jit",
             feature = "native-jit",
+            feature = "cranelift",
             feature = "cpu",
             feature = "aot",
             target_os = "ios"
@@ -717,10 +720,33 @@ impl Session {
         Err("the AOT backend is unavailable in this build".into())
     }
 
-    /// The JIT, where the machine or a WebAssembly host runs its code.
+    /// The JIT: first-party zero-Cranelift native machine-code JIT on supported
+    /// desktop architectures (`aarch64` / `x86_64`), WebAssembly JIT on
+    /// `wasm32`, or opt-in Cranelift on other targets.
     #[cfg(all(feature = "jit", not(target_os = "ios")))]
     pub(super) fn jit() -> Result<Box<dyn Backend>, String> {
-        entelechy_jit::JitBackend::new().map(|jit| Box::new(jit) as Box<dyn Backend>)
+        #[cfg(target_arch = "wasm32")]
+        {
+            entelechy_jit::JitBackend::new().map(|jit| Box::new(jit) as Box<dyn Backend>)
+        }
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
+        {
+            entelechy_jit::native::NativeJitBackend::new()
+                .map(|native| Box::new(native) as Box<dyn Backend>)
+        }
+        #[cfg(not(any(
+            target_arch = "wasm32",
+            all(
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                any(target_os = "macos", target_os = "linux", target_os = "windows")
+            )
+        )))]
+        {
+            Self::cranelift()
+        }
     }
 
     /// First-party zero-Cranelift native machine-code JIT (`--backend native`).
@@ -741,6 +767,28 @@ impl Session {
     )))]
     pub(super) fn native() -> Result<Box<dyn Backend>, String> {
         Err("the first-party native JIT backend is unavailable in this build".into())
+    }
+
+    /// Optional third-party Cranelift JIT backend (`--backend cranelift`).
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "ios"),
+        feature = "cranelift"
+    ))]
+    pub(super) fn cranelift() -> Result<Box<dyn Backend>, String> {
+        entelechy_jit::JitBackend::new().map(|jit| Box::new(jit) as Box<dyn Backend>)
+    }
+
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "ios"),
+        feature = "cranelift"
+    )))]
+    pub(super) fn cranelift() -> Result<Box<dyn Backend>, String> {
+        Err(
+            "the optional Cranelift JIT is not included in this build (enable `--features cranelift` or use `--backend jit`)"
+                .into(),
+        )
     }
 
     /// Unavailable on iOS (no executable pages) or in slim runners built without `jit`.

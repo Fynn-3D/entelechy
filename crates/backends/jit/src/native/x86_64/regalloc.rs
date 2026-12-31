@@ -53,6 +53,7 @@ pub(crate) struct RegPlan {
     pub(crate) used_callee_gprs: Vec<Reg>,
     pub(crate) used_callee_fprs: Vec<Xmm>,
     pub(crate) local_bytes: u32,
+    pub(crate) has_calls: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -964,6 +965,7 @@ pub(crate) fn allocate(
         used_callee_gprs,
         used_callee_fprs,
         local_bytes,
+        has_calls: !call_positions.is_empty(),
     }
 }
 

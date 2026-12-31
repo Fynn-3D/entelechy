@@ -85,7 +85,10 @@ fn plain_and_fused(
 fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     let mut backends: Vec<(&'static str, Box<dyn Backend>)> = vec![
         ("cpu", Box::new(entelechy_cpu::CpuBackend)),
-        ("jit", Box::new(entelechy_jit::JitBackend::new().unwrap())),
+        (
+            "jit",
+            Box::new(entelechy_jit::native::NativeJitBackend::new().unwrap()),
+        ),
     ];
     match entelechy_gpu::GpuBackend::new() {
         Ok(gpu) => backends.push(("gpu", Box::new(gpu))),

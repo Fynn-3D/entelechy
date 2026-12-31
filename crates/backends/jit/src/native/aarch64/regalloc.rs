@@ -60,6 +60,8 @@ pub(crate) struct RegPlan {
     pub(crate) used_callee_fprs: Vec<VReg>,
     /// Next free byte offset in the local stack region `[SP, 0..local_bytes)`.
     pub(crate) local_bytes: u32,
+    /// True when the function executes at least one call (`BL`/`BLR`).
+    pub(crate) has_calls: bool,
 }
 
 const CALLEE_GPRS: [Reg; 6] = [Reg::X23, Reg::X24, Reg::X25, Reg::X26, Reg::X27, Reg::X28];
@@ -1142,6 +1144,7 @@ pub(crate) fn allocate(
         used_callee_gprs,
         used_callee_fprs,
         local_bytes,
+        has_calls: !call_positions.is_empty(),
     }
 }
 

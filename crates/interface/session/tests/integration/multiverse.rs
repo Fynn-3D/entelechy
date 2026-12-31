@@ -22,7 +22,7 @@ fn three_backend_runtimes() -> Vec<(&'static str, Runtime)> {
         Runtime::with_backend(32 << 20, Box::new(entelechy_cpu::CpuBackend)),
     )];
     #[cfg(all(feature = "jit", not(target_os = "ios")))]
-    if let Ok(jit) = entelechy_jit::JitBackend::new() {
+    if let Ok(jit) = entelechy_jit::native::NativeJitBackend::new() {
         rts.push(("jit", Runtime::with_backend(32 << 20, Box::new(jit))));
     }
     if let Ok(gpu) = entelechy_gpu::GpuBackend::new() {

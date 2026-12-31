@@ -84,11 +84,19 @@ enum VLoc {
 
 #[derive(Clone, Copy)]
 struct SimdLoopSlots {
-    idx_vec_off: i32,
     idx_scalar_off: i32,
-    active_off: i32,
-    limit_off: i32,
-    ran_off: i32,
+    limit_scalar_off: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoalesceKind {
+    /// `otherwise` is empty and matches `dst` (modulo `until`-guarded zero lane).
+    KeepElse,
+    /// `then` is empty and matches `dst` (modulo `until`-guarded zero lane).
+    KeepThen,
+    /// `then` is tiny & pure, `otherwise` is heavy and writes directly into `dst`;
+    /// execute `otherwise` first, skip `then` + blend when `then_mask == 0`.
+    PureThenHeavyElse,
 }
 
 #[derive(Clone, Copy)]
@@ -378,7 +386,7 @@ fn estimate_frame(
 ) -> u32 {
     let mut bytes = (plan.stack_bytes + 15) & !15;
     bytes += 128; // math_a, math_b, ramp, all_ones, trap, work, init_active, x/y/z coords
-    bytes += (meta.max_cf_depth as u32) * 32;
+    bytes += (meta.max_cf_depth as u32) * 48;
     if meta.has_inline_linear_2d {
         bytes += 272;
     }
@@ -959,6 +967,13 @@ struct VRegPlan {
     ext_live_regs: HashMap<u32, Vec<VReg>>,
     /// Maximum number of live `VReg`s saved at any single `ext_call` site.
     max_ext_live: usize,
+    /// Register-promoted SIMD loop control vectors (spill cleanly to stack under pressure).
+    loop_active: HashMap<u32, VLoc>,
+    loop_idx_vec: HashMap<u32, VLoc>,
+    loop_limit: HashMap<u32, VLoc>,
+    loop_ran: HashMap<u32, VLoc>,
+    /// Coalesced loop-tail `Op::If` classifications keyed by `Op::If` `ValueId`.
+    if_coalesce: HashMap<u32, CoalesceKind>,
 }
 
 // 12 caller-saved vector registers (`V27` reserved for `trap_vec` when `any_trap`).
@@ -1025,11 +1040,42 @@ fn block_uses_own_index(body: &[Instruction]) -> bool {
     false
 }
 
+/// Returns `Some(lane_idx)` when `until` directly extracts a single carried
+/// scalar lane (e.g. compiler-lowered early-`break` flag `carried.1`) so every
+/// active lane entering the loop body is guaranteed `carried[lane_idx] == 0`.
+fn until_zero_lane(until: &entelechy_ir::Block, module: &Module, types: &[Type]) -> Option<usize> {
+    let mut base_lane: HashMap<u32, (usize, usize)> = HashMap::new(); // id -> (start_lane, nlanes)
+    for inst in &until.body {
+        let nlanes = layout::lanes(module, inst.ty).len();
+        match &inst.op {
+            Op::Carried => {
+                base_lane.insert(inst.id.0, (0, nlanes));
+            }
+            Op::Extract(src, comp) => {
+                if let Some(&(parent_start, _)) = base_lane.get(&src.0) {
+                    let delta = match types[src.0 as usize] {
+                        Type::Struct(si) => field_offset(module, si, *comp as usize),
+                        other if other.order().is_some() => {
+                            *comp as usize * usize::from(other.order().unwrap_or(1))
+                        }
+                        _ => *comp as usize,
+                    };
+                    base_lane.insert(inst.id.0, (parent_start + delta, nlanes));
+                }
+            }
+            _ => {}
+        }
+    }
+    base_lane
+        .get(&until.result.0)
+        .and_then(|&(start, len)| (len == 1).then_some(start))
+}
+
 /// Allocates 128-bit NEON vector registers (`V0..V27`, with `V27` reserved for
 /// in-register `trap_vec` when `reserve_trap_reg` is true) or 16B stack slots
 /// using weight-based linear scan with victim spilling, full 128-bit `Q8..Q15`
-/// preservation across internal `vfn` calls, zero-copy SSA aliasing, and sound
-/// loop-tail `Op::If` carried-state coalescing.
+/// preservation across internal `vfn` calls, zero-copy SSA aliasing, register
+/// promotion of SIMD loop control vectors, and early-break `Op::If` coalescing.
 #[allow(clippy::too_many_arguments)]
 fn allocate_vregs(
     module: &Module,
@@ -1054,6 +1100,20 @@ fn allocate_vregs(
     let mut ext_call_sites: Vec<(u32, u32, u32)> = Vec::new();
     let mut vfn_calls: Vec<u32> = Vec::new();
     let mut vfn_call_sites: Vec<(u32, u32)> = Vec::new();
+    let mut if_coalesce: HashMap<u32, CoalesceKind> = HashMap::new();
+    let mut spend_end: HashMap<u32, u32> = HashMap::new();
+
+    #[derive(Clone, Copy)]
+    struct LoopAllocMeta {
+        id: u32,
+        start: u32,
+        end: u32,
+        weight: u32,
+        need_active: bool,
+        need_idx_vec: bool,
+        need_limit: bool,
+    }
+    let mut loop_metas: Vec<LoopAllocMeta> = Vec::new();
 
     #[inline]
     fn weight_for(depth: u32, cond_depth: u32) -> u32 {
@@ -1080,6 +1140,9 @@ fn allocate_vregs(
         ext_call_sites: &'a mut Vec<(u32, u32, u32)>,
         vfn_calls: &'a mut Vec<u32>,
         vfn_call_sites: &'a mut Vec<(u32, u32)>,
+        if_coalesce: &'a mut HashMap<u32, CoalesceKind>,
+        loop_metas: &'a mut Vec<LoopAllocMeta>,
+        spend_end: &'a mut HashMap<u32, u32>,
         loop_stack: Vec<u32>,
     }
 
@@ -1094,10 +1157,27 @@ fn allocate_vregs(
         }
 
         #[inline]
-        fn matches_target(&self, val: ValueId, target_root: u32, nlanes: usize) -> bool {
+        fn const32_lane(&self, id: u32, lane: usize) -> Option<u32> {
+            let (rid, rlane) = self.resolve(id, lane);
+            self.const32_vals[rid as usize]
+                .as_ref()
+                .and_then(|w| w.get(rlane).copied())
+        }
+
+        #[inline]
+        fn matches_target(
+            &self,
+            val: ValueId,
+            target_root: u32,
+            nlanes: usize,
+            zero_lane: Option<usize>,
+        ) -> bool {
             nlanes > 0
                 && self.nlanes_of[val.0 as usize] == nlanes
-                && (0..nlanes).all(|k| self.resolve(val.0, k) == self.resolve(target_root, k))
+                && (0..nlanes).all(|k| {
+                    self.resolve(val.0, k) == self.resolve(target_root, k)
+                        || (zero_lane == Some(k) && self.const32_lane(val.0, k) == Some(0))
+                })
         }
 
         fn mark_use(&mut self, id: ValueId, p: u32, depth: u32, cond_depth: u32) {
@@ -1143,7 +1223,7 @@ fn allocate_vregs(
             block: &entelechy_ir::Block,
             depth: u32,
             cond_depth: u32,
-            coalesce_dst: Option<(u32, bool)>,
+            coalesce_dst: Option<(u32, bool, Option<usize>)>,
         ) {
             let last_idx = block.body.len().checked_sub(1);
             for (i, inst) in block.body.iter().enumerate() {
@@ -1168,7 +1248,7 @@ fn allocate_vregs(
             coord_yz: Option<&HashMap<u32, (u32, bool)>>,
             depth: u32,
             cond_depth: u32,
-            coalesce_dst: Option<(u32, bool)>,
+            coalesce_dst: Option<(u32, bool, Option<usize>)>,
         ) {
             let base_w = weight_for(depth, cond_depth);
             let id = inst.id.0 as usize;
@@ -1254,6 +1334,12 @@ fn allocate_vregs(
                     self.init_lanes(id, nlanes, self.pos, base_w);
                     return;
                 }
+                Op::Spend(lid) => {
+                    self.spend_end
+                        .entry(lid.0)
+                        .and_modify(|e| *e = (*e).max(self.pos))
+                        .or_insert(self.pos);
+                }
                 Op::Unary(_, a)
                 | Op::Extract(a, _)
                 | Op::At(_, a)
@@ -1290,25 +1376,60 @@ fn allocate_vregs(
                                 self.global_safe_arith,
                             );
                     let uniform_cond = self.uniform[condition.0 as usize];
+                    let mut pure_then_heavy_else = false;
                     let (coalesced, child_then_target, child_else_target) =
-                        if let Some((target_root, masked)) = coalesce_dst {
+                        if let Some((target_root, masked, zero_lane)) = coalesce_dst {
                             let keep_else = otherwise.body.is_empty()
-                                && self.matches_target(otherwise.result, target_root, nlanes);
+                                && self.matches_target(
+                                    otherwise.result,
+                                    target_root,
+                                    nlanes,
+                                    zero_lane,
+                                );
                             let keep_then = then.body.is_empty()
-                                && self.matches_target(then.result, target_root, nlanes);
-                            if (keep_else || keep_then)
-                                && (!masked || (!uniform_cond && !pure_branchless))
-                            {
+                                && self.matches_target(then.result, target_root, nlanes, zero_lane);
+                            if keep_else || keep_then {
                                 let roots: Vec<(u32, usize)> =
                                     (0..nlanes).map(|k| self.resolve(target_root, k)).collect();
                                 self.alias_of[id] = Some(roots);
-                                let next_target = (!pure_branchless)
-                                    .then_some((target_root, masked || !uniform_cond));
+                                self.if_coalesce.insert(
+                                    inst.id.0,
+                                    if keep_else {
+                                        CoalesceKind::KeepElse
+                                    } else {
+                                        CoalesceKind::KeepThen
+                                    },
+                                );
+                                let next_target = (!pure_branchless).then_some((
+                                    target_root,
+                                    masked || !uniform_cond,
+                                    zero_lane,
+                                ));
                                 (
                                     true,
                                     if keep_else { next_target } else { None },
                                     if keep_then { next_target } else { None },
                                 )
+                            } else if !pure_branchless
+                                && !uniform_cond
+                                && is_pure_branchless_safe(
+                                    &then.body,
+                                    self.types,
+                                    self.global_safe_arith,
+                                )
+                                && !otherwise.body.is_empty()
+                                && !is_branchless_safe(&otherwise.body)
+                            {
+                                // Early-break loop head pattern (`if broken { pure_then } else { heavy }`):
+                                // alias `dst` to `target_root`, execute `otherwise` first under `else_mask`,
+                                // and skip `then` + blend completely when `then_mask == 0`!
+                                let roots: Vec<(u32, usize)> =
+                                    (0..nlanes).map(|k| self.resolve(target_root, k)).collect();
+                                self.alias_of[id] = Some(roots);
+                                self.if_coalesce
+                                    .insert(inst.id.0, CoalesceKind::PureThenHeavyElse);
+                                pure_then_heavy_else = true;
+                                (true, None, Some((target_root, true, zero_lane)))
                             } else {
                                 (false, None, None)
                             }
@@ -1321,13 +1442,24 @@ fn allocate_vregs(
                     }
                     self.pos += 1;
                     let branch_cd = cond_depth.saturating_add(1);
-                    self.walk_block_into(then, depth, branch_cd, child_then_target);
-                    self.mark_use(then.result, self.pos, depth, branch_cd);
-                    self.pos += 1;
-                    self.walk_block_into(otherwise, depth, branch_cd, child_else_target);
-                    self.mark_use(otherwise.result, self.pos, depth, branch_cd);
-                    self.mark_use(then.result, self.pos, depth, branch_cd);
-                    self.mark_use(*condition, self.pos, depth, cond_depth);
+                    if pure_then_heavy_else {
+                        // Mirror execution order (`otherwise` first, then `then`) so operands of
+                        // `then.body` stay live across `otherwise.body`!
+                        self.walk_block_into(otherwise, depth, branch_cd, child_else_target);
+                        self.mark_use(otherwise.result, self.pos, depth, branch_cd);
+                        self.pos += 1;
+                        self.walk_block_into(then, depth, branch_cd, None);
+                        self.mark_use(then.result, self.pos, depth, branch_cd);
+                        self.mark_use(*condition, self.pos, depth, cond_depth);
+                    } else {
+                        self.walk_block_into(then, depth, branch_cd, child_then_target);
+                        self.mark_use(then.result, self.pos, depth, branch_cd);
+                        self.pos += 1;
+                        self.walk_block_into(otherwise, depth, branch_cd, child_else_target);
+                        self.mark_use(otherwise.result, self.pos, depth, branch_cd);
+                        self.mark_use(then.result, self.pos, depth, branch_cd);
+                        self.mark_use(*condition, self.pos, depth, cond_depth);
+                    }
                     self.pos += 1;
                     if !coalesced {
                         for lu in &mut self.last_use[id] {
@@ -1385,7 +1517,11 @@ fn allocate_vregs(
                     }
                     let uniform_bound = bound.is_none_or(|b| self.uniform[b.0 as usize]);
                     let loop_is_masked = until.is_some() || !uniform_bound;
-                    let loop_target = (nlanes > 0).then_some((inst.id.0, loop_is_masked));
+                    let zero_lane = until
+                        .as_ref()
+                        .and_then(|u| until_zero_lane(u, self.module, self.types));
+                    let loop_target =
+                        (nlanes > 0).then_some((inst.id.0, loop_is_masked, zero_lane));
                     self.walk_block_into(body, depth + 1, cond_depth, loop_target);
                     self.mark_use(body.result, self.pos, depth + 1, cond_depth);
                     self.pos += 1;
@@ -1403,6 +1539,19 @@ fn allocate_vregs(
                     for lu in &mut self.last_use[id] {
                         *lu = (*lu).max(loop_end);
                     }
+                    let uses_index = block_uses_own_index(&body.body)
+                        || until
+                            .as_ref()
+                            .is_some_and(|u| block_uses_own_index(&u.body));
+                    self.loop_metas.push(LoopAllocMeta {
+                        id: inst.id.0,
+                        start: loop_start,
+                        end: loop_end,
+                        weight: carry_w,
+                        need_active: loop_is_masked,
+                        need_idx_vec: uses_index || (loop_is_masked && bound.is_some()),
+                        need_limit: loop_is_masked && bound.is_some(),
+                    });
                     return;
                 }
                 _ => {}
@@ -1515,6 +1664,9 @@ fn allocate_vregs(
         ext_call_sites: &mut ext_call_sites,
         vfn_calls: &mut vfn_calls,
         vfn_call_sites: &mut vfn_call_sites,
+        if_coalesce: &mut if_coalesce,
+        loop_metas: &mut loop_metas,
+        spend_end: &mut spend_end,
         loop_stack: Vec::new(),
     };
     let row_loop_start = if let Some(ri) = row_inv
@@ -1566,9 +1718,17 @@ fn allocate_vregs(
     };
 
     #[derive(Clone, Copy)]
+    enum VTarget {
+        Value { id: u32, lane: usize },
+        LoopActive(u32),
+        LoopIdxVec(u32),
+        LoopLimit(u32),
+        LoopRan(u32),
+    }
+
+    #[derive(Clone, Copy)]
     struct VInterval {
-        id: u32,
-        lane: usize,
+        target: VTarget,
         start: u32,
         end: u32,
         crosses_vfn: bool,
@@ -1576,6 +1736,10 @@ fn allocate_vregs(
     }
 
     let mut vlocs: Vec<Vec<VLoc>> = vec![Vec::new(); slots];
+    let mut loop_active: HashMap<u32, VLoc> = HashMap::new();
+    let mut loop_idx_vec: HashMap<u32, VLoc> = HashMap::new();
+    let mut loop_limit: HashMap<u32, VLoc> = HashMap::new();
+    let mut loop_ran: HashMap<u32, VLoc> = HashMap::new();
     let mut intervals: Vec<VInterval> = Vec::new();
     for id in 0..slots {
         if alias_of[id].is_some() {
@@ -1597,8 +1761,10 @@ fn allocate_vregs(
                 let end = last_use[id].get(lane).copied().unwrap_or(start).max(start);
                 let weight = lane_weight[id].get(lane).copied().unwrap_or(1);
                 intervals.push(VInterval {
-                    id: id as u32,
-                    lane,
+                    target: VTarget::Value {
+                        id: id as u32,
+                        lane,
+                    },
                     start,
                     end,
                     crosses_vfn: has_in(&vfn_calls, start, end),
@@ -1607,6 +1773,73 @@ fn allocate_vregs(
             }
         }
     }
+
+    // Promote SIMD loop control vectors (`active`, `idx_vec`, `limit`, `ran`) to
+    // physical NEON registers via the same weight-ordered linear-scan allocator!
+    let counts_work = module.counts_work();
+    for lm in &loop_metas {
+        if lm.need_active {
+            intervals.push(VInterval {
+                target: VTarget::LoopActive(lm.id),
+                start: lm.start,
+                end: lm.end,
+                crosses_vfn: has_in(&vfn_calls, lm.start, lm.end),
+                weight: lm.weight.saturating_add(128),
+            });
+        }
+        if lm.need_idx_vec {
+            intervals.push(VInterval {
+                target: VTarget::LoopIdxVec(lm.id),
+                start: lm.start,
+                end: lm.end,
+                crosses_vfn: has_in(&vfn_calls, lm.start, lm.end),
+                weight: lm.weight.saturating_add(96),
+            });
+        }
+        if lm.need_limit {
+            intervals.push(VInterval {
+                target: VTarget::LoopLimit(lm.id),
+                start: lm.start,
+                end: lm.end,
+                crosses_vfn: has_in(&vfn_calls, lm.start, lm.end),
+                weight: lm.weight.saturating_add(64),
+            });
+        }
+        if counts_work {
+            let ran_end = spend_end.get(&lm.id).copied().unwrap_or(lm.end).max(lm.end);
+            intervals.push(VInterval {
+                target: VTarget::LoopRan(lm.id),
+                start: lm.start,
+                end: ran_end,
+                crosses_vfn: has_in(&vfn_calls, lm.start, ran_end),
+                weight: lm.weight.saturating_add(80),
+            });
+        }
+    }
+
+    let set_loc = |target: VTarget,
+                   loc: VLoc,
+                   vlocs: &mut [Vec<VLoc>],
+                   loop_active: &mut HashMap<u32, VLoc>,
+                   loop_idx_vec: &mut HashMap<u32, VLoc>,
+                   loop_limit: &mut HashMap<u32, VLoc>,
+                   loop_ran: &mut HashMap<u32, VLoc>| {
+        match target {
+            VTarget::Value { id, lane } => vlocs[id as usize][lane] = loc,
+            VTarget::LoopActive(id) => {
+                loop_active.insert(id, loc);
+            }
+            VTarget::LoopIdxVec(id) => {
+                loop_idx_vec.insert(id, loc);
+            }
+            VTarget::LoopLimit(id) => {
+                loop_limit.insert(id, loc);
+            }
+            VTarget::LoopRan(id) => {
+                loop_ran.insert(id, loc);
+            }
+        }
+    };
 
     intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.weight)));
     let caller_slice = if reserve_trap_reg {
@@ -1655,7 +1888,15 @@ fn allocate_vregs(
                 used_callee_all.push(reg);
             }
             active.push((iv, reg, is_callee));
-            vlocs[iv.id as usize][iv.lane] = VLoc::Reg(reg);
+            set_loc(
+                iv.target,
+                VLoc::Reg(reg),
+                &mut vlocs,
+                &mut loop_active,
+                &mut loop_idx_vec,
+                &mut loop_limit,
+                &mut loop_ran,
+            );
         } else {
             // Victim spill: evict the coldest active interval!
             let victim = active
@@ -1669,13 +1910,37 @@ fn allocate_vregs(
                 let (v_iv, reg, is_callee) = active.swap_remove(vidx);
                 let off = stack_bytes as i32;
                 stack_bytes += 16;
-                vlocs[v_iv.id as usize][v_iv.lane] = VLoc::Stack(off);
+                set_loc(
+                    v_iv.target,
+                    VLoc::Stack(off),
+                    &mut vlocs,
+                    &mut loop_active,
+                    &mut loop_idx_vec,
+                    &mut loop_limit,
+                    &mut loop_ran,
+                );
                 active.push((iv, reg, is_callee));
-                vlocs[iv.id as usize][iv.lane] = VLoc::Reg(reg);
+                set_loc(
+                    iv.target,
+                    VLoc::Reg(reg),
+                    &mut vlocs,
+                    &mut loop_active,
+                    &mut loop_idx_vec,
+                    &mut loop_limit,
+                    &mut loop_ran,
+                );
             } else {
                 let off = stack_bytes as i32;
                 stack_bytes += 16;
-                vlocs[iv.id as usize][iv.lane] = VLoc::Stack(off);
+                set_loc(
+                    iv.target,
+                    VLoc::Stack(off),
+                    &mut vlocs,
+                    &mut loop_active,
+                    &mut loop_idx_vec,
+                    &mut loop_limit,
+                    &mut loop_ran,
+                );
             }
         }
     }
@@ -1688,7 +1953,14 @@ fn allocate_vregs(
     if !ext_call_sites.is_empty() || !vfn_call_sites.is_empty() {
         let mut reg_intervals: Vec<(u32, u32, VReg)> = Vec::new();
         for iv in &intervals {
-            if let VLoc::Reg(r) = vlocs[iv.id as usize][iv.lane] {
+            let loc = match iv.target {
+                VTarget::Value { id, lane } => vlocs[id as usize][lane],
+                VTarget::LoopActive(id) => loop_active[&id],
+                VTarget::LoopIdxVec(id) => loop_idx_vec[&id],
+                VTarget::LoopLimit(id) => loop_limit[&id],
+                VTarget::LoopRan(id) => loop_ran[&id],
+            };
+            if let VLoc::Reg(r) = loc {
                 reg_intervals.push((iv.start, iv.end, r));
             }
         }
@@ -1764,6 +2036,11 @@ fn allocate_vregs(
         used_q_callee,
         ext_live_regs,
         max_ext_live,
+        loop_active,
+        loop_idx_vec,
+        loop_limit,
+        loop_ran,
+        if_coalesce,
     }
 }
 
@@ -1803,7 +2080,7 @@ fn emit_simd_function(
     let init_active_off = alloc16(16);
 
     let mask_stack_base = if meta.max_cf_depth > 0 {
-        alloc16((meta.max_cf_depth as u32) * 32)
+        alloc16((meta.max_cf_depth as u32) * 48)
     } else {
         all_ones_off
     };
@@ -1854,21 +2131,16 @@ fn emit_simd_function(
     let coord_y_off = alloc16(16);
     let coord_z_off = alloc16(16);
 
+    let call_active_off = alloc16(16);
     let mut loop_slots: HashMap<u32, SimdLoopSlots> = HashMap::new();
     for &lid in &meta.loop_ids {
-        let idx_vec_off = alloc16(16);
         let idx_scalar_off = alloc16(16);
-        let active_off = alloc16(16);
-        let limit_off = alloc16(16);
-        let ran_off = alloc16(16);
+        let limit_scalar_off = alloc16(16);
         loop_slots.insert(
             lid,
             SimdLoopSlots {
-                idx_vec_off,
                 idx_scalar_off,
-                active_off,
-                limit_off,
-                ran_off,
+                limit_scalar_off,
             },
         );
     }
@@ -1892,20 +2164,45 @@ fn emit_simd_function(
         }
     }
 
-    // Entry saves X19..X25 (`ctx, views, params, out_ptr, x_cur, quads_rem, total_quads`).
-    // Helper saves X23..X26 (`arg_buf, ret_buf, trap_ptr, work_ptr`) and inherits X19..X21.
+    // Entry saves X19..X25 (`ctx, views, params, out_ptr, x_cur, quads_rem, total_quads`),
+    // plus `X26, X27` for register-promoted loop scalar counters when loops are present.
+    // Helper saves X23..X26 (`arg_buf, ret_buf, trap_ptr, work_ptr`), plus `X27` for loops.
+    let has_loops = !meta.loop_ids.is_empty();
     let saved_gprs: &[Reg] = if is_entry {
-        &[
-            Reg::X19,
-            Reg::X20,
-            Reg::X21,
-            Reg::X22,
-            Reg::X23,
-            Reg::X24,
-            Reg::X25,
-        ]
+        if has_loops {
+            &[
+                Reg::X19,
+                Reg::X20,
+                Reg::X21,
+                Reg::X22,
+                Reg::X23,
+                Reg::X24,
+                Reg::X25,
+                Reg::X26,
+                Reg::X27,
+            ]
+        } else {
+            &[
+                Reg::X19,
+                Reg::X20,
+                Reg::X21,
+                Reg::X22,
+                Reg::X23,
+                Reg::X24,
+                Reg::X25,
+            ]
+        }
+    } else if has_loops {
+        &[Reg::X23, Reg::X24, Reg::X25, Reg::X26, Reg::X27]
     } else {
         &[Reg::X23, Reg::X24, Reg::X25, Reg::X26]
+    };
+    let loop_idx_gprs: &'static [Reg] = if !has_loops {
+        &[]
+    } else if is_entry {
+        &[Reg::X26, Reg::X27]
+    } else {
+        &[Reg::X27]
     };
 
     let gpr_save_bytes = (saved_gprs.len().div_ceil(2) * 16) as u32;
@@ -2159,16 +2456,23 @@ fn emit_simd_function(
         rodata_tables,
         views: &views,
         loop_slots: &loop_slots,
+        loop_active: &plan.loop_active,
+        loop_idx_vec: &plan.loop_idx_vec,
+        loop_limit: &plan.loop_limit,
+        loop_ran: &plan.loop_ran,
+        if_coalesce: &plan.if_coalesce,
+        loop_idx_gprs,
         loops: Vec::new(),
         vfn_labels,
         arg_lane_offsets: &arg_lane_offsets,
         is_entry,
         predicated: !is_entry,
-        cur_active_off: if is_entry {
+        cur_active: VLoc::Stack(if is_entry {
             all_ones_off
         } else {
             init_active_off
-        },
+        }),
+        call_active_off,
         mask_stack_base,
         mask_depth: 0,
         any_trap,
@@ -2431,12 +2735,19 @@ struct Sfx<'a> {
     rodata_tables: &'a mut Vec<(Label, Vec<u32>)>,
     views: &'a [Option<SimdView>],
     loop_slots: &'a HashMap<u32, SimdLoopSlots>,
-    loops: Vec<(Vec<VLoc>, i32)>,
+    loop_active: &'a HashMap<u32, VLoc>,
+    loop_idx_vec: &'a HashMap<u32, VLoc>,
+    loop_limit: &'a HashMap<u32, VLoc>,
+    loop_ran: &'a HashMap<u32, VLoc>,
+    if_coalesce: &'a HashMap<u32, CoalesceKind>,
+    loop_idx_gprs: &'static [Reg],
+    loops: Vec<(Vec<VLoc>, VLoc)>,
     vfn_labels: &'a [Label],
     arg_lane_offsets: &'a [i32],
     is_entry: bool,
     predicated: bool,
-    cur_active_off: i32,
+    cur_active: VLoc,
+    call_active_off: i32,
     mask_stack_base: i32,
     mask_depth: usize,
     any_trap: bool,
@@ -2469,7 +2780,7 @@ struct Sfx<'a> {
 impl Sfx<'_> {
     #[inline]
     fn mask_slot(&self, depth: usize, which: usize) -> i32 {
-        self.mask_stack_base + (depth as i32) * 32 + (which as i32) * 16
+        self.mask_stack_base + (depth as i32) * 48 + (which as i32) * 16
     }
 
     #[inline]
@@ -2625,8 +2936,8 @@ impl Sfx<'_> {
     fn record_trap_mask(&mut self, ovf_reg: VReg) {
         debug_assert!(self.any_trap);
         if self.predicated {
-            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-            self.asm.vand_16b(ovf_reg, ovf_reg, VReg::V29);
+            let va = self.read_v(self.cur_active, VReg::V29);
+            self.asm.vand_16b(ovf_reg, ovf_reg, va);
         }
         self.asm.vorr_16b(VReg::V27, VReg::V27, ovf_reg);
     }
@@ -3069,18 +3380,17 @@ impl Sfx<'_> {
                 self.copy_vlocs_parallel(&dst, &carried);
             }
             Op::Index => {
-                let idx_off = self.loops.last().expect("index in loop").1;
-                let vd = Self::dst_v(dst[0], VReg::V28);
-                self.asm.ldr_q(vd, Reg::SP, idx_off);
-                self.commit_v(dst[0], vd);
+                let idx_loc = self.loops.last().expect("index in loop").1;
+                let vi = self.read_v(idx_loc, VReg::V28);
+                self.commit_v(dst[0], vi);
             }
             Op::Spend(loop_id) => {
-                let ls = self.loop_slots[&loop_id.0];
-                self.asm.ldr_q(VReg::V28, Reg::SP, ls.ran_off);
+                let ran_loc = self.loop_ran[&loop_id.0];
+                self.load_v(VReg::V28, ran_loc);
                 if self.counts_work {
                     if self.predicated {
-                        self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-                        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+                        let va = self.read_v(self.cur_active, VReg::V29);
+                        self.asm.vand_16b(VReg::V28, VReg::V28, va);
                     }
                     self.asm.ldr_q(VReg::V29, Reg::SP, self.work_vec_off);
                     self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V28);
@@ -3120,7 +3430,7 @@ impl Sfx<'_> {
                 condition,
                 then,
                 otherwise,
-            } => self.emit_if(*condition, then, otherwise, &dst),
+            } => self.emit_if(id as u32, *condition, then, otherwise, &dst),
             Op::Match {
                 scrutinee,
                 arms,
@@ -3165,7 +3475,18 @@ impl Sfx<'_> {
             Reg::X16,
         );
         let act_off = if self.predicated {
-            self.cur_active_off
+            match self.cur_active {
+                VLoc::Stack(off) => off,
+                VLoc::Reg(r) => {
+                    self.asm.str_q(r, Reg::SP, self.call_active_off);
+                    self.call_active_off
+                }
+                VLoc::Const32(bits) => {
+                    self.splat_u32(VReg::V28, bits);
+                    self.asm.str_q(VReg::V28, Reg::SP, self.call_active_off);
+                    self.call_active_off
+                }
+            }
         } else {
             self.all_ones_off
         };
@@ -3236,15 +3557,19 @@ impl Sfx<'_> {
 
     fn emit_if(
         &mut self,
+        id: u32,
         condition: ValueId,
         then: &entelechy_ir::Block,
         otherwise: &entelechy_ir::Block,
         dst: &[VLoc],
     ) {
         let c_loc = self.vlocs[condition.0 as usize][0];
+        let coalesce = self.if_coalesce.get(&id).copied();
 
         // Fast branchless select for empty or small pure fault-free `if/else`
         // (zero branches, zero `UMAXV`, and ZERO stack mask spills — hits Perlin `slope3`!).
+        // When coalesced (`KeepElse`/`KeepThen`) under predication, mask the blend by
+        // `cur_active` so inactive lanes preserve `dst` untouched!
         if is_pure_branchless_safe(&then.body, self.types, self.global_safe_arith)
             && is_pure_branchless_safe(&otherwise.body, self.types, self.global_safe_arith)
         {
@@ -3254,16 +3579,69 @@ impl Sfx<'_> {
             self.asm.vneg_4s(VReg::V31, vc);
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
-            self.emit_blend_dst(&tr, &er, dst);
+            match coalesce {
+                Some(CoalesceKind::KeepElse) => {
+                    if self.predicated {
+                        let va = self.read_v(self.cur_active, VReg::V29);
+                        self.asm.vand_16b(VReg::V31, VReg::V31, va);
+                    }
+                    self.emit_blend_dst(&tr, dst, dst);
+                }
+                Some(CoalesceKind::KeepThen) => {
+                    if self.predicated {
+                        let va = self.read_v(self.cur_active, VReg::V29);
+                        self.asm.vbic_16b(VReg::V31, va, VReg::V31);
+                    } else {
+                        self.asm.vmvn_16b(VReg::V31, VReg::V31);
+                    }
+                    self.emit_blend_dst(&er, dst, dst);
+                }
+                _ => {
+                    self.emit_blend_dst(&tr, &er, dst);
+                }
+            }
             return;
         }
 
         // Uniform fast path: when `condition` is lane-invariant, all 4 lanes take
-        // the exact same arm via a single scalar `CBZ` with ZERO `active_mask`,
-        // ZERO `UMAXV`, ZERO `BSL`, and unchanged `predicated` state!
+        // the exact same arm via a single scalar `CBZ`/`CBNZ` with ZERO `UMAXV`
+        // and unchanged `predicated` state! When coalesced (`KeepElse`/`KeepThen`),
+        // the keep arm emits ZERO instructions and blends active writes with `cur_active`.
         if self.uniform[condition.0 as usize] {
             let vc = self.read_v(c_loc, VReg::V28);
             self.asm.vumov_w_s(Reg::X0, vc, 0);
+            if coalesce == Some(CoalesceKind::KeepElse) {
+                let done_lbl = self.asm.label();
+                self.asm.cbz(false, Reg::X0, done_lbl);
+                self.emit_block(&then.body);
+                let tr = self.vlocs[then.result.0 as usize].clone();
+                if self.predicated {
+                    if tr.iter().zip(dst).any(|(t, d)| t != d) {
+                        self.load_v(VReg::V31, self.cur_active);
+                        self.emit_blend_dst(&tr, dst, dst);
+                    }
+                } else {
+                    self.copy_vlocs_parallel(dst, &tr);
+                }
+                self.asm.bind(done_lbl);
+                return;
+            }
+            if coalesce == Some(CoalesceKind::KeepThen) {
+                let done_lbl = self.asm.label();
+                self.asm.cbnz(false, Reg::X0, done_lbl);
+                self.emit_block(&otherwise.body);
+                let er = self.vlocs[otherwise.result.0 as usize].clone();
+                if self.predicated {
+                    if er.iter().zip(dst).any(|(e, d)| e != d) {
+                        self.load_v(VReg::V31, self.cur_active);
+                        self.emit_blend_dst(&er, dst, dst);
+                    }
+                } else {
+                    self.copy_vlocs_parallel(dst, &er);
+                }
+                self.asm.bind(done_lbl);
+                return;
+            }
             let else_lbl = self.asm.label();
             let done_lbl = self.asm.label();
             self.asm.cbz(false, Reg::X0, else_lbl);
@@ -3291,10 +3669,10 @@ impl Sfx<'_> {
         let vc = self.read_v(c_loc, VReg::V28);
         self.asm.vneg_4s(VReg::V28, vc); // `0xFFFF_FFFF` where true, `0` where false
         if self.predicated {
-            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-            self.asm.vand_16b(VReg::V30, VReg::V29, VReg::V28); // then_mask
+            let va = self.read_v(self.cur_active, VReg::V29);
+            self.asm.vand_16b(VReg::V30, va, VReg::V28); // then_mask
             if !fast_skip_to_else {
-                self.asm.vbic_16b(VReg::V31, VReg::V29, VReg::V28); // else_mask
+                self.asm.vbic_16b(VReg::V31, va, VReg::V28); // else_mask
             }
         } else {
             self.asm.vmov_16b(VReg::V30, VReg::V28);
@@ -3303,34 +3681,138 @@ impl Sfx<'_> {
             }
         }
 
+        // Early-break coalesced loop-head pattern (`if broken { pure_then } else { heavy }`):
+        // fast-path check `then_mask == 0` skips ALL vector mask spills, keeps `cur_active`
+        // directly in its physical register when `VLoc::Reg`, and skips `then` + all blends!
+        if coalesce == Some(CoalesceKind::PureThenHeavyElse) {
+            let flag_off = self.mask_slot(depth, 2);
+            let saved_pred = self.predicated;
+            let saved_active = self.cur_active;
+
+            if self.predicated
+                && let VLoc::Reg(r_act) = self.cur_active
+            {
+                let run_else_lbl = self.asm.label();
+                let run_then_lbl = self.asm.label();
+                let done_lbl = self.asm.label();
+
+                self.asm.vumaxv_4s(VReg::V28, VReg::V30);
+                self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+                self.asm.str(false, Reg::X0, Reg::SP, flag_off);
+                self.asm.cbz(false, Reg::X0, run_else_lbl);
+
+                // Divergent / broken path: preserve original `r_act` & `then_mask`,
+                // narrow `r_act` in place to `else_mask = r_act & ~then_mask`.
+                self.asm.str_q(VReg::V30, Reg::SP, then_mask_off);
+                self.asm.str_q(r_act, Reg::SP, else_mask_off);
+                self.asm.vbic_16b(r_act, r_act, VReg::V30);
+                self.asm.vumaxv_4s(VReg::V28, r_act);
+                self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+                self.asm.cbz(false, Reg::X0, run_then_lbl);
+
+                self.asm.bind(run_else_lbl);
+                self.mask_depth = depth + 1;
+                self.emit_block(&otherwise.body);
+                let er = self.vlocs[otherwise.result.0 as usize].clone();
+                if er.iter().zip(dst).any(|(e, d)| e != d) {
+                    self.asm.vmov_16b(VReg::V31, r_act);
+                    self.emit_blend_dst(&er, dst, dst);
+                }
+                self.asm.ldr(false, Reg::X0, Reg::SP, flag_off);
+                self.asm.cbz(false, Reg::X0, done_lbl);
+
+                self.asm.bind(run_then_lbl);
+                self.asm.ldr_q(r_act, Reg::SP, else_mask_off);
+                self.cur_active = VLoc::Stack(then_mask_off);
+                self.emit_block(&then.body);
+                let tr = self.vlocs[then.result.0 as usize].clone();
+                self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+                self.emit_blend_dst(&tr, dst, dst);
+
+                self.asm.bind(done_lbl);
+                self.predicated = saved_pred;
+                self.cur_active = saved_active;
+                self.mask_depth = depth;
+                return;
+            }
+
+            self.asm.str_q(VReg::V30, Reg::SP, then_mask_off);
+            self.asm.str_q(VReg::V31, Reg::SP, else_mask_off);
+
+            self.predicated = true;
+            self.mask_depth = depth + 1;
+
+            let skip_else_lbl = self.asm.label();
+            self.asm.vumaxv_4s(VReg::V28, VReg::V31);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            self.asm.cbz(false, Reg::X0, skip_else_lbl);
+            self.cur_active = VLoc::Stack(else_mask_off);
+            self.emit_block(&otherwise.body);
+            let er = self.vlocs[otherwise.result.0 as usize].clone();
+            if er.iter().zip(dst).any(|(e, d)| e != d) {
+                self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+                self.emit_blend_dst(&er, dst, dst);
+            }
+            self.asm.bind(skip_else_lbl);
+
+            let done_lbl = self.asm.label();
+            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+            self.asm.vumaxv_4s(VReg::V28, VReg::V31);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            self.asm.cbz(false, Reg::X0, done_lbl);
+            self.cur_active = VLoc::Stack(then_mask_off);
+            self.emit_block(&then.body);
+            let tr = self.vlocs[then.result.0 as usize].clone();
+            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+            self.emit_blend_dst(&tr, dst, dst);
+            self.asm.bind(done_lbl);
+
+            self.predicated = saved_pred;
+            self.cur_active = saved_active;
+            self.mask_depth = depth;
+            return;
+        }
+
         // Fast skip when `otherwise` is empty and NO lane takes `then`!
         if fast_skip_to_else {
             let all_else_lbl = self.asm.label();
             let done_lbl = self.asm.label();
             self.asm.vumaxv_4s(VReg::V28, VReg::V30);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
-            self.asm.cbz(false, Reg::X0, all_else_lbl);
+            if coalesce == Some(CoalesceKind::KeepElse) {
+                self.asm.cbz(false, Reg::X0, done_lbl);
+            } else {
+                self.asm.cbz(false, Reg::X0, all_else_lbl);
+            }
 
             self.asm.str_q(VReg::V30, Reg::SP, then_mask_off);
             let saved_pred = self.predicated;
-            let saved_active = self.cur_active_off;
+            let saved_active = self.cur_active;
             self.predicated = true;
             self.mask_depth = depth + 1;
-            self.cur_active_off = then_mask_off;
+            self.cur_active = VLoc::Stack(then_mask_off);
             self.emit_block(&then.body);
             self.predicated = saved_pred;
-            self.cur_active_off = saved_active;
+            self.cur_active = saved_active;
             self.mask_depth = depth;
 
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
-            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
-            self.emit_blend_dst(&tr, &er, dst);
-            self.asm.b(done_lbl);
+            if coalesce == Some(CoalesceKind::KeepElse) {
+                if tr.iter().zip(dst).any(|(t, d)| t != d) {
+                    self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+                    self.emit_blend_dst(&tr, dst, dst);
+                }
+                self.asm.bind(done_lbl);
+            } else {
+                self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+                self.emit_blend_dst(&tr, &er, dst);
+                self.asm.b(done_lbl);
 
-            self.asm.bind(all_else_lbl);
-            self.copy_vlocs_parallel(dst, &er);
-            self.asm.bind(done_lbl);
+                self.asm.bind(all_else_lbl);
+                self.copy_vlocs_parallel(dst, &er);
+                self.asm.bind(done_lbl);
+            }
             return;
         }
 
@@ -3344,29 +3826,41 @@ impl Sfx<'_> {
             let done_lbl = self.asm.label();
             self.asm.vumaxv_4s(VReg::V28, VReg::V31);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
-            self.asm.cbz(false, Reg::X0, all_then_lbl);
+            if coalesce == Some(CoalesceKind::KeepThen) {
+                self.asm.cbz(false, Reg::X0, done_lbl);
+            } else {
+                self.asm.cbz(false, Reg::X0, all_then_lbl);
+            }
 
             self.asm.str_q(VReg::V31, Reg::SP, else_mask_off);
             let saved_pred = self.predicated;
-            let saved_active = self.cur_active_off;
+            let saved_active = self.cur_active;
             self.predicated = true;
             self.mask_depth = depth + 1;
-            self.cur_active_off = else_mask_off;
+            self.cur_active = VLoc::Stack(else_mask_off);
             self.emit_block(&otherwise.body);
             self.predicated = saved_pred;
-            self.cur_active_off = saved_active;
+            self.cur_active = saved_active;
             self.mask_depth = depth;
 
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
-            // Blend with `else_mask` so inactive lanes preserve `tr` (sound for coalesced `dst == tr`).
-            self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
-            self.emit_blend_dst(&er, &tr, dst);
-            self.asm.b(done_lbl);
+            if coalesce == Some(CoalesceKind::KeepThen) {
+                if er.iter().zip(dst).any(|(e, d)| e != d) {
+                    self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+                    self.emit_blend_dst(&er, dst, dst);
+                }
+                self.asm.bind(done_lbl);
+            } else {
+                // Blend with `else_mask` so inactive lanes preserve `tr`.
+                self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+                self.emit_blend_dst(&er, &tr, dst);
+                self.asm.b(done_lbl);
 
-            self.asm.bind(all_then_lbl);
-            self.copy_vlocs_parallel(dst, &tr);
-            self.asm.bind(done_lbl);
+                self.asm.bind(all_then_lbl);
+                self.copy_vlocs_parallel(dst, &tr);
+                self.asm.bind(done_lbl);
+            }
             return;
         }
 
@@ -3374,7 +3868,7 @@ impl Sfx<'_> {
         self.asm.str_q(VReg::V31, Reg::SP, else_mask_off);
 
         let saved_pred = self.predicated;
-        let saved_active = self.cur_active_off;
+        let saved_active = self.cur_active;
         self.predicated = true;
         self.mask_depth = depth + 1;
 
@@ -3386,7 +3880,7 @@ impl Sfx<'_> {
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
             self.asm.cbz(false, Reg::X0, skip_then_lbl);
         }
-        self.cur_active_off = then_mask_off;
+        self.cur_active = VLoc::Stack(then_mask_off);
         self.emit_block(&then.body);
         if skip_then_check {
             self.asm.bind(skip_then_lbl);
@@ -3401,21 +3895,26 @@ impl Sfx<'_> {
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
             self.asm.cbz(false, Reg::X0, skip_else_lbl);
         }
-        self.cur_active_off = else_mask_off;
+        self.cur_active = VLoc::Stack(else_mask_off);
         self.emit_block(&otherwise.body);
         if skip_else_check {
             self.asm.bind(skip_else_lbl);
         }
 
         self.predicated = saved_pred;
-        self.cur_active_off = saved_active;
+        self.cur_active = saved_active;
         self.mask_depth = depth;
 
-        // Blend `dst`: when `then` is empty use `BSL(else_mask, er, tr)` so inactive lanes
-        // preserve `tr`; otherwise use `BSL(then_mask, tr, er)` so inactive lanes preserve `er`.
+        // Blend `dst`: preserve `dst` on keep-arm lanes when coalesced.
         let tr = self.vlocs[then.result.0 as usize].clone();
         let er = self.vlocs[otherwise.result.0 as usize].clone();
-        if then.body.is_empty() {
+        if coalesce == Some(CoalesceKind::KeepThen) {
+            self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+            self.emit_blend_dst(&er, dst, dst);
+        } else if coalesce == Some(CoalesceKind::KeepElse) {
+            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+            self.emit_blend_dst(&tr, dst, dst);
+        } else if then.body.is_empty() {
             self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
             self.emit_blend_dst(&er, &tr, dst);
         } else {
@@ -3536,14 +4035,15 @@ impl Sfx<'_> {
         let arm_mask_off = self.mask_slot(depth, 1);
 
         if self.predicated {
-            self.asm.ldr_q(VReg::V28, Reg::SP, self.cur_active_off);
+            let va = self.read_v(self.cur_active, VReg::V28);
+            self.asm.str_q(va, Reg::SP, rem_mask_off);
         } else {
             self.asm.ldr_q(VReg::V28, Reg::SP, self.all_ones_off);
+            self.asm.str_q(VReg::V28, Reg::SP, rem_mask_off);
         }
-        self.asm.str_q(VReg::V28, Reg::SP, rem_mask_off);
 
         let saved_pred = self.predicated;
-        let saved_active = self.cur_active_off;
+        let saved_active = self.cur_active;
         self.predicated = true;
         self.mask_depth = depth + 1;
 
@@ -3570,7 +4070,7 @@ impl Sfx<'_> {
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
             self.asm.cbz(false, Reg::X0, skip_arm);
 
-            self.cur_active_off = arm_mask_off;
+            self.cur_active = VLoc::Stack(arm_mask_off);
             self.emit_block(&arm.body);
             let res = self.vlocs[arm.result.0 as usize].clone();
             self.asm.ldr_q(VReg::V31, Reg::SP, arm_mask_off);
@@ -3591,7 +4091,7 @@ impl Sfx<'_> {
         self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
         self.asm.cbz(false, Reg::X0, skip_other);
 
-        self.cur_active_off = rem_mask_off;
+        self.cur_active = VLoc::Stack(rem_mask_off);
         self.emit_block(&otherwise.body);
         let res = self.vlocs[otherwise.result.0 as usize].clone();
         self.asm.ldr_q(VReg::V31, Reg::SP, rem_mask_off);
@@ -3605,7 +4105,7 @@ impl Sfx<'_> {
         self.asm.bind(skip_other);
 
         self.predicated = saved_pred;
-        self.cur_active_off = saved_active;
+        self.cur_active = saved_active;
         self.mask_depth = depth;
     }
 
@@ -3621,6 +4121,8 @@ impl Sfx<'_> {
         dst: &[VLoc],
     ) {
         let ls = self.loop_slots[&id];
+        let depth = self.loops.len();
+        let idx_gpr = self.loop_idx_gprs.get(depth).copied();
         let init_locs = self.vlocs[init.0 as usize].clone();
         self.copy_vlocs_parallel(dst, &init_locs);
         let uses_index = block_uses_own_index(&body.body)
@@ -3629,6 +4131,11 @@ impl Sfx<'_> {
         // Fast path: uniform fixed/bounded loop with no `until` — zero per-iteration mask overhead!
         let uniform_bound = bound.is_none_or(|b| self.uniform[b.0 as usize]);
         if until.is_none() && uniform_bound {
+            let idx_vec_loc = self
+                .loop_idx_vec
+                .get(&id)
+                .copied()
+                .unwrap_or(VLoc::Const32(0));
             if let Some(b_id) = bound {
                 let vb = self.read_v(self.vlocs[b_id.0 as usize][0], VReg::V28);
                 self.asm.vumov_w_s(Reg::X0, vb, 0);
@@ -3637,150 +4144,195 @@ impl Sfx<'_> {
                 self.asm.mov_imm32(Reg::X1, count);
                 self.asm.cmp(false, Reg::X0, Reg::X1);
                 self.asm.csel(false, Reg::X0, Reg::X0, Reg::X1, Cond::Lo);
-                self.asm.str(false, Reg::X0, Reg::SP, ls.limit_off);
+                self.asm.str(false, Reg::X0, Reg::SP, ls.limit_scalar_off);
                 if self.counts_work {
-                    self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+                    let ran_loc = self.loop_ran[&id];
+                    let vd = Self::dst_v(ran_loc, VReg::V28);
+                    self.asm.vdup_4s_w(vd, Reg::X0);
                     if self.predicated {
-                        self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-                        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+                        let va = self.read_v(self.cur_active, VReg::V29);
+                        self.asm.vand_16b(vd, vd, va);
                     }
-                    self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+                    self.commit_v(ran_loc, vd);
                 }
                 let done_u = self.asm.label();
                 self.asm.cbz(false, Reg::X0, done_u);
-                self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+                if let Some(r_idx) = idx_gpr {
+                    self.asm.mov_imm32(r_idx, 0);
+                } else {
+                    self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+                }
                 if uses_index {
-                    self.splat_u32(VReg::V28, 0);
-                    self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                    let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+                    self.splat_u32(vd, 0);
+                    self.commit_v(idx_vec_loc, vd);
                 }
 
                 let hdr = self.asm.label();
                 self.asm.bind(hdr);
-                self.loops.push((dst.to_vec(), ls.idx_vec_off));
+                self.loops.push((dst.to_vec(), idx_vec_loc));
                 self.emit_block(&body.body);
                 let next_locs = self.vlocs[body.result.0 as usize].clone();
                 self.copy_vlocs_parallel(dst, &next_locs);
                 self.loops.pop();
 
-                self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-                self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
-                self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+                let r_cnt = if let Some(r_idx) = idx_gpr {
+                    self.asm.add_imm(false, r_idx, r_idx, 1);
+                    r_idx
+                } else {
+                    self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+                    self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+                    self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+                    Reg::X0
+                };
                 if uses_index {
-                    self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-                    self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                    let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+                    self.asm.vdup_4s_w(vd, r_cnt);
+                    self.commit_v(idx_vec_loc, vd);
                 }
-                self.asm.ldr(false, Reg::X1, Reg::SP, ls.limit_off);
-                self.asm.cmp(false, Reg::X0, Reg::X1);
+                self.asm.ldr(false, Reg::X1, Reg::SP, ls.limit_scalar_off);
+                self.asm.cmp(false, r_cnt, Reg::X1);
                 self.asm.b_cond(Cond::Lo, hdr);
                 self.asm.bind(done_u);
                 return;
             }
             if self.counts_work {
-                self.splat_u32(VReg::V28, count);
+                let ran_loc = self.loop_ran[&id];
+                let vd = Self::dst_v(ran_loc, VReg::V28);
+                self.splat_u32(vd, count);
                 if self.predicated {
-                    self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-                    self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+                    let va = self.read_v(self.cur_active, VReg::V29);
+                    self.asm.vand_16b(vd, vd, va);
                 }
-                self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+                self.commit_v(ran_loc, vd);
             }
             if count == 0 {
                 return;
             }
-            self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+            if let Some(r_idx) = idx_gpr {
+                self.asm.mov_imm32(r_idx, 0);
+            } else {
+                self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+            }
             if uses_index {
-                self.splat_u32(VReg::V28, 0);
-                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+                self.splat_u32(vd, 0);
+                self.commit_v(idx_vec_loc, vd);
             }
 
             let hdr = self.asm.label();
             self.asm.bind(hdr);
-            self.loops.push((dst.to_vec(), ls.idx_vec_off));
+            self.loops.push((dst.to_vec(), idx_vec_loc));
             self.emit_block(&body.body);
             let next_locs = self.vlocs[body.result.0 as usize].clone();
             self.copy_vlocs_parallel(dst, &next_locs);
             self.loops.pop();
 
-            self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-            self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
-            self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+            let r_cnt = if let Some(r_idx) = idx_gpr {
+                self.asm.add_imm(false, r_idx, r_idx, 1);
+                r_idx
+            } else {
+                self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+                self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+                self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+                Reg::X0
+            };
             if uses_index {
-                self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+                self.asm.vdup_4s_w(vd, r_cnt);
+                self.commit_v(idx_vec_loc, vd);
             }
             if count < 4096 {
-                self.asm.cmp_imm(false, Reg::X0, count);
+                self.asm.cmp_imm(false, r_cnt, count);
             } else {
                 self.asm.mov_imm32(Reg::X1, count);
-                self.asm.cmp(false, Reg::X0, Reg::X1);
+                self.asm.cmp(false, r_cnt, Reg::X1);
             }
             self.asm.b_cond(Cond::Lo, hdr);
             return;
         }
 
-        // General masked 4-wide NEON loop (`bound` and/or `until`).
+        // General masked 4-wide NEON loop (`bound` and/or `until`) with register-promoted
+        // `active`, `idx_vec`, `limit`, `ran`, and `idx_scalar`!
+        let active_loc = self.loop_active[&id];
         let need_idx_vec = uses_index || bound.is_some();
-        self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
-        if need_idx_vec || self.counts_work {
-            self.splat_u32(VReg::V28, 0);
-            if need_idx_vec {
-                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
-            }
-            if self.counts_work {
-                self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
-            }
+        let idx_vec_loc = self
+            .loop_idx_vec
+            .get(&id)
+            .copied()
+            .unwrap_or(VLoc::Const32(0));
+        if let Some(r_idx) = idx_gpr {
+            self.asm.mov_imm32(r_idx, 0);
+        } else {
+            self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+        }
+        if need_idx_vec {
+            let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+            self.splat_u32(vd, 0);
+            self.commit_v(idx_vec_loc, vd);
+        }
+        if self.counts_work {
+            let ran_loc = self.loop_ran[&id];
+            let vd = Self::dst_v(ran_loc, VReg::V28);
+            self.splat_u32(vd, 0);
+            self.commit_v(ran_loc, vd);
         }
 
         let exit = self.asm.label();
         if count == 0 {
             self.asm.b(exit);
         }
+        let init_act_reg = Self::dst_v(active_loc, VReg::V28);
         if let Some(b_id) = bound {
+            let limit_loc = self.loop_limit[&id];
             let vb = self.read_v(self.vlocs[b_id.0 as usize][0], VReg::V28);
             self.splat_u32(VReg::V29, 0);
-            self.asm.vsmax_4s(VReg::V28, vb, VReg::V29);
-            self.splat_u32(VReg::V30, count);
-            self.asm.vsmin_4s(VReg::V28, VReg::V28, VReg::V30);
-            self.asm.str_q(VReg::V28, Reg::SP, ls.limit_off);
-            self.asm.vcmgt_4s(VReg::V28, VReg::V28, VReg::V29);
+            let vlim = Self::dst_v(limit_loc, VReg::V30);
+            self.asm.vsmax_4s(vlim, vb, VReg::V29);
+            self.splat_u32(VReg::V28, count);
+            self.asm.vsmin_4s(vlim, vlim, VReg::V28);
+            self.commit_v(limit_loc, vlim);
+            self.asm.vcmgt_4s(init_act_reg, vlim, VReg::V29);
         } else {
-            self.asm.ldr_q(VReg::V28, Reg::SP, self.all_ones_off);
+            self.splat_u32(init_act_reg, 0xFFFF_FFFF);
         }
         if self.predicated {
-            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
-            self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+            let va = self.read_v(self.cur_active, VReg::V29);
+            self.asm.vand_16b(init_act_reg, init_act_reg, va);
         }
-        self.asm.str_q(VReg::V28, Reg::SP, ls.active_off);
+        self.commit_v(active_loc, init_act_reg);
 
         let saved_pred = self.predicated;
-        let saved_active = self.cur_active_off;
+        let saved_active = self.cur_active;
         self.predicated = true;
-        self.cur_active_off = ls.active_off;
+        self.cur_active = active_loc;
 
         let hdr = self.asm.label();
         if until.is_some() {
             // Check initial active mask once before entering loop (`bound == 0` / inactive outer mask).
-            self.asm.vumaxv_4s(VReg::V29, VReg::V28);
+            self.asm.vumaxv_4s(VReg::V29, init_act_reg);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
             self.asm.cbz(false, Reg::X0, exit);
             self.asm.bind(hdr);
         } else {
             self.asm.bind(hdr);
-            self.asm.ldr_q(VReg::V28, Reg::SP, ls.active_off);
-            self.asm.vumaxv_4s(VReg::V29, VReg::V28);
+            let va = self.read_v(active_loc, VReg::V28);
+            self.asm.vumaxv_4s(VReg::V29, va);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
             self.asm.cbz(false, Reg::X0, exit);
         }
 
-        self.loops.push((dst.to_vec(), ls.idx_vec_off));
+        self.loops.push((dst.to_vec(), idx_vec_loc));
 
         if let Some(u_block) = until {
             self.emit_block(&u_block.body);
             let vu = self.read_v(self.vlocs[u_block.result.0 as usize][0], VReg::V28);
             self.asm.vneg_4s(VReg::V28, vu);
-            self.asm.ldr_q(VReg::V29, Reg::SP, ls.active_off);
-            self.asm.vbic_16b(VReg::V29, VReg::V29, VReg::V28);
-            self.asm.str_q(VReg::V29, Reg::SP, ls.active_off);
-            self.asm.vumaxv_4s(VReg::V30, VReg::V29);
+            let va = self.read_v(active_loc, VReg::V29);
+            let vd_act = Self::dst_v(active_loc, VReg::V29);
+            self.asm.vbic_16b(vd_act, va, VReg::V28);
+            self.commit_v(active_loc, vd_act);
+            self.asm.vumaxv_4s(VReg::V30, vd_act);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
             self.asm.cbz(false, Reg::X0, exit);
         }
@@ -3788,75 +4340,96 @@ impl Sfx<'_> {
         self.emit_block(&body.body);
         let next_locs = self.vlocs[body.result.0 as usize].clone();
 
-        // Check if any cross-lane carried alias exists (`next_locs[j] == dst[k]` for `j != k`).
-        let has_cross_alias = dst.len() > 1
-            && (0..dst.len()).any(|k| (0..dst.len()).any(|j| j != k && next_locs[j] == dst[k]));
-        self.asm.ldr_q(VReg::V31, Reg::SP, ls.active_off);
-        if has_cross_alias {
-            for k in 0..dst.len() {
-                let vn = self.read_v(next_locs[k], VReg::V28);
-                let vo = self.read_v(dst[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vn, vo);
-                self.asm
-                    .str_q(VReg::V30, Reg::SP, self.loop_stage_off + (k as i32) * 16);
-            }
-            for (k, &d) in dst.iter().enumerate() {
-                let vd = Self::dst_v(d, VReg::V28);
-                self.asm
-                    .ldr_q(vd, Reg::SP, self.loop_stage_off + (k as i32) * 16);
-                self.commit_v(d, vd);
-            }
-        } else {
-            for k in 0..dst.len() {
-                if next_locs[k] == dst[k] {
-                    continue;
+        let any_diff = next_locs.iter().zip(dst).any(|(n, d)| n != d);
+        if any_diff {
+            let has_cross_alias = dst.len() > 1
+                && (0..dst.len()).any(|k| (0..dst.len()).any(|j| j != k && next_locs[j] == dst[k]));
+            self.load_v(VReg::V31, active_loc);
+            if has_cross_alias {
+                for k in 0..dst.len() {
+                    let vn = self.read_v(next_locs[k], VReg::V28);
+                    let vo = self.read_v(dst[k], VReg::V29);
+                    self.asm.vmov_16b(VReg::V30, VReg::V31);
+                    self.asm.vbsl_16b(VReg::V30, vn, vo);
+                    self.asm
+                        .str_q(VReg::V30, Reg::SP, self.loop_stage_off + (k as i32) * 16);
                 }
-                let vn = self.read_v(next_locs[k], VReg::V28);
-                let vo = self.read_v(dst[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vn, vo);
-                self.commit_v(dst[k], VReg::V30);
+                for (k, &d) in dst.iter().enumerate() {
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm
+                        .ldr_q(vd, Reg::SP, self.loop_stage_off + (k as i32) * 16);
+                    self.commit_v(d, vd);
+                }
+            } else {
+                for k in 0..dst.len() {
+                    if next_locs[k] == dst[k] {
+                        continue;
+                    }
+                    let vn = self.read_v(next_locs[k], VReg::V28);
+                    let vo = self.read_v(dst[k], VReg::V29);
+                    self.asm.vmov_16b(VReg::V30, VReg::V31);
+                    self.asm.vbsl_16b(VReg::V30, vn, vo);
+                    self.commit_v(dst[k], VReg::V30);
+                }
             }
         }
         if self.counts_work {
-            self.asm.ldr_q(VReg::V28, Reg::SP, ls.ran_off);
-            self.asm.vsub_4s(VReg::V28, VReg::V28, VReg::V31);
-            self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+            let ran_loc = self.loop_ran[&id];
+            let va = if any_diff {
+                VReg::V31
+            } else {
+                self.read_v(active_loc, VReg::V31)
+            };
+            let vr = self.read_v(ran_loc, VReg::V28);
+            let vd = Self::dst_v(ran_loc, VReg::V28);
+            self.asm.vsub_4s(vd, vr, va);
+            self.commit_v(ran_loc, vd);
         }
         self.loops.pop();
 
-        self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-        self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
-        self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-        if need_idx_vec {
-            self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
-        }
+        let r_cnt = if let Some(r_idx) = idx_gpr {
+            self.asm.add_imm(false, r_idx, r_idx, 1);
+            r_idx
+        } else {
+            self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+            self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+            self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+            Reg::X0
+        };
+        let next_idx_v = if need_idx_vec {
+            let vd = Self::dst_v(idx_vec_loc, VReg::V28);
+            self.asm.vdup_4s_w(vd, r_cnt);
+            self.commit_v(idx_vec_loc, vd);
+            vd
+        } else {
+            VReg::V28
+        };
 
         if bound.is_some() {
-            self.asm.ldr_q(VReg::V29, Reg::SP, ls.limit_off);
-            self.asm.vcmgt_4s(VReg::V29, VReg::V29, VReg::V28);
-            self.asm.ldr_q(VReg::V30, Reg::SP, ls.active_off);
-            self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V29);
-            self.asm.str_q(VReg::V30, Reg::SP, ls.active_off);
+            let limit_loc = self.loop_limit[&id];
+            let vlim = self.read_v(limit_loc, VReg::V29);
+            self.asm.vcmgt_4s(VReg::V29, vlim, next_idx_v);
+            let va = self.read_v(active_loc, VReg::V30);
+            let vd_act = Self::dst_v(active_loc, VReg::V30);
+            self.asm.vand_16b(vd_act, va, VReg::V29);
+            self.commit_v(active_loc, vd_act);
             if until.is_some() {
-                self.asm.vumaxv_4s(VReg::V29, VReg::V30);
+                self.asm.vumaxv_4s(VReg::V29, vd_act);
                 self.asm.fmov_s_to_w(Reg::X1, VReg::V29);
                 self.asm.cbz(false, Reg::X1, exit);
             }
         }
         if count < 4096 {
-            self.asm.cmp_imm(false, Reg::X0, count);
+            self.asm.cmp_imm(false, r_cnt, count);
         } else {
             self.asm.mov_imm32(Reg::X1, count);
-            self.asm.cmp(false, Reg::X0, Reg::X1);
+            self.asm.cmp(false, r_cnt, Reg::X1);
         }
         self.asm.b_cond(Cond::Lo, hdr);
         self.asm.bind(exit);
 
         self.predicated = saved_pred;
-        self.cur_active_off = saved_active;
+        self.cur_active = saved_active;
     }
 
     fn emit_binary(&mut self, id: ValueId, op: BinaryOp, a: ValueId, b: ValueId, dst: &[VLoc]) {
