@@ -805,18 +805,18 @@ impl Session {
     }
 
     /// The processor backend kept beside a GPU for small or ordered runs:
-    /// prefers runtime JIT (Cranelift or first-party zero-Cranelift native JIT)
-    /// when available, else statically linked AOT native code (on iOS and slim
-    /// runners), else the CPU bytecode interpreter.
+    /// prefers registered precompiled AOT native code (zero startup compile
+    /// latency when bundled), else runtime JIT (first-party zero-Cranelift
+    /// native JIT or optional Cranelift), else the CPU bytecode interpreter.
     fn ordered_beside_gpu() -> Option<Box<dyn Backend>> {
+        if let Ok(aot) = Self::aot() {
+            return Some(aot);
+        }
         if let Ok(jit) = Self::jit() {
             return Some(jit);
         }
         if let Ok(native) = Self::native() {
             return Some(native);
-        }
-        if let Ok(aot) = Self::aot() {
-            return Some(aot);
         }
         #[cfg(any(feature = "cpu", target_os = "ios"))]
         {

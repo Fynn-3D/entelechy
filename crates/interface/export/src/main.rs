@@ -18,8 +18,9 @@ usage:
               [--double-sided] [--name <title|family>]
               [--chars <text> | --chars-file <file>]
               [--web <dir>] [--runner <file>] [--lib <file>] [--app-id <id>]
-              [--window <w>x<h>] [--backend gpu|jit|cpu|best]
+              [--window <w>x<h>] [--backend gpu|jit|aot|cpu|best]
               [--hold-pointer | --lock-pointer] [--strip-symbols]
+              [--aot] [--aot-target <triple>]
       To .glb: a vertices .field (rows of position, normal, uv, and a
       tangent where a normal map is read along one), a triangles .field
       (rows of three ints), and PNGs: the base color, a normal map named
@@ -61,8 +62,11 @@ usage:
       (sealing the Mach-O signature and CodeResources), a single-file Windows
       .exe, a single-file Unix .bin, or a standalone .entapp envelope (.entc
       capsules are verified at launch). --name sets the application title,
-      --app-id the bundle identifier (`run.entelechy.<slug>` by default), and
-      --window <w>x<h> the initial logical window size.
+      --app-id the bundle identifier (`run.entelechy.<slug>` by default),
+      --window <w>x<h> the initial logical window size, and --aot precompiles
+      all scene Kernels into an ahead-of-time native sidecar library or object
+      (`Contents/Frameworks/libentelechy_aot.dylib` for .app, `<stem>.aot.{dylib,so,o,obj}`
+      beside .bin/.exe, targetable via --aot-target <triple>).
       To .ios or .android: a scene (.esn), precompiled bundle (.bundle), or
       signed .entc world capsule exported as a self-contained Xcode project
       directory (.ios) or Android NDK NativeActivity project directory
@@ -70,8 +74,9 @@ usage:
       `bridges/android` under --web (current directory by default; .entc
       capsules are verified at launch); --lib copies a prebuilt
       `libentelechy_ffi.a` or `libentelechy_ffi.so` into it; --aot precompiles
-      all scene Kernels into `lib/entelechy_aot.o` (zero-JIT native + SIMD on
-      iOS, targetable via --aot-target <triple>).
+      all scene Kernels into `lib/entelechy_aot.o` (.ios) or
+      `app/src/main/cpp/entelechy_aot.o` (.android) for zero-JIT native + SIMD
+      execution (targetable via --aot-target <triple>).
       To .o or .obj: a scene (.esn), precompiled bundle (.bundle), or signed
       .entc capsule precompiled ahead of time into a standalone relocatable
       native object file exporting `entelechy_aot_registry` (--aot-target
@@ -196,8 +201,8 @@ fn export(args: &[String]) -> Result<String, String> {
             }
             "--backend" => {
                 backend = match iter.next().map(String::as_str) {
-                    Some(name @ ("gpu" | "jit" | "cpu" | "best")) => Some(name.to_string()),
-                    _ => return Err("--backend is gpu, jit, cpu or best".into()),
+                    Some(name @ ("gpu" | "jit" | "aot" | "cpu" | "best")) => Some(name.to_string()),
+                    _ => return Err("--backend is gpu, jit, aot, cpu or best".into()),
                 }
             }
             "--rate" => {
@@ -310,11 +315,23 @@ fn export(args: &[String]) -> Result<String, String> {
     if strip_symbols && ext != "bundle" && !is_scene_app {
         return Err("--strip-symbols is for a bundle, a page, or an application".into());
     }
-    if aot && !matches!(ext.as_str(), "ios" | "o" | "obj") {
-        return Err("--aot is for .ios or .o / .obj object exports".into());
+    if aot
+        && !matches!(
+            ext.as_str(),
+            "ios" | "android" | "app" | "exe" | "bin" | "o" | "obj"
+        )
+    {
+        return Err("--aot is for .ios, .android, .app, .exe, .bin, or .o / .obj exports".into());
     }
-    if aot_target.is_some() && !matches!(ext.as_str(), "ios" | "o" | "obj") {
-        return Err("--aot-target is for .ios or .o / .obj object exports".into());
+    if aot_target.is_some()
+        && !matches!(
+            ext.as_str(),
+            "ios" | "android" | "app" | "exe" | "bin" | "o" | "obj"
+        )
+    {
+        return Err(
+            "--aot-target is for .ios, .android, .app, .exe, .bin, or .o / .obj exports".into(),
+        );
     }
 
     let native_opts = native::Options {
@@ -375,14 +392,26 @@ fn export(args: &[String]) -> Result<String, String> {
         "app" => {
             let scene = require_scene_or_bundle(&inputs, "a macOS .app")?;
             let made = native::macos_app(scene, &out, &native_opts)?;
+            let aot_part = if made.aot_bytes > 0 {
+                format!(
+                    ", AOT {} Kernel(s) ({} SIMD, {} bytes{})",
+                    made.aot_kernels,
+                    made.aot_simd_kernels,
+                    made.aot_bytes,
+                    if made.aot_linked { ", dylib" } else { ", .o" }
+                )
+            } else {
+                String::new()
+            };
             let mut said = format!(
-                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes)",
+                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes{})",
                 out.display(),
                 made.total_bytes,
                 made.modules,
                 made.inputs,
                 made.bundle_bytes,
-                made.runner_bytes
+                made.runner_bytes,
+                aot_part,
             );
             append_fonts(&mut said, &made.fonts);
             Ok(said)
@@ -391,14 +420,23 @@ fn export(args: &[String]) -> Result<String, String> {
             let scene = require_scene_or_bundle(&inputs, "a Windows .exe")?;
             let made =
                 native::packed_executable(scene, &out, native::ExeKind::WindowsPe, &native_opts)?;
+            let aot_part = if made.aot_bytes > 0 {
+                format!(
+                    ", AOT {} Kernel(s) ({} SIMD, {} bytes, .obj)",
+                    made.aot_kernels, made.aot_simd_kernels, made.aot_bytes
+                )
+            } else {
+                String::new()
+            };
             let mut said = format!(
-                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes)",
+                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes{})",
                 out.display(),
                 made.total_bytes,
                 made.modules,
                 made.inputs,
                 made.bundle_bytes,
-                made.runner_bytes
+                made.runner_bytes,
+                aot_part,
             );
             append_fonts(&mut said, &made.fonts);
             Ok(said)
@@ -407,14 +445,26 @@ fn export(args: &[String]) -> Result<String, String> {
             let scene = require_scene_or_bundle(&inputs, "a standalone binary")?;
             let made =
                 native::packed_executable(scene, &out, native::ExeKind::UnixBin, &native_opts)?;
+            let aot_part = if made.aot_bytes > 0 {
+                format!(
+                    ", AOT {} Kernel(s) ({} SIMD, {} bytes{})",
+                    made.aot_kernels,
+                    made.aot_simd_kernels,
+                    made.aot_bytes,
+                    if made.aot_linked { ", shared" } else { ", .o" }
+                )
+            } else {
+                String::new()
+            };
             let mut said = format!(
-                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes)",
+                "{}: {} bytes ({} Kernel(s), {} input(s), bundle {} bytes, runner {} bytes{})",
                 out.display(),
                 made.total_bytes,
                 made.modules,
                 made.inputs,
                 made.bundle_bytes,
-                made.runner_bytes
+                made.runner_bytes,
+                aot_part,
             );
             append_fonts(&mut said, &made.fonts);
             Ok(said)
@@ -478,8 +528,16 @@ fn export(args: &[String]) -> Result<String, String> {
         "android" => {
             let scene = require_scene_or_bundle(&inputs, "an Android project")?;
             let made = native::android_project(scene, &out, &native_opts)?;
+            let aot_part = if made.aot_bytes > 0 {
+                format!(
+                    ", AOT {} Kernel(s) ({} SIMD, {} bytes)",
+                    made.aot_kernels, made.aot_simd_kernels, made.aot_bytes
+                )
+            } else {
+                String::new()
+            };
             let mut said = format!(
-                "{}: Android NDK project ({} Kernel(s), {} input(s), bundle {} bytes{})",
+                "{}: Android NDK project ({} Kernel(s), {} input(s), bundle {} bytes{}{})",
                 out.display(),
                 made.modules,
                 made.inputs,
@@ -488,7 +546,8 @@ fn export(args: &[String]) -> Result<String, String> {
                     ", libentelechy_ffi.so included"
                 } else {
                     ""
-                }
+                },
+                aot_part,
             );
             append_fonts(&mut said, &made.fonts);
             Ok(said)

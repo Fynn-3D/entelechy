@@ -340,3 +340,126 @@ fn exporter_accepts_precompiled_bundle_for_desktop_and_mobile_targets() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aot_exports_cover_android_macos_windows_and_linux_targets() {
+    let root = repository().canonicalize().unwrap_or_else(|_| repository());
+    let scene = root.join("examples/ant/scene.esn");
+    let dir = std::env::temp_dir().join(format!("entelechy-aot-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    // 1. Android NDK project WITH `--aot` (default aarch64-linux-android ELF64).
+    let android_aot = dir.join("AntAot.android");
+    let ok_android = Command::new(exporter())
+        .arg(&scene)
+        .args(["--web"])
+        .arg(&root)
+        .args(["--aot", "--backend", "aot", "--out"])
+        .arg(&android_aot)
+        .output()
+        .expect("exporter runs");
+    assert!(
+        ok_android.status.success(),
+        "android --aot failed: {}",
+        String::from_utf8_lossy(&ok_android.stderr)
+    );
+    let android_obj =
+        std::fs::read(android_aot.join("app/src/main/cpp/entelechy_aot.o")).expect("android .o");
+    assert_eq!(
+        &android_obj[0..4],
+        b"\x7fELF",
+        "Android AOT object is ELF64"
+    );
+    let cmake = std::fs::read_to_string(android_aot.join("app/src/main/cpp/CMakeLists.txt"))
+        .expect("CMakeLists.txt");
+    assert!(!cmake.contains("@@slot:"));
+    assert!(cmake.contains("entelechy_aot.o"));
+    let main_c =
+        std::fs::read_to_string(android_aot.join("app/src/main/cpp/main.c")).expect("main.c");
+    assert!(main_c.contains("entelechy_register_aot_table(&entelechy_aot_registry)"));
+    assert!(main_c.contains("\"aot\""));
+
+    // 2. Windows `.exe --aot` emits COFF x86-64 companion `.aot.obj`.
+    let pe_stub = dir.join("pe-runner.exe");
+    std::fs::write(&pe_stub, b"MZ\x90\x00pe-stub").expect("pe stub");
+    let exe_out = dir.join("AntWin.exe");
+    let ok_exe = Command::new(exporter())
+        .arg(&scene)
+        .args(["--runner"])
+        .arg(&pe_stub)
+        .args(["--aot", "--backend", "aot", "--out"])
+        .arg(&exe_out)
+        .output()
+        .expect("exporter runs");
+    assert!(
+        ok_exe.status.success(),
+        "exe --aot failed: {}",
+        String::from_utf8_lossy(&ok_exe.stderr)
+    );
+    let coff_obj = std::fs::read(dir.join("AntWin.aot.obj")).expect("companion .aot.obj");
+    assert_eq!(
+        u16::from_le_bytes([coff_obj[0], coff_obj[1]]),
+        0x8664,
+        "Windows AOT object is x86-64 COFF"
+    );
+    let exe_meta = read_trailer(&exe_out).unwrap().unwrap();
+    assert_eq!(exe_meta.backend, "aot");
+
+    // 3. macOS `.app --aot` links `Contents/Frameworks/libentelechy_aot.dylib` on macOS
+    //    (or writes `Contents/Resources/entelechy_aot.o` when cross-exporting).
+    let macho_stub = dir.join("macho-runner");
+    std::fs::write(&macho_stub, b"\xCF\xFA\xED\xFEmacho-stub-body").expect("macho stub");
+    let app_out = dir.join("AntMac.app");
+    let ok_app = Command::new(exporter())
+        .arg(&scene)
+        .args(["--runner"])
+        .arg(&macho_stub)
+        .args(["--aot", "--backend", "aot", "--out"])
+        .arg(&app_out)
+        .output()
+        .expect("exporter runs");
+    assert!(
+        ok_app.status.success(),
+        "app --aot failed: {}",
+        String::from_utf8_lossy(&ok_app.stderr)
+    );
+    let has_dylib = app_out
+        .join("Contents/Frameworks/libentelechy_aot.dylib")
+        .is_file();
+    let has_obj = app_out.join("Contents/Resources/entelechy_aot.o").is_file();
+    assert!(
+        has_dylib || has_obj,
+        "macOS .app --aot emitted AOT artifact"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        has_dylib,
+        "macOS host links Contents/Frameworks/libentelechy_aot.dylib"
+    );
+
+    // 4. Unix `.bin --aot` emits a sibling `.aot.{dylib,so}` (or `.aot.o` for cross targets).
+    let bin_out = dir.join("AntUnix.bin");
+    let ok_bin = Command::new(exporter())
+        .arg(&scene)
+        .args(["--runner"])
+        .arg(&macho_stub)
+        .args(["--aot", "--aot-target", "x86_64-unknown-linux-gnu", "--out"])
+        .arg(&bin_out)
+        .output()
+        .expect("exporter runs");
+    assert!(
+        ok_bin.status.success(),
+        "bin --aot cross failed: {}",
+        String::from_utf8_lossy(&ok_bin.stderr)
+    );
+    let cross_obj = dir.join("AntUnix.aot.o");
+    let cross_so = dir.join("AntUnix.aot.so");
+    assert!(cross_obj.is_file() || cross_so.is_file());
+    if cross_obj.is_file() {
+        let bytes = std::fs::read(&cross_obj).expect("cross .o");
+        assert_eq!(&bytes[0..4], b"\x7fELF", "cross Linux AOT object is ELF64");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

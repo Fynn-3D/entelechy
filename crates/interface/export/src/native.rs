@@ -63,6 +63,10 @@ pub struct MadeApp {
     pub bundle_bytes: usize,
     pub runner_bytes: usize,
     pub total_bytes: usize,
+    pub aot_kernels: usize,
+    pub aot_simd_kernels: usize,
+    pub aot_bytes: usize,
+    pub aot_linked: bool,
     pub fonts: Vec<(String, usize, usize)>,
 }
 
@@ -260,19 +264,82 @@ fn mark_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn link_aot_shared_library(
+    obj_bytes: &[u8],
+    target: &str,
+    out_lib: &Path,
+) -> Result<Option<usize>, String> {
+    let lower = target.to_ascii_lowercase();
+    let mut cmd = std::process::Command::new("cc");
+    if cfg!(target_os = "macos") {
+        if !lower.contains("darwin") && !lower.contains("macos") {
+            return Ok(None);
+        }
+        let arch = if lower.starts_with("aarch64") || lower.starts_with("arm64") {
+            "arm64"
+        } else if lower.starts_with("x86_64") {
+            "x86_64"
+        } else {
+            return Ok(None);
+        };
+        cmd.args(["-shared", "-arch", arch, "-Wl,-undefined,dynamic_lookup"]);
+    } else if cfg!(target_os = "linux") {
+        if !lower.contains("linux") || lower.contains("android") {
+            return Ok(None);
+        }
+        let host_matches = (cfg!(target_arch = "aarch64") && lower.starts_with("aarch64"))
+            || (cfg!(target_arch = "x86_64") && lower.starts_with("x86_64"));
+        if !host_matches {
+            return Ok(None);
+        }
+        cmd.arg("-shared");
+    } else {
+        return Ok(None);
+    }
+
+    let parent = out_lib
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let tmp_obj = parent.join(format!(".entelechy_aot_link_{}.o", std::process::id()));
+    std::fs::write(&tmp_obj, obj_bytes).map_err(|e| format!("{}: {e}", tmp_obj.display()))?;
+
+    let status = cmd.arg(&tmp_obj).arg("-o").arg(out_lib).output();
+    let _ = std::fs::remove_file(&tmp_obj);
+    let output = match status {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cc link {}: {err}", out_lib.display())),
+    };
+    if !output.status.success() {
+        return Err(format!(
+            "cc link {}: {}",
+            out_lib.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let len = std::fs::metadata(out_lib)
+        .map_err(|e| format!("{}: {e}", out_lib.display()))?
+        .len() as usize;
+    Ok(Some(len))
+}
+
 /// Exports `scene` as a macOS `.app` application bundle at `out`.
 ///
 /// The Mach-O `entelechy-runner` binary is copied untouched into
 /// `Contents/MacOS/` so its Apple Silicon linker signature remains valid, and
 /// the compiled [`Standalone`] envelope is written to
-/// `Contents/Resources/app.entapp`.
+/// `Contents/Resources/app.entapp`. When `opts.aot` is set, all scene Kernels
+/// are precompiled into `Contents/Frameworks/libentelechy_aot.dylib` (on macOS
+/// hosts) or `Contents/Resources/entelechy_aot.o` (when cross-exporting).
 pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp, String> {
     let backend = match opts.backend {
         None | Some("best") => "best",
-        Some(name @ ("gpu" | "jit" | "cpu")) => name,
+        Some(name @ ("gpu" | "jit" | "aot" | "cpu")) => name,
         Some(other) => {
             return Err(format!(
-                "--backend for a .app is gpu, jit, cpu or best, not `{other}`"
+                "--backend for a .app is gpu, jit, aot, cpu or best, not `{other}`"
             ));
         }
     };
@@ -295,15 +362,16 @@ pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp
         Some(id) => Some(validate_app_id(id)?),
         None => None,
     };
-    let use_presigned_seal = match (&presigned_id, &requested_id) {
-        (Some(pre), None) => {
-            let _ = pre;
-            true
-        }
-        (Some(pre), Some(req)) if pre == req => true,
-        (Some(_), Some(_)) => !host_codesign,
-        (None, _) => false,
-    };
+    let use_presigned_seal = !opts.aot
+        && match (&presigned_id, &requested_id) {
+            (Some(pre), None) => {
+                let _ = pre;
+                true
+            }
+            (Some(pre), Some(req)) if pre == req => true,
+            (Some(_), Some(_)) => !host_codesign,
+            (None, _) => false,
+        };
     let app_id = if use_presigned_seal {
         presigned_id.clone().expect("checked Some above")
     } else {
@@ -319,6 +387,17 @@ pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp
         bundle: compiled.bundle.clone(),
     };
     let app_bytes = app.encode();
+
+    let aot_obj = if opts.aot {
+        let validated = validate_bundle_modules(&compiled.bundle)?;
+        let refs: Vec<&entelechy_ir::Validated> = validated.iter().collect();
+        let target = opts
+            .aot_target
+            .or_else(|| (!cfg!(target_os = "macos")).then_some("aarch64-apple-darwin"));
+        Some(entelechy_jit::aot::compile_object(&refs, target)?)
+    } else {
+        None
+    };
 
     let contents = out.join("Contents");
     let macos_dir = contents.join("MacOS");
@@ -365,6 +444,20 @@ pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp
     let res_out = resources_dir.join("app.entapp");
     std::fs::write(&res_out, &app_bytes).map_err(|e| format!("{}: {e}", res_out.display()))?;
 
+    let (aot_kernels, aot_simd_kernels, aot_bytes, aot_linked) = if let Some(obj) = aot_obj {
+        let dylib_path = contents.join("Frameworks").join("libentelechy_aot.dylib");
+        if let Some(len) = link_aot_shared_library(&obj.bytes, &obj.target, &dylib_path)? {
+            (obj.kernels, obj.simd_kernels, len, true)
+        } else {
+            let obj_path = resources_dir.join("entelechy_aot.o");
+            std::fs::write(&obj_path, &obj.bytes)
+                .map_err(|e| format!("{}: {e}", obj_path.display()))?;
+            (obj.kernels, obj.simd_kernels, obj.bytes.len(), false)
+        }
+    } else {
+        (0, 0, 0, false)
+    };
+
     let mut sealed_in_rust = false;
     let mut cr_len = 0usize;
     if use_presigned_seal {
@@ -407,13 +500,21 @@ pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp
         inputs: compiled.inputs,
         bundle_bytes: compiled.bundle.len(),
         runner_bytes: runner_bytes.len(),
-        total_bytes: runner_bytes.len() + app_bytes.len() + plist.len() + cr_len,
+        total_bytes: runner_bytes.len() + app_bytes.len() + plist.len() + cr_len + aot_bytes,
+        aot_kernels,
+        aot_simd_kernels,
+        aot_bytes,
+        aot_linked,
         fonts: compiled.fonts,
     })
 }
 
 /// Exports `scene` as a single-file desktop executable (`.exe` or `.bin`) with
 /// the compiled [`Standalone`] envelope appended as a trailer.
+///
+/// When `opts.aot` is set, also emits a companion ahead-of-time native sidecar
+/// beside `out` (`<stem>.aot.{dylib,so}` when linked for the host Unix target,
+/// otherwise `<stem>.aot.o` / `<stem>.aot.obj`).
 pub fn packed_executable(
     scene: &Path,
     out: &Path,
@@ -422,10 +523,10 @@ pub fn packed_executable(
 ) -> Result<MadeApp, String> {
     let backend = match opts.backend {
         None | Some("best") => "best",
-        Some(name @ ("gpu" | "jit" | "cpu")) => name,
+        Some(name @ ("gpu" | "jit" | "aot" | "cpu")) => name,
         Some(other) => {
             return Err(format!(
-                "--backend for a standalone executable is gpu, jit, cpu or best, not `{other}`"
+                "--backend for a standalone executable is gpu, jit, aot, cpu or best, not `{other}`"
             ));
         }
     };
@@ -458,7 +559,7 @@ pub fn packed_executable(
     let title = chosen_title(scene, opts.title);
     let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
     let app = Standalone {
-        title,
+        title: title.clone(),
         backend: backend.to_owned(),
         pointer: opts.pointer,
         window: opts.window,
@@ -473,12 +574,59 @@ pub fn packed_executable(
         mark_executable(out)?;
     }
 
+    let (aot_kernels, aot_simd_kernels, aot_bytes, aot_linked) = if opts.aot {
+        let validated = validate_bundle_modules(&compiled.bundle)?;
+        let refs: Vec<&entelechy_ir::Validated> = validated.iter().collect();
+        let target = match kind {
+            ExeKind::WindowsPe => opts.aot_target.or(Some("x86_64-pc-windows-msvc")),
+            ExeKind::UnixBin => opts.aot_target,
+        };
+        let obj = entelechy_jit::aot::compile_object(&refs, target)?;
+        let stem = executable_stem(out, &title);
+        let dir = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match kind {
+            ExeKind::WindowsPe => {
+                let obj_path = dir.join(format!("{stem}.aot.obj"));
+                std::fs::write(&obj_path, &obj.bytes)
+                    .map_err(|e| format!("{}: {e}", obj_path.display()))?;
+                (obj.kernels, obj.simd_kernels, obj.bytes.len(), false)
+            }
+            ExeKind::UnixBin => {
+                let ext = if obj.target.to_ascii_lowercase().contains("darwin")
+                    || obj.target.to_ascii_lowercase().contains("macos")
+                {
+                    "dylib"
+                } else {
+                    "so"
+                };
+                let lib_path = dir.join(format!("{stem}.aot.{ext}"));
+                if let Some(len) = link_aot_shared_library(&obj.bytes, &obj.target, &lib_path)? {
+                    (obj.kernels, obj.simd_kernels, len, true)
+                } else {
+                    let obj_path = dir.join(format!("{stem}.aot.o"));
+                    std::fs::write(&obj_path, &obj.bytes)
+                        .map_err(|e| format!("{}: {e}", obj_path.display()))?;
+                    (obj.kernels, obj.simd_kernels, obj.bytes.len(), false)
+                }
+            }
+        }
+    } else {
+        (0, 0, 0, false)
+    };
+
     Ok(MadeApp {
         modules: compiled.modules,
         inputs: compiled.inputs,
         bundle_bytes: compiled.bundle.len(),
         runner_bytes: runner_bytes.len(),
-        total_bytes: packed.len(),
+        total_bytes: packed.len() + aot_bytes,
+        aot_kernels,
+        aot_simd_kernels,
+        aot_bytes,
+        aot_linked,
         fonts: compiled.fonts,
     })
 }
@@ -492,10 +640,10 @@ pub fn standalone_envelope(
 ) -> Result<MadeApp, String> {
     let backend = match opts.backend {
         None | Some("best") => "best",
-        Some(name @ ("gpu" | "jit" | "cpu")) => name,
+        Some(name @ ("gpu" | "jit" | "aot" | "cpu")) => name,
         Some(other) => {
             return Err(format!(
-                "--backend for .entapp is gpu, jit, cpu or best, not `{other}`"
+                "--backend for .entapp is gpu, jit, aot, cpu or best, not `{other}`"
             ));
         }
     };
@@ -519,6 +667,10 @@ pub fn standalone_envelope(
         bundle_bytes: compiled.bundle.len(),
         runner_bytes: 0,
         total_bytes: bytes.len(),
+        aot_kernels: 0,
+        aot_simd_kernels: 0,
+        aot_bytes: 0,
+        aot_linked: false,
         fonts: compiled.fonts,
     })
 }
@@ -662,10 +814,10 @@ pub fn ios_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeM
 pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeMobile, String> {
     let backend = match opts.backend {
         None | Some("best") => "best",
-        Some(name @ ("gpu" | "jit" | "cpu")) => name,
+        Some(name @ ("gpu" | "jit" | "aot" | "cpu")) => name,
         Some(other) => {
             return Err(format!(
-                "--backend for .android is gpu, jit, cpu or best, not `{other}`"
+                "--backend for .android is gpu, jit, aot, cpu or best, not `{other}`"
             ));
         }
     };
@@ -682,6 +834,15 @@ pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<M
     let lib_name = ascii_slug(&target_name, "entelechy_app");
     let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
 
+    let aot_obj = if opts.aot {
+        let validated = validate_bundle_modules(&compiled.bundle)?;
+        let refs: Vec<&entelechy_ir::Validated> = validated.iter().collect();
+        let target = opts.aot_target.unwrap_or("aarch64-linux-android");
+        Some(entelechy_jit::aot::compile_object(&refs, Some(target))?)
+    } else {
+        None
+    };
+
     let mut slots = BTreeMap::new();
     slots.insert("title", escape_xml(&title));
     slots.insert("target_name", target_name);
@@ -689,6 +850,14 @@ pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<M
     slots.insert("lib_name", lib_name);
     slots.insert("backend", backend.to_owned());
     slots.insert("pointer", opts.pointer.as_str().to_owned());
+    slots.insert(
+        "aot_link",
+        if aot_obj.is_some() {
+            "\n    \"${CMAKE_CURRENT_SOURCE_DIR}/entelechy_aot.o\"".to_owned()
+        } else {
+            String::new()
+        },
+    );
 
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     for rel in [
@@ -720,14 +889,22 @@ pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<M
         lib_copied = true;
     }
 
+    let (aot_kernels, aot_simd_kernels, aot_bytes) = if let Some(obj) = aot_obj {
+        let dst = out.join("app/src/main/cpp/entelechy_aot.o");
+        std::fs::write(&dst, &obj.bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+        (obj.kernels, obj.simd_kernels, obj.bytes.len())
+    } else {
+        (0, 0, 0)
+    };
+
     Ok(MadeMobile {
         modules: compiled.modules,
         inputs: compiled.inputs,
         bundle_bytes: compiled.bundle.len(),
         lib_copied,
-        aot_kernels: 0,
-        aot_simd_kernels: 0,
-        aot_bytes: 0,
+        aot_kernels,
+        aot_simd_kernels,
+        aot_bytes,
         fonts: compiled.fonts,
     })
 }

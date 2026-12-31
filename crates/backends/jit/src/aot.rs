@@ -150,6 +150,110 @@ pub fn lookup_aot(hash: &[u8; 32]) -> Option<AotEntry> {
     map.get(hash).copied()
 }
 
+/// Dynamically loads a shared library (`.dylib`, `.so`, or `.dll`) exporting
+/// [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and registers all of its
+/// precompiled native Kernels into this process's AOT registry.
+///
+/// The loaded library remains mapped for the rest of the process lifetime so
+/// registered native function pointers stay valid without dangling.
+#[cfg(unix)]
+pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    const RTLD_NOW: c_int = 2;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    crate::anchor_runtime_helpers();
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("{}: path contains an interior NUL byte", path.display()))?;
+    let _ = unsafe { dlerror() };
+    let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+    if handle.is_null() {
+        let err_ptr = unsafe { dlerror() };
+        let why = if err_ptr.is_null() {
+            "unknown dlopen failure".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        return Err(format!("cannot load AOT library {}: {why}", path.display()));
+    }
+    let sym_name = CString::new(AOT_REGISTRY_SYMBOL).expect("static C symbol");
+    let _ = unsafe { dlerror() };
+    let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        let err_ptr = unsafe { dlerror() };
+        let why = if err_ptr.is_null() {
+            format!("symbol `{AOT_REGISTRY_SYMBOL}` not found")
+        } else {
+            unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        return Err(format!("{}: {why}", path.display()));
+    }
+    // Intentionally keep `handle` open for the process lifetime because
+    // registered AOT code pointers remain mapped in `AOT_REGISTRY`.
+    unsafe { register_aot_table(sym.cast::<AotTable>()) }
+}
+
+/// Dynamically loads a shared library (`.dll`) exporting
+/// [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and registers all of its
+/// precompiled native Kernels into this process's AOT registry.
+#[cfg(windows)]
+pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
+    use std::ffi::{CString, c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    crate::anchor_runtime_helpers();
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(format!("{}: path contains an interior NUL", path.display()));
+    }
+    wide.push(0);
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(format!(
+            "cannot load AOT library {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sym_name = CString::new(AOT_REGISTRY_SYMBOL).expect("static C symbol");
+    let sym = unsafe { GetProcAddress(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        return Err(format!(
+            "{}: symbol `{AOT_REGISTRY_SYMBOL}` not found",
+            path.display()
+        ));
+    }
+    unsafe { register_aot_table(sym.cast::<AotTable>()) }
+}
+
+/// Fallback when dynamic AOT library loading is unsupported on this target.
+#[cfg(not(any(unix, windows)))]
+pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
+    Err(format!(
+        "dynamic AOT library loading is unsupported on this platform ({})",
+        path.display()
+    ))
+}
+
 /// Zero-Cranelift ahead-of-time native CPU backend.
 ///
 /// Dispatches any Kernel whose `semantic_hash` appears in the registered

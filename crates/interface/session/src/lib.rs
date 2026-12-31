@@ -342,6 +342,45 @@ pub use memory::{HeldBytes, MemoryMap};
 pub use remember::Warm;
 pub use session::{Session, StepError, StepOutcome, StepStop};
 
+/// Dynamically loads a shared AOT library (`.dylib`, `.so`, or `.dll`)
+/// exporting `entelechy_aot_registry` and registers its precompiled native
+/// Kernels for [`Session`]s running on the `aot` backend (or as the ordered
+/// processor backend beside GPU).
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "jit",
+        feature = "native-jit",
+        feature = "cranelift",
+        feature = "cpu",
+        feature = "aot",
+        target_os = "ios"
+    )
+))]
+pub fn register_aot_library(path: &std::path::Path) -> Result<usize, String> {
+    entelechy_jit::aot::load_aot_library(path)
+}
+
+/// Dynamically loads a shared AOT library (unavailable when the native AOT
+/// runtime is omitted from this build).
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "jit",
+        feature = "native-jit",
+        feature = "cranelift",
+        feature = "cpu",
+        feature = "aot",
+        target_os = "ios"
+    )
+)))]
+pub fn register_aot_library(path: &std::path::Path) -> Result<usize, String> {
+    Err(format!(
+        "the AOT runtime is not included in this build (cannot load {})",
+        path.display()
+    ))
+}
+
 #[cfg(feature = "documents")]
 pub use entelechy_documents::package::{
     collect_package_files, package_capabilities, package_lineage, parse_package_id,

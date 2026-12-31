@@ -32,20 +32,23 @@ use winit::event_loop::ActiveEventLoop;
 
 const USAGE: &str = "\
 usage:
-  entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|native|cpu|best]
-                   [--window <w>x<h>] [--fullscreen] [--scale <n>] [--no-audio]
+  entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|native|aot|cpu|best]
+                   [--aot-lib <file>] [--window <w>x<h>] [--fullscreen] [--scale <n>] [--no-audio]
                    [--hold-pointer | --lock-pointer] [--save-dir <dir>]
                    [--frames <n>]
       Run a compiled Entelechy scene bundle or signed PQ World Capsule (.entc)
       as a standalone native application. With no file argument, reads the
       application appended to this executable or bundled in ../Resources/app.entapp
-      (macOS .app). Persistent scene saves are stored in the user's application
-      support folder (or --save-dir <dir>). --frames <n> steps n frames headlessly
-      and exits.";
+      (macOS .app). When an ahead-of-time native sidecar library is present
+      (../Frameworks/libentelechy_aot.dylib, <stem>.aot.{dylib,so,dll}, or
+      --aot-lib <file>), its precompiled Kernels are registered automatically.
+      Persistent scene saves are stored in the user's application support folder
+      (or --save-dir <dir>). --frames <n> steps n frames headlessly and exits.";
 
 struct RunnerArgs {
     file: Option<PathBuf>,
     backend: Option<String>,
+    aot_lib: Option<PathBuf>,
     window: Option<(u32, u32)>,
     fullscreen: bool,
     scale: u32,
@@ -59,6 +62,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut parsed = RunnerArgs {
         file: None,
         backend: None,
+        aot_lib: None,
         window: None,
         fullscreen: false,
         scale: 2,
@@ -72,12 +76,20 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         match arg.as_str() {
             "--backend" => {
                 let name = iter.next().ok_or("--backend needs a value")?;
-                if !matches!(name.as_str(), "gpu" | "jit" | "native" | "cpu" | "best") {
+                if !matches!(
+                    name.as_str(),
+                    "gpu" | "jit" | "native" | "aot" | "cpu" | "best"
+                ) {
                     return Err(format!(
-                        "--backend is gpu, jit, native, cpu or best, not `{name}`"
+                        "--backend is gpu, jit, native, aot, cpu or best, not `{name}`"
                     ));
                 }
                 parsed.backend = Some(name.clone());
+            }
+            "--aot-lib" => {
+                parsed.aot_lib = Some(PathBuf::from(
+                    iter.next().ok_or("--aot-lib needs a library path")?,
+                ));
             }
             "--window" => {
                 let text = iter.next().ok_or("--window needs <w>x<h>")?;
@@ -183,6 +195,59 @@ fn locate_embedded() -> Result<Standalone, String> {
         "no embedded application found in {}; pass a .bundle file or export an app with `entelechy export`",
         exe.display()
     ))
+}
+
+fn load_sidecar_aot(
+    explicit: Option<&Path>,
+    file: Option<&Path>,
+    require_aot: bool,
+) -> Result<usize, String> {
+    if let Some(path) = explicit {
+        return entelechy_session::register_aot_library(path);
+    }
+    let (default_lib, ext) = if cfg!(target_os = "macos") {
+        ("libentelechy_aot.dylib", "dylib")
+    } else if cfg!(target_os = "windows") {
+        ("entelechy_aot.dll", "dll")
+    } else {
+        ("libentelechy_aot.so", "so")
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        if cfg!(target_os = "macos") {
+            candidates.push(dir.join("../Frameworks").join(default_lib));
+        }
+        if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+            candidates.push(dir.join(format!("{stem}.aot.{ext}")));
+        }
+        candidates.push(dir.join(default_lib));
+    }
+    if let Some(path) = file
+        && let Some(dir) = path.parent()
+    {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            candidates.push(dir.join(format!("{stem}.aot.{ext}")));
+        }
+        candidates.push(dir.join(default_lib));
+    }
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        match entelechy_session::register_aot_library(&candidate) {
+            Ok(count) => return Ok(count),
+            Err(why) => {
+                if require_aot {
+                    return Err(why);
+                }
+                eprintln!("warning: {why}");
+                return Ok(0);
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn save_slug(title: &str) -> String {
@@ -514,6 +579,14 @@ fn main() -> ExitCode {
         .as_deref()
         .or_else(|| (!app.backend.is_empty()).then_some(app.backend.as_str()))
         .unwrap_or("best");
+    if let Err(message) = load_sidecar_aot(
+        args.aot_lib.as_deref(),
+        args.file.as_deref(),
+        chosen_backend == "aot",
+    ) {
+        let _ = fatal::report_fatal(&default_title, &message, headless);
+        return ExitCode::FAILURE;
+    }
     let app_title_hint = if app.title.is_empty() {
         default_title.as_str()
     } else {

@@ -13,7 +13,7 @@ set_target_properties(entelechy_ffi PROPERTIES
 add_library(${ENTELECHY_LIB_NAME} SHARED main.c)
 target_include_directories(${ENTELECHY_LIB_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(${ENTELECHY_LIB_NAME}
-    entelechy_ffi
+    entelechy_ffi@@slot:aot_link@@
     android
     aaudio
     log

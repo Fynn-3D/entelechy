@@ -21,6 +21,12 @@
 
 #include "entelechy.h"
 
+/* Optional ahead-of-time native Kernel table emitted by `entelechy-export --aot`
+ * (`app/src/main/cpp/entelechy_aot.o`). Resolved via weak reference so plain
+ * projects link without an AOT object while `--aot` builds automatically
+ * register every precompiled ARM64 NEON + scalar Kernel at startup. */
+extern const char entelechy_aot_registry __attribute__((weak));
+
 #define RING_FRAMES 16384u
 #define RING_MASK (RING_FRAMES - 1u)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Entelechy", __VA_ARGS__)
@@ -230,6 +236,9 @@ static void *render_loop(void *arg) {
     memcpy(copy, buf, len);
     AAsset_close(asset);
 
+    if (&entelechy_aot_registry != NULL) {
+        entelechy_register_aot_table(&entelechy_aot_registry);
+    }
     EntelechySession *session = entelechy_open_bundle(copy, len, "@@slot:backend@@");
     free(copy);
     if (!session) {
