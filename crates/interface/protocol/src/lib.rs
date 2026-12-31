@@ -123,11 +123,19 @@ pub fn respond_line_with_play(
             }
             if op == Some("pause") {
                 let res = ops::check(&request).map(|()| {
-                    if let Some(step) = request.get("step").and_then(Json::as_i64) {
-                        play.step(step.clamp(-100_000, 100_000) as i32);
-                    } else if let Some(paused) = request.get("paused").and_then(Json::as_bool) {
+                    let paused_arg = request.get("paused").and_then(Json::as_bool);
+                    let time_arg = request.get("time").and_then(Json::as_f64);
+                    let step_arg = request.get("step").and_then(Json::as_i64);
+                    if let Some(paused) = paused_arg {
                         play.pause(paused);
-                    } else {
+                    }
+                    if let Some(seconds) = time_arg {
+                        play.seek(seconds);
+                    }
+                    if let Some(step) = step_arg {
+                        play.step(step.clamp(-100_000, 100_000) as i32);
+                    }
+                    if paused_arg.is_none() && time_arg.is_none() && step_arg.is_none() {
                         play.pause(!play.paused());
                     }
                     json!({

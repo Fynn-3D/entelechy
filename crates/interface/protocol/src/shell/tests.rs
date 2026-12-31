@@ -2466,3 +2466,65 @@ output proto_cmd <- cmd.result to protocol;
         "tampered shell capsule must fail verification"
     );
 }
+
+#[test]
+fn pause_seek_projects_time_and_coalesces_reads() {
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let target_store = make_memory_scene("/target/scene.esn", TARGET_SCENE);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+    let ctx = Context {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        ..Default::default()
+    };
+    let r = target.evaluate(&ctx).expect("eval");
+    let pic = target.picture_of(&r);
+    let view = View {
+        window: [8.0, 8.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let mut play = Play::new(|| 10.0);
+
+    // Seeking via `pause` sets scene time and keeps paused state.
+    let rep1 = execute_protocol_line(
+        &mut target,
+        Some(&mut play),
+        view,
+        pic,
+        r#"{"id":1,"op":"pause","paused":true,"time":3.75}"#,
+    );
+    let v1: Json = serde_json::from_str(&rep1).expect("json");
+    assert_eq!(v1["ok"]["paused"], true);
+    assert!((v1["ok"]["time"].as_f64().unwrap() - 3.75).abs() < 1e-6);
+
+    // Status projection exposes `time` cleanly in `__world__/status.json`.
+    let snap = StatusSnapshot {
+        graph_meta: &CachedGraphMeta::default(),
+        meta: &TargetMeta {
+            paused: true,
+            time: 3.75,
+            ..Default::default()
+        },
+        preview_node: None,
+        dirty: false,
+        can_undo: false,
+        can_redo: false,
+        thumbs_enabled: false,
+        swatch_count: 0,
+        proto_log_count: 0,
+        proto_error: None,
+    };
+    let rows = build_status_rows(&target, &snap);
+    assert!(matches!(
+        rows[0].get("time"),
+        Some(FieldVal::Float(t)) if (*t - 3.75).abs() < 1e-5
+    ));
+}

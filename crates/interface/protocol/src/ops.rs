@@ -1027,12 +1027,17 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "pause",
-            "Holds a window's scene time still, lets it run, or steps it a frame (F8, F9 and F7 in the window).",
+            "Holds a window's scene time still, lets it run, seeks to a time, or steps it a frame (F8, F9 and F7 in the window).",
             vec![
                 may(
                     "paused",
                     Ty::Bool,
                     "hold the time still (true) or let it run (false); as it is when not given",
+                ),
+                may(
+                    "time",
+                    Ty::Num,
+                    "scene time in seconds to seek to (clamped at zero)",
                 ),
                 may(
                     "step",

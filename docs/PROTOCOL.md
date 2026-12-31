@@ -95,7 +95,7 @@ through:
 | `write` | `node`: string, `port`?: string, `data`: string, `format`?: "words" \| "field" | the state replaced |
 | `snapshot` | `to`?: string | the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file written |
 | `restore` | `snapshot`?: object, `from`?: string, `laws`: "current" \| "snapshot", `structure`?: "current" \| "snapshot", `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `text`?: string, `window`?: [w, h], `scale`?: number | revision, frame, report |
-| `pause` | `paused`?: bool, `step`?: integer | paused, time (the scene's, in seconds); refused where the caller gives the time (`serve`: `evaluate`'s `time`) |
+| `pause` | `paused`?: bool, `time`?: number, `step`?: integer | paused, time (the scene's, in seconds); refused where the caller gives the time (`serve`: `evaluate`'s `time`) |
 | `open` | `scene`?: string, `organ`?: string, `overlay`?: bool, `fork`?: bool | opened, scene, title, kind, loaded, refused, optional capsule provenance, and optional organ metadata (Player only; refused on headless `serve`) |
 | `reset` | `node`?: string, `port`?: string | what was reset |
 | `help` | `name`?: string | `reference`, the whole of it as one Markdown text, and `versions`; with `name: "quickstart"`, the compact `guide`; or with another `name`, every item of that name in full. An unknown name is an error with `similar` |

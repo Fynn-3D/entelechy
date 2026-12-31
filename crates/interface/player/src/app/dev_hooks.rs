@@ -932,6 +932,7 @@ impl WindowHooks for DevHooks {
         let shell_ctx = shell.play.take_shell_context(full_view);
         let meta = TargetMeta {
             paused: target_play.paused(),
+            time: target_play.time() as f32,
             fps: target_play.fps(),
             frame_ms: target_play.frame_ms(),
             cpu_ms: target_play.cpu_ms(),

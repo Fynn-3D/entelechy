@@ -369,13 +369,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     }
                     return;
                 }
-                let shell_global_shortcut = self.hooks.shell_active()
-                    && shortcut
-                    && !self.modifiers.alt_key()
-                    && matches!(
-                        key_name.as_deref(),
-                        Some("z" | "Z" | "y" | "Y" | "s" | "S" | "p" | "P")
-                    );
+                let shell_global_shortcut =
+                    self.hooks.shell_active() && shortcut && !self.modifiers.alt_key();
                 let shell_captures_kb = (self.hooks.shell_active()
                     && self.hooks.shell_route().capture_keyboard)
                     || shell_global_shortcut;

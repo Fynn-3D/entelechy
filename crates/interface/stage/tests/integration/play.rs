@@ -590,3 +590,34 @@ fn pause_freezes_stateful_ticks_and_step_advances_one_tick() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn seek_moves_paused_and_running_clock() {
+    let dir = scratch("seek_clock");
+    let mut session = open(&dir);
+    set_now(1.0);
+    let mut play = Play::new(now);
+
+    shown(&mut play, &mut session);
+    play.pause(true);
+    play.seek(4.25);
+    assert!(play.paused());
+    assert!((play.time() - 4.25).abs() < 1e-9);
+    let stepped = shown(&mut play, &mut session);
+    assert!(!stepped.report.executed.is_empty());
+
+    // Negative seek clamps cleanly at zero.
+    play.seek(-2.0);
+    assert_eq!(play.time(), 0.0);
+
+    // Seeking while running rebases the live clock without pausing.
+    play.pause(false);
+    set_now(10.0);
+    play.seek(7.5);
+    assert!(!play.paused());
+    assert!((play.time() - 7.5).abs() < 1e-9);
+    set_now(11.0);
+    assert!((play.time() - 8.5).abs() < 1e-9);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

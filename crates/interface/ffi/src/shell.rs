@@ -97,6 +97,7 @@ impl Held {
         let shell_ctx = shell.play.take_shell_context(full_view);
         let meta = TargetMeta {
             paused: self.play.paused(),
+            time: self.play.time() as f32,
             fps: self.play.fps(),
             frame_ms: self.play.frame_ms(),
             cpu_ms: self.play.cpu_ms(),

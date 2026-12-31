@@ -106,6 +106,8 @@ struct ProtoLogEntry {
 pub struct TargetMeta {
     /// Whether the target world's clock is currently paused.
     pub paused: bool,
+    /// Target world's scene clock in seconds (`Play::time`).
+    pub time: f32,
     /// Smoothed presentation frame rate in frames per second.
     pub fps: f32,
     /// Last frame evaluation time in milliseconds (GPU when clocked, else CPU).
@@ -480,11 +482,20 @@ impl ShellBridge {
         elapsed_ms: f32,
     ) {
         let now = clock::now();
-        let target_key = (origin == 0 && op == "param")
-            .then(|| {
-                crate::parse_request(request)
+        let target_key = (origin == 0)
+            .then(|| match op {
+                "param" => crate::parse_request(request)
                     .ok()
-                    .and_then(|(_, req)| req.get("name").and_then(Json::as_str).map(str::to_owned))
+                    .and_then(|(_, req)| req.get("name").and_then(Json::as_str).map(str::to_owned)),
+                "read" => crate::parse_request(request).ok().and_then(|(_, req)| {
+                    req.get("node")
+                        .or_else(|| req.get("output"))
+                        .or_else(|| req.get("input"))
+                        .and_then(Json::as_str)
+                        .map(str::to_owned)
+                }),
+                "pause" => Some("pause".to_owned()),
+                _ => None,
             })
             .flatten();
         let ok = extract_reply_error(response).is_none();
@@ -499,19 +510,11 @@ impl ShellBridge {
             0.0
         };
         let req_snip = compact_wire_snippet(request, 96);
-        let probe_snip = (op == "attention" && ok)
-            .then(|| {
-                serde_json::from_str::<Json>(response)
-                    .ok()
-                    .and_then(|v| v.get("ok").and_then(|r| r.get("probe")).cloned())
-                    .map(|p| compact_wire_snippet(&p.to_string(), 96))
-            })
-            .flatten();
-        let rep_snip = probe_snip.unwrap_or_else(|| compact_wire_snippet(response, 96));
+        let rep_snip = compact_wire_snippet(response, 96);
         let coalesced = if let (Some(key), Some(last)) =
             (target_key.as_ref(), self.proto_log.back_mut())
             && last.origin == 0
-            && last.op == "param"
+            && last.op == op
             && last.target_key.as_deref() == Some(key.as_str())
             && matches!((last.recorded_at, now), (Some(a), Some(b)) if b.since(a) <= SHELL_DRAG_COALESCE_WINDOW)
         {
@@ -659,6 +662,7 @@ impl ShellBridge {
         // 6. Execute any newly changed `to protocol` request(s) (typed `Rows<Struct>` or legacy `Rows<Int>` text).
         let mut mutated = false;
         let mut fast_param_only = true;
+        let mut any_write = false;
         if let Some(proto_out) = self.session.protocol_output_of(&report) {
             let lines: Vec<String> = match proto_out {
                 ProtocolOutput::Text(raw) => raw
@@ -683,7 +687,11 @@ impl ShellBridge {
                                 req.get("op").and_then(Json::as_str).map(str::to_owned)
                             })
                             .unwrap_or_else(|| "raw".to_owned());
-                        if op_name != "param" {
+                        let is_read_only = op_name == "read";
+                        if !is_read_only {
+                            any_write = true;
+                        }
+                        if op_name != "param" && !is_read_only {
                             fast_param_only = false;
                         }
                         let t0 = clock::now();
@@ -701,13 +709,15 @@ impl ShellBridge {
                         let ms = clock::since(t0).as_secs_f32() * 1000.0;
                         self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
                         last_reply = reply;
-                        mutated = true;
+                        if !is_read_only {
+                            mutated = true;
+                        }
                     }
                     if !last_reply.is_empty() {
                         self.last_proto_error = extract_reply_error(&last_reply);
                         let _ = self.session.feed_protocol_reply(&last_reply);
                     }
-                    if mutated {
+                    if any_write {
                         // Refresh projected Typed Fields promptly on the next step,
                         // without forcing 60 Hz thumbnail readbacks or full timing
                         // repacks during continuous scalar/color slider drags.

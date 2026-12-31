@@ -660,6 +660,27 @@ impl Play {
         self.said.push(format!("paused at {at:.3} s"));
     }
 
+    /// Sets the scene's clock to `seconds` (clamped at zero). When paused,
+    /// holds at `seconds` and schedules one stepped evaluation; when running,
+    /// rebases the live clock so playback continues smoothly from `seconds`.
+    pub fn seek(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
+        self.resting = false;
+        let at = seconds.max(0.0);
+        match &mut self.held {
+            Some(held) => {
+                *held = at;
+                self.step_pending = true;
+            }
+            None => {
+                self.began = (self.clock)() - at;
+            }
+        }
+        self.said.push(format!("seeked to {at:.3} s"));
+    }
+
     /// The currently previewed node (F6), if any.
     pub fn preview_node(&self) -> Option<&entelechy_graph::NodeId> {
         self.preview.as_ref()
