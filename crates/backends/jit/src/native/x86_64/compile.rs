@@ -27,7 +27,7 @@ use crate::layout::{
 };
 use crate::native::analysis::{
     RowInvariantPlan, collect_constants, collect_global_safe_ints, collect_row_invariant,
-    collect_types, pure_row_inv_functions, scalar_if_is_select_safe,
+    collect_types, count_value_uses, pure_row_inv_functions, scalar_if_is_select_safe,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::native::mem::CodeArena;
@@ -75,6 +75,7 @@ pub(crate) struct Fx<'a> {
     pub(crate) asm: &'a mut Asm,
     pub(crate) plan: RegPlan,
     pub(crate) types: Vec<Type>,
+    pub(crate) use_counts: Vec<u32>,
     pub(crate) fn_labels: &'a [Label],
     pub(crate) fn_reg_return: &'a [bool],
     pub(crate) fn_uses_work: &'a [bool],
@@ -128,6 +129,8 @@ pub(crate) struct SettledViewSlots {
     pub(crate) width_off: i32,
     pub(crate) height_off: i32,
     pub(crate) count_off: i32,
+    pub(crate) last_elem_off: i32,
+    pub(crate) needs_sample: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -144,6 +147,7 @@ pub(crate) struct LightViewSlots {
     pub(crate) words_off: i32,
     pub(crate) changed_bits_off: i32,
     pub(crate) count_off: i32,
+    pub(crate) last_elem_off: i32,
     pub(crate) element_off: i32,
     pub(crate) grid: Option<LightGridSlots>,
 }
@@ -459,6 +463,8 @@ fn compile_function(
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
+    let mut use_counts = vec![0u32; slots];
+    count_value_uses(&function.body, &function.results, &mut use_counts);
 
     let mut local_cursor = plan.local_bytes;
     let mut alloc_slot = |bytes: u32, align: u32| -> i32 {
@@ -566,13 +572,15 @@ fn compile_function(
     let mut settled_views = vec![None; module.manifest.inputs.len()];
     if kind == FnKind::Map && group_size.is_none() {
         let mut read_inputs = HashSet::new();
-        collect_read_inputs(&function.body, &mut read_inputs);
+        let mut sample_inputs = HashSet::new();
+        collect_read_inputs(&function.body, &mut read_inputs, &mut sample_inputs);
         for (i, slot) in settled_views.iter_mut().enumerate() {
             if read_inputs.contains(&(i as u32)) {
+                let needs_sample = sample_inputs.contains(&(i as u32));
                 *slot = Some(SettledViewSlots {
                     words_off: alloc_slot(8, 8),
-                    end_off: alloc_slot(8, 8),
-                    at_off: alloc_slot(8, 8),
+                    end_off: if needs_sample { alloc_slot(8, 8) } else { 0 },
+                    at_off: if needs_sample { alloc_slot(8, 8) } else { 0 },
                     element_off: alloc_slot(4, 4),
                     last_x_off: alloc_slot(4, 4),
                     last_y_off: alloc_slot(4, 4),
@@ -580,6 +588,8 @@ fn compile_function(
                     width_off: alloc_slot(4, 4),
                     height_off: alloc_slot(4, 4),
                     count_off: alloc_slot(4, 4),
+                    last_elem_off: alloc_slot(4, 4),
+                    needs_sample,
                 });
             }
         }
@@ -601,6 +611,7 @@ fn compile_function(
                 let words_off = alloc_slot(8, 8);
                 let changed_bits_off = alloc_slot(8, 8);
                 let count_off = alloc_slot(4, 4);
+                let last_elem_off = alloc_slot(4, 4);
                 let element_off = alloc_slot(4, 4);
                 let grid = float_at_inputs
                     .contains(&(i as u32))
@@ -615,6 +626,7 @@ fn compile_function(
                     words_off,
                     changed_bits_off,
                     count_off,
+                    last_elem_off,
                     element_off,
                     grid,
                 });
@@ -782,6 +794,7 @@ fn compile_function(
         asm,
         plan,
         types,
+        use_counts,
         fn_labels,
         fn_reg_return,
         fn_uses_work,
@@ -1209,6 +1222,9 @@ impl Fx<'_> {
             self.asm.add_ri(true, Reg::R15, out_bytes);
         }
         for v in self.settled_views.iter().flatten() {
+            if !v.needs_sample {
+                continue;
+            }
             self.asm.mov_rm(true, Reg::RAX, Reg::RSP, v.at_off);
             self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.element_off);
             self.asm.add_rr(true, Reg::RAX, Reg::RCX);
@@ -1239,6 +1255,8 @@ impl Fx<'_> {
             self.asm
                 .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_COUNT);
             self.asm.mov_mr(false, Reg::RSP, v.count_off, Reg::RAX);
+            self.asm.sub_ri(false, Reg::RAX, 1);
+            self.asm.mov_mr(false, Reg::RSP, v.last_elem_off, Reg::RAX);
 
             self.asm
                 .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_WIDTH);
@@ -1257,39 +1275,41 @@ impl Fx<'_> {
             self.asm.sub_ri(false, Reg::RDX, 1);
             self.asm.mov_mr(false, Reg::RSP, v.last_z_off, Reg::RDX);
 
-            // cz = umin(z, last_z)
-            self.asm.mov_rm(false, Reg::RAX, Reg::RSP, z_off);
-            self.asm.cmp_rr(false, Reg::RAX, Reg::RDX);
-            self.asm.cmov(false, Cc::A, Reg::RAX, Reg::RDX);
-            // row = (cz * height + umin(y, last_y)) * width
-            self.asm.mov_rm(false, Reg::RDX, Reg::RSP, v.height_off);
-            self.asm.imul_rr(false, Reg::RAX, Reg::RDX);
-            self.asm.mov_rm(false, Reg::RDX, Reg::RSP, y_off);
-            self.asm.cmp_rr(false, Reg::RDX, Reg::RCX);
-            self.asm.cmov(false, Cc::A, Reg::RDX, Reg::RCX);
-            self.asm.add_rr(false, Reg::RAX, Reg::RDX);
-            self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.width_off);
-            self.asm.imul_rr(false, Reg::RAX, Reg::RCX); // EAX = row
+            if v.needs_sample {
+                // cz = umin(z, last_z)
+                self.asm.mov_rm(false, Reg::RAX, Reg::RSP, z_off);
+                self.asm.cmp_rr(false, Reg::RAX, Reg::RDX);
+                self.asm.cmov(false, Cc::A, Reg::RAX, Reg::RDX);
+                // row = (cz * height + umin(y, last_y)) * width
+                self.asm.mov_rm(false, Reg::RDX, Reg::RSP, v.height_off);
+                self.asm.imul_rr(false, Reg::RAX, Reg::RDX);
+                self.asm.mov_rm(false, Reg::RDX, Reg::RSP, y_off);
+                self.asm.cmp_rr(false, Reg::RDX, Reg::RCX);
+                self.asm.cmov(false, Cc::A, Reg::RDX, Reg::RCX);
+                self.asm.add_rr(false, Reg::RAX, Reg::RDX);
+                self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.width_off);
+                self.asm.imul_rr(false, Reg::RAX, Reg::RCX); // EAX = row
 
-            // end_ptr = words + u64(row + last_x) * element_bytes
-            self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.last_x_off);
-            self.asm.mov_rr(false, Reg::RDX, Reg::RAX);
-            self.asm.add_rr(false, Reg::RDX, Reg::RCX);
-            self.asm.mov_rm(false, Reg::R11, Reg::RSP, v.element_off);
-            self.asm.imul_rr(true, Reg::RDX, Reg::R11);
-            self.asm.mov_rm(true, Reg::R11, Reg::RSP, v.words_off);
-            self.asm.add_rr(true, Reg::RDX, Reg::R11);
-            self.asm.mov_mr(true, Reg::RSP, v.end_off, Reg::RDX);
+                // end_ptr = words + u64(row + last_x) * element_bytes
+                self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.last_x_off);
+                self.asm.mov_rr(false, Reg::RDX, Reg::RAX);
+                self.asm.add_rr(false, Reg::RDX, Reg::RCX);
+                self.asm.mov_rm(false, Reg::R11, Reg::RSP, v.element_off);
+                self.asm.imul_rr(true, Reg::RDX, Reg::R11);
+                self.asm.mov_rm(true, Reg::R11, Reg::RSP, v.words_off);
+                self.asm.add_rr(true, Reg::RDX, Reg::R11);
+                self.asm.mov_mr(true, Reg::RSP, v.end_off, Reg::RDX);
 
-            // at_ptr = words + u64(row + umin(x0, last_x)) * element_bytes
-            self.asm.mov_rm(false, Reg::RDX, Reg::RSP, x0_off);
-            self.asm.cmp_rr(false, Reg::RDX, Reg::RCX);
-            self.asm.cmov(false, Cc::A, Reg::RDX, Reg::RCX);
-            self.asm.add_rr(false, Reg::RAX, Reg::RDX);
-            self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.element_off);
-            self.asm.imul_rr(true, Reg::RAX, Reg::RCX);
-            self.asm.add_rr(true, Reg::RAX, Reg::R11);
-            self.asm.mov_mr(true, Reg::RSP, v.at_off, Reg::RAX);
+                // at_ptr = words + u64(row + umin(x0, last_x)) * element_bytes
+                self.asm.mov_rm(false, Reg::RDX, Reg::RSP, x0_off);
+                self.asm.cmp_rr(false, Reg::RDX, Reg::RCX);
+                self.asm.cmov(false, Cc::A, Reg::RDX, Reg::RCX);
+                self.asm.add_rr(false, Reg::RAX, Reg::RDX);
+                self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.element_off);
+                self.asm.imul_rr(true, Reg::RAX, Reg::RCX);
+                self.asm.add_rr(true, Reg::RAX, Reg::R11);
+                self.asm.mov_mr(true, Reg::RSP, v.at_off, Reg::RAX);
+            }
         }
     }
 
@@ -1308,6 +1328,8 @@ impl Fx<'_> {
             self.asm
                 .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_COUNT);
             self.asm.mov_mr(false, Reg::RSP, v.count_off, Reg::RAX);
+            self.asm.sub_ri(false, Reg::RAX, 1);
+            self.asm.mov_mr(false, Reg::RSP, v.last_elem_off, Reg::RAX);
             self.asm
                 .mov_rm(false, Reg::RAX, Reg::R11, offsets::VIEW_BYTES);
             self.asm.mov_mr(false, Reg::RSP, v.element_off, Reg::RAX);
@@ -1483,10 +1505,183 @@ impl Fx<'_> {
     // -------------------------------------------------------------------------
 
     pub(crate) fn emit_block(&mut self, body: &[Instruction]) {
-        for inst in body {
-            self.record_constant(inst);
-            self.emit_inst(inst);
+        let mut i = 0;
+        while i < body.len() {
+            // Pattern A: `bitand = x & mask; cmp = (bitand == 0 | bitand != 0); if cmp { ... }`
+            // Fuses directly into 1-instruction `TEST` + `Jcc` (or `CMOV`/`SETcc`)!
+            if i + 2 < body.len()
+                && let Op::Binary(entelechy_ir::BinaryOp::BitAnd, bx, bm) = body[i].op
+                && self.use_counts[body[i].id.0 as usize] == 1
+                && self.plan.values[body[i].id.0 as usize].len() == 1
+                && self.use_counts[body[i + 1].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &body[i + 1])
+                && let Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } = &body[i + 2].op
+                && *condition == body[i + 1].id
+            {
+                let if_inst = &body[i + 2];
+                let dst_locs = self.plan.values[if_inst.id.0 as usize].clone();
+                let is_select = dst_locs.len() <= 4
+                    && scalar_if_is_select_safe(
+                        self.module,
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        self.target.features.fma,
+                    );
+                let select_ok = is_select
+                    && then.body.is_empty()
+                    && otherwise.body.is_empty()
+                    && dst_locs.len() == 1
+                    && !dst_locs[0].1.is_float();
+                if (!is_select || select_ok)
+                    && let Op::Binary(
+                        entelechy_ir::BinaryOp::Equal | entelechy_ir::BinaryOp::NotEqual,
+                        ca,
+                        cb,
+                    ) = body[i + 1].op
+                    && ((ca == body[i].id
+                        && self.plan.values[cb.0 as usize][0].0 == Loc::Const32(0))
+                        || (cb == body[i].id
+                            && self.plan.values[ca.0 as usize][0].0 == Loc::Const32(0)))
+                {
+                    self.record_constant(if_inst);
+                    let cc =
+                        ops::emit_compare_flags(self, &body[i + 1], Some((body[i].id, bx, bm)));
+                    self.emit_if_with_flags(cc, select_ok, then, otherwise, &dst_locs);
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // Pattern B: `cmp = (a < b | a == b | !x | ...); if cmp { ... }`
+            // Eliminates `SETcc` + `MOVZX` + `TEST` and branches/selects directly on `EFLAGS`!
+            if i + 1 < body.len()
+                && self.use_counts[body[i].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &body[i])
+                && let Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } = &body[i + 1].op
+                && *condition == body[i].id
+            {
+                let if_inst = &body[i + 1];
+                let dst_locs = self.plan.values[if_inst.id.0 as usize].clone();
+                let is_select = dst_locs.len() <= 4
+                    && scalar_if_is_select_safe(
+                        self.module,
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        self.target.features.fma,
+                    );
+                let select_ok = is_select
+                    && then.body.is_empty()
+                    && otherwise.body.is_empty()
+                    && dst_locs.len() == 1
+                    && !dst_locs[0].1.is_float();
+                if !is_select || select_ok {
+                    self.record_constant(if_inst);
+                    let cc = ops::emit_compare_flags(self, &body[i], None);
+                    self.emit_if_with_flags(cc, select_ok, then, otherwise, &dst_locs);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            self.record_constant(&body[i]);
+            self.emit_inst(&body[i]);
+            i += 1;
         }
+    }
+
+    fn emit_if_with_flags(
+        &mut self,
+        true_cc: Cc,
+        is_select: bool,
+        then: &entelechy_ir::Block,
+        otherwise: &entelechy_ir::Block,
+        dst_locs: &[(Loc, Lane)],
+    ) {
+        if is_select {
+            debug_assert!(then.body.is_empty() && otherwise.body.is_empty() && dst_locs.len() == 1);
+            let (d, lane) = dst_locs[0];
+            let t_loc = self.plan.values[then.result.0 as usize][0].0;
+            let e_loc = self.plan.values[otherwise.result.0 as usize][0].0;
+            let rd = regalloc::dst_gpr(d, Reg::RAX);
+            match (t_loc, e_loc) {
+                (Loc::Const32(1), Loc::Const32(0)) if !lane.is_wide() => {
+                    self.asm.setcc(true_cc, rd);
+                    self.asm.movzx_8(rd, rd);
+                    regalloc::commit_gpr(self.asm, d, rd, lane);
+                }
+                (Loc::Const32(0), Loc::Const32(1)) if !lane.is_wide() => {
+                    self.asm.setcc(true_cc.invert(), rd);
+                    self.asm.movzx_8(rd, rd);
+                    regalloc::commit_gpr(self.asm, d, rd, lane);
+                }
+                _ => {
+                    // Load `e_loc` into `RAX` and `t_loc` into `RCX` without clobbering `EFLAGS`!
+                    let load_keep_flags = |asm: &mut Asm, dst: Reg, loc: Loc, lane: Lane| match loc
+                    {
+                        Loc::Gpr(src) => {
+                            if dst != src || !lane.is_wide() {
+                                asm.mov_rr(lane.is_wide(), dst, src);
+                            }
+                        }
+                        Loc::Stack(off) => asm.mov_rm(lane.is_wide(), dst, Reg::RSP, off),
+                        Loc::Const32(bits) => asm.mov_imm32_keep_flags(dst, bits),
+                        Loc::Fpr(x) => {
+                            if lane.is_wide() {
+                                asm.movq_r_xmm(dst, x);
+                            } else {
+                                asm.movd_r_xmm(dst, x);
+                            }
+                        }
+                    };
+                    load_keep_flags(self.asm, Reg::RAX, e_loc, lane);
+                    let rt = match t_loc {
+                        Loc::Gpr(r) if r != Reg::RAX => r,
+                        _ => {
+                            load_keep_flags(self.asm, Reg::RCX, t_loc, lane);
+                            Reg::RCX
+                        }
+                    };
+                    self.asm.cmov(lane.is_wide(), true_cc, Reg::RAX, rt);
+                    store_gpr(self.asm, d, Reg::RAX, lane);
+                }
+            }
+            return;
+        }
+        let else_lbl = self.asm.label();
+        let join_lbl = self.asm.label();
+        self.asm.jcc(true_cc.invert(), else_lbl);
+
+        self.emit_block(&then.body);
+        let then_res = self.plan.values[then.result.0 as usize].clone();
+        let moves: Vec<_> = dst_locs
+            .iter()
+            .zip(&then_res)
+            .map(|(&(d, lane), &(s, _))| (d, s, lane))
+            .collect();
+        emit_parallel_moves(self.asm, &moves);
+        self.asm.jmp(join_lbl);
+
+        self.asm.bind(else_lbl);
+        self.emit_block(&otherwise.body);
+        let else_res = self.plan.values[otherwise.result.0 as usize].clone();
+        let moves: Vec<_> = dst_locs
+            .iter()
+            .zip(&else_res)
+            .map(|(&(d, lane), &(s, _))| (d, s, lane))
+            .collect();
+        emit_parallel_moves(self.asm, &moves);
+
+        self.asm.bind(join_lbl);
     }
 
     fn record_constant(&mut self, inst: &Instruction) {
@@ -2499,11 +2694,47 @@ impl Fx<'_> {
         self.loops.push((dst_locs.to_vec(), idx_loc));
 
         if let Some(u_block) = until {
-            self.emit_block(&u_block.body);
-            let (u_loc, u_lane) = self.plan.values[u_block.result.0 as usize][0];
-            let ru = regalloc::read_gpr(self.asm, u_loc, u_lane, Reg::RAX);
-            self.asm.test_rr(false, ru, ru);
-            self.asm.jcc(Cc::Ne, exit_lbl);
+            let ulen = u_block.body.len();
+            if ulen >= 2
+                && let Op::Binary(entelechy_ir::BinaryOp::BitAnd, bx, bm) =
+                    u_block.body[ulen - 2].op
+                && self.use_counts[u_block.body[ulen - 2].id.0 as usize] == 1
+                && self.plan.values[u_block.body[ulen - 2].id.0 as usize].len() == 1
+                && u_block.body[ulen - 1].id == u_block.result
+                && self.use_counts[u_block.body[ulen - 1].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &u_block.body[ulen - 1])
+                && let Op::Binary(
+                    entelechy_ir::BinaryOp::Equal | entelechy_ir::BinaryOp::NotEqual,
+                    ca,
+                    cb,
+                ) = u_block.body[ulen - 1].op
+                && ((ca == u_block.body[ulen - 2].id
+                    && self.plan.values[cb.0 as usize][0].0 == Loc::Const32(0))
+                    || (cb == u_block.body[ulen - 2].id
+                        && self.plan.values[ca.0 as usize][0].0 == Loc::Const32(0)))
+            {
+                self.emit_block(&u_block.body[..ulen - 2]);
+                let cc = ops::emit_compare_flags(
+                    self,
+                    &u_block.body[ulen - 1],
+                    Some((u_block.body[ulen - 2].id, bx, bm)),
+                );
+                self.asm.jcc(cc, exit_lbl);
+            } else if ulen >= 1
+                && u_block.body[ulen - 1].id == u_block.result
+                && self.use_counts[u_block.body[ulen - 1].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &u_block.body[ulen - 1])
+            {
+                self.emit_block(&u_block.body[..ulen - 1]);
+                let cc = ops::emit_compare_flags(self, &u_block.body[ulen - 1], None);
+                self.asm.jcc(cc, exit_lbl);
+            } else {
+                self.emit_block(&u_block.body);
+                let (u_loc, u_lane) = self.plan.values[u_block.result.0 as usize][0];
+                let ru = regalloc::read_gpr(self.asm, u_loc, u_lane, Reg::RAX);
+                self.asm.test_rr(false, ru, ru);
+                self.asm.jcc(Cc::Ne, exit_lbl);
+            }
         }
 
         self.emit_block(&body.body);
@@ -2912,20 +3143,30 @@ fn function_needs_scratch(module: &Module, body: &[Instruction], types: &[Type])
     false
 }
 
-fn collect_read_inputs(body: &[Instruction], out: &mut HashSet<u32>) {
+fn collect_read_inputs(
+    body: &[Instruction],
+    out: &mut HashSet<u32>,
+    sample_inputs: &mut HashSet<u32>,
+) {
     for inst in body {
         match &inst.op {
-            Op::Sample(i)
-            | Op::At(i, _)
-            | Op::Count(i)
-            | Op::Size(i)
-            | Op::Part { input: i, .. } => {
+            Op::Sample(i) => {
+                out.insert(*i);
+                sample_inputs.insert(*i);
+            }
+            Op::Part { input: i, at, .. } => {
+                out.insert(*i);
+                if at.is_none() {
+                    sample_inputs.insert(*i);
+                }
+            }
+            Op::At(i, _) | Op::Count(i) | Op::Size(i) => {
                 out.insert(*i);
             }
             _ => {}
         }
         inst.op
-            .for_each_block(|b| collect_read_inputs(&b.body, out));
+            .for_each_block(|b| collect_read_inputs(&b.body, out, sample_inputs));
     }
 }
 

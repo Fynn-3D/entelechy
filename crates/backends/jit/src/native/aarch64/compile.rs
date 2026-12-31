@@ -92,6 +92,9 @@ pub(crate) struct Fx<'a> {
     pub(crate) settled_views: Vec<Option<SettledViewSlots>>,
     /// Light views for `Scan` / `Function` inputs (`words, count, element, changed_bits`).
     pub(crate) light_views: Vec<Option<LightViewSlots>>,
+    /// Module-wide pinned hot input whose `words` pointer lives permanently in `X21`
+    /// across entry and all helper functions (when `module.manifest.params.is_empty()`).
+    pub(crate) pinned_hot_input: Option<u32>,
 
     /// Work budget tracking (`count_off, next_off, seen_off` as SP offsets).
     pub(crate) budget: Option<u32>,
@@ -124,19 +127,24 @@ pub(crate) struct CoordSlots {
     pub(crate) z_off: i32,
 }
 
-/// Stack slots storing a hoisted read-only view for `Kind::Map`.
+/// Stack slots (and optional pinned callee-saved registers) storing a hoisted
+/// read-only view for `Kind::Map`.
 #[derive(Clone, Copy)]
 pub(crate) struct SettledViewSlots {
-    pub(crate) words_off: i32,   // u64
-    pub(crate) end_off: i32,     // u64
-    pub(crate) at_off: i32,      // u64
-    pub(crate) element_off: i32, // u32
-    pub(crate) last_x_off: i32,  // u32
-    pub(crate) last_y_off: i32,  // u32
-    pub(crate) last_z_off: i32,  // u32
-    pub(crate) width_off: i32,   // u32
-    pub(crate) height_off: i32,  // u32
-    pub(crate) count_off: i32,   // u32
+    pub(crate) words_off: i32,             // u64
+    pub(crate) end_off: i32,               // u64 (used only when `needs_sample`)
+    pub(crate) at_off: i32,                // u64 (used only when `needs_sample`)
+    pub(crate) element_off: i32,           // u32
+    pub(crate) last_x_off: i32,            // u32
+    pub(crate) last_y_off: i32,            // u32
+    pub(crate) last_z_off: i32,            // u32
+    pub(crate) width_off: i32,             // u32
+    pub(crate) height_off: i32,            // u32
+    pub(crate) count_off: i32,             // u32
+    pub(crate) last_elem_off: i32,         // u32 (`count - 1`)
+    pub(crate) needs_sample: bool,         // true when `Op::Sample` or `Part{at:None}` uses it
+    pub(crate) words_reg: Option<Reg>,     // optional pinned callee-saved GPR for `words`
+    pub(crate) last_elem_reg: Option<Reg>, // optional pinned callee-saved GPR for `count - 1`
 }
 
 /// Optional 2D/3D grid bounds hoisted into a [`LightViewSlots`].
@@ -150,13 +158,18 @@ pub(crate) struct LightGridSlots {
 }
 
 /// Compact hoisted view for `Kind::Scan` / looping `Kind::Function`.
+/// Only fields actually used by the function are allocated and loaded.
 #[derive(Clone, Copy)]
 pub(crate) struct LightViewSlots {
-    pub(crate) words_off: i32,        // u64
-    pub(crate) changed_bits_off: i32, // u64
-    pub(crate) count_off: i32,        // u32
-    pub(crate) element_off: i32,      // u32
+    pub(crate) words_off: Option<i32>,        // u64
+    pub(crate) changed_bits_off: Option<i32>, // u64
+    pub(crate) count_off: Option<i32>,        // u32
+    pub(crate) last_elem_off: Option<i32>,    // u32 (`count - 1`)
+    pub(crate) element_off: Option<i32>,      // u32
     pub(crate) grid: Option<LightGridSlots>,
+    pub(crate) words_reg: Option<Reg>, // optional pinned callee-saved GPR for `words`
+    pub(crate) last_elem_reg: Option<Reg>, // optional pinned callee-saved GPR for `count - 1`
+    pub(crate) changed_bits_reg: Option<Reg>, // optional pinned callee-saved GPR for `changed_bits`
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +245,7 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
 
     let mut asm = if aot { Asm::new_aot() } else { Asm::new() };
     let fn_labels: Vec<Label> = (0..module.functions.len()).map(|_| asm.label()).collect();
+    let pinned_hot_input = choose_module_pinned_input(module);
 
     let mut measured = frame::Measured {
         functions: Vec::with_capacity(module.functions.len()),
@@ -259,6 +273,7 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
             &fn_clobbers,
             max_stride,
             None,
+            pinned_hot_input,
         )?;
         // Include incoming argument registers written by `emit_call` before `BL`.
         let mut mask = stats.clobbered;
@@ -337,6 +352,7 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
         &fn_clobbers,
         max_stride,
         entry_row_inv.as_ref(),
+        pinned_hot_input,
     )?;
     measured.entry = entry_stats.frame_bytes;
     elided_checks += entry_stats.elided_checks;
@@ -360,6 +376,7 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
             &fn_clobbers,
             max_stride,
             None,
+            pinned_hot_input,
         )?;
         measured.init = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -387,6 +404,7 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
             &fn_clobbers,
             max_stride,
             None,
+            pinned_hot_input,
         )?;
         measured.merge = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -449,8 +467,40 @@ fn compile_function(
     fn_clobbers: &[ClobberMask],
     max_stride: usize,
     row_inv: Option<&RowInvariantPlan>,
+    pinned_hot_input: Option<u32>,
 ) -> Result<FnStats, String> {
-    let free_x21 = module.manifest.params.is_empty();
+    let slots = function.slot_count();
+    let mut types = vec![Type::Float; slots];
+    collect_types(&function.body, &mut types);
+
+    // Pre-scan input port access weights & exact per-field needs so we never
+    // waste prologue loads/stores on unused view fields and can pin hot views
+    // into spare callee-saved GPRs without stealing registers from `regalloc`.
+    let n_inputs = module.manifest.inputs.len();
+    let mut input_weights = vec![0u32; n_inputs];
+    let mut put_weights = vec![0u32; n_inputs];
+    let mut sample_inputs = HashSet::new();
+    let mut float_at_inputs = HashSet::new();
+    let mut count_inputs = HashSet::new();
+    let mut int_at_inputs = HashSet::new();
+    collect_weighted_input_accesses(
+        &function.body,
+        &types,
+        0,
+        &mut input_weights,
+        &mut put_weights,
+        &mut sample_inputs,
+        &mut float_at_inputs,
+        &mut count_inputs,
+        &mut int_at_inputs,
+    );
+    let is_group_map = matches!(
+        (kind, module.manifest.mode),
+        (FnKind::Map, Mode::Group { .. })
+    );
+    let has_loop = body_has_loop(&function.body);
+
+    let free_x21 = module.manifest.params.is_empty() && pinned_hot_input.is_none();
     let free_x22 = matches!(kind, FnKind::Function(idx) if fn_reg_return[idx]);
     let mut plan = regalloc::allocate(
         module,
@@ -461,9 +511,6 @@ fn compile_function(
         free_x21,
         free_x22,
     );
-    let slots = function.slot_count();
-    let mut types = vec![Type::Float; slots];
-    collect_types(&function.body, &mut types);
     let mut use_counts = vec![0u32; slots];
     count_value_uses(&function.body, &function.results, &mut use_counts);
 
@@ -573,16 +620,42 @@ fn compile_function(
         }
     });
 
+    // Collect already-unused callee-saved GPRs left over by `regalloc` for
+    // pinning hot view pointers in `Map`, `Scan`, and looping helper functions
+    // (where 1 prologue save/restore is amortized over the loop, with zero spills!).
+    let mut free_pin_regs: Vec<Reg> = Vec::new();
+    if (matches!(kind, FnKind::Map | FnKind::Scan) && !is_group_map)
+        || (matches!(kind, FnKind::Function(_)) && has_loop)
+    {
+        for &r in regalloc::CALLEE_GPRS.iter().rev() {
+            if !plan.used_callee_gprs.contains(&r) {
+                free_pin_regs.push(r);
+            }
+        }
+        if free_x21 && !plan.used_callee_gprs.contains(&Reg::X21) {
+            free_pin_regs.push(Reg::X21);
+        }
+        if free_x22 && !plan.used_callee_gprs.contains(&Reg::X22) {
+            free_pin_regs.push(Reg::X22);
+        }
+    }
+    let mut pinned_view_regs: Vec<Reg> = Vec::new();
+
+    // Rank inputs by descending weighted access count for register pinning.
+    let mut ranked_inputs: Vec<usize> = (0..n_inputs).filter(|&i| input_weights[i] > 0).collect();
+    ranked_inputs.sort_by(|&a, &b| input_weights[b].cmp(&input_weights[a]).then(a.cmp(&b)));
+
     // Settled views for Map (non-group) inputs that are read in the entry body.
-    let mut settled_views = vec![None; module.manifest.inputs.len()];
+    let mut settled_views = vec![None; n_inputs];
     if kind == FnKind::Map && group_size.is_none() {
         let mut read_inputs = HashSet::new();
         collect_read_inputs(&function.body, &mut read_inputs);
         for (i, slot) in settled_views.iter_mut().enumerate() {
             if read_inputs.contains(&(i as u32)) {
+                let needs_sample = sample_inputs.contains(&(i as u32));
                 let words_off = alloc_slot(8, 8);
-                let end_off = alloc_slot(8, 8);
-                let at_off = alloc_slot(8, 8);
+                let end_off = if needs_sample { alloc_slot(8, 8) } else { 0 };
+                let at_off = if needs_sample { alloc_slot(8, 8) } else { 0 };
                 let element_off = alloc_slot(4, 4);
                 let last_x_off = alloc_slot(4, 4);
                 let last_y_off = alloc_slot(4, 4);
@@ -590,6 +663,7 @@ fn compile_function(
                 let width_off = alloc_slot(4, 4);
                 let height_off = alloc_slot(4, 4);
                 let count_off = alloc_slot(4, 4);
+                let last_elem_off = alloc_slot(4, 4);
                 *slot = Some(SettledViewSlots {
                     words_off,
                     end_off,
@@ -601,45 +675,133 @@ fn compile_function(
                     width_off,
                     height_off,
                     count_off,
+                    last_elem_off,
+                    needs_sample,
+                    words_reg: None,
+                    last_elem_reg: None,
                 });
+            }
+        }
+        // Pin hottest `words` pointers first (skipping `pinned_hot_input`, already in `X21`),
+        // then hottest `last_elem` bounds into any remaining free callee-saved GPRs.
+        for &i in &ranked_inputs {
+            if pinned_hot_input == Some(i as u32) {
+                continue;
+            }
+            if input_weights[i] >= 2
+                && let Some(sv) = settled_views[i].as_mut()
+                && let Some(r) = free_pin_regs.pop()
+            {
+                sv.words_reg = Some(r);
+                pinned_view_regs.push(r);
+            }
+        }
+        for &i in &ranked_inputs {
+            if input_weights[i] >= 4
+                && let Some(sv) = settled_views[i].as_mut()
+                && let Some(r) = free_pin_regs.pop()
+            {
+                sv.last_elem_reg = Some(r);
+                pinned_view_regs.push(r);
             }
         }
     }
 
     // Light views for Scan & looping/multi-access Function inputs.
-    let mut light_views = vec![None; module.manifest.inputs.len()];
+    // Only allocate & hoist fields actually referenced by this function.
+    let mut light_views = vec![None; n_inputs];
     if matches!(kind, FnKind::Scan | FnKind::Function(_)) {
-        let mut input_uses = vec![0u32; module.manifest.inputs.len()];
-        let mut float_at_inputs = HashSet::new();
-        collect_input_access_counts(
-            &function.body,
-            &types,
-            &mut input_uses,
-            &mut float_at_inputs,
-        );
-        let hoist_all = kind == FnKind::Scan || body_has_loop(&function.body);
+        let hoist_all = kind == FnKind::Scan || has_loop;
         for (i, slot) in light_views.iter_mut().enumerate() {
-            if input_uses[i] > 0 && (hoist_all || input_uses[i] >= 3) {
-                let words_off = alloc_slot(8, 8);
-                let changed_bits_off = alloc_slot(8, 8);
-                let count_off = alloc_slot(4, 4);
-                let element_off = alloc_slot(4, 4);
-                let grid = float_at_inputs
-                    .contains(&(i as u32))
-                    .then(|| LightGridSlots {
-                        width_off: alloc_slot(4, 4),
-                        height_off: alloc_slot(4, 4),
-                        last_x_off: alloc_slot(4, 4),
-                        last_y_off: alloc_slot(4, 4),
-                        last_z_off: alloc_slot(4, 4),
-                    });
+            if input_weights[i] > 0 && (hoist_all || input_weights[i] >= 3) {
+                let port = &module.manifest.inputs[i];
+                let static_pow2 = port
+                    .ty
+                    .schema
+                    .uniform_encoding()
+                    .map(|enc| (port.ty.schema.value_words() * enc.bytes()) as u32)
+                    .is_some_and(|b| b.is_power_of_two() && b <= 16);
+                let is_mem = module.manifest.memories.contains(&port.name);
+                let needs_words = pinned_hot_input != Some(i as u32)
+                    && (int_at_inputs.contains(&(i as u32))
+                        || float_at_inputs.contains(&(i as u32))
+                        || sample_inputs.contains(&(i as u32))
+                        || put_weights[i] > 0);
+                let needs_changed = is_mem && put_weights[i] > 0;
+                let needs_count = count_inputs.contains(&(i as u32));
+                let needs_last_elem = int_at_inputs.contains(&(i as u32)) || put_weights[i] > 0;
+                let needs_elem = !static_pow2
+                    && (int_at_inputs.contains(&(i as u32))
+                        || float_at_inputs.contains(&(i as u32))
+                        || sample_inputs.contains(&(i as u32))
+                        || put_weights[i] > 0);
+                let needs_grid = float_at_inputs.contains(&(i as u32));
+                if !(needs_words
+                    || needs_changed
+                    || needs_count
+                    || needs_last_elem
+                    || needs_elem
+                    || needs_grid)
+                {
+                    continue;
+                }
+                let words_off = needs_words.then(|| alloc_slot(8, 8));
+                let changed_bits_off = needs_changed.then(|| alloc_slot(8, 8));
+                let count_off = needs_count.then(|| alloc_slot(4, 4));
+                let last_elem_off = needs_last_elem.then(|| alloc_slot(4, 4));
+                let element_off = needs_elem.then(|| alloc_slot(4, 4));
+                let grid = needs_grid.then(|| LightGridSlots {
+                    width_off: alloc_slot(4, 4),
+                    height_off: alloc_slot(4, 4),
+                    last_x_off: alloc_slot(4, 4),
+                    last_y_off: alloc_slot(4, 4),
+                    last_z_off: alloc_slot(4, 4),
+                });
                 *slot = Some(LightViewSlots {
                     words_off,
                     changed_bits_off,
                     count_off,
+                    last_elem_off,
                     element_off,
                     grid,
+                    words_reg: None,
+                    last_elem_reg: None,
+                    changed_bits_reg: None,
                 });
+            }
+        }
+        // Pin hottest non-X21 `words`, `last_elem`, and `changed_bits` into unused callee GPRs.
+        for &i in &ranked_inputs {
+            if pinned_hot_input == Some(i as u32) {
+                continue;
+            }
+            if input_weights[i] >= 2
+                && let Some(lv) = light_views[i].as_mut()
+                && lv.words_off.is_some()
+                && let Some(r) = free_pin_regs.pop()
+            {
+                lv.words_reg = Some(r);
+                pinned_view_regs.push(r);
+            }
+        }
+        for &i in &ranked_inputs {
+            if input_weights[i] >= 4
+                && let Some(lv) = light_views[i].as_mut()
+                && lv.last_elem_off.is_some()
+                && let Some(r) = free_pin_regs.pop()
+            {
+                lv.last_elem_reg = Some(r);
+                pinned_view_regs.push(r);
+            }
+        }
+        for &i in &ranked_inputs {
+            if put_weights[i] >= 4
+                && let Some(lv) = light_views[i].as_mut()
+                && lv.changed_bits_off.is_some()
+                && let Some(r) = free_pin_regs.pop()
+            {
+                lv.changed_bits_reg = Some(r);
+                pinned_view_regs.push(r);
             }
         }
     }
@@ -744,6 +906,11 @@ fn compile_function(
             saved_gprs.push(r);
         }
     }
+    for &r in &pinned_view_regs {
+        if !saved_gprs.contains(&r) {
+            saved_gprs.push(r);
+        }
+    }
     let saved_fprs: Vec<VReg> = plan.used_callee_fprs.clone();
     let save_fp_lr = !matches!(kind, FnKind::Function(_)) || plan.has_calls;
 
@@ -777,7 +944,11 @@ fn compile_function(
     if !matches!(kind, FnKind::Function(_)) {
         asm.mov(true, Reg::X19, Reg::X0);
         asm.ldr(true, Reg::X20, Reg::X19, offsets::VIEWS);
-        if !free_x21 {
+        if let Some(hot_i) = pinned_hot_input {
+            let off = (hot_i as i64) * offsets::VIEW_SIZE;
+            asm.add_signed_imm(true, Reg::X16, Reg::X20, off, Reg::X17);
+            asm.ldr(true, Reg::X21, Reg::X16, offsets::VIEW_WORDS);
+        } else if !free_x21 {
             asm.ldr(true, Reg::X21, Reg::X19, offsets::PARAMS);
         }
     }
@@ -809,6 +980,7 @@ fn compile_function(
         direct_args,
         settled_views,
         light_views,
+        pinned_hot_input,
         budget,
         work_slots,
         group: group_slots,
@@ -1320,6 +1492,9 @@ impl<'a> Fx<'a> {
                 .add_signed_imm(true, Reg::X22, Reg::X22, i64::from(out_bytes), Reg::X16);
         }
         for v in self.settled_views.iter().flatten() {
+            if !v.needs_sample {
+                continue;
+            }
             self.asm.ldr(true, Reg::X0, Reg::SP, v.at_off);
             self.asm.ldr(false, Reg::X1, Reg::SP, v.element_off);
             self.asm.add_uxtw(Reg::X0, Reg::X0, Reg::X1);
@@ -1351,11 +1526,21 @@ impl<'a> Fx<'a> {
             self.asm.ldr(false, Reg::X11, Reg::X6, offsets::VIEW_DEPTH);
             self.asm.ldr(false, Reg::X12, Reg::X6, offsets::VIEW_COUNT);
 
-            self.asm.str(true, Reg::X7, Reg::SP, v.words_off);
+            if let Some(wr) = v.words_reg {
+                self.asm.mov(true, wr, Reg::X7);
+            } else {
+                self.asm.str(true, Reg::X7, Reg::SP, v.words_off);
+            }
             self.asm.str(false, Reg::X8, Reg::SP, v.element_off);
             self.asm.str(false, Reg::X9, Reg::SP, v.width_off);
             self.asm.str(false, Reg::X10, Reg::SP, v.height_off);
             self.asm.str(false, Reg::X12, Reg::SP, v.count_off);
+            if let Some(lr) = v.last_elem_reg {
+                self.asm.sub_imm(false, lr, Reg::X12, 1);
+            } else {
+                self.asm.sub_imm(false, Reg::X12, Reg::X12, 1);
+                self.asm.str(false, Reg::X12, Reg::SP, v.last_elem_off);
+            }
 
             // last_x = width - 1, last_y = height - 1, last_z = depth - 1
             self.asm.sub_imm(false, Reg::X13, Reg::X9, 1);
@@ -1365,29 +1550,31 @@ impl<'a> Fx<'a> {
             self.asm.str(false, Reg::X14, Reg::SP, v.last_y_off);
             self.asm.str(false, Reg::X15, Reg::SP, v.last_z_off);
 
-            // cz = umin(z, last_z), cy = umin(y, last_y)
-            self.asm.cmp(false, z_reg, Reg::X15);
-            self.asm.csel(false, Reg::X15, z_reg, Reg::X15, Cond::Lo);
-            self.asm.cmp(false, y_reg, Reg::X14);
-            self.asm.csel(false, Reg::X14, y_reg, Reg::X14, Cond::Lo);
+            if v.needs_sample {
+                // cz = umin(z, last_z), cy = umin(y, last_y)
+                self.asm.cmp(false, z_reg, Reg::X15);
+                self.asm.csel(false, Reg::X15, z_reg, Reg::X15, Cond::Lo);
+                self.asm.cmp(false, y_reg, Reg::X14);
+                self.asm.csel(false, Reg::X14, y_reg, Reg::X14, Cond::Lo);
 
-            // row = (cz * height + cy) * width
-            self.asm.madd(false, Reg::X14, Reg::X15, Reg::X10, Reg::X14);
-            self.asm.mul(false, Reg::X14, Reg::X14, Reg::X9);
+                // row = (cz * height + cy) * width
+                self.asm.madd(false, Reg::X14, Reg::X15, Reg::X10, Reg::X14);
+                self.asm.mul(false, Reg::X14, Reg::X14, Reg::X9);
 
-            // end_ptr = words + u64((row + last_x) * element_bytes)
-            self.asm.add(false, Reg::X15, Reg::X14, Reg::X13);
-            self.asm.umull(Reg::X15, Reg::X15, Reg::X8);
-            self.asm.add(true, Reg::X15, Reg::X7, Reg::X15);
-            self.asm.str(true, Reg::X15, Reg::SP, v.end_off);
+                // end_ptr = words + u64((row + last_x) * element_bytes)
+                self.asm.add(false, Reg::X15, Reg::X14, Reg::X13);
+                self.asm.umull(Reg::X15, Reg::X15, Reg::X8);
+                self.asm.add(true, Reg::X15, Reg::X7, Reg::X15);
+                self.asm.str(true, Reg::X15, Reg::SP, v.end_off);
 
-            // at_ptr = words + u64((row + umin(x0, last_x)) * element_bytes)
-            self.asm.cmp(false, x0_reg, Reg::X13);
-            self.asm.csel(false, Reg::X13, x0_reg, Reg::X13, Cond::Lo);
-            self.asm.add(false, Reg::X13, Reg::X14, Reg::X13);
-            self.asm.umull(Reg::X13, Reg::X13, Reg::X8);
-            self.asm.add(true, Reg::X13, Reg::X7, Reg::X13);
-            self.asm.str(true, Reg::X13, Reg::SP, v.at_off);
+                // at_ptr = words + u64((row + umin(x0, last_x)) * element_bytes)
+                self.asm.cmp(false, x0_reg, Reg::X13);
+                self.asm.csel(false, Reg::X13, x0_reg, Reg::X13, Cond::Lo);
+                self.asm.add(false, Reg::X13, Reg::X14, Reg::X13);
+                self.asm.umull(Reg::X13, Reg::X13, Reg::X8);
+                self.asm.add(true, Reg::X13, Reg::X7, Reg::X13);
+                self.asm.str(true, Reg::X13, Reg::SP, v.at_off);
+            }
         }
     }
 
@@ -1400,15 +1587,35 @@ impl<'a> Fx<'a> {
             // `Op::Arg` values in `X10..X15` / `X23..X28` are never clobbered.
             self.asm
                 .add_signed_imm(true, Reg::X0, Reg::X20, view_byte_off, Reg::X16);
-            self.asm.ldr(true, Reg::X1, Reg::X0, offsets::VIEW_WORDS);
-            self.asm
-                .ldr(true, Reg::X2, Reg::X0, offsets::VIEW_CHANGED_BITS);
-            self.asm.ldr(false, Reg::X3, Reg::X0, offsets::VIEW_COUNT);
-            self.asm.ldr(false, Reg::X4, Reg::X0, offsets::VIEW_BYTES);
-            self.asm.str(true, Reg::X1, Reg::SP, v.words_off);
-            self.asm.str(true, Reg::X2, Reg::SP, v.changed_bits_off);
-            self.asm.str(false, Reg::X3, Reg::SP, v.count_off);
-            self.asm.str(false, Reg::X4, Reg::SP, v.element_off);
+            if let Some(wr) = v.words_reg {
+                self.asm.ldr(true, wr, Reg::X0, offsets::VIEW_WORDS);
+            } else if let Some(off) = v.words_off {
+                self.asm.ldr(true, Reg::X1, Reg::X0, offsets::VIEW_WORDS);
+                self.asm.str(true, Reg::X1, Reg::SP, off);
+            }
+            if let Some(cr) = v.changed_bits_reg {
+                self.asm.ldr(true, cr, Reg::X0, offsets::VIEW_CHANGED_BITS);
+            } else if let Some(off) = v.changed_bits_off {
+                self.asm
+                    .ldr(true, Reg::X2, Reg::X0, offsets::VIEW_CHANGED_BITS);
+                self.asm.str(true, Reg::X2, Reg::SP, off);
+            }
+            if v.count_off.is_some() || v.last_elem_off.is_some() || v.last_elem_reg.is_some() {
+                self.asm.ldr(false, Reg::X3, Reg::X0, offsets::VIEW_COUNT);
+                if let Some(off) = v.count_off {
+                    self.asm.str(false, Reg::X3, Reg::SP, off);
+                }
+                if let Some(lr) = v.last_elem_reg {
+                    self.asm.sub_imm(false, lr, Reg::X3, 1);
+                } else if let Some(off) = v.last_elem_off {
+                    self.asm.sub_imm(false, Reg::X3, Reg::X3, 1);
+                    self.asm.str(false, Reg::X3, Reg::SP, off);
+                }
+            }
+            if let Some(off) = v.element_off {
+                self.asm.ldr(false, Reg::X4, Reg::X0, offsets::VIEW_BYTES);
+                self.asm.str(false, Reg::X4, Reg::SP, off);
+            }
             if let Some(g) = v.grid {
                 self.asm.ldr(false, Reg::X1, Reg::X0, offsets::VIEW_WIDTH);
                 self.asm.ldr(false, Reg::X2, Reg::X0, offsets::VIEW_HEIGHT);
@@ -1695,10 +1902,28 @@ impl<'a> Fx<'a> {
                     self.asm.fcsel(lane.is_wide(), vd, vt, ve, true_cond);
                     regalloc::commit_fpr(self.asm, d, vd, lane);
                 } else {
-                    let rt = regalloc::read_gpr(self.asm, tr[k].0, lane, Reg::X0);
-                    let re = regalloc::read_gpr(self.asm, er[k].0, lane, Reg::X1);
                     let rd = regalloc::dst_gpr(d, Reg::X2);
-                    self.asm.csel(lane.is_wide(), rd, rt, re, true_cond);
+                    match (tr[k].0, er[k].0) {
+                        (Loc::Const32(1), Loc::Const32(0)) => {
+                            self.asm.cset(lane.is_wide(), rd, true_cond);
+                        }
+                        (Loc::Const32(0), Loc::Const32(1)) => {
+                            self.asm.cset(lane.is_wide(), rd, true_cond.invert());
+                        }
+                        (t_loc, e_loc) => {
+                            let rt = if t_loc == Loc::Const32(0) {
+                                Reg::XZR
+                            } else {
+                                regalloc::read_gpr(self.asm, t_loc, lane, Reg::X0)
+                            };
+                            let re = if e_loc == Loc::Const32(0) {
+                                Reg::XZR
+                            } else {
+                                regalloc::read_gpr(self.asm, e_loc, lane, Reg::X1)
+                            };
+                            self.asm.csel(lane.is_wide(), rd, rt, re, true_cond);
+                        }
+                    }
                     regalloc::commit_gpr(self.asm, d, rd, lane);
                 }
             }
@@ -1956,10 +2181,28 @@ impl<'a> Fx<'a> {
                             self.asm.fcsel(lane.is_wide(), vd, vt, ve, Cond::Ne);
                             regalloc::commit_fpr(self.asm, d, vd, lane);
                         } else {
-                            let rt = regalloc::read_gpr(self.asm, tr[k].0, lane, Reg::X0);
-                            let re = regalloc::read_gpr(self.asm, er[k].0, lane, Reg::X1);
                             let rd = regalloc::dst_gpr(d, Reg::X2);
-                            self.asm.csel(lane.is_wide(), rd, rt, re, Cond::Ne);
+                            match (tr[k].0, er[k].0) {
+                                (Loc::Const32(1), Loc::Const32(0)) => {
+                                    self.asm.cset(lane.is_wide(), rd, Cond::Ne);
+                                }
+                                (Loc::Const32(0), Loc::Const32(1)) => {
+                                    self.asm.cset(lane.is_wide(), rd, Cond::Eq);
+                                }
+                                (t_loc, e_loc) => {
+                                    let rt = if t_loc == Loc::Const32(0) {
+                                        Reg::XZR
+                                    } else {
+                                        regalloc::read_gpr(self.asm, t_loc, lane, Reg::X0)
+                                    };
+                                    let re = if e_loc == Loc::Const32(0) {
+                                        Reg::XZR
+                                    } else {
+                                        regalloc::read_gpr(self.asm, e_loc, lane, Reg::X1)
+                                    };
+                                    self.asm.csel(lane.is_wide(), rd, rt, re, Cond::Ne);
+                                }
+                            }
                             regalloc::commit_gpr(self.asm, d, rd, lane);
                         }
                     }
@@ -2197,8 +2440,10 @@ impl<'a> Fx<'a> {
             Op::Count(input) => {
                 if let Some(sv) = self.settled_views[*input as usize] {
                     self.asm.ldr(false, Reg::X0, Reg::SP, sv.count_off);
-                } else if let Some(lv) = self.light_views[*input as usize] {
-                    self.asm.ldr(false, Reg::X0, Reg::SP, lv.count_off);
+                } else if let Some(off) =
+                    self.light_views[*input as usize].and_then(|lv| lv.count_off)
+                {
+                    self.asm.ldr(false, Reg::X0, Reg::SP, off);
                 } else {
                     self.load_view_ptr(Reg::X1, *input);
                     self.asm.ldr(false, Reg::X0, Reg::X1, offsets::VIEW_COUNT);
@@ -2618,7 +2863,6 @@ impl<'a> Fx<'a> {
                     .then_some((lo, span as usize))
             });
 
-        load_gpr(self.asm, Reg::X0, s_loc, s_lane);
         if let Some((lo, span)) = dense_bounds {
             let jt_lbl = self.asm.label();
             let mut entries = vec![default_lbl; span];
@@ -2627,33 +2871,39 @@ impl<'a> Fx<'a> {
             }
             self.jump_tables.push((jt_lbl, entries));
 
-            if lo != 0 {
+            let r_idx = if lo == 0 {
+                regalloc::read_gpr(self.asm, s_loc, s_lane, Reg::X0)
+            } else {
+                load_gpr(self.asm, Reg::X0, s_loc, s_lane);
                 if (0..4096).contains(&lo) {
                     self.asm.sub_imm(false, Reg::X0, Reg::X0, lo as u32);
                 } else {
                     self.asm.mov_imm32(Reg::X1, lo as u32);
                     self.asm.sub(false, Reg::X0, Reg::X0, Reg::X1);
                 }
-            }
+                Reg::X0
+            };
             if span < 4096 {
-                self.asm.cmp_imm(false, Reg::X0, span as u32);
+                self.asm.cmp_imm(false, r_idx, span as u32);
             } else {
                 self.asm.mov_imm32(Reg::X2, span as u32);
-                self.asm.cmp(false, Reg::X0, Reg::X2);
+                self.asm.cmp(false, r_idx, Reg::X2);
             }
             self.asm.b_cond(Cond::Hs, default_lbl);
-            self.asm.uxtw(Reg::X0, Reg::X0);
             self.asm.adr(Reg::X17, jt_lbl);
-            self.asm.ldrsw_reg_lsl2(Reg::X16, Reg::X17, Reg::X0);
+            self.asm.ldrsw_reg_uxtw2(Reg::X16, Reg::X17, r_idx);
             self.asm.add(true, Reg::X17, Reg::X17, Reg::X16);
             self.asm.br(Reg::X17);
         } else {
+            let r_scr = regalloc::read_gpr(self.asm, s_loc, s_lane, Reg::X0);
             for &(v, idx) in &all {
                 if (0..4096).contains(&v) {
-                    self.asm.cmp_imm(false, Reg::X0, v as u32);
+                    self.asm.cmp_imm(false, r_scr, v as u32);
+                } else if (-4095..0).contains(&v) {
+                    self.asm.cmn_imm(false, r_scr, (-v) as u32);
                 } else {
                     self.asm.mov_imm32(Reg::X1, v as u32);
-                    self.asm.cmp(false, Reg::X0, Reg::X1);
+                    self.asm.cmp(false, r_scr, Reg::X1);
                 }
                 self.asm.b_cond(Cond::Eq, arm_lbls[idx]);
             }
@@ -3118,35 +3368,130 @@ fn collect_types(body: &[Instruction], types: &mut [Type]) {
     }
 }
 
-fn collect_input_access_counts(
+/// Picks the single hottest input view across the entire module to pin into
+/// `X21` (entry + all helper functions) whenever `module.manifest.params.is_empty()`.
+fn choose_module_pinned_input(module: &Module) -> Option<u32> {
+    if !module.manifest.params.is_empty() || module.manifest.inputs.is_empty() {
+        return None;
+    }
+    let n = module.manifest.inputs.len();
+    let mut scores = vec![0u32; n];
+    fn tally(body: &[Instruction], depth: u32, scores: &mut [u32]) {
+        let w = 1u32 << depth.min(4);
+        for inst in body {
+            match &inst.op {
+                Op::At(i, _) | Op::Sample(i) | Op::Part { input: i, .. } => {
+                    scores[*i as usize] = scores[*i as usize].saturating_add(w);
+                }
+                Op::Put(i, _, _) => {
+                    scores[*i as usize] = scores[*i as usize].saturating_add(w.saturating_mul(2));
+                }
+                _ => {}
+            }
+            let next_depth = if matches!(
+                inst.op,
+                Op::Loop { .. } | Op::Each { .. } | Op::Lanes { .. }
+            ) {
+                depth.saturating_add(1)
+            } else {
+                depth
+            };
+            inst.op
+                .for_each_block(|b| tally(&b.body, next_depth, scores));
+        }
+    }
+    tally(&module.entry.body, 0, &mut scores);
+    for f in &module.functions {
+        tally(&f.body, 1, &mut scores);
+    }
+    for (i, port) in module.manifest.inputs.iter().enumerate() {
+        if module.manifest.memories.contains(&port.name) {
+            scores[i] = scores[i].saturating_mul(2);
+        }
+    }
+    scores
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &s)| s)
+        .filter(|&(_, &s)| s >= 4)
+        .map(|(i, _)| i as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_weighted_input_accesses(
     body: &[Instruction],
     types: &[Type],
-    counts: &mut [u32],
+    depth: u32,
+    weights: &mut [u32],
+    put_weights: &mut [u32],
+    sample_inputs: &mut HashSet<u32>,
     float_at: &mut HashSet<u32>,
+    count_inputs: &mut HashSet<u32>,
+    int_at: &mut HashSet<u32>,
 ) {
+    let w = 1u32 << depth.min(4);
     for inst in body {
         match &inst.op {
             Op::At(i, addr) => {
-                counts[*i as usize] = counts[*i as usize].saturating_add(1);
-                if types[addr.0 as usize] != Type::Int {
+                weights[*i as usize] = weights[*i as usize].saturating_add(w);
+                if types[addr.0 as usize] == Type::Int {
+                    int_at.insert(*i);
+                } else {
                     float_at.insert(*i);
                 }
             }
             Op::Part { input: i, at, .. } => {
-                counts[*i as usize] = counts[*i as usize].saturating_add(1);
-                if let Some(addr) = at
-                    && types[addr.0 as usize] != Type::Int
-                {
-                    float_at.insert(*i);
+                weights[*i as usize] = weights[*i as usize].saturating_add(w);
+                match at {
+                    None => {
+                        sample_inputs.insert(*i);
+                    }
+                    Some(addr) if types[addr.0 as usize] == Type::Int => {
+                        int_at.insert(*i);
+                    }
+                    Some(_) => {
+                        float_at.insert(*i);
+                    }
                 }
             }
-            Op::Sample(i) | Op::Count(i) | Op::Size(i) | Op::Put(i, _, _) => {
-                counts[*i as usize] = counts[*i as usize].saturating_add(1);
+            Op::Sample(i) => {
+                weights[*i as usize] = weights[*i as usize].saturating_add(w);
+                sample_inputs.insert(*i);
+            }
+            Op::Put(i, _, _) => {
+                weights[*i as usize] = weights[*i as usize].saturating_add(w);
+                put_weights[*i as usize] = put_weights[*i as usize].saturating_add(w);
+            }
+            Op::Count(i) => {
+                weights[*i as usize] = weights[*i as usize].saturating_add(1);
+                count_inputs.insert(*i);
+            }
+            Op::Size(i) => {
+                weights[*i as usize] = weights[*i as usize].saturating_add(1);
             }
             _ => {}
         }
-        inst.op
-            .for_each_block(|b| collect_input_access_counts(&b.body, types, counts, float_at));
+        let next_depth = if matches!(
+            inst.op,
+            Op::Loop { .. } | Op::Each { .. } | Op::Lanes { .. }
+        ) {
+            depth.saturating_add(1)
+        } else {
+            depth
+        };
+        inst.op.for_each_block(|b| {
+            collect_weighted_input_accesses(
+                &b.body,
+                types,
+                next_depth,
+                weights,
+                put_weights,
+                sample_inputs,
+                float_at,
+                count_inputs,
+                int_at,
+            )
+        });
     }
 }
 

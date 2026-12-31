@@ -495,6 +495,12 @@ impl Asm {
     }
 
     #[inline]
+    pub(crate) fn adds_imm(&mut self, wide: bool, rd: Reg, rn: Reg, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.emit(sf(wide) | 0x3100_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    #[inline]
     pub(crate) fn add_imm_lsl12(&mut self, wide: bool, rd: Reg, rn: Reg, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.emit(sf(wide) | 0x1140_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
@@ -504,6 +510,12 @@ impl Asm {
     pub(crate) fn sub_imm(&mut self, wide: bool, rd: Reg, rn: Reg, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.emit(sf(wide) | 0x5100_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    #[inline]
+    pub(crate) fn subs_imm(&mut self, wide: bool, rd: Reg, rn: Reg, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.emit(sf(wide) | 0x7100_0000 | (imm12 << 10) | (rn.idx() << 5) | rd.idx());
     }
 
     #[inline]
@@ -1150,6 +1162,66 @@ impl Asm {
     #[inline]
     pub(crate) fn ldrsw_reg_lsl2(&mut self, xt: Reg, xn: Reg, xm: Reg) {
         self.emit(0xB8A0_7800 | (xm.idx() << 16) | (xn.idx() << 5) | xt.idx());
+    }
+
+    /// `LDRSW Xt, [Xn, Wm, UXTW #2]` (signed 32-bit jump-table load with zero-extended 32-bit index).
+    #[inline]
+    pub(crate) fn ldrsw_reg_uxtw2(&mut self, xt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0xB8A0_5800 | (wm.idx() << 16) | (xn.idx() << 5) | xt.idx());
+    }
+
+    /// `LDRB Wt, [Xn, Wm, UXTW]`.
+    #[inline]
+    pub(crate) fn ldrb_reg_uxtw(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x3860_4800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `LDRSB Wt, [Xn, Wm, UXTW]`.
+    #[inline]
+    pub(crate) fn ldrsb_reg_uxtw(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x38E0_4800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `LDRH Wt, [Xn, Wm, UXTW #1]`.
+    #[inline]
+    pub(crate) fn ldrh_reg_uxtw1(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x7860_5800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `LDRSH Wt, [Xn, Wm, UXTW #1]`.
+    #[inline]
+    pub(crate) fn ldrsh_reg_uxtw1(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x78E0_5800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `LDR Wt, [Xn, Wm, UXTW #2]`.
+    #[inline]
+    pub(crate) fn ldr_w_reg_uxtw2(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0xB860_5800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `LDR St, [Xn, Wm, UXTW #2]`.
+    #[inline]
+    pub(crate) fn ldr_s_reg_uxtw2(&mut self, vt: VReg, xn: Reg, wm: Reg) {
+        self.emit(0xBC60_5800 | (wm.idx() << 16) | (xn.idx() << 5) | vt.idx());
+    }
+
+    /// `STRB Wt, [Xn, Wm, UXTW]`.
+    #[inline]
+    pub(crate) fn strb_reg_uxtw(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x3820_4800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `STRH Wt, [Xn, Wm, UXTW #1]`.
+    #[inline]
+    pub(crate) fn strh_reg_uxtw1(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0x7820_5800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
+    }
+
+    /// `STR Wt, [Xn, Wm, UXTW #2]`.
+    #[inline]
+    pub(crate) fn str_w_reg_uxtw2(&mut self, wt: Reg, xn: Reg, wm: Reg) {
+        self.emit(0xB820_5800 | (wm.idx() << 16) | (xn.idx() << 5) | wt.idx());
     }
 
     /// `LDR Wt, [Xn, Xm, LSL #2]`.

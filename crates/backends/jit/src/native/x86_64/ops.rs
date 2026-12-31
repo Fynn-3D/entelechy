@@ -1,7 +1,7 @@
 //! x86-64 scalar operation, intrinsic, and field I/O lowering for [`Fx`].
 
 use entelechy_abi::{Encoding, Type, encoding};
-use entelechy_ir::{BinaryOp, Intrinsic, Step, UnaryOp, ValueId};
+use entelechy_ir::{BinaryOp, Instruction, Intrinsic, Op, Step, UnaryOp, ValueId};
 
 use super::asm::{Cc, Reg, Xmm, round_mode};
 use super::compile::{Fx, port_encoding};
@@ -247,41 +247,91 @@ pub(crate) fn emit_binary(
             zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
                 let wide = la.is_wide();
                 if safe && !wide {
-                    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-                        && let Loc::Const32(bits) = sb
-                    {
-                        let rd = dst_gpr(d, Reg::RAX);
-                        load_gpr(fx.asm, rd, sa, la);
-                        if op == BinaryOp::Add {
-                            fx.asm.add_ri(false, rd, bits as i32);
-                        } else {
-                            fx.asm.sub_ri(false, rd, bits as i32);
-                        }
-                        commit_gpr(fx.asm, d, rd, la);
-                        return;
-                    }
-                    if op == BinaryOp::Mul {
-                        let pow2 = match (sa, sb) {
-                            (_, Loc::Const32(c))
-                                if c > 0 && c <= (1 << 30) && c.is_power_of_two() =>
-                            {
-                                Some((sa, c.trailing_zeros() as u8))
+                    // 3-address `LEA` fusion for `a + imm`, `a - imm`, `a + b`, and `a * {2,3,5,9}`!
+                    if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                        let imm_pair = match (sa, sb) {
+                            (_, Loc::Const32(bits)) => {
+                                let imm = bits as i32;
+                                if op == BinaryOp::Add {
+                                    Some((sa, imm))
+                                } else if imm != i32::MIN {
+                                    Some((sa, -imm))
+                                } else {
+                                    None
+                                }
                             }
-                            (Loc::Const32(c), _)
-                                if c > 0 && c <= (1 << 30) && c.is_power_of_two() =>
-                            {
-                                Some((sb, c.trailing_zeros() as u8))
+                            (Loc::Const32(bits), _) if op == BinaryOp::Add => {
+                                Some((sb, bits as i32))
                             }
                             _ => None,
                         };
-                        if let Some((sv, sh)) = pow2 {
+                        if let Some((sv, delta)) = imm_pair {
                             let rd = dst_gpr(d, Reg::RAX);
+                            if let Loc::Gpr(ra) = sv
+                                && rd != ra
+                                && delta != 0
+                            {
+                                fx.asm.lea32_disp(rd, ra, delta);
+                                commit_gpr(fx.asm, d, rd, la);
+                                return;
+                            }
                             load_gpr(fx.asm, rd, sv, la);
-                            if sh > 0 {
-                                fx.asm.shl_ri(false, rd, sh);
+                            if delta != 0 {
+                                fx.asm.add_ri(false, rd, delta);
                             }
                             commit_gpr(fx.asm, d, rd, la);
                             return;
+                        }
+                        if op == BinaryOp::Add
+                            && let (Loc::Gpr(ra), Loc::Gpr(rb)) = (sa, sb)
+                        {
+                            let rd = dst_gpr(d, Reg::RAX);
+                            if rd != ra && rd != rb {
+                                fx.asm.lea32_sib(rd, ra, rb, 0, 0);
+                                commit_gpr(fx.asm, d, rd, la);
+                                return;
+                            }
+                        }
+                    }
+                    if op == BinaryOp::Mul {
+                        let const_mul = match (sa, sb) {
+                            (_, Loc::Const32(c)) => Some((sa, c as i32)),
+                            (Loc::Const32(c), _) => Some((sb, c as i32)),
+                            _ => None,
+                        };
+                        if let Some((sv, c)) = const_mul {
+                            if matches!(c, 2 | 3 | 5 | 9) {
+                                let ra = read_gpr(fx.asm, sv, la, Reg::RAX);
+                                let rd = dst_gpr(d, Reg::RAX);
+                                let shift = match c {
+                                    2 => 0,
+                                    3 => 1,
+                                    5 => 2,
+                                    _ => 3,
+                                };
+                                fx.asm.lea32_sib(rd, ra, ra, shift, 0);
+                                commit_gpr(fx.asm, d, rd, la);
+                                return;
+                            }
+                            let cu = c as u32;
+                            if cu > 0 && cu <= (1 << 30) && cu.is_power_of_two() {
+                                let sh = cu.trailing_zeros() as u8;
+                                let rd = dst_gpr(d, Reg::RAX);
+                                if let Loc::Gpr(ra) = sv
+                                    && rd != ra
+                                    && (1..=3).contains(&sh)
+                                {
+                                    fx.asm.lea32_scaled(rd, ra, sh, 0);
+                                    commit_gpr(fx.asm, d, rd, la);
+                                    return;
+                                }
+                                load_gpr(fx.asm, rd, sv, la);
+                                if sh > 0 {
+                                    fx.asm.shl_ri(false, rd, sh);
+                                }
+                                commit_gpr(fx.asm, d, rd, la);
+                                return;
+                            }
                         }
                     }
                 }
@@ -608,6 +658,19 @@ pub(crate) fn emit_binary(
                 if !wide && let Loc::Const32(bits) = sb {
                     let sh = (bits & 31) as u8;
                     let rd = dst_gpr(d, Reg::RAX);
+                    if op == BinaryOp::Shl
+                        && let Loc::Gpr(ra) = sa
+                        && rd != ra
+                        && (1..=3).contains(&sh)
+                    {
+                        if sh == 1 {
+                            fx.asm.lea32_sib(rd, ra, ra, 0, 0);
+                        } else {
+                            fx.asm.lea32_scaled(rd, ra, sh, 0);
+                        }
+                        commit_gpr(fx.asm, d, rd, la);
+                        return;
+                    }
                     load_gpr(fx.asm, rd, sa, la);
                     if sh > 0 {
                         match op {
@@ -1471,18 +1534,171 @@ fn emit_element_ptr(fx: &mut Fx<'_>, input: u32, dst_ptr: Reg) {
     }
 }
 
+/// Returns `true` when `inst` is a single-lane comparison or logical `Not`
+/// whose result can be tested directly on `EFLAGS` via [`emit_compare_flags`].
+///
+/// Note: float `==` and `!=` require testing both `ZF` and `PF` (unordered NaN),
+/// so they are excluded and continue using the NaN-exact `SETcc` sequence.
+pub(crate) fn is_fusable_cond(fx: &Fx<'_>, inst: &Instruction) -> bool {
+    match &inst.op {
+        Op::Binary(
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual,
+            a,
+            _,
+        ) => fx.plan.values[a.0 as usize].len() == 1,
+        Op::Binary(BinaryOp::Equal | BinaryOp::NotEqual, a, _) => {
+            let locs = &fx.plan.values[a.0 as usize];
+            locs.len() == 1 && !locs[0].1.is_float()
+        }
+        Op::Intrinsic(Intrinsic::Ult, _) | Op::Unary(UnaryOp::Not, _) => true,
+        _ => false,
+    }
+}
+
+/// Emits `CMP` / `TEST` / `UCOMISS` / `UCOMISD` setting x86-64 `EFLAGS` for
+/// `cond_inst` (which must satisfy [`is_fusable_cond`]) and returns the [`Cc`]
+/// that holds when `cond_inst` evaluates to `true`.
+///
+/// When `prev_bitand` is `Some((bitand_id, x, mask))` and `cond_inst` tests
+/// `bitand_id == 0` / `bitand_id != 0`, emits a single `TEST` directly on `(x, mask)`.
+pub(crate) fn emit_compare_flags(
+    fx: &mut Fx<'_>,
+    cond_inst: &Instruction,
+    prev_bitand: Option<(ValueId, ValueId, ValueId)>,
+) -> Cc {
+    match &cond_inst.op {
+        Op::Unary(UnaryOp::Not, a) => {
+            let (sa, la) = fx.plan.values[a.0 as usize][0];
+            let ra = read_gpr(fx.asm, sa, la, Reg::RAX);
+            fx.asm.test_rr(false, ra, ra);
+            Cc::E
+        }
+        Op::Intrinsic(Intrinsic::Ult, args) => {
+            let (sa, la) = fx.plan.values[args[0].0 as usize][0];
+            let (sb, _) = fx.plan.values[args[1].0 as usize][0];
+            let ra = read_gpr(fx.asm, sa, la, Reg::RAX);
+            if !la.is_wide()
+                && let Loc::Const32(bits) = sb
+            {
+                fx.asm.cmp_ri(false, ra, bits as i32);
+            } else {
+                let rb = read_gpr(fx.asm, sb, la, Reg::RCX);
+                fx.asm.cmp_rr(la.is_wide(), ra, rb);
+            }
+            Cc::B
+        }
+        Op::Binary(op, a, b) => {
+            let (sa, la) = fx.plan.values[a.0 as usize][0];
+            let (sb, _) = fx.plan.values[b.0 as usize][0];
+            if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
+                && let Some((ba_id, bx, bm)) = prev_bitand
+            {
+                let matched = (*a == ba_id && sb == Loc::Const32(0))
+                    || (*b == ba_id && sa == Loc::Const32(0));
+                if matched {
+                    let (sx, lx) = fx.plan.values[bx.0 as usize][0];
+                    let (sm, _) = fx.plan.values[bm.0 as usize][0];
+                    let wide = lx.is_wide();
+                    if !wide {
+                        let imm_pair = match (sx, sm) {
+                            (_, Loc::Const32(m)) => Some((sx, m as i32)),
+                            (Loc::Const32(m), _) => Some((sm, m as i32)),
+                            _ => None,
+                        };
+                        if let Some((sv, mask)) = imm_pair {
+                            let rx = read_gpr(fx.asm, sv, lx, Reg::RAX);
+                            fx.asm.test_ri(false, rx, mask);
+                            return if *op == BinaryOp::Equal {
+                                Cc::E
+                            } else {
+                                Cc::Ne
+                            };
+                        }
+                    }
+                    let rx = read_gpr(fx.asm, sx, lx, Reg::RAX);
+                    let rm = read_gpr(fx.asm, sm, lx, Reg::RCX);
+                    fx.asm.test_rr(wide, rx, rm);
+                    return if *op == BinaryOp::Equal {
+                        Cc::E
+                    } else {
+                        Cc::Ne
+                    };
+                }
+            }
+            if la.is_float() {
+                let va = read_fpr(fx.asm, sa, la, Xmm::XMM14);
+                let vb = read_fpr(fx.asm, sb, la, Xmm::XMM15);
+                // NaN-safe float compares: `A` (`CF=0 && ZF=0`) and `Ae` (`CF=0`) are
+                // both FALSE on NaN (`CF=1, ZF=1, PF=1`), and their inversions `Be`/`B`
+                // are TRUE on NaN so `Jcc(invert, else_lbl)` branches to `else` cleanly!
+                let (lhs, rhs, cc) = match op {
+                    BinaryOp::Less => (vb, va, Cc::A),
+                    BinaryOp::LessEqual => (vb, va, Cc::Ae),
+                    BinaryOp::Greater => (va, vb, Cc::A),
+                    _ => (va, vb, Cc::Ae),
+                };
+                if la.is_wide() {
+                    fx.asm.ucomisd(lhs, rhs);
+                } else {
+                    fx.asm.ucomiss(lhs, rhs);
+                }
+                cc
+            } else {
+                let mut eff_op = *op;
+                let mut lhs = sa;
+                let mut rhs = sb;
+                if !la.is_wide()
+                    && matches!(lhs, Loc::Const32(_))
+                    && !matches!(rhs, Loc::Const32(_))
+                {
+                    std::mem::swap(&mut lhs, &mut rhs);
+                    eff_op = match eff_op {
+                        BinaryOp::Less => BinaryOp::Greater,
+                        BinaryOp::LessEqual => BinaryOp::GreaterEqual,
+                        BinaryOp::Greater => BinaryOp::Less,
+                        BinaryOp::GreaterEqual => BinaryOp::LessEqual,
+                        other => other,
+                    };
+                }
+                let ra = read_gpr(fx.asm, lhs, la, Reg::RAX);
+                if !la.is_wide()
+                    && let Loc::Const32(bits) = rhs
+                {
+                    if bits == 0 && matches!(eff_op, BinaryOp::Equal | BinaryOp::NotEqual) {
+                        fx.asm.test_rr(false, ra, ra);
+                    } else {
+                        fx.asm.cmp_ri(false, ra, bits as i32);
+                    }
+                } else {
+                    let rb = read_gpr(fx.asm, rhs, la, Reg::RCX);
+                    fx.asm.cmp_rr(la.is_wide(), ra, rb);
+                }
+                match eff_op {
+                    BinaryOp::Less => Cc::L,
+                    BinaryOp::LessEqual => Cc::Le,
+                    BinaryOp::Greater => Cc::G,
+                    BinaryOp::GreaterEqual => Cc::Ge,
+                    BinaryOp::Equal => Cc::E,
+                    _ => Cc::Ne,
+                }
+            }
+        }
+        _ => unreachable!("is_fusable_cond checked"),
+    }
+}
+
 /// Clamps signed `RAX` into `0..count-1` for `Rows` `At` / `Part`.
 fn emit_clamp_rows_index(fx: &mut Fx<'_>, input: u32) {
     if let Some(sv) = fx.settled_views[input as usize] {
-        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.count_off);
+        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.last_elem_off);
     } else if let Some(lv) = fx.light_views[input as usize] {
-        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, lv.count_off);
+        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, lv.last_elem_off);
     } else {
         fx.load_view_ptr(Reg::R11, input);
         fx.asm
             .mov_rm(false, Reg::RCX, Reg::R11, offsets::VIEW_COUNT);
+        fx.asm.sub_ri(false, Reg::RCX, 1);
     }
-    fx.asm.sub_ri(false, Reg::RCX, 1);
     fx.asm.xor_rr(false, Reg::RDX, Reg::RDX);
     fx.asm.test_rr(false, Reg::RAX, Reg::RAX);
     fx.asm.cmov(false, Cc::S, Reg::RAX, Reg::RDX);
@@ -1624,11 +1840,45 @@ pub(crate) fn emit_at(
     let addr_locs = fx.plan.values[address.0 as usize].clone();
     match addr_ty {
         Type::Int => {
-            load_gpr(fx.asm, Reg::RAX, addr_locs[0].0, Lane::I32);
-            if fx.safety.in_bounds_rows_at.contains(&id) {
-                fx.elided_checks += 1;
+            let addr_loc = addr_locs[0].0;
+            if let Loc::Const32(bits) = addr_loc {
+                let c = bits as i32;
+                if c <= 0 {
+                    if let Some(sv) = fx.settled_views[input as usize] {
+                        fx.asm.mov_rm(true, Reg::RDX, Reg::RSP, sv.words_off);
+                    } else if let Some(lv) = fx.light_views[input as usize] {
+                        fx.asm.mov_rm(true, Reg::RDX, Reg::RSP, lv.words_off);
+                    } else {
+                        fx.load_view_ptr(Reg::R11, input);
+                        fx.asm.mov_rm(true, Reg::RDX, Reg::R11, offsets::VIEW_WORDS);
+                    }
+                    emit_field_loads(fx, input, Reg::RDX, dst_locs);
+                    return;
+                }
+                fx.asm.mov_imm32(Reg::RAX, bits);
+                if fx.safety.in_bounds_rows_at.contains(&id) {
+                    fx.elided_checks += 1;
+                } else {
+                    if let Some(sv) = fx.settled_views[input as usize] {
+                        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, sv.last_elem_off);
+                    } else if let Some(lv) = fx.light_views[input as usize] {
+                        fx.asm.mov_rm(false, Reg::RCX, Reg::RSP, lv.last_elem_off);
+                    } else {
+                        fx.load_view_ptr(Reg::R11, input);
+                        fx.asm
+                            .mov_rm(false, Reg::RCX, Reg::R11, offsets::VIEW_COUNT);
+                        fx.asm.sub_ri(false, Reg::RCX, 1);
+                    }
+                    fx.asm.cmp_rr(false, Reg::RAX, Reg::RCX);
+                    fx.asm.cmov(false, Cc::A, Reg::RAX, Reg::RCX);
+                }
             } else {
-                emit_clamp_rows_index(fx, input);
+                load_gpr(fx.asm, Reg::RAX, addr_loc, Lane::I32);
+                if fx.safety.in_bounds_rows_at.contains(&id) {
+                    fx.elided_checks += 1;
+                } else {
+                    emit_clamp_rows_index(fx, input);
+                }
             }
         }
         Type::Vec2 => {
@@ -1646,6 +1896,70 @@ pub(crate) fn emit_at(
             emit_float_grid_index(fx, input, true);
         }
     }
+
+    // Single-lane direct SIB-indexed load `[words + RAX * scale]`!
+    if dst_locs.len() == 1 {
+        let port = &fx.module.manifest.inputs[input as usize];
+        if port.ty.schema.value_words() == 1
+            && let Some(enc) = port.ty.schema.uniform_encoding()
+        {
+            let (d, lane) = dst_locs[0];
+            let fast = matches!(
+                (enc, lane),
+                (Encoding::Word, Lane::I32 | Lane::F32)
+                    | (
+                        Encoding::U8 | Encoding::I8 | Encoding::U16 | Encoding::I16,
+                        Lane::I32
+                    )
+            );
+            if fast {
+                fx.asm.mov_rr(false, Reg::RAX, Reg::RAX); // zero-extend EAX -> RAX
+                if let Some(sv) = fx.settled_views[input as usize] {
+                    fx.asm.mov_rm(true, Reg::RDX, Reg::RSP, sv.words_off);
+                } else if let Some(lv) = fx.light_views[input as usize] {
+                    fx.asm.mov_rm(true, Reg::RDX, Reg::RSP, lv.words_off);
+                } else {
+                    fx.load_view_ptr(Reg::R11, input);
+                    fx.asm.mov_rm(true, Reg::RDX, Reg::R11, offsets::VIEW_WORDS);
+                }
+                match (enc, lane) {
+                    (Encoding::Word, Lane::I32) => {
+                        let rd = dst_gpr(d, Reg::RAX);
+                        fx.asm.mov_rm_sib(false, rd, Reg::RDX, Reg::RAX, 2, 0);
+                        commit_gpr(fx.asm, d, rd, lane);
+                    }
+                    (Encoding::Word, Lane::F32) => {
+                        let vd = dst_fpr(d, Xmm::XMM14);
+                        fx.asm.movss_rm_sib(vd, Reg::RDX, Reg::RAX);
+                        commit_fpr(fx.asm, d, vd, lane);
+                    }
+                    (Encoding::U8, _) => {
+                        let rd = dst_gpr(d, Reg::RAX);
+                        fx.asm.movzx_rm8_sib(rd, Reg::RDX, Reg::RAX);
+                        commit_gpr(fx.asm, d, rd, lane);
+                    }
+                    (Encoding::I8, _) => {
+                        let rd = dst_gpr(d, Reg::RAX);
+                        fx.asm.movsx_rm8_sib(rd, Reg::RDX, Reg::RAX);
+                        commit_gpr(fx.asm, d, rd, lane);
+                    }
+                    (Encoding::U16, _) => {
+                        let rd = dst_gpr(d, Reg::RAX);
+                        fx.asm.movzx_rm16_sib(rd, Reg::RDX, Reg::RAX);
+                        commit_gpr(fx.asm, d, rd, lane);
+                    }
+                    (Encoding::I16, _) => {
+                        let rd = dst_gpr(d, Reg::RAX);
+                        fx.asm.movsx_rm16_sib(rd, Reg::RDX, Reg::RAX);
+                        commit_gpr(fx.asm, d, rd, lane);
+                    }
+                    _ => unreachable!(),
+                }
+                return;
+            }
+        }
+    }
+
     emit_element_ptr(fx, input, Reg::RDX);
     emit_field_loads(fx, input, Reg::RDX, dst_locs);
 }

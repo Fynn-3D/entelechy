@@ -1024,10 +1024,6 @@ pub(crate) fn collect_types(body: &[Instruction], types: &mut [Type]) {
 }
 
 /// Counts total IR operand and block-result references to every `ValueId` in a function.
-#[cfg_attr(
-    not(any(target_arch = "aarch64", feature = "aot-compile")),
-    allow(dead_code)
-)]
 pub(crate) fn count_value_uses(
     body: &[Instruction],
     results: &[entelechy_ir::ValueId],

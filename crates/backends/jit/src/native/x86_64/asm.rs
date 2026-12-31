@@ -187,6 +187,31 @@ pub(crate) enum Cc {
     G = 0xF,  // signed >
 }
 
+impl Cc {
+    /// Logical complement of this x86-64 condition code (`E <-> Ne`, `L <-> Ge`, `A <-> Be`, ...).
+    #[inline]
+    pub(crate) const fn invert(self) -> Self {
+        match self {
+            Self::O => Self::No,
+            Self::No => Self::O,
+            Self::B => Self::Ae,
+            Self::Ae => Self::B,
+            Self::E => Self::Ne,
+            Self::Ne => Self::E,
+            Self::Be => Self::A,
+            Self::A => Self::Be,
+            Self::S => Self::Ns,
+            Self::Ns => Self::S,
+            Self::P => Self::Np,
+            Self::Np => Self::P,
+            Self::L => Self::Ge,
+            Self::Ge => Self::L,
+            Self::Le => Self::G,
+            Self::G => Self::Le,
+        }
+    }
+}
+
 /// SSE4.1 `ROUNDSS`/`ROUNDSD`/`ROUNDPS` rounding mode immediates (suppress precision exc).
 pub(crate) mod round_mode {
     pub(crate) const NEAREST: u8 = 0x08;
@@ -525,6 +550,13 @@ impl Asm {
         self.emit_u32(imm);
     }
 
+    /// Zero-extending 32-bit immediate move that ALWAYS preserves `EFLAGS` (never emits `XOR`).
+    pub(crate) fn mov_imm32_keep_flags(&mut self, dst: Reg, imm: u32) {
+        self.rex(false, 0, 0, dst.0, false);
+        self.emit_u8(0xB8 | (dst.0 & 7));
+        self.emit_u32(imm);
+    }
+
     /// 64-bit immediate move (compacts to 32-bit zero-ext or sign-ext `C7 /0` when possible).
     pub(crate) fn mov_imm64(&mut self, dst: Reg, imm: u64) {
         if imm == 0 {
@@ -658,9 +690,57 @@ impl Asm {
         self.modrm_mem(src.0, base, disp);
     }
 
+    /// `MOVZX dst32, BYTE PTR [base + index]`.
+    pub(crate) fn movzx_rm8_sib(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB6);
+        self.modrm_sib(dst.0, base, index, 0, 0);
+    }
+
+    /// `MOVSX dst32, BYTE PTR [base + index]`.
+    pub(crate) fn movsx_rm8_sib(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.modrm_sib(dst.0, base, index, 0, 0);
+    }
+
+    /// `MOVZX dst32, WORD PTR [base + index * 2]`.
+    pub(crate) fn movzx_rm16_sib(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB7);
+        self.modrm_sib(dst.0, base, index, 1, 0);
+    }
+
+    /// `MOVSX dst32, WORD PTR [base + index * 2]`.
+    pub(crate) fn movsx_rm16_sib(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.modrm_sib(dst.0, base, index, 1, 0);
+    }
+
+    /// `MOVSS dst, DWORD PTR [base + index * 4]`.
+    pub(crate) fn movss_rm_sib(&mut self, dst: Xmm, base: Reg, index: Reg) {
+        self.emit_u8(0xF3);
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.modrm_sib(dst.0, base, index, 2, 0);
+    }
+
     /// `LEA dst64, [base + disp]`.
     pub(crate) fn lea(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.0, 0, base.0, false);
+        self.emit_u8(0x8D);
+        self.modrm_mem(dst.0, base, disp);
+    }
+
+    /// `LEA dst32, [base + disp]` (3-address 32-bit add/sub immediate without modifying `EFLAGS`).
+    pub(crate) fn lea32_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.0, 0, base.0, false);
         self.emit_u8(0x8D);
         self.modrm_mem(dst.0, base, disp);
     }
@@ -670,6 +750,31 @@ impl Asm {
         self.rex(true, dst.0, index.0, base.0, false);
         self.emit_u8(0x8D);
         self.modrm_sib(dst.0, base, index, scale_shift, disp);
+    }
+
+    /// `LEA dst32, [base + index * (1 << scale_shift) + disp]` (3-address 32-bit `a+b`, `a*3/5/9`).
+    pub(crate) fn lea32_sib(
+        &mut self,
+        dst: Reg,
+        base: Reg,
+        index: Reg,
+        scale_shift: u8,
+        disp: i32,
+    ) {
+        self.rex(false, dst.0, index.0, base.0, false);
+        self.emit_u8(0x8D);
+        self.modrm_sib(dst.0, base, index, scale_shift, disp);
+    }
+
+    /// `LEA dst32, [index * (1 << scale_shift) + disp]` (base-less scaled shift `a << {1,2,3}`).
+    pub(crate) fn lea32_scaled(&mut self, dst: Reg, index: Reg, scale_shift: u8, disp: i32) {
+        debug_assert!(index != Reg::RSP, "RSP cannot be a SIB index");
+        debug_assert!(scale_shift <= 3);
+        self.rex(false, dst.0, index.0, 0, false);
+        self.emit_u8(0x8D);
+        self.emit_u8(((dst.0 & 7) << 3) | 4);
+        self.emit_u8((scale_shift << 6) | ((index.0 & 7) << 3) | 5);
+        self.emit_i32(disp);
     }
 
     /// `LEA dst64, [RIP + target]`.
@@ -727,6 +832,14 @@ impl Asm {
     }
     pub(crate) fn test_rr(&mut self, wide: bool, a: Reg, b: Reg) {
         self.alu_rr(wide, 0x85, a, b);
+    }
+
+    /// `TEST a, imm32` (sets ZF/SF/PF for `(a & imm32)` without modifying `a`).
+    pub(crate) fn test_ri(&mut self, wide: bool, a: Reg, imm: i32) {
+        self.rex(wide, 0, 0, a.0, false);
+        self.emit_u8(0xF7);
+        self.modrm_rr(0, a.0);
+        self.emit_i32(imm);
     }
 
     pub(crate) fn add_ri(&mut self, wide: bool, dst: Reg, imm: i32) {

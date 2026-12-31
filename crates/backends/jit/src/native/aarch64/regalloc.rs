@@ -93,7 +93,8 @@ pub(crate) struct RegPlan {
     pub(crate) has_calls: bool,
 }
 
-const CALLEE_GPRS: [Reg; 6] = [Reg::X23, Reg::X24, Reg::X25, Reg::X26, Reg::X27, Reg::X28];
+pub(crate) const CALLEE_GPRS: [Reg; 6] =
+    [Reg::X23, Reg::X24, Reg::X25, Reg::X26, Reg::X27, Reg::X28];
 const CALLER_GPRS: [Reg; 10] = [
     Reg::X6,
     Reg::X7,
