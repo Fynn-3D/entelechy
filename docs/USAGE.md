@@ -168,6 +168,10 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
 - `cpu` is the interpreter, the reference, and what `trace` walks.
 - `jit` compiles the IR to native code through Cranelift, bit for bit
   the interpreter's results; it is the default.
+- `native` compiles the IR directly to AArch64 (with 4-wide NEON SIMD) or
+  x86-64 (with 4-wide SSE4.1 SIMD, SysV AMD64 and Windows x64 ABI) machine
+  code through Entelechy's first-party zero-dependency JIT, bit for bit the
+  interpreter's results.
 - `gpu` runs the IR as WGSL compute through wgpu and keeps Fields on the
   device; small runs and what the device cannot take go to the JIT, said
   with why. Where the device exposes a pipeline cache, compiled pipelines

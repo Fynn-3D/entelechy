@@ -1,12 +1,18 @@
-//! Full conformance matrix, fuzzing, 4-wide NEON SIMD, and inline scan-put
-//! bit-exact parity tests for the first-party zero-Cranelift native AArch64 JIT.
+//! Full conformance matrix, fuzzing, 4-wide SIMD (`NEON` / `SSE4.1`), and inline
+//! scan-put bit-exact parity tests for the first-party zero-Cranelift native JIT.
 
 #![cfg(all(
     not(target_arch = "wasm32"),
     feature = "native",
-    target_arch = "aarch64",
-    any(target_os = "macos", target_os = "linux")
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
+
+const EXPECTED_SIMD_PATH: &str = if cfg!(target_arch = "aarch64") {
+    "native.neon_4wide"
+} else {
+    "native.sse41_4wide"
+};
 
 use entelechy_abi::{Capabilities, Capability, Domain, Host, Invocation, Scope};
 use entelechy_compiler::compile;
@@ -367,8 +373,8 @@ fn native_neon_4wide_lut_and_notes_match_cpu() {
         .find(|n| n.kernel == "demo.native_neon@1")
         .expect("native compile note recorded");
     assert_eq!(
-        note.path, "native.neon_4wide",
-        "expected 4-wide NEON, got {note:?}"
+        note.path, EXPECTED_SIMD_PATH,
+        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}), got {note:?}"
     );
     assert!(note.elided_checks >= 3);
     assert!(note.const_match_tables >= 2);
@@ -623,8 +629,8 @@ fn native_neon_4wide_turbo_paths_match_cpu() {
         .find(|n| n.kernel == "test.native_turbo_neon@1")
         .expect("compile note");
     assert_eq!(
-        note.path, "native.neon_4wide",
-        "expected 4-wide NEON for turbo kernel, got {note:?}"
+        note.path, EXPECTED_SIMD_PATH,
+        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for turbo kernel, got {note:?}"
     );
 
     // 2. Speculative integer overflow in lane 13 (`i32::MAX + 1`): MUST trap & report
@@ -634,4 +640,183 @@ fn native_neon_4wide_turbo_paths_match_cpu() {
     let err_native = run_grid(trap_keys.clone(), true).expect_err("expected overflow trap");
     let err_cpu = run_grid(trap_keys, false).expect_err("expected cpu overflow trap");
     assert_eq!(err_native, err_cpu);
+}
+
+#[test]
+fn native_4wide_simd_edge_cases_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    // Exercises 4-wide SIMD edge cases on both AArch64 NEON and x86-64 SSE4.1:
+    // - IEEE-754 minNum/maxNum signed zeros and NaN-giving-way
+    // - saturating float->int conversions (NaN, +-Inf, out-of-range)
+    // - single-rounding fma
+    // - SignedDivMagic constant / and % for negative & positive divisors
+    // - row-invariant LICM + uniform If/Match/Loop
+    // - dynamic integer / and % trap replay without hardware #DE/SIGFPE
+    let module = compile(
+        "kernel test.native_simd_edges@1 {
+            requires { field.read; field.write; }
+            input fa: Grid<Float>;
+            input fb: Grid<Float>;
+            input ia: Grid<Int>;
+            input ib: Grid<Int>;
+            output out: Grid<Vec4>;
+            compute {
+                let a = sample(fa);
+                let b = sample(fb);
+                let x = sample(ia);
+                let y = sample(ib);
+                let c = coord();
+                let row_tag = int(c.y) % 3;
+                let row_bias = if row_tag == 0 {
+                    1.25
+                } else {
+                    match row_tag {
+                        1 => 2.5,
+                        _ => -0.75,
+                    }
+                };
+                let lo = min(a, b);
+                let hi = max(a, b);
+                let f = fma(lo, 0.5, hi + row_bias);
+                let qm = add_wrap(
+                    add_wrap(x / 7, x % -3),
+                    add_wrap(add_wrap(x / -2, x % 10), add_wrap(x / y, x % y)),
+                );
+                let sat = add_wrap(int(a * 1e20), int(b));
+                return vec4(lo, hi, f, float(add_wrap(qm, sat)));
+            }
+        }",
+    )
+    .expect("valid simd edges kernel");
+    let prep = native.prepare(&module).expect("prepare");
+
+    let run_case = |fa_v: Vec<f32>, fb_v: Vec<f32>, ia_v: Vec<i32>, ib_v: Vec<i32>, use_native| {
+        let mut host = Host::new(1 << 21);
+        let w = 8u32;
+        let h = 4u32;
+        let adopt_f = |host: &mut Host, v: Vec<f32>| {
+            host.adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+                    Domain::Grid(w, h),
+                    v.into_iter().map(f32::to_bits).collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let adopt_i = |host: &mut Host, v: Vec<i32>| {
+            host.adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Grid(w, h),
+                    v.into_iter().map(|n| n as u32).collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let h_fa = adopt_f(&mut host, fa_v);
+        let h_fb = adopt_f(&mut host, fb_v);
+        let h_ia = adopt_i(&mut host, ia_v);
+        let h_ib = adopt_i(&mut host, ib_v);
+        let inv = Invocation {
+            inputs: vec![h_fa, h_fb, h_ia, h_ib],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Grid(w, h),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let res = if use_native {
+            native.execute(prep.as_ref(), &module, &inv, &mut scope)
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope)
+        };
+        res.map(|outs| host.data(outs[0]).unwrap().storage().to_vec())
+    };
+
+    let mut fa_v = vec![0.0f32; 32];
+    let mut fb_v = vec![0.0f32; 32];
+    let mut ia_v = vec![0i32; 32];
+    let mut ib_v = vec![1i32; 32];
+    let float_pairs: [(f32, f32); 8] = [
+        (-0.0, 0.0),
+        (0.0, -0.0),
+        (f32::NAN, 1.5),
+        (1.5, f32::NAN),
+        (f32::INFINITY, -f32::INFINITY),
+        (-f32::INFINITY, f32::NAN),
+        (2.147_483_6e9, -2.147_483_6e9),
+        (-3.25, 4.75),
+    ];
+    let int_pairs: [(i32, i32); 8] = [
+        (i32::MIN, 2),
+        (i32::MAX, -3),
+        (-1, -1),
+        (0, 7),
+        (-1000, -7),
+        (1000, 3),
+        (i32::MIN + 1, -1),
+        (42, -5),
+    ];
+    for i in 0..32 {
+        fa_v[i] = float_pairs[i % 8].0;
+        fb_v[i] = float_pairs[i % 8].1;
+        ia_v[i] = int_pairs[i % 8].0;
+        ib_v[i] = int_pairs[i % 8].1;
+    }
+
+    let got = run_case(fa_v.clone(), fb_v.clone(), ia_v.clone(), ib_v.clone(), true)
+        .expect("native clean edges");
+    let exp = run_case(
+        fa_v.clone(),
+        fb_v.clone(),
+        ia_v.clone(),
+        ib_v.clone(),
+        false,
+    )
+    .expect("cpu clean edges");
+    assert_eq!(got, exp);
+
+    let notes = native.compile_notes();
+    let note = notes
+        .iter()
+        .find(|n| n.kernel == "test.native_simd_edges@1")
+        .expect("compile note");
+    assert_eq!(
+        note.path, EXPECTED_SIMD_PATH,
+        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for edge kernel, got {note:?}"
+    );
+
+    // Division by zero in lane 11 -> must NOT SIGFPE; must match CpuBackend error!
+    let mut ib_zero = ib_v.clone();
+    ib_zero[11] = 0;
+    assert_eq!(
+        run_case(
+            fa_v.clone(),
+            fb_v.clone(),
+            ia_v.clone(),
+            ib_zero.clone(),
+            true
+        )
+        .unwrap_err(),
+        run_case(fa_v.clone(), fb_v.clone(), ia_v.clone(), ib_zero, false).unwrap_err(),
+    );
+
+    // Signed overflow (`i32::MIN / -1`) in lane 19 -> must NOT SIGFPE; must match CpuBackend!
+    let mut ia_ovf = ia_v;
+    let mut ib_ovf = ib_v;
+    ia_ovf[19] = i32::MIN;
+    ib_ovf[19] = -1;
+    assert_eq!(
+        run_case(
+            fa_v.clone(),
+            fb_v.clone(),
+            ia_ovf.clone(),
+            ib_ovf.clone(),
+            true
+        )
+        .unwrap_err(),
+        run_case(fa_v, fb_v, ia_ovf, ib_ovf, false).unwrap_err(),
+    );
 }

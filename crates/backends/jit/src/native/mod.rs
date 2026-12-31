@@ -1,9 +1,9 @@
 //! First-party zero-dependency native machine-code JIT backend (`NativeJitBackend`).
 //!
 //! Compiles Entelechy IR directly to native machine code (AArch64 + 4-wide NEON
-//! in Phase 1) with **zero third-party compiler dependencies** (no Cranelift),
-//! reusing the shared multi-threaded work-stealing executors and C-ABI runtime
-//! helpers in `entelechy-jit`.
+//! and x86-64 + 4-wide SSE4.1/4.2) with **zero third-party compiler dependencies**
+//! (no Cranelift), reusing the shared multi-threaded work-stealing executors
+//! and C-ABI runtime helpers in `entelechy-jit`.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -11,6 +11,8 @@ mod aarch64;
 mod analysis;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod mem;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -28,9 +30,18 @@ use crate::{
 };
 
 #[cfg(target_arch = "aarch64")]
-use aarch64::compile::NativeCode;
+use aarch64::compile::{NativeCode, compile_module};
+#[cfg(target_arch = "x86_64")]
+use x86_64::compile::{NativeCode, compile_module};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const SIMD_PATH_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
+    "neon_4wide"
+} else {
+    "sse41_4wide"
+};
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 struct CompiledNative {
     _arena: mem::CodeArena,
     entry: usize,
@@ -45,21 +56,21 @@ struct CompiledNative {
     const_match_tables: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 unsafe impl Send for CompiledNative {}
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 unsafe impl Sync for CompiledNative {}
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 type NativeSlot = OnceLock<Result<Arc<CompiledNative>, String>>;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 type NativeEntry = (entelechy_ir::Module, Vec<u32>, Weak<NativeSlot>);
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 type NativeMemo = Mutex<HashMap<u64, Vec<NativeEntry>>>;
 
 /// First-party zero-dependency native machine-code JIT backend.
 pub struct NativeJitBackend {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     memo: Arc<NativeMemo>,
     notes: Arc<NoteLog>,
 }
@@ -73,16 +84,25 @@ impl std::fmt::Debug for NativeJitBackend {
 impl NativeJitBackend {
     /// Opens the first-party native JIT backend for the host architecture.
     pub fn new() -> Result<Self, String> {
-        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
         {
             Ok(Self {
                 memo: Arc::default(),
                 notes: Arc::default(),
             })
         }
-        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
-            Err("the first-party native JIT currently supports aarch64 (macOS/Linux); Phase 2 adds x86_64".into())
+            Err(
+                "the first-party native JIT supports aarch64 and x86_64 (macOS/Linux/Windows)"
+                    .into(),
+            )
         }
     }
 
@@ -96,14 +116,33 @@ impl NativeJitBackend {
         {
             "aarch64-unknown-linux (native)"
         }
-        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+        {
+            "aarch64-pc-windows (native)"
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        {
+            "x86_64-apple-darwin (native)"
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            "x86_64-unknown-linux (native)"
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        {
+            "x86_64-pc-windows (native)"
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             "unsupported"
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 struct PreparedNative {
     kernel_id: String,
     memo: Arc<NativeMemo>,
@@ -113,7 +152,7 @@ struct PreparedNative {
     compiled: OnceLock<Arc<NativeSlot>>,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl PreparedNative {
     fn is_built(&self) -> bool {
         self.compiled.get().is_some_and(|slot| slot.get().is_some())
@@ -173,14 +212,14 @@ impl PreparedNative {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Prepared for PreparedNative {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
     let cpu_module;
     let target =
@@ -205,7 +244,7 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
         elided_checks,
         const_match_tables,
         simd_outcome,
-    } = aarch64::compile::compile_module(target)?;
+    } = compile_module(target)?;
     Ok(CompiledNative {
         _arena: arena,
         entry,
@@ -213,7 +252,7 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
         init,
         merge,
         path_suffix: if entry_simd.is_some() {
-            "neon_4wide"
+            SIMD_PATH_SUFFIX
         } else {
             "scalar"
         },
@@ -225,7 +264,7 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
     })
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn record_native_note(notes: &NoteLog, kernel_id: &str, compiled: &CompiledNative) {
     let mut map = notes
         .lock()
@@ -248,7 +287,7 @@ fn record_native_note(notes: &NoteLog, kernel_id: &str, compiled: &CompiledNativ
     );
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Backend for NativeJitBackend {
     fn name(&self) -> &'static str {
         "native"
@@ -406,7 +445,7 @@ impl Backend for NativeJitBackend {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl Backend for NativeJitBackend {
     fn name(&self) -> &'static str {
         "native"
@@ -442,7 +481,7 @@ impl Backend for NativeJitBackend {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, Vec<u32>) {
     fn strip_fn(function: &entelechy_ir::Function) -> entelechy_ir::Function {
         entelechy_ir::Function {
