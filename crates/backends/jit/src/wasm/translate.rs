@@ -178,6 +178,7 @@ fn by_type(v: Val, ops: [u8; 4]) -> u8 {
         Val::I64 => ops[1],
         Val::F32 => ops[2],
         Val::F64 => ops[3],
+        Val::V128 => unreachable!("scalar translator handles scalar values only"),
     }
 }
 

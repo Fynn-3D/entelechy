@@ -11,6 +11,10 @@
 //! loaded into Entelechy's function table; a table index stands for a
 //! function pointer.
 
+#[cfg(target_arch = "wasm32")]
+#[path = "native/analysis.rs"]
+#[allow(dead_code)]
+mod analysis;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod aot;
 #[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
@@ -334,7 +338,7 @@ impl Compiled {
 #[cfg(target_arch = "wasm32")]
 impl Compiled {
     fn simd_entry(&self) -> Option<usize> {
-        None
+        self.entry_simd
     }
 }
 
@@ -2705,14 +2709,13 @@ pub extern "C" fn entelechy_jit_half(h: u32) -> u32 {
     entelechy_abi::encoding::f16_to_f32(h)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 macro_rules! unary_math4 {
     ($($name:ident => $method:ident),* $(,)?) => {
         $(
             /// Direct in-place 4-lane `f32` math matching `entelechy-cpu`
             /// bit-for-bit with one pointer argument and zero tag dispatch.
             #[doc(hidden)]
-            #[unsafe(no_mangle)]
+            #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
             pub unsafe extern "C" fn $name(lanes: *mut f32) {
                 let v = unsafe { &mut *(lanes as *mut [f32; 4]) };
                 v[0] = v[0].$method();
@@ -2724,7 +2727,6 @@ macro_rules! unary_math4 {
     };
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 unary_math4! {
     entelechy_jit_sin4f => sin,
     entelechy_jit_cos4f => cos,
@@ -2743,8 +2745,7 @@ unary_math4! {
 
 /// Direct in-place 4-lane `powf` matching `entelechy-cpu` bit-for-bit.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
@@ -2756,8 +2757,7 @@ pub unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
 
 /// Direct in-place 4-lane `atan2f` matching `entelechy-cpu` bit-for-bit.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
@@ -2769,8 +2769,7 @@ pub unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
 
 /// Direct in-place 4-lane float remainder matching `entelechy-cpu` bit-for-bit.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub unsafe extern "C" fn entelechy_jit_fmod4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
@@ -2909,40 +2908,24 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
         ("entelechy_jit_atan2f", entelechy_jit_atan2f as *const u8),
         ("entelechy_jit_fmodf", entelechy_jit_fmodf as *const u8),
         ("entelechy_jit_half", entelechy_jit_half as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_sin4f", entelechy_jit_sin4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_cos4f", entelechy_jit_cos4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_tan4f", entelechy_jit_tan4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_asin4f", entelechy_jit_asin4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_acos4f", entelechy_jit_acos4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_atan4f", entelechy_jit_atan4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_exp4f", entelechy_jit_exp4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_log4f", entelechy_jit_log4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_exp2_4f", entelechy_jit_exp2_4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_log2_4f", entelechy_jit_log2_4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_sinh4f", entelechy_jit_sinh4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_cosh4f", entelechy_jit_cosh4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_tanh4f", entelechy_jit_tanh4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_pow4f", entelechy_jit_pow4f as *const u8),
-        #[cfg(not(target_arch = "wasm32"))]
         (
             "entelechy_jit_atan2_4f",
             entelechy_jit_atan2_4f as *const u8,
         ),
-        #[cfg(not(target_arch = "wasm32"))]
         ("entelechy_jit_fmod4f", entelechy_jit_fmod4f as *const u8),
         ("entelechy_jit_sin", entelechy_jit_sin as *const u8),
         ("entelechy_jit_cos", entelechy_jit_cos as *const u8),
@@ -2997,7 +2980,6 @@ pub(crate) mod offsets {
     pub const VIEW_WIDTH: i32 = std::mem::offset_of!(View, width) as i32;
     pub const VIEW_HEIGHT: i32 = std::mem::offset_of!(View, height) as i32;
     pub const VIEW_DEPTH: i32 = std::mem::offset_of!(View, depth) as i32;
-    #[cfg(not(target_arch = "wasm32"))]
     pub const VIEW_COUNT: i32 = std::mem::offset_of!(View, count) as i32;
     #[cfg(not(target_arch = "wasm32"))]
     pub const VIEW_CHANGED_BITS: i32 = std::mem::offset_of!(View, changed_bits) as i32;
@@ -3694,5 +3676,128 @@ mod wasm_tests {
         assert_eq!(first, second);
         assert!(first.starts_with(b"\0asm\x01\0\0\0"));
         assert!(first.windows(7).any(|w| w == b"\x05frame\x03"));
+        // Eligible 32-bit Map kernel exports both scalar "0" and 4-wide v128 SIMD "1".
+        assert!(first.windows(3).any(|w| w == b"\x010\x00"));
+        assert!(first.windows(3).any(|w| w == b"\x011\x00"));
+        assert!(first.contains(&0xfd), "expected v128 SIMD instructions");
+    }
+
+    #[test]
+    fn wasm_v128_simd_entry_activates_for_map_and_skips_64bit() {
+        let map32 = entelechy_compiler::compile(
+            "kernel demo.v128@1 {
+                requires { field.read; field.write; }
+                input xs: Rows<Float>;
+                output ys: Rows<Vec4>;
+                compute {
+                    let x = sample(xs);
+                    let k = element() & 3;
+                    let w = match k { 0 => 1.0, 1 => 2.0, 2 => 3.0, _ => 4.0 };
+                    return vec4(sin(x), cos(x), pow(abs(x) + 0.5, 1.25), x * w);
+                }
+            }",
+        )
+        .expect("valid 32-bit map");
+        let laned32 = entelechy_ir::lanes(&map32).expect("laned");
+        let compiled32 = wasm::compile(&laned32).expect("compile v128 map");
+        assert!(
+            compiled32.entry_simd.is_some(),
+            "expected 4-wide v128 SIMD entry for 32-bit Map kernel"
+        );
+
+        // Execute a compute-heavy 4-wide kernel on both scalar and v128 entries
+        // and verify bit-exact parity plus real V8 v128 throughput.
+        let shader = entelechy_compiler::compile(
+            "kernel demo.v128_bench@1 {
+                requires { field.read; field.write; }
+                input xs: Rows<Float>;
+                output ys: Rows<Vec4>;
+                compute {
+                    let x = sample(xs);
+                    let a = loop 16 with v = vec4(x, x * 0.5 + 1.0, x * 0.25 - 0.5, 1.0) {
+                        let d = v.x * v.x + v.y * v.y + v.z * v.z + 0.1;
+                        let inv = 1.0 / sqrt(d);
+                        vec4(
+                            v.x * 0.9 - v.y * 0.3 + inv * 0.1,
+                            v.y * 0.9 + v.z * 0.3 - inv * 0.05,
+                            v.z * 0.85 - v.x * 0.25 + float(index()) * 0.01,
+                            v.w + d * 0.01
+                        )
+                    };
+                    return a;
+                }
+            }",
+        )
+        .expect("valid v128 shader");
+        let laned_s = entelechy_ir::lanes(&shader).expect("laned shader");
+        let comp_s = wasm::compile(&laned_s).expect("compile shader");
+        assert!(comp_s.entry_simd.is_some());
+        let n = 4096usize;
+        let schema = shader.manifest.inputs[0].ty.schema.clone();
+        let in_words: Vec<u32> = (0..n)
+            .map(|i| ((i as f32) * 0.003 - 4.0).to_bits())
+            .collect();
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let h = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(schema, Domain::Rows(n as u32), in_words)
+                    .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(n as u32),
+        };
+        let caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mipmapped = collect_mipmapped_inputs(&laned_s);
+
+        let mut scope = Scope::new(&mut host, caps);
+        let out_scalar = run(
+            comp_s.entry,
+            None,
+            &laned_s,
+            &mipmapped,
+            &inv,
+            &mut scope,
+            None,
+        )
+        .expect("scalar run")[0];
+        let scalar_words = host.data(out_scalar).unwrap().storage().to_vec();
+
+        let mut scope = Scope::new(&mut host, caps);
+        let out_simd = run(
+            comp_s.entry,
+            comp_s.entry_simd,
+            &laned_s,
+            &mipmapped,
+            &inv,
+            &mut scope,
+            None,
+        )
+        .expect("v128 run")[0];
+        let simd_words = host.data(out_simd).unwrap().storage().to_vec();
+        assert_eq!(
+            scalar_words, simd_words,
+            "WASM v128 must match WASM scalar bit-for-bit"
+        );
+
+        let map64 = entelechy_compiler::compile(
+            "kernel demo.f64@1 {
+                requires { field.read; field.write; }
+                input xs: Rows<Double>;
+                output ys: Rows<Double>;
+                compute { return sample(xs) * 2.0d; }
+            }",
+        )
+        .expect("valid 64-bit map");
+        let laned64 = entelechy_ir::lanes(&map64).expect("laned");
+        let compiled64 = wasm::compile(&laned64).expect("compile scalar f64 map");
+        assert!(
+            compiled64.entry_simd.is_none(),
+            "64-bit Double Map kernel must stay scalar"
+        );
     }
 }

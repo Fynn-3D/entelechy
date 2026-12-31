@@ -104,7 +104,7 @@ pub(crate) fn field_offset(module: &Module, index: u32, field: usize) -> usize {
 /// Flattened read-only lookup table derived from a pure-constant dense
 /// `Op::Match`, with `otherwise` stored in every gap slot and at the trailing
 /// sentinel index `span`.
-#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub(crate) struct ConstMatchTable {
     pub(crate) lo: i32,
     pub(crate) span: usize,
@@ -115,7 +115,7 @@ pub(crate) struct ConstMatchTable {
 /// Evaluates a pure-constant dense `Op::Match` into a branchless read-only
 /// lookup table when every arm and `otherwise` yield compile-time 32-bit
 /// constants (1..=4 words) over a compact scrutinee range (`3..=512` slots).
-#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub(crate) fn const_match_table(
     module: &Module,
     ty: Type,

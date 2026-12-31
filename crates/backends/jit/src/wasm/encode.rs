@@ -9,6 +9,7 @@ pub enum Val {
     I64,
     F32,
     F64,
+    V128,
 }
 
 impl Val {
@@ -18,6 +19,7 @@ impl Val {
             Val::I64 => 0x7e,
             Val::F32 => 0x7d,
             Val::F64 => 0x7c,
+            Val::V128 => 0x7b,
         }
     }
 
@@ -26,6 +28,7 @@ impl Val {
         match self {
             Val::I32 | Val::F32 => 4,
             Val::I64 | Val::F64 => 8,
+            Val::V128 => 16,
         }
     }
 }

@@ -6,6 +6,7 @@
 //! like native code.
 
 mod encode;
+mod simd;
 mod translate;
 
 use std::collections::HashMap;
@@ -36,11 +37,12 @@ unsafe fn load(_: *const u8, _: usize, _: usize, _: *mut u32, _: u32) -> i32 {
 #[cfg(not(feature = "wasm-host"))]
 unsafe fn unload(_: *const u32, _: u32) {}
 
-/// A loaded module: the entry, a scan's `init` and a reduction's
-/// `merge` as table indices, and the slot and constant-table memory,
-/// which lives as long as the code.
+/// A loaded module: the entry, an optional 4-wide `v128` SIMD entry for
+/// `Mode::Map`, a scan's `init`, and a reduction's `merge` as table indices,
+/// plus the slot and constant-table memory, which lives as long as the code.
 pub struct Compiled {
     pub entry: usize,
+    pub entry_simd: Option<usize>,
     pub init: Option<usize>,
     pub merge: Option<usize>,
     slots: Vec<u32>,
@@ -58,13 +60,16 @@ struct Encoded {
     bytes: Vec<u8>,
     frame_bytes: u32,
     tables: Vec<(u32, Vec<u32>)>,
+    has_simd: bool,
     has_init: bool,
     has_merge: bool,
 }
 
 /// Translates `module` into position-independent WebAssembly bytes and its
-/// constant-table layout.
-fn encode_module(module: &Validated) -> Result<Encoded, String> {
+/// constant-table layout. When `allow_simd` is true and `module` is an eligible
+/// `Mode::Map` Kernel, appends 4-wide `v128` SPMD SIMD helpers and exports the
+/// SIMD entry point as `"1"`.
+fn encode_module(module: &Validated, allow_simd: bool) -> Result<Encoded, String> {
     for port in module
         .manifest
         .inputs
@@ -138,6 +143,21 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
     .function(&module.entry, entry_kind);
     exports.push(("0".to_owned(), functions.len() as u32));
     functions.push((ty, body));
+    let mut has_simd = false;
+    if allow_simd
+        && module.manifest.mode == Mode::Map
+        && let Some((simd_funcs, simd_entry_idx)) = simd::try_compile(
+            module,
+            &safety,
+            &mut shared,
+            &helpers,
+            functions.len() as u32,
+        )
+    {
+        functions.extend(simd_funcs);
+        exports.push((exports.len().to_string(), simd_entry_idx));
+        has_simd = true;
+    }
     let mut has_init = false;
     if let (true, Some(init)) = (scan, &module.init) {
         let sig = encode::Signature {
@@ -187,6 +207,7 @@ fn encode_module(module: &Validated) -> Result<Encoded, String> {
         bytes,
         frame_bytes: shared.frame,
         tables: shared.tables,
+        has_simd,
         has_init,
         has_merge,
     })
@@ -201,12 +222,10 @@ pub fn aot_only() -> bool {
 /// Emits position-independent WebAssembly bytes for `module`, linked against
 /// this build's helper table indices.
 pub fn bytes(module: &Validated) -> Result<Vec<u8>, String> {
-    encode_module(module).map(|encoded| encoded.bytes)
+    encode_module(module, true).map(|encoded| encoded.bytes)
 }
 
-/// Compiles the module and has the host load it.
-pub fn compile(module: &Validated) -> Result<Compiled, String> {
-    let encoded = encode_module(module)?;
+fn load_encoded(encoded: Encoded) -> Result<Compiled, String> {
     // The slots and the constant tables, in the Kernel's own memory.
     let mut frame = vec![0u64; (encoded.frame_bytes as usize).div_ceil(8).max(1)];
     for (offset, words) in &encoded.tables {
@@ -227,19 +246,39 @@ pub fn compile(module: &Validated) -> Result<Compiled, String> {
             3,
         )
     };
-    let wanted = 1 + usize::from(encoded.has_init) + usize::from(encoded.has_merge);
+    let wanted = 1
+        + usize::from(encoded.has_simd)
+        + usize::from(encoded.has_init)
+        + usize::from(encoded.has_merge);
     if loaded < wanted as i32 {
         return Err("the host refused the compiled Kernel".into());
     }
     let slots = slots[..wanted].to_vec();
     let mut rest = slots.iter().skip(1).map(|slot| *slot as usize);
+    let entry_simd = encoded.has_simd.then(|| rest.next()).flatten();
     let init = encoded.has_init.then(|| rest.next()).flatten();
     let merge = encoded.has_merge.then(|| rest.next()).flatten();
     Ok(Compiled {
         entry: slots[0] as usize,
+        entry_simd,
         init,
         merge,
         slots,
         _frame: frame,
     })
+}
+
+/// Compiles the module and has the host load it. Falls back transparently to
+/// scalar WebAssembly if the host rejects 128-bit `v128` SIMD instructions.
+pub fn compile(module: &Validated) -> Result<Compiled, String> {
+    let encoded = encode_module(module, true)?;
+    let tried_simd = encoded.has_simd;
+    match load_encoded(encoded) {
+        Ok(compiled) => Ok(compiled),
+        Err(_) if tried_simd => {
+            let scalar = encode_module(module, false)?;
+            load_encoded(scalar)
+        }
+        Err(error) => Err(error),
+    }
 }
