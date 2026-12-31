@@ -22,7 +22,7 @@ use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op}
 
 use super::asm::{Asm, Reg, VReg};
 use crate::layout::{self, Lane, field_offset};
-use crate::native::analysis::{RowInvariantPlan, scalar_if_is_select_safe};
+use crate::native::analysis::{RowInvariantPlan, collect_const_fn_words, scalar_if_is_select_safe};
 
 /// Where one SSA scalar lane lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +202,7 @@ pub(crate) fn allocate(
     collect_types(&function.body, &mut types);
     let mut subscript_targets = HashSet::new();
     collect_subscript_targets(&function.body, &mut subscript_targets);
+    let const_fn_words = collect_const_fn_words(module);
 
     let mut value_lanes: Vec<Vec<Lane>> = vec![Vec::new(); slots];
     let mut def_pos: Vec<u32> = vec![u32::MAX; slots];
@@ -220,6 +221,7 @@ pub(crate) fn allocate(
         module: &'a Module,
         types: &'a [Type],
         subscript_targets: &'a HashSet<u32>,
+        const_fn_words: &'a [Option<Vec<u32>>],
         pos: u32,
         value_lanes: &'a mut [Vec<Lane>],
         def_pos: &'a mut [u32],
@@ -449,6 +451,17 @@ pub(crate) fn allocate(
                     Op::Binary(_, a, b) | Op::Subscript(a, b) | Op::Exchange(a, b) => {
                         self.use_val(*a, depth, cond_depth);
                         self.use_val(*b, depth, cond_depth);
+                    }
+                    Op::Call(callee, args)
+                        if args.is_empty()
+                            && !must_be_contiguous
+                            && nlanes > 0
+                            && self.value_lanes[id].iter().all(|l| !l.is_wide())
+                            && self.const_fn_words[*callee as usize].is_some() =>
+                    {
+                        self.const32_vals[id] = self.const_fn_words[*callee as usize].clone();
+                        self.init_lanes(id, self.pos, weight);
+                        continue;
                     }
                     Op::Construct(parts) | Op::Call(_, parts) | Op::Intrinsic(_, parts) => {
                         for p in parts {
@@ -724,6 +737,7 @@ pub(crate) fn allocate(
         module,
         types: &types,
         subscript_targets: &subscript_targets,
+        const_fn_words: &const_fn_words,
         pos: 1,
         value_lanes: &mut value_lanes,
         def_pos: &mut def_pos,
@@ -1290,7 +1304,9 @@ pub(crate) fn store_fpr(asm: &mut Asm, loc: Loc, src: VReg, lane: Lane) {
 }
 
 /// Emits a set of parallel moves `(dst, src, lane)` safely, breaking cycles
-/// with dedicated scratch registers `X16` / `V31`.
+/// with dedicated scratch registers `X8` / `V31` (never allocated, never in
+/// `emit_call`'s `X2..X7` move list, and disjoint from `emit_one_move`'s
+/// `X9`/`V30` and `asm`'s `X16`/`X17` addressing/immediate scratch).
 pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
     let mut pending: Vec<(Loc, Loc, Lane)> = moves
         .iter()
@@ -1313,7 +1329,7 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
         let scratch = if lane.is_float() {
             Loc::Fpr(VReg::V31)
         } else {
-            Loc::Gpr(Reg::X16)
+            Loc::Gpr(Reg::X8)
         };
         emit_one_move(asm, scratch, src, lane);
         // Redirect any pending reads of `src` to `scratch`.

@@ -1063,3 +1063,454 @@ fn native_tier2_live_param_specialization_and_dynamic_retarget_match_cpu() {
     let (nw_back, cw_back) = run_both(0, 1.5);
     assert_eq!(nw_back, cw_back);
 }
+
+#[test]
+fn native_overdrive_edge_cases_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+
+    // 1. Wide struct stack-to-stack & reg-to-stack cyclic swaps with float Const32 literals
+    //    (directly locks `emit_parallel_moves` scratch safety on both x86-64 and AArch64!).
+    {
+        let module = compile(
+            "kernel test.native_parallel_cycle_swap@1 {
+                requires { field.read; field.write; }
+                input seed: Rows<Int>;
+                output out: Rows<Vec4>;
+                struct BigCycle {
+                    i0: Int; i1: Int; i2: Int; i3: Int;
+                    i4: Int; i5: Int; i6: Int; i7: Int;
+                    i8: Int; i9: Int; i10: Int; i11: Int;
+                    f0: Float; f1: Float; f2: Float; f3: Float;
+                    f4: Float; f5: Float; f6: Float; f7: Float;
+                    f8: Float; f9: Float;
+                }
+                fn mix12(
+                    a0: Float, a1: Float, a2: Float, a3: Float,
+                    a4: Float, a5: Float, a6: Float, a7: Float,
+                    a8: Float, a9: Float, k0: Int, k1: Int
+                ) -> Float {
+                    return fma(a0, a1, a2) + fma(a3, a4, a5) + fma(a6, a7, a8) + a9
+                        + float(ctz(k0) + ctz(k1));
+                }
+                scan over seed with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+                    let s = at(seed, index());
+                    let init = BigCycle {
+                        i0: s, i1: s + 1, i2: s + 2, i3: s + 3,
+                        i4: s + 4, i5: s + 5, i6: s + 6, i7: s + 7,
+                        i8: s + 8, i9: s + 9, i10: s + 10, i11: s + 11,
+                        f0: 3.1415927, f1: 2.7182817, f2: 1.618034, f3: -0.33333334,
+                        f4: 0.70710677, f5: -7.125, f6: 19.375, f7: 0.0009765625,
+                        f8: -0.0, f9: 42.125
+                    };
+                    let st = loop 9 with c = init {
+                        let idx = index();
+                        // Full 12-int cyclic rotation + 10-float cyclic rotation + float Const32 mix.
+                        if (idx & 1) == 0 {
+                            BigCycle {
+                                i0: c.i1, i1: c.i2, i2: c.i3, i3: c.i4,
+                                i4: c.i5, i5: c.i6, i6: c.i7, i7: c.i8,
+                                i8: c.i9, i9: c.i10, i10: c.i11, i11: c.i0,
+                                f0: c.f1, f1: c.f2, f2: c.f3, f3: c.f4,
+                                f4: c.f5, f5: c.f6, f6: c.f7, f7: c.f8,
+                                f8: c.f9, f9: 1.4142135
+                            }
+                        } else {
+                            BigCycle {
+                                i0: c.i11, i1: c.i0, i2: c.i9, i3: c.i2,
+                                i4: c.i7, i5: c.i4, i6: c.i5, i7: c.i6,
+                                i8: c.i3, i9: c.i8, i10: c.i1, i11: c.i10,
+                                f0: c.f9, f1: c.f0, f2: c.f7, f3: c.f2,
+                                f4: c.f5, f5: c.f4, f6: c.f3, f7: c.f6,
+                                f8: c.f1, f9: c.f8
+                            }
+                        }
+                    };
+                    let m = mix12(
+                        st.f9, st.f8, st.f7, st.f6, st.f5, st.f4, st.f3, st.f2, st.f1, st.f0,
+                        st.i0, st.i11
+                    );
+                    let sum_i = st.i0 + st.i1 * 2 + st.i2 * 3 + st.i3 * 5
+                        + st.i4 * 7 + st.i5 * 11 + st.i6 * 13 + st.i7 * 17
+                        + st.i8 * 19 + st.i9 * 23 + st.i10 * 29 + st.i11 * 31;
+                    let sum_f = st.f0 + st.f1 + st.f2 + st.f3 + st.f4
+                        + st.f5 + st.f6 + st.f7 + st.f8 + st.f9;
+                    return acc + vec4(float(sum_i), sum_f, m, float(ctz(0) + ctz(-2147483647 - 1)));
+                }
+            }",
+        )
+        .expect("compile parallel cycle swap");
+        let prep = native.prepare(&module).expect("prepare");
+        let mut host = Host::new(1 << 20);
+        let h_seed = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Rows(1),
+                    vec![7u32],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_seed],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(1),
+        };
+        let nw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = native
+                .execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        let cw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = CpuBackend.execute(&module, &inv, &mut scope).unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        assert_eq!(nw, cw, "parallel cycle swap / 28-FPR helper mismatch");
+    }
+
+    // 2. 4-wide SIMD: coalesced loop-tail `if` (both `otherwise == carried` and mirror
+    //    `then == carried`, nested tail `if`, cross-lane swap, `until` inactive-lane safety,
+    //    nested pure-branchless `if`, and 16+ live values across multi-lane `call_ext`!).
+    {
+        let module = compile(
+            "kernel test.native_simd_coalesce_and_ext@1 {
+                budget 50000;
+                requires { field.read; field.write; }
+                input src: Grid<Vec4>;
+                param k: Float = 0.75;
+                output out: Grid<Vec4>;
+                struct Acc { a: Float; b: Float; c: Int; d: Int; }
+                fn ext_pressure(p: Vec3, k: Float) -> Vec3 {
+                    let v0 = p.x + 0.1;
+                    let v1 = p.y + 0.2;
+                    let v2 = p.z + 0.3;
+                    let v3 = v0 * 1.1 - v1;
+                    let v4 = v1 * 1.2 - v2;
+                    let v5 = v2 * 1.3 - v0;
+                    let v6 = v3 + v4;
+                    let v7 = v4 + v5;
+                    let v8 = v5 + v3;
+                    let s = sin(vec3(v0, v1, v2));
+                    let pw = pow(vec3(abs(v3) + 0.5, abs(v4) + 0.5, abs(v5) + 0.5), vec3(1.25, 0.75, 1.5));
+                    let rm = vec3(v6, v7, v8) % vec3(1.7, 2.3, 1.9);
+                    let uk = sin(k) + cos(k * 1.5) + pow(abs(k) + 1.0, 0.5);
+                    return s + pw + rm + vec3(v0 + v3 + v6 + uk, v1 + v4 + v7 - uk, v2 + v5 + v8);
+                }
+                compute {
+                    let c = coord();
+                    let s0 = sample(src);
+                    let ix = int(c.x);
+                    let iy = int(c.y);
+
+                    // A) Unmasked loop with cross-lane swap inside coalesced tail `if`.
+                    let st1 = loop 6 with cur = Acc { a: s0.x, b: s0.y, c: ix, d: iy } {
+                        let j = index();
+                        if ((cur.c + j) & 1) == 0 {
+                            Acc { a: cur.b + 0.25, b: cur.a - 0.125, c: cur.d + 1, d: cur.c }
+                        } else {
+                            cur
+                        }
+                    };
+
+                    // B) Masked `until` loop with divergent lane exit + nested coalesced `if`
+                    //    (both `otherwise == carried` AND mirror `then == carried`) + pure branchless.
+                    let st2 = loop 12 with cur = st1 {
+                        if cur.c >= (ix + 4 + (ix & 3)) {
+                            break cur;
+                        }
+                        let j = index();
+                        let active_hit = ((ix + j) & 3) != 0;
+                        if active_hit {
+                            let inner_skip = ((iy + j) & 3) == 1;
+                            if inner_skip {
+                                cur
+                            } else {
+                                let bonus = if cur.a > cur.b {
+                                    if cur.a > 1.0 { 0.5 } else { 0.25 }
+                                } else {
+                                    -0.125
+                                };
+                                let ep = ext_pressure(vec3(cur.a, cur.b, float(j) * 0.1), k);
+                                Acc {
+                                    a: cur.a + bonus + ep.x * 0.01,
+                                    b: cur.b - bonus + ep.y * 0.01,
+                                    c: cur.c + 1,
+                                    d: cur.d + (int(ep.z * 4.0) & 3)
+                                }
+                            }
+                        } else {
+                            cur
+                        }
+                    };
+
+                    // C) Loop that does NOT read `Op::Index` (exercises index-elision fast path).
+                    let no_idx = loop 5 with cur = st2.a {
+                        fma(cur, 0.5, 0.25)
+                    };
+                    return vec4(no_idx, st2.b, float(st2.c), float(st2.d));
+                }
+            }",
+        )
+        .expect("compile simd coalesce & ext");
+        let prep = native.prepare(&module).expect("prepare");
+        let w = 16u32;
+        let h = 8u32;
+        let mut words = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                words.push(((x as f32) * 0.37 - 2.0).to_bits());
+                words.push(((y as f32) * 0.53 - 1.5).to_bits());
+                words.push((((x ^ y) as f32) * 0.125).to_bits());
+                words.push(1.0f32.to_bits());
+            }
+        }
+        let mut host = Host::new(1 << 22);
+        let h_src = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]),
+                    Domain::Grid(w, h),
+                    words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_src],
+            params: vec![entelechy_abi::Value::Float(0.75)],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Grid(w, h),
+        };
+        let nw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = native
+                .execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        let cw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = CpuBackend.execute(&module, &inv, &mut scope).unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        assert_eq!(nw, cw, "SIMD coalesced tail-if / live-across-ext mismatch");
+        let note = native
+            .compile_notes()
+            .into_iter()
+            .find(|n| {
+                n.kernel == "test.native_simd_coalesce_and_ext@1" && n.path.starts_with("native.")
+            })
+            .expect("compile note");
+        assert_eq!(note.path, EXPECTED_SIMD_PATH);
+    }
+
+    // 3. 1D / 2D / 3D `Op::AtLinear` boundary torture (NaN, ±Inf, -0.0, negatives, >2^31,
+    //    degenerate 1x1x1 volume, narrow encodings, and NaN in zero-weight neighbor corners!).
+    {
+        let module = compile(
+            "kernel test.native_linear_torture@1 {
+                requires { field.read; field.write; }
+                input row1d: Rows<Float>;
+                input img2d: Grid<Vec4>;
+                input vol3d: Volume<Vec3>;
+                input deg1: Volume<Float>;
+                input pos: Rows<Vec3>;
+                output out: Rows<Vec4>;
+                compute {
+                    let p = sample(pos);
+                    let a = at_linear(row1d, p.x);
+                    let b = at_linear(img2d, vec2(p.x, p.y));
+                    let c = at_linear(vol3d, p);
+                    let d = at_linear(deg1, p);
+                    return vec4(a + b.x + c.x, b.y + c.y, b.z + c.z, b.w + d);
+                }
+            }",
+        )
+        .expect("compile linear torture");
+        let prep = native.prepare(&module).expect("prepare");
+        let mut host = Host::new(1 << 22);
+        // Put NaN at index 2 of row1d so zero-weight corner skipping MUST NOT taint index 0/1!
+        let h_row = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+                    Domain::Rows(4),
+                    vec![
+                        1.25f32.to_bits(),
+                        2.5f32.to_bits(),
+                        f32::NAN.to_bits(),
+                        4.75f32.to_bits(),
+                    ],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut img_w = Vec::new();
+        for i in 0..16u32 {
+            let v = if i == 15 { f32::NAN } else { (i as f32) * 0.25 };
+            img_w.extend([
+                v.to_bits(),
+                (v + 0.5).to_bits(),
+                (v + 1.0).to_bits(),
+                1.0f32.to_bits(),
+            ]);
+        }
+        let h_img = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]),
+                    Domain::Grid(4, 4),
+                    img_w,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut vol_w = Vec::new();
+        for i in 0..27u32 {
+            let v = (i as f32) * 0.125;
+            vol_w.extend([v.to_bits(), (v * 2.0).to_bits(), (v * 3.0).to_bits()]);
+        }
+        let h_vol = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 3]),
+                    Domain::Volume(3, 3, 3),
+                    vol_w,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let h_deg = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+                    Domain::Volume(1, 1, 1),
+                    vec![9.5f32.to_bits()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let coords: [[f32; 3]; 12] = [
+            [0.5, 0.5, 0.5],               // exact cell 0 center (zero weight on +1 neighbor!)
+            [1.0, 1.0, 1.0],               // exact midpoint
+            [-10.0, -0.0, 0.0],            // negative & signed zero
+            [f32::NAN, 1.25, 0.75],        // NaN on x
+            [0.5, f32::INFINITY, 0.5],     // +Inf on y
+            [0.5, 0.5, f32::NEG_INFINITY], // -Inf on z
+            [1e12, 1e12, 1e12],            // huge > 2^31
+            [0.4999999, 3.5, 2.5],         // boundary clamping
+            [1.5, 0.5, 1.5],               // exact cell 1 center (neighbor 2 is NaN!)
+            [3.5, 0.5, 2.9],               // upper edge
+            [0.25, 2.75, 1.25],            // interior fractional
+            [-0.5, 4.5, -1e9],             // mixed out-of-range
+        ];
+        let pos_w: Vec<u32> = coords
+            .iter()
+            .flat_map(|c| c.iter().map(|v| v.to_bits()))
+            .collect();
+        let h_pos = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 3]),
+                    Domain::Rows(coords.len() as u32),
+                    pos_w,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_row, h_img, h_vol, h_deg, h_pos],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(coords.len() as u32),
+        };
+        let nw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = native
+                .execute(prep.as_ref(), &module, &inv, &mut scope)
+                .unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        let cw = {
+            let mut scope = Scope::new(&mut host, all());
+            let o = CpuBackend.execute(&module, &inv, &mut scope).unwrap();
+            host.data(o[0]).unwrap().storage().to_vec()
+        };
+        let scalars = [entelechy_abi::Scalar::Float; 4];
+        if let Some(diff) = entelechy_conformance::compare(&scalars, &cw, &nw, 0.0, 0.0) {
+            panic!("1D/2D/3D AtLinear boundary torture mismatch: {diff}");
+        }
+        let note = native
+            .compile_notes()
+            .into_iter()
+            .find(|n| n.kernel == "test.native_linear_torture@1" && n.path.starts_with("native."))
+            .expect("compile note");
+        assert_eq!(note.path, EXPECTED_SIMD_PATH);
+    }
+
+    // 4. Nested 0-arg constant helper folding + overflowing constant helper trap preservation!
+    {
+        let module = compile(
+            "kernel test.native_const_fn_fold@1 {
+                requires { field.read; field.write; }
+                input trigger: Rows<Int>;
+                output out: Rows<Vec4>;
+                fn c_base() -> Int { return 0x0800; }
+                fn c_off() -> Int { return (c_base() + 16) ^ 3; }
+                fn c_vec() -> Vec3 { return vec3(0.25, -0.5, 1.5); }
+                fn c_ovf() -> Int { let big = 2147483647; return big + 1; }
+                compute {
+                    let t = sample(trigger);
+                    let v = c_vec();
+                    let extra = if t > 100 { c_ovf() } else { c_off() };
+                    return vec4(v.x + float(extra & 31), v.y, v.z, float(c_base()));
+                }
+            }",
+        )
+        .expect("compile const fn fold");
+        let prep = native.prepare(&module).expect("prepare");
+        let run_case = |vals: Vec<u32>, use_native: bool| {
+            let mut host = Host::new(1 << 20);
+            let h_t = host
+                .adopt(
+                    entelechy_abi::FieldData::from_storage(
+                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                        Domain::Rows(vals.len() as u32),
+                        vals,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let inv = Invocation {
+                inputs: vec![h_t],
+                params: vec![],
+                context: entelechy_abi::Context::default(),
+                domain: Domain::Rows(8),
+            };
+            let mut scope = Scope::new(&mut host, all());
+            let res = if use_native {
+                native.execute(prep.as_ref(), &module, &inv, &mut scope)
+            } else {
+                CpuBackend.execute(&module, &inv, &mut scope)
+            };
+            res.map(|o| host.data(o[0]).unwrap().storage().to_vec())
+        };
+        let clean = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(
+            run_case(clean.clone(), true).unwrap(),
+            run_case(clean, false).unwrap(),
+            "const fn folding mismatch"
+        );
+        // Triggering `c_ovf()` in lane 5 must still trap identically to CpuBackend!
+        let trap = vec![0, 1, 2, 3, 4, 200, 6, 7];
+        assert_eq!(
+            run_case(trap.clone(), true).unwrap_err(),
+            run_case(trap, false).unwrap_err(),
+            "overflowing const fn trap mismatch"
+        );
+    }
+}

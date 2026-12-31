@@ -155,6 +155,119 @@ fn op_is_fault_free(
     }
 }
 
+/// Evaluates pure, fault-free 0-argument helper functions whose bodies fold
+/// strictly to compile-time 32-bit constant words (e.g. `fn b_oam() -> Int { 0x0800 }`).
+///
+/// Folding these constant helpers directly into `Loc::Const32` / `VLoc::Const32`
+/// eliminates millions of trivial helper calls per frame and removes spurious
+/// call-clobber register barriers inside hot scalar and 4-wide SIMD loops.
+pub(crate) fn collect_const_fn_words(module: &Module) -> Vec<Option<Vec<u32>>> {
+    let n = module.functions.len();
+    let mut out: Vec<Option<Vec<u32>>> = vec![None; n];
+    if n == 0 {
+        return out;
+    }
+
+    let eval_fn = |func: &Function, known_fns: &[Option<Vec<u32>>]| -> Option<Vec<u32>> {
+        if !func.args.is_empty() || func.results.len() != 1 {
+            return None;
+        }
+        let ret_ty = func.result_type();
+        if holds_wide(module, ret_ty) || layout::lanes(module, ret_ty).is_empty() {
+            return None;
+        }
+        let mut vals: HashMap<u32, (Type, Vec<u32>)> = HashMap::new();
+        for inst in &func.body {
+            let id = inst.id.0;
+            if holds_wide(module, inst.ty) {
+                return None;
+            }
+            let words = match &inst.op {
+                Op::Const(v) => v.words(),
+                Op::Call(callee, args) if args.is_empty() => {
+                    known_fns.get(*callee as usize)?.as_ref()?.clone()
+                }
+                Op::Unary(UnaryOp::Neg, a) if inst.ty == Type::Int => {
+                    let (_, wa) = vals.get(&a.0)?;
+                    vec![(wa[0] as i32).checked_neg()? as u32]
+                }
+                Op::Binary(op, a, b) if inst.ty == Type::Int => {
+                    let (ta, wa) = vals.get(&a.0)?;
+                    let (tb, wb) = vals.get(&b.0)?;
+                    if *ta != Type::Int || *tb != Type::Int {
+                        return None;
+                    }
+                    let x = wa[0] as i32;
+                    let y = wb[0] as i32;
+                    let r = match op {
+                        BinaryOp::Add => x.checked_add(y)?,
+                        BinaryOp::Sub => x.checked_sub(y)?,
+                        BinaryOp::Mul => x.checked_mul(y)?,
+                        BinaryOp::BitAnd => x & y,
+                        BinaryOp::BitOr => x | y,
+                        BinaryOp::BitXor => x ^ y,
+                        BinaryOp::Shl => x.wrapping_shl((y as u32) & 31),
+                        BinaryOp::Shr => x.wrapping_shr((y as u32) & 31),
+                        BinaryOp::Ushr => ((x as u32).wrapping_shr((y as u32) & 31)) as i32,
+                        _ => return None,
+                    };
+                    vec![r as u32]
+                }
+                Op::Construct(parts) => {
+                    let needs_cvt = inst.ty.components().is_some()
+                        && parts.iter().any(|p| {
+                            vals.get(&p.0)
+                                .is_none_or(|(t, _)| matches!(*t, Type::Int | Type::Bool))
+                        });
+                    if needs_cvt {
+                        return None;
+                    }
+                    let mut w = Vec::new();
+                    for p in parts {
+                        w.extend_from_slice(&vals.get(&p.0)?.1);
+                    }
+                    w
+                }
+                Op::Extract(src, comp) => {
+                    let (src_ty, sw) = vals.get(&src.0)?;
+                    let nlanes = layout::lanes(module, inst.ty).len();
+                    let (start, len) = match *src_ty {
+                        Type::Struct(si) => {
+                            (layout::field_offset(module, si, *comp as usize), nlanes)
+                        }
+                        other if other.order().is_some() => {
+                            let ord = usize::from(other.order().unwrap_or(1));
+                            (*comp as usize * ord, ord)
+                        }
+                        _ => (*comp as usize, 1),
+                    };
+                    sw.get(start..start + len)?.to_vec()
+                }
+                _ => return None,
+            };
+            vals.insert(id, (inst.ty, words));
+        }
+        vals.remove(&func.results[0].0).map(|(_, w)| w)
+    };
+
+    for _ in 0..n.min(8) {
+        let mut changed = false;
+        for (idx, func) in module.functions.iter().enumerate() {
+            if out[idx].is_some() {
+                continue;
+            }
+            if let Some(words) = eval_fn(func, &out) {
+                out[idx] = Some(words);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
 /// Identifies helper functions that are pure, fault-free, and independent of `x`
 /// (safe to hoist above `Map`'s horizontal loop and to propagate `uniform`).
 pub(crate) fn pure_row_inv_functions(

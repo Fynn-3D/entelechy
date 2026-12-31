@@ -2064,4 +2064,67 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn overdrive_neon_immediates_pairs_and_fmov_imm8_match_arm64_isa() {
+        let mut a = Asm::new();
+        a.stp_q(VReg::V0, VReg::V1, Reg::SP, 32);
+        a.ldp_q(VReg::V8, VReg::V9, Reg::SP, -16);
+        a.fmov_s_imm8(VReg::V0, 0x70);
+        a.vfmov_4s_imm8(VReg::V0, 0x70);
+        a.vmovi_4s(VReg::V0, 1, 0);
+        a.vmovi_4s(VReg::V0, 0x80, 3);
+        a.vmovi_4s_msl(VReg::V0, 0xFF, true);
+        a.vmvni_4s(VReg::V0, 0, 0);
+        a.ld1r_4s(VReg::V2, Reg::X4);
+        a.ld1r_4s_post4(VReg::V2, Reg::X4);
+        let lit = a.label();
+        a.ldr_q_lit(VReg::V3, lit);
+        a.bind(lit);
+        a.emit_u32(0x1234_5678);
+
+        assert_eq!(
+            words(a),
+            vec![
+                0xAD01_07E0,
+                0xAD7F_A7E8,
+                0x1E2E_1000,
+                0x4F03_F600,
+                0x4F00_0420,
+                0x4F04_6400,
+                0x4F07_D7E0,
+                0x6F00_0400,
+                0x4D40_C882,
+                0x4DDF_C882,
+                0x9C00_0023,
+                0x1234_5678,
+            ]
+        );
+
+        // Exhaustive 256-value round-trip of ARMv8 `VFPExpandImm` <-> `encode_fmov_imm8`.
+        for imm8 in 0..256u32 {
+            let sign = (imm8 >> 7) & 1;
+            let b = (imm8 >> 6) & 1;
+            let exp = ((b ^ 1) << 7) | (if b == 1 { 0x1F << 2 } else { 0 }) | ((imm8 >> 4) & 3);
+            let mant = (imm8 & 0xF) << 19;
+            let bits = (sign << 31) | (exp << 23) | mant;
+            assert_eq!(
+                Asm::encode_fmov_imm8(bits),
+                Some(imm8),
+                "imm8={imm8:#04x} bits={bits:#010x}"
+            );
+        }
+        for non_imm in [
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            (1.0f32 / 3.0).to_bits(),
+            0.0625f32.to_bits(),
+            32.0f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+        ] {
+            assert_eq!(Asm::encode_fmov_imm8(non_imm), None);
+        }
+    }
 }

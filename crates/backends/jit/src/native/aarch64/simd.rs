@@ -26,10 +26,10 @@ use entelechy_ir::{
 use super::asm::{Asm, Cond, Label, Reg, VReg};
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::native::analysis::{
-    RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns, collect_constants,
-    collect_global_safe_ints, collect_row_invariant, collect_stencil_2d, collect_types,
-    collect_uniform_vals, find_divergent_wide_loop, port_encoding, pure_row_inv_functions,
-    signed_div_magic,
+    RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns,
+    collect_const_fn_words, collect_constants, collect_global_safe_ints, collect_row_invariant,
+    collect_stencil_2d, collect_types, collect_uniform_vals, find_divergent_wide_loop,
+    port_encoding, pure_row_inv_functions, signed_div_magic,
 };
 use crate::offsets;
 
@@ -190,6 +190,7 @@ pub(crate) fn compile_simd_into(
     }
 
     let pure_fns = pure_row_inv_functions(module, safety);
+    let const_fn_words = collect_const_fn_words(module);
 
     // Analyze every called helper first, then `module.entry`.
     let mut helper_metas: Vec<Option<FnMeta>> = (0..module.functions.len()).map(|_| None).collect();
@@ -258,6 +259,9 @@ pub(crate) fn compile_simd_into(
             module,
             &module.functions[idx],
             &meta.types,
+            &meta.uniform,
+            &meta.global_safe_arith,
+            &const_fn_words,
             &meta.const_tables,
             None,
             any_trap,
@@ -286,6 +290,9 @@ pub(crate) fn compile_simd_into(
         module,
         &module.entry,
         &entry_meta.types,
+        &entry_meta.uniform,
+        &entry_meta.global_safe_arith,
+        &const_fn_words,
         &entry_meta.const_tables,
         Some(&entry_row_inv),
         any_trap,
@@ -990,14 +997,47 @@ const CALLEE_VREGS_16: [VReg; 16] = [
     VReg::V15,
 ];
 
+/// Returns whether `body` reads `Op::Index` belonging to its immediately
+/// enclosing `Op::Loop` (recursing into `If`/`Match`, stopping at nested `Loop`).
+fn block_uses_own_index(body: &[Instruction]) -> bool {
+    for inst in body {
+        match &inst.op {
+            Op::Index => return true,
+            Op::If {
+                then, otherwise, ..
+            } => {
+                if block_uses_own_index(&then.body) || block_uses_own_index(&otherwise.body) {
+                    return true;
+                }
+            }
+            Op::Match {
+                arms, otherwise, ..
+            } => {
+                if arms.iter().any(|(_, arm)| block_uses_own_index(&arm.body))
+                    || block_uses_own_index(&otherwise.body)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Allocates 128-bit NEON vector registers (`V0..V27`, with `V27` reserved for
 /// in-register `trap_vec` when `reserve_trap_reg` is true) or 16B stack slots
 /// using weight-based linear scan with victim spilling, full 128-bit `Q8..Q15`
-/// preservation across internal `vfn` calls, and zero-copy SSA aliasing.
+/// preservation across internal `vfn` calls, zero-copy SSA aliasing, and sound
+/// loop-tail `Op::If` carried-state coalescing.
+#[allow(clippy::too_many_arguments)]
 fn allocate_vregs(
     module: &Module,
     func: &Function,
     types: &[Type],
+    uniform: &[bool],
+    global_safe_arith: &HashSet<u32>,
+    const_fn_words: &[Option<Vec<u32>>],
     const_tables: &HashMap<u32, ConstMatchTable>,
     row_inv: Option<&RowInvariantPlan>,
     reserve_trap_reg: bool,
@@ -1008,20 +1048,12 @@ fn allocate_vregs(
     let mut last_use: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut lane_weight: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut alias_of: Vec<Option<Vec<(u32, usize)>>> = vec![None; slots];
+    let mut zero_copy_alias = vec![false; slots];
     let mut const32_vals: Vec<Option<Vec<u32>>> = vec![None; slots];
     let mut ext_calls: Vec<u32> = Vec::new();
     let mut ext_call_sites: Vec<(u32, u32, u32)> = Vec::new();
     let mut vfn_calls: Vec<u32> = Vec::new();
-    let mut pos = 1u32;
-
-    #[inline]
-    fn resolve(alias_of: &[Option<Vec<(u32, usize)>>], id: u32, lane: usize) -> (u32, usize) {
-        if let Some(roots) = &alias_of[id as usize] {
-            roots[lane]
-        } else {
-            (id, lane)
-        }
-    }
+    let mut vfn_call_sites: Vec<(u32, u32)> = Vec::new();
 
     #[inline]
     fn weight_for(depth: u32, cond_depth: u32) -> u32 {
@@ -1029,697 +1061,488 @@ fn allocate_vregs(
         (base >> cond_depth.min(4)).max(1)
     }
 
-    fn mark_use(
-        alias_of: &[Option<Vec<(u32, usize)>>],
-        last_use: &mut [Vec<u32>],
-        lane_weight: &mut [Vec<u32>],
-        id: ValueId,
-        p: u32,
-        depth: u32,
-        cond_depth: u32,
-    ) {
-        let idx = id.0 as usize;
-        if idx >= last_use.len() {
-            return;
+    struct Walk<'a> {
+        module: &'a Module,
+        types: &'a [Type],
+        uniform: &'a [bool],
+        global_safe_arith: &'a HashSet<u32>,
+        const_fn_words: &'a [Option<Vec<u32>>],
+        const_tables: &'a HashMap<u32, ConstMatchTable>,
+        pos: u32,
+        nlanes_of: &'a mut [usize],
+        def_pos: &'a mut [u32],
+        last_use: &'a mut [Vec<u32>],
+        lane_weight: &'a mut [Vec<u32>],
+        alias_of: &'a mut [Option<Vec<(u32, usize)>>],
+        zero_copy_alias: &'a mut [bool],
+        const32_vals: &'a mut [Option<Vec<u32>>],
+        ext_calls: &'a mut Vec<u32>,
+        ext_call_sites: &'a mut Vec<(u32, u32, u32)>,
+        vfn_calls: &'a mut Vec<u32>,
+        vfn_call_sites: &'a mut Vec<(u32, u32)>,
+        loop_stack: Vec<u32>,
+    }
+
+    impl Walk<'_> {
+        #[inline]
+        fn resolve(&self, id: u32, lane: usize) -> (u32, usize) {
+            if let Some(roots) = &self.alias_of[id as usize] {
+                roots[lane]
+            } else {
+                (id, lane)
+            }
         }
-        let boost = weight_for(depth, cond_depth);
-        if let Some(roots) = &alias_of[idx] {
-            for &(rid, rlane) in roots {
-                let r = rid as usize;
-                if let Some(lu) = last_use[r].get_mut(rlane) {
+
+        #[inline]
+        fn matches_target(&self, val: ValueId, target_root: u32, nlanes: usize) -> bool {
+            nlanes > 0
+                && self.nlanes_of[val.0 as usize] == nlanes
+                && (0..nlanes).all(|k| self.resolve(val.0, k) == self.resolve(target_root, k))
+        }
+
+        fn mark_use(&mut self, id: ValueId, p: u32, depth: u32, cond_depth: u32) {
+            let idx = id.0 as usize;
+            if idx >= self.last_use.len() {
+                return;
+            }
+            let boost = weight_for(depth, cond_depth);
+            if let Some(roots) = &self.alias_of[idx] {
+                for &(rid, rlane) in roots {
+                    let r = rid as usize;
+                    if let Some(lu) = self.last_use[r].get_mut(rlane) {
+                        *lu = (*lu).max(p);
+                    }
+                    if let Some(w) = self.lane_weight[r].get_mut(rlane) {
+                        *w = w.saturating_add(boost);
+                    }
+                }
+            } else {
+                for lu in &mut self.last_use[idx] {
                     *lu = (*lu).max(p);
                 }
-                if let Some(w) = lane_weight[r].get_mut(rlane) {
+                for w in &mut self.lane_weight[idx] {
                     *w = w.saturating_add(boost);
                 }
             }
-        } else {
-            for lu in &mut last_use[idx] {
+        }
+
+        fn init_lanes(&mut self, id: usize, n: usize, p: u32, weight: u32) {
+            self.def_pos[id] = p;
+            self.last_use[id].resize(n, p);
+            for lu in &mut self.last_use[id] {
                 *lu = (*lu).max(p);
             }
-            for w in &mut lane_weight[idx] {
-                *w = w.saturating_add(boost);
+            self.lane_weight[id].resize(n, weight);
+            for w in &mut self.lane_weight[id] {
+                *w = (*w).max(weight);
             }
         }
-    }
 
-    fn init_lanes(
-        def_pos: &mut [u32],
-        last_use: &mut [Vec<u32>],
-        lane_weight: &mut [Vec<u32>],
-        id: usize,
-        n: usize,
-        p: u32,
-        weight: u32,
-    ) {
-        def_pos[id] = p;
-        last_use[id].resize(n, p);
-        for lu in &mut last_use[id] {
-            *lu = (*lu).max(p);
-        }
-        lane_weight[id].resize(n, weight);
-        for w in &mut lane_weight[id] {
-            *w = (*w).max(weight);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_inst(
-        module: &Module,
-        inst: &Instruction,
-        types: &[Type],
-        const_tables: &HashMap<u32, ConstMatchTable>,
-        coord_yz: Option<&HashMap<u32, (u32, bool)>>,
-        depth: u32,
-        cond_depth: u32,
-        pos: &mut u32,
-        nlanes_of: &mut [usize],
-        def_pos: &mut [u32],
-        last_use: &mut [Vec<u32>],
-        lane_weight: &mut [Vec<u32>],
-        alias_of: &mut [Option<Vec<(u32, usize)>>],
-        const32_vals: &mut [Option<Vec<u32>>],
-        ext_calls: &mut Vec<u32>,
-        ext_call_sites: &mut Vec<(u32, u32, u32)>,
-        vfn_calls: &mut Vec<u32>,
-        loop_stack: &mut Vec<u32>,
-    ) {
-        let base_w = weight_for(depth, cond_depth);
-        let id = inst.id.0 as usize;
-        let nlanes = layout::lanes(module, inst.ty).len();
-        nlanes_of[id] = nlanes;
-
-        // Hoisted `coord.y` / `coord.z` extracts are populated directly from
-        // `y_vec_off`/`coord_y_off`/`z_vec_off`/`coord_z_off` before `loop_hdr`;
-        // never alias them to `Op::Coord` (which lives inside `loop_hdr`).
-        if coord_yz.is_some_and(|m| m.contains_key(&inst.id.0)) {
-            *pos += 1;
-            init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-            return;
+        fn walk_block_into(
+            &mut self,
+            block: &entelechy_ir::Block,
+            depth: u32,
+            cond_depth: u32,
+            coalesce_dst: Option<(u32, bool)>,
+        ) {
+            let last_idx = block.body.len().checked_sub(1);
+            for (i, inst) in block.body.iter().enumerate() {
+                let target = if last_idx == Some(i) && inst.id == block.result {
+                    coalesce_dst
+                } else {
+                    None
+                };
+                self.walk_inst(inst, None, depth, cond_depth, target);
+            }
         }
 
-        // Zero-copy SSA aliasing for `Carried`, `Extract`, and non-converting `Construct`.
-        if nlanes > 0 {
-            match &inst.op {
-                Op::Carried => {
-                    if let Some(&lid) = loop_stack.last() {
-                        let roots: Vec<(u32, usize)> =
-                            (0..nlanes).map(|k| resolve(alias_of, lid, k)).collect();
-                        alias_of[id] = Some(roots);
-                        return;
-                    }
-                }
-                Op::Extract(source, component) => {
-                    let (start, n) = match types[source.0 as usize] {
-                        Type::Struct(si) => (field_offset(module, si, *component as usize), nlanes),
-                        other if other.order().is_some() => {
-                            let n = usize::from(other.order().unwrap_or(1));
-                            (*component as usize * n, n)
-                        }
-                        _ => (*component as usize, 1),
-                    };
-                    let roots: Vec<(u32, usize)> = (start..start + n)
-                        .map(|k| resolve(alias_of, source.0, k))
-                        .collect();
-                    alias_of[id] = Some(roots);
-                    return;
-                }
-                Op::Construct(parts) => {
-                    let needs_cvt = inst.ty.components().is_some()
-                        && parts
-                            .iter()
-                            .any(|p| matches!(types[p.0 as usize], Type::Int | Type::Bool));
-                    if !needs_cvt {
-                        let mut roots = Vec::with_capacity(nlanes);
-                        for p in parts {
-                            let pn = nlanes_of[p.0 as usize];
-                            for k in 0..pn {
-                                roots.push(resolve(alias_of, p.0, k));
-                            }
-                        }
-                        if roots.len() == nlanes {
-                            alias_of[id] = Some(roots);
+        fn walk_slice(&mut self, body: &[Instruction], depth: u32, cond_depth: u32) {
+            for inst in body {
+                self.walk_inst(inst, None, depth, cond_depth, None);
+            }
+        }
+
+        fn walk_inst(
+            &mut self,
+            inst: &Instruction,
+            coord_yz: Option<&HashMap<u32, (u32, bool)>>,
+            depth: u32,
+            cond_depth: u32,
+            coalesce_dst: Option<(u32, bool)>,
+        ) {
+            let base_w = weight_for(depth, cond_depth);
+            let id = inst.id.0 as usize;
+            let nlanes = layout::lanes(self.module, inst.ty).len();
+            self.nlanes_of[id] = nlanes;
+
+            // Hoisted `coord.y` / `coord.z` extracts are populated directly from
+            // `y_vec_off`/`coord_y_off`/`z_vec_off`/`coord_z_off` before `loop_hdr`;
+            // never alias them to `Op::Coord` (which lives inside `loop_hdr`).
+            if coord_yz.is_some_and(|m| m.contains_key(&inst.id.0)) {
+                self.pos += 1;
+                self.init_lanes(id, nlanes, self.pos, base_w);
+                return;
+            }
+
+            // Zero-copy SSA aliasing for `Carried`, `Extract`, and non-converting `Construct`.
+            if nlanes > 0 {
+                match &inst.op {
+                    Op::Carried => {
+                        if let Some(&lid) = self.loop_stack.last() {
+                            let roots: Vec<(u32, usize)> =
+                                (0..nlanes).map(|k| self.resolve(lid, k)).collect();
+                            self.alias_of[id] = Some(roots);
+                            self.zero_copy_alias[id] = true;
                             return;
                         }
                     }
-                }
-                _ => {}
-            }
-        }
-
-        *pos += 1;
-        match &inst.op {
-            Op::Const(v) if nlanes > 0 => {
-                const32_vals[id] = Some(v.words());
-                init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-                return;
-            }
-            Op::Unary(_, a)
-            | Op::Extract(a, _)
-            | Op::At(_, a)
-            | Op::AtLinear(_, a)
-            | Op::Key(a)
-            | Op::Button(a)
-            | Op::Typed(a)
-            | Op::Stick(a) => {
-                mark_use(alias_of, last_use, lane_weight, *a, *pos, depth, cond_depth);
-            }
-            Op::Part { at: Some(a), .. } => {
-                mark_use(alias_of, last_use, lane_weight, *a, *pos, depth, cond_depth);
-            }
-            Op::Binary(_, a, b) | Op::Subscript(a, b) => {
-                mark_use(alias_of, last_use, lane_weight, *a, *pos, depth, cond_depth);
-                mark_use(alias_of, last_use, lane_weight, *b, *pos, depth, cond_depth);
-            }
-            Op::Construct(parts) | Op::Call(_, parts) | Op::Intrinsic(_, parts) => {
-                for p in parts {
-                    mark_use(alias_of, last_use, lane_weight, *p, *pos, depth, cond_depth);
-                }
-            }
-            Op::If {
-                condition,
-                then,
-                otherwise,
-            } => {
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    *condition,
-                    *pos,
-                    depth,
-                    cond_depth,
-                );
-                *pos += 1;
-                init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-                *pos += 1;
-                let branch_cd = cond_depth.saturating_add(1);
-                walk(
-                    module,
-                    &then.body,
-                    types,
-                    const_tables,
-                    depth,
-                    branch_cd,
-                    pos,
-                    nlanes_of,
-                    def_pos,
-                    last_use,
-                    lane_weight,
-                    alias_of,
-                    const32_vals,
-                    ext_calls,
-                    ext_call_sites,
-                    vfn_calls,
-                    loop_stack,
-                );
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    then.result,
-                    *pos,
-                    depth,
-                    branch_cd,
-                );
-                *pos += 1;
-                walk(
-                    module,
-                    &otherwise.body,
-                    types,
-                    const_tables,
-                    depth,
-                    branch_cd,
-                    pos,
-                    nlanes_of,
-                    def_pos,
-                    last_use,
-                    lane_weight,
-                    alias_of,
-                    const32_vals,
-                    ext_calls,
-                    ext_call_sites,
-                    vfn_calls,
-                    loop_stack,
-                );
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    otherwise.result,
-                    *pos,
-                    depth,
-                    branch_cd,
-                );
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    then.result,
-                    *pos,
-                    depth,
-                    branch_cd,
-                );
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    *condition,
-                    *pos,
-                    depth,
-                    cond_depth,
-                );
-                *pos += 1;
-                for lu in &mut last_use[id] {
-                    *lu = (*lu).max(*pos);
-                }
-                return;
-            }
-            Op::Match {
-                scrutinee,
-                arms,
-                otherwise,
-            } => {
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    *scrutinee,
-                    *pos,
-                    depth,
-                    cond_depth,
-                );
-                if !const_tables.contains_key(&inst.id.0) {
-                    *pos += 1;
-                    init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-                    *pos += 1;
-                    let arm_cd = cond_depth.saturating_add(1);
-                    for (_, arm) in arms {
-                        mark_use(
-                            alias_of,
-                            last_use,
-                            lane_weight,
-                            *scrutinee,
-                            *pos,
-                            depth,
-                            cond_depth,
-                        );
-                        walk(
-                            module,
-                            &arm.body,
-                            types,
-                            const_tables,
-                            depth,
-                            arm_cd,
-                            pos,
-                            nlanes_of,
-                            def_pos,
-                            last_use,
-                            lane_weight,
-                            alias_of,
-                            const32_vals,
-                            ext_calls,
-                            ext_call_sites,
-                            vfn_calls,
-                            loop_stack,
-                        );
-                        mark_use(
-                            alias_of,
-                            last_use,
-                            lane_weight,
-                            arm.result,
-                            *pos,
-                            depth,
-                            arm_cd,
-                        );
-                        *pos += 1;
-                    }
-                    walk(
-                        module,
-                        &otherwise.body,
-                        types,
-                        const_tables,
-                        depth,
-                        arm_cd,
-                        pos,
-                        nlanes_of,
-                        def_pos,
-                        last_use,
-                        lane_weight,
-                        alias_of,
-                        const32_vals,
-                        ext_calls,
-                        ext_call_sites,
-                        vfn_calls,
-                        loop_stack,
-                    );
-                    mark_use(
-                        alias_of,
-                        last_use,
-                        lane_weight,
-                        otherwise.result,
-                        *pos,
-                        depth,
-                        arm_cd,
-                    );
-                    *pos += 1;
-                    for lu in &mut last_use[id] {
-                        *lu = (*lu).max(*pos);
-                    }
-                    return;
-                }
-            }
-            Op::Loop {
-                bound,
-                init,
-                until,
-                body,
-                ..
-            } => {
-                let loop_start = *pos;
-                if let Some(b) = bound {
-                    mark_use(
-                        alias_of,
-                        last_use,
-                        lane_weight,
-                        *b,
-                        loop_start,
-                        depth,
-                        cond_depth,
-                    );
-                }
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    *init,
-                    loop_start,
-                    depth,
-                    cond_depth,
-                );
-                let carry_w = base_w.saturating_add(16u32 << (depth.min(4) * 2));
-                init_lanes(
-                    def_pos,
-                    last_use,
-                    lane_weight,
-                    id,
-                    nlanes,
-                    loop_start,
-                    carry_w,
-                );
-                loop_stack.push(inst.id.0);
-                *pos += 1;
-                if let Some(u) = until {
-                    walk(
-                        module,
-                        &u.body,
-                        types,
-                        const_tables,
-                        depth + 1,
-                        cond_depth,
-                        pos,
-                        nlanes_of,
-                        def_pos,
-                        last_use,
-                        lane_weight,
-                        alias_of,
-                        const32_vals,
-                        ext_calls,
-                        ext_call_sites,
-                        vfn_calls,
-                        loop_stack,
-                    );
-                    mark_use(
-                        alias_of,
-                        last_use,
-                        lane_weight,
-                        u.result,
-                        *pos,
-                        depth + 1,
-                        cond_depth,
-                    );
-                    *pos += 1;
-                }
-                walk(
-                    module,
-                    &body.body,
-                    types,
-                    const_tables,
-                    depth + 1,
-                    cond_depth,
-                    pos,
-                    nlanes_of,
-                    def_pos,
-                    last_use,
-                    lane_weight,
-                    alias_of,
-                    const32_vals,
-                    ext_calls,
-                    ext_call_sites,
-                    vfn_calls,
-                    loop_stack,
-                );
-                mark_use(
-                    alias_of,
-                    last_use,
-                    lane_weight,
-                    body.result,
-                    *pos,
-                    depth + 1,
-                    cond_depth,
-                );
-                *pos += 1;
-                let loop_end = *pos;
-                loop_stack.pop();
-                for slot in 0..def_pos.len() {
-                    if def_pos[slot] < loop_start {
-                        for lu in &mut last_use[slot] {
-                            if *lu >= loop_start {
-                                *lu = (*lu).max(loop_end);
+                    Op::Extract(source, component) => {
+                        let (start, n) = match self.types[source.0 as usize] {
+                            Type::Struct(si) => {
+                                (field_offset(self.module, si, *component as usize), nlanes)
                             }
-                        }
+                            other if other.order().is_some() => {
+                                let n = usize::from(other.order().unwrap_or(1));
+                                (*component as usize * n, n)
+                            }
+                            _ => (*component as usize, 1),
+                        };
+                        let roots: Vec<(u32, usize)> = (start..start + n)
+                            .map(|k| self.resolve(source.0, k))
+                            .collect();
+                        self.alias_of[id] = Some(roots);
+                        self.zero_copy_alias[id] = true;
+                        return;
                     }
-                }
-                for lu in &mut last_use[id] {
-                    *lu = (*lu).max(loop_end);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        let is_fallback_linear = matches!(
-            &inst.op,
-            Op::AtLinear(input, pos_id)
-                if !can_inline_linear(
-                    port_encoding(module, *input),
-                    types[pos_id.0 as usize],
-                    inst.ty,
-                    module.manifest.inputs[*input as usize].ty.schema.value_words(),
-                )
-        );
-        let is_vfn_call = matches!(inst.op, Op::Call(..));
-        let is_ext_call = is_fallback_linear
-            || matches!(
-                &inst.op,
-                Op::PointerDown | Op::Key(..) | Op::Button(..) | Op::Typed(..)
-            )
-            || matches!(
-                &inst.op,
-                Op::Intrinsic(
-                    Intrinsic::Sin
-                        | Intrinsic::Cos
-                        | Intrinsic::Tan
-                        | Intrinsic::Asin
-                        | Intrinsic::Acos
-                        | Intrinsic::Atan
-                        | Intrinsic::Exp
-                        | Intrinsic::Log
-                        | Intrinsic::Exp2
-                        | Intrinsic::Log2
-                        | Intrinsic::Sinh
-                        | Intrinsic::Cosh
-                        | Intrinsic::Tanh
-                        | Intrinsic::Pow
-                        | Intrinsic::Atan2,
-                    _
-                )
-            )
-            || matches!(
-                &inst.op,
-                Op::Binary(BinaryOp::Rem, a, _) if !types[a.0 as usize].is_int_kind()
-            );
-
-        if is_vfn_call {
-            *pos += 1;
-            vfn_calls.push(*pos);
-            *pos += 1;
-        } else if is_ext_call {
-            *pos += 1;
-            let c_lo = *pos;
-            ext_calls.push(c_lo);
-            *pos += 1;
-            let multi_call = is_fallback_linear
-                || matches!(inst.op, Op::Key(..) | Op::Button(..) | Op::Typed(..))
-                || nlanes > 1;
-            if multi_call {
-                match &inst.op {
-                    Op::AtLinear(_, a) | Op::Key(a) | Op::Button(a) | Op::Typed(a) => {
-                        mark_use(alias_of, last_use, lane_weight, *a, *pos, depth, cond_depth)
-                    }
-                    Op::Binary(_, a, b) => {
-                        mark_use(alias_of, last_use, lane_weight, *a, *pos, depth, cond_depth);
-                        mark_use(alias_of, last_use, lane_weight, *b, *pos, depth, cond_depth);
-                    }
-                    Op::Intrinsic(_, parts) => {
-                        for p in parts {
-                            mark_use(alias_of, last_use, lane_weight, *p, *pos, depth, cond_depth);
+                    Op::Construct(parts) => {
+                        let needs_cvt = inst.ty.components().is_some()
+                            && parts.iter().any(|p| {
+                                matches!(self.types[p.0 as usize], Type::Int | Type::Bool)
+                            });
+                        if !needs_cvt {
+                            let mut roots = Vec::with_capacity(nlanes);
+                            for p in parts {
+                                let pn = self.nlanes_of[p.0 as usize];
+                                for k in 0..pn {
+                                    roots.push(self.resolve(p.0, k));
+                                }
+                            }
+                            if roots.len() == nlanes {
+                                self.alias_of[id] = Some(roots);
+                                self.zero_copy_alias[id] = true;
+                                return;
+                            }
                         }
                     }
                     _ => {}
                 }
-                init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-                *pos += 1;
-                let c_hi = *pos;
-                ext_calls.push(c_hi);
-                *pos += 1;
-                for lu in &mut last_use[id] {
-                    *lu = (*lu).max(*pos);
-                }
-                ext_call_sites.push((inst.id.0, c_lo, c_hi));
-                return;
             }
-            ext_call_sites.push((inst.id.0, c_lo, c_lo));
-        }
-        init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        module: &Module,
-        body: &[Instruction],
-        types: &[Type],
-        const_tables: &HashMap<u32, ConstMatchTable>,
-        depth: u32,
-        cond_depth: u32,
-        pos: &mut u32,
-        nlanes_of: &mut [usize],
-        def_pos: &mut [u32],
-        last_use: &mut [Vec<u32>],
-        lane_weight: &mut [Vec<u32>],
-        alias_of: &mut [Option<Vec<(u32, usize)>>],
-        const32_vals: &mut [Option<Vec<u32>>],
-        ext_calls: &mut Vec<u32>,
-        ext_call_sites: &mut Vec<(u32, u32, u32)>,
-        vfn_calls: &mut Vec<u32>,
-        loop_stack: &mut Vec<u32>,
-    ) {
-        for inst in body {
-            walk_inst(
-                module,
-                inst,
-                types,
-                const_tables,
-                None,
-                depth,
-                cond_depth,
-                pos,
-                nlanes_of,
-                def_pos,
-                last_use,
-                lane_weight,
-                alias_of,
-                const32_vals,
-                ext_calls,
-                ext_call_sites,
-                vfn_calls,
-                loop_stack,
+            self.pos += 1;
+            match &inst.op {
+                Op::Const(v) if nlanes > 0 => {
+                    self.const32_vals[id] = Some(v.words());
+                    self.init_lanes(id, nlanes, self.pos, base_w);
+                    return;
+                }
+                Op::Call(callee, args)
+                    if args.is_empty()
+                        && nlanes > 0
+                        && self.const_fn_words[*callee as usize].is_some() =>
+                {
+                    self.const32_vals[id] = self.const_fn_words[*callee as usize].clone();
+                    self.init_lanes(id, nlanes, self.pos, base_w);
+                    return;
+                }
+                Op::Unary(_, a)
+                | Op::Extract(a, _)
+                | Op::At(_, a)
+                | Op::AtLinear(_, a)
+                | Op::Key(a)
+                | Op::Button(a)
+                | Op::Typed(a)
+                | Op::Stick(a) => {
+                    self.mark_use(*a, self.pos, depth, cond_depth);
+                }
+                Op::Part { at: Some(a), .. } => {
+                    self.mark_use(*a, self.pos, depth, cond_depth);
+                }
+                Op::Binary(_, a, b) | Op::Subscript(a, b) => {
+                    self.mark_use(*a, self.pos, depth, cond_depth);
+                    self.mark_use(*b, self.pos, depth, cond_depth);
+                }
+                Op::Construct(parts) | Op::Call(_, parts) | Op::Intrinsic(_, parts) => {
+                    for p in parts {
+                        self.mark_use(*p, self.pos, depth, cond_depth);
+                    }
+                }
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    self.mark_use(*condition, self.pos, depth, cond_depth);
+                    let pure_branchless =
+                        is_pure_branchless_safe(&then.body, self.types, self.global_safe_arith)
+                            && is_pure_branchless_safe(
+                                &otherwise.body,
+                                self.types,
+                                self.global_safe_arith,
+                            );
+                    let uniform_cond = self.uniform[condition.0 as usize];
+                    let (coalesced, child_then_target, child_else_target) =
+                        if let Some((target_root, masked)) = coalesce_dst {
+                            let keep_else = otherwise.body.is_empty()
+                                && self.matches_target(otherwise.result, target_root, nlanes);
+                            let keep_then = then.body.is_empty()
+                                && self.matches_target(then.result, target_root, nlanes);
+                            if (keep_else || keep_then)
+                                && (!masked || (!uniform_cond && !pure_branchless))
+                            {
+                                let roots: Vec<(u32, usize)> =
+                                    (0..nlanes).map(|k| self.resolve(target_root, k)).collect();
+                                self.alias_of[id] = Some(roots);
+                                let next_target = (!pure_branchless)
+                                    .then_some((target_root, masked || !uniform_cond));
+                                (
+                                    true,
+                                    if keep_else { next_target } else { None },
+                                    if keep_then { next_target } else { None },
+                                )
+                            } else {
+                                (false, None, None)
+                            }
+                        } else {
+                            (false, None, None)
+                        };
+                    if !coalesced {
+                        self.pos += 1;
+                        self.init_lanes(id, nlanes, self.pos, base_w);
+                    }
+                    self.pos += 1;
+                    let branch_cd = cond_depth.saturating_add(1);
+                    self.walk_block_into(then, depth, branch_cd, child_then_target);
+                    self.mark_use(then.result, self.pos, depth, branch_cd);
+                    self.pos += 1;
+                    self.walk_block_into(otherwise, depth, branch_cd, child_else_target);
+                    self.mark_use(otherwise.result, self.pos, depth, branch_cd);
+                    self.mark_use(then.result, self.pos, depth, branch_cd);
+                    self.mark_use(*condition, self.pos, depth, cond_depth);
+                    self.pos += 1;
+                    if !coalesced {
+                        for lu in &mut self.last_use[id] {
+                            *lu = (*lu).max(self.pos);
+                        }
+                    }
+                    return;
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    self.mark_use(*scrutinee, self.pos, depth, cond_depth);
+                    if !self.const_tables.contains_key(&inst.id.0) {
+                        self.pos += 1;
+                        self.init_lanes(id, nlanes, self.pos, base_w);
+                        self.pos += 1;
+                        let arm_cd = cond_depth.saturating_add(1);
+                        for (_, arm) in arms {
+                            self.mark_use(*scrutinee, self.pos, depth, cond_depth);
+                            self.walk_slice(&arm.body, depth, arm_cd);
+                            self.mark_use(arm.result, self.pos, depth, arm_cd);
+                            self.pos += 1;
+                        }
+                        self.walk_slice(&otherwise.body, depth, arm_cd);
+                        self.mark_use(otherwise.result, self.pos, depth, arm_cd);
+                        self.pos += 1;
+                        for lu in &mut self.last_use[id] {
+                            *lu = (*lu).max(self.pos);
+                        }
+                        return;
+                    }
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    let loop_start = self.pos;
+                    if let Some(b) = bound {
+                        self.mark_use(*b, loop_start, depth, cond_depth);
+                    }
+                    self.mark_use(*init, loop_start, depth, cond_depth);
+                    let carry_w = base_w.saturating_add(16u32 << (depth.min(4) * 2));
+                    self.init_lanes(id, nlanes, loop_start, carry_w);
+                    self.loop_stack.push(inst.id.0);
+                    self.pos += 1;
+                    if let Some(u) = until {
+                        self.walk_slice(&u.body, depth + 1, cond_depth);
+                        self.mark_use(u.result, self.pos, depth + 1, cond_depth);
+                        self.pos += 1;
+                    }
+                    let uniform_bound = bound.is_none_or(|b| self.uniform[b.0 as usize]);
+                    let loop_is_masked = until.is_some() || !uniform_bound;
+                    let loop_target = (nlanes > 0).then_some((inst.id.0, loop_is_masked));
+                    self.walk_block_into(body, depth + 1, cond_depth, loop_target);
+                    self.mark_use(body.result, self.pos, depth + 1, cond_depth);
+                    self.pos += 1;
+                    let loop_end = self.pos;
+                    self.loop_stack.pop();
+                    for slot in 0..self.def_pos.len() {
+                        if self.def_pos[slot] < loop_start {
+                            for lu in &mut self.last_use[slot] {
+                                if *lu >= loop_start {
+                                    *lu = (*lu).max(loop_end);
+                                }
+                            }
+                        }
+                    }
+                    for lu in &mut self.last_use[id] {
+                        *lu = (*lu).max(loop_end);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+
+            let is_fallback_linear = matches!(
+                &inst.op,
+                Op::AtLinear(input, pos_id)
+                    if !can_inline_linear(
+                        port_encoding(self.module, *input),
+                        self.types[pos_id.0 as usize],
+                        inst.ty,
+                        self.module.manifest.inputs[*input as usize].ty.schema.value_words(),
+                    )
             );
+            let is_vfn_call = matches!(inst.op, Op::Call(..));
+            let is_ext_call = is_fallback_linear
+                || matches!(
+                    &inst.op,
+                    Op::PointerDown | Op::Key(..) | Op::Button(..) | Op::Typed(..)
+                )
+                || matches!(
+                    &inst.op,
+                    Op::Intrinsic(
+                        Intrinsic::Sin
+                            | Intrinsic::Cos
+                            | Intrinsic::Tan
+                            | Intrinsic::Asin
+                            | Intrinsic::Acos
+                            | Intrinsic::Atan
+                            | Intrinsic::Exp
+                            | Intrinsic::Log
+                            | Intrinsic::Exp2
+                            | Intrinsic::Log2
+                            | Intrinsic::Sinh
+                            | Intrinsic::Cosh
+                            | Intrinsic::Tanh
+                            | Intrinsic::Pow
+                            | Intrinsic::Atan2,
+                        _
+                    )
+                )
+                || matches!(
+                    &inst.op,
+                    Op::Binary(BinaryOp::Rem, a, _) if !self.types[a.0 as usize].is_int_kind()
+                );
+
+            if is_vfn_call {
+                self.pos += 1;
+                self.vfn_calls.push(self.pos);
+                self.vfn_call_sites.push((inst.id.0, self.pos));
+                self.pos += 1;
+            } else if is_ext_call {
+                self.pos += 1;
+                let c_lo = self.pos;
+                self.ext_calls.push(c_lo);
+                self.pos += 1;
+                let multi_call = is_fallback_linear
+                    || matches!(inst.op, Op::Key(..) | Op::Button(..) | Op::Typed(..))
+                    || nlanes > 1;
+                if multi_call {
+                    match &inst.op {
+                        Op::AtLinear(_, a) | Op::Key(a) | Op::Button(a) | Op::Typed(a) => {
+                            self.mark_use(*a, self.pos, depth, cond_depth)
+                        }
+                        Op::Binary(_, a, b) => {
+                            self.mark_use(*a, self.pos, depth, cond_depth);
+                            self.mark_use(*b, self.pos, depth, cond_depth);
+                        }
+                        Op::Intrinsic(_, parts) => {
+                            for p in parts {
+                                self.mark_use(*p, self.pos, depth, cond_depth);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.init_lanes(id, nlanes, self.pos, base_w);
+                    self.pos += 1;
+                    let c_hi = self.pos;
+                    self.ext_calls.push(c_hi);
+                    self.pos += 1;
+                    for lu in &mut self.last_use[id] {
+                        *lu = (*lu).max(self.pos);
+                    }
+                    self.ext_call_sites.push((inst.id.0, c_lo, c_hi));
+                    return;
+                }
+                self.ext_call_sites.push((inst.id.0, c_lo, c_lo));
+            }
+            self.init_lanes(id, nlanes, self.pos, base_w);
         }
     }
 
-    let mut loop_stack = Vec::new();
+    let mut w = Walk {
+        module,
+        types,
+        uniform,
+        global_safe_arith,
+        const_fn_words,
+        const_tables,
+        pos: 1,
+        nlanes_of: &mut nlanes_of,
+        def_pos: &mut def_pos,
+        last_use: &mut last_use,
+        lane_weight: &mut lane_weight,
+        alias_of: &mut alias_of,
+        zero_copy_alias: &mut zero_copy_alias,
+        const32_vals: &mut const32_vals,
+        ext_calls: &mut ext_calls,
+        ext_call_sites: &mut ext_call_sites,
+        vfn_calls: &mut vfn_calls,
+        vfn_call_sites: &mut vfn_call_sites,
+        loop_stack: Vec::new(),
+    };
     let row_loop_start = if let Some(ri) = row_inv
         && !ri.hoisted.is_empty()
     {
         // Phase A: walk hoisted preamble instructions first (run once per scanline).
         for inst in &func.body {
             if ri.hoisted.contains(&inst.id.0) {
-                walk_inst(
-                    module,
-                    inst,
-                    types,
-                    const_tables,
-                    Some(&ri.coord_yz),
-                    0,
-                    0,
-                    &mut pos,
-                    &mut nlanes_of,
-                    &mut def_pos,
-                    &mut last_use,
-                    &mut lane_weight,
-                    &mut alias_of,
-                    &mut const32_vals,
-                    &mut ext_calls,
-                    &mut ext_call_sites,
-                    &mut vfn_calls,
-                    &mut loop_stack,
-                );
+                w.walk_inst(inst, Some(&ri.coord_yz), 0, 0, None);
             }
         }
-        pos += 1;
-        let ls = pos;
+        w.pos += 1;
+        let ls = w.pos;
         // Phase B: walk non-hoisted instructions (run inside horizontal `x` loop).
         for inst in &func.body {
             if !ri.hoisted.contains(&inst.id.0) {
-                walk_inst(
-                    module,
-                    inst,
-                    types,
-                    const_tables,
-                    None,
-                    1,
-                    0,
-                    &mut pos,
-                    &mut nlanes_of,
-                    &mut def_pos,
-                    &mut last_use,
-                    &mut lane_weight,
-                    &mut alias_of,
-                    &mut const32_vals,
-                    &mut ext_calls,
-                    &mut ext_call_sites,
-                    &mut vfn_calls,
-                    &mut loop_stack,
-                );
+                w.walk_inst(inst, None, 1, 0, None);
             }
         }
         Some(ls)
     } else {
-        walk(
-            module,
-            &func.body,
-            types,
-            const_tables,
-            0,
-            0,
-            &mut pos,
-            &mut nlanes_of,
-            &mut def_pos,
-            &mut last_use,
-            &mut lane_weight,
-            &mut alias_of,
-            &mut const32_vals,
-            &mut ext_calls,
-            &mut ext_call_sites,
-            &mut vfn_calls,
-            &mut loop_stack,
-        );
+        w.walk_slice(&func.body, 0, 0);
         None
     };
-    pos += 1;
+    w.pos += 1;
+    let final_pos = w.pos;
     for res in &func.results {
-        mark_use(&alias_of, &mut last_use, &mut lane_weight, *res, pos, 1, 0);
+        w.mark_use(*res, final_pos, 1, 0);
     }
     if let Some(ls) = row_loop_start {
         // Any hoisted value live into the horizontal `x` loop stays live across the backedge!
@@ -1727,7 +1550,7 @@ fn allocate_vregs(
             if def_pos[slot] < ls {
                 for lu in &mut last_use[slot] {
                     if *lu >= ls {
-                        *lu = (*lu).max(pos);
+                        *lu = (*lu).max(final_pos);
                     }
                 }
             }
@@ -1812,8 +1635,14 @@ fn allocate_vregs(
             }
         }
 
+        // Prefer `V8..V23` (vfn-callee-saved) for `crosses_vfn`, falling back to
+        // caller-saved `V0..V7, V24..V26` (saved only at the rare `emit_call` site!)
+        // before ever spilling to the stack!
         let picked = if iv.crosses_vfn {
-            free_callee.pop().map(|r| (r, true))
+            free_callee
+                .pop()
+                .map(|r| (r, true))
+                .or_else(|| free_caller.pop().map(|r| (r, false)))
         } else {
             free_caller
                 .pop()
@@ -1828,13 +1657,11 @@ fn allocate_vregs(
             active.push((iv, reg, is_callee));
             vlocs[iv.id as usize][iv.lane] = VLoc::Reg(reg);
         } else {
-            // Victim spill: evict the coldest active interval in a compatible register class!
+            // Victim spill: evict the coldest active interval!
             let victim = active
                 .iter()
                 .enumerate()
-                .filter(|(_, (act, _, is_callee))| {
-                    (!iv.crosses_vfn || *is_callee) && act.weight < iv.weight
-                })
+                .filter(|(_, (act, _, _))| act.weight < iv.weight)
                 .min_by_key(|(_, (act, _, _))| (act.weight, std::cmp::Reverse(act.end)))
                 .map(|(idx, _)| idx);
 
@@ -1853,12 +1680,12 @@ fn allocate_vregs(
         }
     }
 
-    // Compute exact live allocated `VReg`s spanning each external C-ABI call site so
-    // values stay in hardware NEON registers across call-free regions & skipped branches
-    // and only save/restore via paired `STP Q`/`LDP Q` at the actual `call_ext` point!
+    // Compute exact live clobbered `VReg`s spanning each external C-ABI call site
+    // (all live regs) and each internal `vfn` call site (caller-saved `V0..V7, V24..V27`)
+    // so hot loops keep all 27 NEON registers live across rare calls!
     let mut ext_live_regs: HashMap<u32, Vec<VReg>> = HashMap::new();
     let mut max_ext_live: usize = 0;
-    if !ext_call_sites.is_empty() {
+    if !ext_call_sites.is_empty() || !vfn_call_sites.is_empty() {
         let mut reg_intervals: Vec<(u32, u32, VReg)> = Vec::new();
         for iv in &intervals {
             if let VLoc::Reg(r) = vlocs[iv.id as usize][iv.lane] {
@@ -1883,18 +1710,35 @@ fn allocate_vregs(
                 ext_live_regs.insert(inst_id, regs);
             }
         }
+        for &(inst_id, c_pos) in &vfn_call_sites {
+            let mut mask: u32 = 0;
+            for &(s, e, r) in &reg_intervals {
+                if !(8..=23).contains(&r.0) && s < c_pos && c_pos < e {
+                    mask |= 1u32 << r.0;
+                }
+            }
+            if mask != 0 {
+                let mut regs = Vec::with_capacity(mask.count_ones() as usize);
+                for bit in 0..28u8 {
+                    if (mask & (1u32 << bit)) != 0 {
+                        regs.push(VReg(bit));
+                    }
+                }
+                max_ext_live = max_ext_live.max(regs.len());
+                ext_live_regs.insert(inst_id, regs);
+            }
+        }
     }
 
-    let mut aliased = vec![false; slots];
     for (id, roots_opt) in alias_of.iter().enumerate() {
         if let Some(roots) = roots_opt {
-            aliased[id] = true;
             vlocs[id] = roots
                 .iter()
                 .map(|&(rid, rlane)| vlocs[rid as usize][rlane])
                 .collect();
         }
     }
+    let aliased = zero_copy_alias;
 
     used_callee_all.sort_by_key(|r| r.0);
     // `Entry` only needs to save AAPCS64 callee-saved `D8..D15`!
@@ -2283,7 +2127,6 @@ fn emit_simd_function(
     }
 
     let _ = pure_fns;
-    let fn_start = asm.pos();
     let mut const_table_labels: HashMap<u32, (Label, usize, u32, u32)> = HashMap::new();
     let mut const_array_labels: HashMap<u32, Label> = HashMap::new();
     for (&arr_id, words) in &meta.const_arrays {
@@ -2301,7 +2144,7 @@ fn emit_simd_function(
         global_safe_div: &meta.global_safe_div,
         stencil_2d: &meta.stencil_2d,
         asm,
-        fn_start,
+        first_q_lit_pos: None,
         q_lit_map: &mut q_lit_map,
         q_lits: &mut q_lits,
         types: &meta.types,
@@ -2573,7 +2416,7 @@ struct Sfx<'a> {
     global_safe_div: &'a HashSet<u32>,
     stencil_2d: &'a HashMap<u32, (i32, i32)>,
     asm: &'a mut Asm,
-    fn_start: usize,
+    first_q_lit_pos: Option<usize>,
     q_lit_map: &'a mut HashMap<u32, Label>,
     q_lits: &'a mut Vec<(Label, u32)>,
     types: &'a [Type],
@@ -2734,18 +2577,47 @@ impl Sfx<'_> {
             self.asm.vfmov_4s_imm8(dst, imm8);
             return;
         }
-        // 5. PC-relative `LDR Qt, [PC, #lit]` from per-function deduplicated literal pool!
-        if self.asm.pos().saturating_sub(self.fn_start) < 512 * 1024 {
-            let lbl = *self.q_lit_map.entry(bits).or_insert_with(|| {
-                let l = self.asm.label();
-                self.q_lits.push((l, bits));
-                l
-            });
-            self.asm.ldr_q_lit(dst, lbl);
+        // 5. PC-relative `LDR Qt, [PC, #lit]` from per-function deduplicated literal pool
+        //    (flushed automatically by `maybe_flush_q_lits` well inside ARM64's ±1 MiB window).
+        if self.first_q_lit_pos.is_none() {
+            self.first_q_lit_pos = Some(self.asm.pos());
+        }
+        let lbl = *self.q_lit_map.entry(bits).or_insert_with(|| {
+            let l = self.asm.label();
+            self.q_lits.push((l, bits));
+            l
+        });
+        self.asm.ldr_q_lit(dst, lbl);
+    }
+
+    /// Emits and resets pending 128-bit NEON literals behind an unconditional
+    /// skip branch whenever the earliest pending `LDR Qt, lit` reaches half of
+    /// ARM64's ±1 MiB `Branch19` PC-relative window.
+    fn maybe_flush_q_lits(&mut self) {
+        let Some(first) = self.first_q_lit_pos else {
+            return;
+        };
+        let span = self
+            .asm
+            .pos()
+            .saturating_sub(first)
+            .saturating_add(self.q_lits.len() * 16);
+        if span < 512 * 1024 {
             return;
         }
-        self.asm.mov_imm32(Reg::X0, bits);
-        self.asm.vdup_4s_w(dst, Reg::X0);
+        let skip = self.asm.label();
+        self.asm.b(skip);
+        self.asm.align(16);
+        for (lbl, bits) in self.q_lits.drain(..) {
+            self.asm.bind(lbl);
+            self.asm.emit_u32(bits);
+            self.asm.emit_u32(bits);
+            self.asm.emit_u32(bits);
+            self.asm.emit_u32(bits);
+        }
+        self.q_lit_map.clear();
+        self.first_q_lit_pos = None;
+        self.asm.bind(skip);
     }
 
     /// ORs active fault bits from `ovf_reg` (`0xFFFF_FFFF` in faulting lanes)
@@ -2867,6 +2739,7 @@ impl Sfx<'_> {
         if self.aliased[id] {
             return;
         }
+        self.maybe_flush_q_lits();
         let ty = inst.ty;
         let dst = self.vlocs[id].clone();
 
@@ -3184,7 +3057,7 @@ impl Sfx<'_> {
             }
             Op::Binary(op, a, b) => self.emit_binary(inst.id, *op, *a, *b, &dst),
             Op::Intrinsic(intrinsic, args) => self.emit_intrinsic(inst.id, *intrinsic, args, &dst),
-            Op::Call(callee, args) => self.emit_call(*callee as usize, args, &dst),
+            Op::Call(callee, args) => self.emit_call(inst.id.0, *callee as usize, args, &dst),
             Op::Sample(input) => self.emit_sample(*input, &dst),
             Op::At(input, address) => self.emit_at(inst.id, *input, *address, &dst),
             Op::Part { input, at, path } => self.emit_part(inst.id, *input, *at, path, &dst),
@@ -3264,7 +3137,10 @@ impl Sfx<'_> {
         self.commit_v(dst, vd);
     }
 
-    fn emit_call(&mut self, callee: usize, args: &[ValueId], dst: &[VLoc]) {
+    fn emit_call(&mut self, inst_id: u32, callee: usize, args: &[ValueId], dst: &[VLoc]) {
+        if !dst.is_empty() && dst.iter().all(|l| matches!(l, VLoc::Const32(_))) {
+            return;
+        }
         let mut arg_off = self.call_arg_off;
         for a in args {
             for &loc in &self.vlocs[a.0 as usize].clone() {
@@ -3273,6 +3149,7 @@ impl Sfx<'_> {
                 arg_off += 16;
             }
         }
+        self.save_ext_regs(inst_id);
         self.asm.add_signed_imm(
             true,
             Reg::X0,
@@ -3308,19 +3185,52 @@ impl Sfx<'_> {
             i64::from(self.work_vec_off),
             Reg::X16,
         );
-        if self.any_trap {
-            self.asm.str_q(VReg::V27, Reg::SP, self.trap_vec_off);
-        }
         self.asm.bl(self.vfn_labels[callee]);
-        if self.any_trap {
-            self.asm.ldr_q(VReg::V27, Reg::SP, self.trap_vec_off);
-        }
+        self.restore_ext_regs(inst_id);
 
         for (k, &d) in dst.iter().enumerate() {
             let vd = Self::dst_v(d, VReg::V28);
             self.asm
                 .ldr_q(vd, Reg::SP, self.call_ret_off + (k as i32) * 16);
             self.commit_v(d, vd);
+        }
+    }
+
+    /// Blends `dst[k] = BSL(V31, true_locs[k], false_locs[k])` for every lane `k`,
+    /// skipping no-op lanes (`true_locs[k] == dst[k] && false_locs[k] == dst[k]`)
+    /// and staging through `loop_stage_off` if any cross-lane alias exists.
+    fn emit_blend_dst(&mut self, true_locs: &[VLoc], false_locs: &[VLoc], dst: &[VLoc]) {
+        let has_cross_alias = dst.len() > 1
+            && (0..dst.len()).any(|k| {
+                (0..dst.len())
+                    .any(|j| j != k && (true_locs[j] == dst[k] || false_locs[j] == dst[k]))
+            });
+        if has_cross_alias {
+            for k in 0..dst.len() {
+                let vt = self.read_v(true_locs[k], VReg::V28);
+                let vf = self.read_v(false_locs[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, vt, vf);
+                self.asm
+                    .str_q(VReg::V30, Reg::SP, self.loop_stage_off + (k as i32) * 16);
+            }
+            for (k, &d) in dst.iter().enumerate() {
+                let vd = Self::dst_v(d, VReg::V28);
+                self.asm
+                    .ldr_q(vd, Reg::SP, self.loop_stage_off + (k as i32) * 16);
+                self.commit_v(d, vd);
+            }
+        } else {
+            for k in 0..dst.len() {
+                if true_locs[k] == dst[k] && false_locs[k] == dst[k] {
+                    continue;
+                }
+                let vt = self.read_v(true_locs[k], VReg::V28);
+                let vf = self.read_v(false_locs[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, vt, vf);
+                self.commit_v(dst[k], VReg::V30);
+            }
         }
     }
 
@@ -3344,13 +3254,7 @@ impl Sfx<'_> {
             self.asm.vneg_4s(VReg::V31, vc);
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
-            for k in 0..dst.len() {
-                let vt = self.read_v(tr[k], VReg::V28);
-                let ve = self.read_v(er[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vt, ve);
-                self.commit_v(dst[k], VReg::V30);
-            }
+            self.emit_blend_dst(&tr, &er, dst);
             return;
         }
 
@@ -3381,21 +3285,25 @@ impl Sfx<'_> {
         let then_mask_off = self.mask_slot(depth, 0);
         let else_mask_off = self.mask_slot(depth, 1);
 
-        // Compute `then_mask = cur_active & (-cond)` and `else_mask = cur_active & !(-cond)`.
+        // Compute `then_mask = cur_active & (-cond)` and (when needed) `else_mask = cur_active & !(-cond)`.
+        let fast_skip_to_else =
+            !then.body.is_empty() && otherwise.body.is_empty() && !is_branchless_safe(&then.body);
         let vc = self.read_v(c_loc, VReg::V28);
         self.asm.vneg_4s(VReg::V28, vc); // `0xFFFF_FFFF` where true, `0` where false
         if self.predicated {
             self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
             self.asm.vand_16b(VReg::V30, VReg::V29, VReg::V28); // then_mask
-            self.asm.vbic_16b(VReg::V31, VReg::V29, VReg::V28); // else_mask
+            if !fast_skip_to_else {
+                self.asm.vbic_16b(VReg::V31, VReg::V29, VReg::V28); // else_mask
+            }
         } else {
             self.asm.vmov_16b(VReg::V30, VReg::V28);
-            self.asm.vmvn_16b(VReg::V31, VReg::V28);
+            if !fast_skip_to_else {
+                self.asm.vmvn_16b(VReg::V31, VReg::V28);
+            }
         }
 
         // Fast skip when `otherwise` is empty and NO lane takes `then`!
-        let fast_skip_to_else =
-            !then.body.is_empty() && otherwise.body.is_empty() && !is_branchless_safe(&then.body);
         if fast_skip_to_else {
             let all_else_lbl = self.asm.label();
             let done_lbl = self.asm.label();
@@ -3417,13 +3325,7 @@ impl Sfx<'_> {
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
             self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
-            for k in 0..dst.len() {
-                let vt = self.read_v(tr[k], VReg::V28);
-                let ve = self.read_v(er[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vt, ve);
-                self.commit_v(dst[k], VReg::V30);
-            }
+            self.emit_blend_dst(&tr, &er, dst);
             self.asm.b(done_lbl);
 
             self.asm.bind(all_else_lbl);
@@ -3444,7 +3346,6 @@ impl Sfx<'_> {
             self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
             self.asm.cbz(false, Reg::X0, all_then_lbl);
 
-            self.asm.str_q(VReg::V30, Reg::SP, then_mask_off);
             self.asm.str_q(VReg::V31, Reg::SP, else_mask_off);
             let saved_pred = self.predicated;
             let saved_active = self.cur_active_off;
@@ -3458,14 +3359,9 @@ impl Sfx<'_> {
 
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
-            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
-            for k in 0..dst.len() {
-                let vt = self.read_v(tr[k], VReg::V28);
-                let ve = self.read_v(er[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vt, ve);
-                self.commit_v(dst[k], VReg::V30);
-            }
+            // Blend with `else_mask` so inactive lanes preserve `tr` (sound for coalesced `dst == tr`).
+            self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+            self.emit_blend_dst(&er, &tr, dst);
             self.asm.b(done_lbl);
 
             self.asm.bind(all_then_lbl);
@@ -3515,16 +3411,16 @@ impl Sfx<'_> {
         self.cur_active_off = saved_active;
         self.mask_depth = depth;
 
-        // Blend `dst = BSL(then_mask, then.result, otherwise.result)`.
+        // Blend `dst`: when `then` is empty use `BSL(else_mask, er, tr)` so inactive lanes
+        // preserve `tr`; otherwise use `BSL(then_mask, tr, er)` so inactive lanes preserve `er`.
         let tr = self.vlocs[then.result.0 as usize].clone();
         let er = self.vlocs[otherwise.result.0 as usize].clone();
-        self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
-        for k in 0..dst.len() {
-            let vt = self.read_v(tr[k], VReg::V28);
-            let ve = self.read_v(er[k], VReg::V29);
-            self.asm.vmov_16b(VReg::V30, VReg::V31);
-            self.asm.vbsl_16b(VReg::V30, vt, ve);
-            self.commit_v(dst[k], VReg::V30);
+        if then.body.is_empty() {
+            self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+            self.emit_blend_dst(&er, &tr, dst);
+        } else {
+            self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+            self.emit_blend_dst(&tr, &er, dst);
         }
     }
 
@@ -3727,6 +3623,8 @@ impl Sfx<'_> {
         let ls = self.loop_slots[&id];
         let init_locs = self.vlocs[init.0 as usize].clone();
         self.copy_vlocs_parallel(dst, &init_locs);
+        let uses_index = block_uses_own_index(&body.body)
+            || until.is_some_and(|u| block_uses_own_index(&u.body));
 
         // Fast path: uniform fixed/bounded loop with no `until` — zero per-iteration mask overhead!
         let uniform_bound = bound.is_none_or(|b| self.uniform[b.0 as usize]);
@@ -3751,8 +3649,10 @@ impl Sfx<'_> {
                 let done_u = self.asm.label();
                 self.asm.cbz(false, Reg::X0, done_u);
                 self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
-                self.splat_u32(VReg::V28, 0);
-                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                if uses_index {
+                    self.splat_u32(VReg::V28, 0);
+                    self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                }
 
                 let hdr = self.asm.label();
                 self.asm.bind(hdr);
@@ -3765,8 +3665,10 @@ impl Sfx<'_> {
                 self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
                 self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
                 self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-                self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                if uses_index {
+                    self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+                    self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+                }
                 self.asm.ldr(false, Reg::X1, Reg::SP, ls.limit_off);
                 self.asm.cmp(false, Reg::X0, Reg::X1);
                 self.asm.b_cond(Cond::Lo, hdr);
@@ -3785,8 +3687,10 @@ impl Sfx<'_> {
                 return;
             }
             self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
-            self.splat_u32(VReg::V28, 0);
-            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+            if uses_index {
+                self.splat_u32(VReg::V28, 0);
+                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+            }
 
             let hdr = self.asm.label();
             self.asm.bind(hdr);
@@ -3799,20 +3703,31 @@ impl Sfx<'_> {
             self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
             self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
             self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-            self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
-            self.asm.mov_imm32(Reg::X1, count);
-            self.asm.cmp(false, Reg::X0, Reg::X1);
+            if uses_index {
+                self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+            }
+            if count < 4096 {
+                self.asm.cmp_imm(false, Reg::X0, count);
+            } else {
+                self.asm.mov_imm32(Reg::X1, count);
+                self.asm.cmp(false, Reg::X0, Reg::X1);
+            }
             self.asm.b_cond(Cond::Lo, hdr);
             return;
         }
 
         // General masked 4-wide NEON loop (`bound` and/or `until`).
+        let need_idx_vec = uses_index || bound.is_some();
         self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
-        self.splat_u32(VReg::V28, 0);
-        self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
-        if self.counts_work {
-            self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+        if need_idx_vec || self.counts_work {
+            self.splat_u32(VReg::V28, 0);
+            if need_idx_vec {
+                self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+            }
+            if self.counts_work {
+                self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+            }
         }
 
         let exit = self.asm.label();
@@ -3914,8 +3829,10 @@ impl Sfx<'_> {
         self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
         self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
         self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
-        self.asm.vdup_4s_w(VReg::V28, Reg::X0);
-        self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+        if need_idx_vec {
+            self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+        }
 
         if bound.is_some() {
             self.asm.ldr_q(VReg::V29, Reg::SP, ls.limit_off);
@@ -3929,8 +3846,12 @@ impl Sfx<'_> {
                 self.asm.cbz(false, Reg::X1, exit);
             }
         }
-        self.asm.mov_imm32(Reg::X1, count);
-        self.asm.cmp(false, Reg::X0, Reg::X1);
+        if count < 4096 {
+            self.asm.cmp_imm(false, Reg::X0, count);
+        } else {
+            self.asm.mov_imm32(Reg::X1, count);
+            self.asm.cmp(false, Reg::X0, Reg::X1);
+        }
         self.asm.b_cond(Cond::Lo, hdr);
         self.asm.bind(exit);
 
@@ -5358,6 +5279,7 @@ impl Sfx<'_> {
                 VLoc::Stack(self.linear_save_x_off),
                 VLoc::Stack(self.linear_save_y_off),
             ];
+            let check_skip_and_contig = pos_ty != Type::Vec3;
             for (x_off, r_off, l_off, wx_off, wy_off, wz_off) in corners {
                 self.asm.ldr_q(VReg::V28, Reg::SP, wx_off);
                 if let Some(wy) = wy_off {
@@ -5370,14 +5292,18 @@ impl Sfx<'_> {
                 }
                 self.asm.str_q(VReg::V28, Reg::SP, base + 96);
 
-                // Skip corner completely if all 4 lanes have `w == 0.0`.
-                self.splat_u32(VReg::V29, 0);
-                self.asm.vfcmeq_4s(VReg::V29, VReg::V28, VReg::V29);
-                self.asm.vmvn_16b(VReg::V29, VReg::V29); // active = (w != 0.0)
+                // For 1D/2D sampling skip zero-weight corners completely; for 3D
+                // warped volumes run straight branchless gathers to avoid 16
+                // mispredicted branches per trilinear read (preserving NaN-safe BSL).
                 let skip_corner = self.asm.label();
-                self.asm.vumaxv_4s(VReg::V30, VReg::V29);
-                self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
-                self.asm.cbz(false, Reg::X0, skip_corner);
+                if check_skip_and_contig {
+                    self.splat_u32(VReg::V29, 0);
+                    self.asm.vfcmeq_4s(VReg::V29, VReg::V28, VReg::V29);
+                    self.asm.vmvn_16b(VReg::V29, VReg::V29); // active = (w != 0.0)
+                    self.asm.vumaxv_4s(VReg::V30, VReg::V29);
+                    self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
+                    self.asm.cbz(false, Reg::X0, skip_corner);
+                }
 
                 // Compute `idx = l + r + x` into `V28` and fetch via `gather_4_elements`.
                 self.asm.ldr_q(VReg::V28, Reg::SP, x_off);
@@ -5389,7 +5315,7 @@ impl Sfx<'_> {
                     self.asm.ldr_q(VReg::V29, Reg::SP, l);
                     self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
                 }
-                self.gather_4_elements(input, v, enc, 0, true, &tmp_locs[..ncomp]);
+                self.gather_4_elements(input, v, enc, 0, check_skip_and_contig, &tmp_locs[..ncomp]);
 
                 // Accumulate `sum[k] = bsl(w != 0.0, sum[k] + val[k] * w, sum[k])`.
                 self.asm.ldr_q(VReg::V31, Reg::SP, base + 96); // w
@@ -5409,7 +5335,9 @@ impl Sfx<'_> {
                         self.asm.ldr_q(VReg::V31, Reg::SP, base + 96);
                     }
                 }
-                self.asm.bind(skip_corner);
+                if check_skip_and_contig {
+                    self.asm.bind(skip_corner);
+                }
             }
 
             for (k, &d) in dst.iter().enumerate() {

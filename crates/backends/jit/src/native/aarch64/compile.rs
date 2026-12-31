@@ -2039,6 +2039,9 @@ impl<'a> Fx<'a> {
         args: &[entelechy_ir::ValueId],
         dst_locs: &[(Loc, Lane)],
     ) {
+        if !dst_locs.is_empty() && dst_locs.iter().all(|(l, _)| matches!(l, Loc::Const32(_))) {
+            return;
+        }
         self.may_fail = true;
         let sync_work = self.fn_uses_work[callee_idx];
         if sync_work {

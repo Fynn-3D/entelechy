@@ -22,7 +22,9 @@ use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op}
 
 use super::asm::{Asm, CpuFeatures, Reg, Xmm};
 use crate::layout::{self, Lane, field_offset};
-use crate::native::analysis::{RowInvariantPlan, collect_types, scalar_if_is_select_safe};
+use crate::native::analysis::{
+    RowInvariantPlan, collect_const_fn_words, collect_types, scalar_if_is_select_safe,
+};
 
 /// Reserved outgoing C-ABI shadow + stack-arg area at `[RSP + 0..OUTGOING_ARG_BYTES]`.
 /// Windows x64 requires 32 B shadow space + up to 7 stack args (`entelechy_jit_filtered`).
@@ -201,6 +203,7 @@ pub(crate) fn allocate(
     collect_types(&function.body, &mut types);
     let mut subscript_targets = HashSet::new();
     collect_subscript_targets(&function.body, &mut subscript_targets);
+    let const_fn_words = collect_const_fn_words(module);
 
     let mut value_lanes: Vec<Vec<Lane>> = vec![Vec::new(); slots];
     let mut def_pos: Vec<u32> = vec![u32::MAX; slots];
@@ -218,6 +221,7 @@ pub(crate) fn allocate(
         module: &'a Module,
         types: &'a [Type],
         subscript_targets: &'a HashSet<u32>,
+        const_fn_words: &'a [Option<Vec<u32>>],
         pos: u32,
         value_lanes: &'a mut [Vec<Lane>],
         def_pos: &'a mut [u32],
@@ -437,6 +441,17 @@ pub(crate) fn allocate(
                             && lanes.iter().all(|l| !l.is_wide()) =>
                     {
                         self.const32_vals[idx] = Some(v.words());
+                        self.def_val(id, lanes, base_w);
+                        continue;
+                    }
+                    Op::Call(callee, args)
+                        if args.is_empty()
+                            && !sub_target
+                            && !lanes.is_empty()
+                            && lanes.iter().all(|l| !l.is_wide())
+                            && self.const_fn_words[*callee as usize].is_some() =>
+                    {
+                        self.const32_vals[idx] = self.const_fn_words[*callee as usize].clone();
                         self.def_val(id, lanes, base_w);
                         continue;
                     }
@@ -727,6 +742,7 @@ pub(crate) fn allocate(
         module,
         types: &types,
         subscript_targets: &subscript_targets,
+        const_fn_words: &const_fn_words,
         pos: 0,
         value_lanes: &mut value_lanes,
         def_pos: &mut def_pos,
@@ -1178,7 +1194,9 @@ pub(crate) fn store_fpr(asm: &mut Asm, dst: Loc, src: Xmm, lane: Lane) {
 }
 
 /// Emits cycle-safe parallel register/stack moves `(dst, src, lane)`.
-/// Uses `R11` and `XMM15` as cycle-breaking temporaries (never allocated).
+/// Uses `RAX` and `XMM15` as cycle-breaking temporaries (never allocated,
+/// never in `HELPER_ARG_GPRS`, and disjoint from `read_gpr`/`load_fpr`'s `R11`
+/// and `read_fpr`'s `XMM14`).
 pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
     let mut pending: Vec<(Loc, Loc, Lane)> =
         moves.iter().copied().filter(|(d, s, _)| d != s).collect();
@@ -1206,10 +1224,10 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
                     }
                 }
             } else {
-                load_gpr(asm, Reg::R11, s0, lane0);
+                load_gpr(asm, Reg::RAX, s0, lane0);
                 for (_, s, _) in &mut pending {
                     if *s == s0 {
-                        *s = Loc::Gpr(Reg::R11);
+                        *s = Loc::Gpr(Reg::RAX);
                     }
                 }
             }

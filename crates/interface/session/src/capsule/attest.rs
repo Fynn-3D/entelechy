@@ -394,8 +394,8 @@ output main <- step.out;
         }
 
         #[cfg(all(
-            not(target_arch = "wasm32"),
-            not(target_os = "ios"),
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "linux", target_os = "windows"),
             any(feature = "jit", feature = "native-jit")
         ))]
         {
