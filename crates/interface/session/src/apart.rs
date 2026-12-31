@@ -344,6 +344,9 @@ impl Backend for Apart {
     fn clocked_frame(&self) -> Option<entelechy_rules::ClockedFrame> {
         self.inner.clocked_frame()
     }
+    fn clocked_frames(&self) -> Vec<entelechy_rules::ClockedFrame> {
+        self.inner.clocked_frames()
+    }
     fn memory(&self) -> Vec<(&'static str, u64)> {
         self.inner.memory()
     }

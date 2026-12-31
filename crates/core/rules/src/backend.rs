@@ -864,6 +864,13 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Recent clocked frames the device has done, oldest to newest. Multiple
+    /// sessions sharing one warm device match their own frame numbers out of
+    /// this ring so one session's runs never overwrite another's timings.
+    fn clocked_frames(&self) -> Vec<ClockedFrame> {
+        self.clocked_frame().into_iter().collect()
+    }
+
     /// An evaluation begins: a backend that keeps memory between runs may
     /// let go what the evaluations before went without. Nothing by default.
     fn evaluation_begun(&self) {}

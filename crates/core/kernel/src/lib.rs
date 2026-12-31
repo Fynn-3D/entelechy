@@ -375,6 +375,12 @@ impl Runtime {
         self.backend().clocked_frame()
     }
 
+    /// Recent clocked frames the device has done, oldest to newest
+    /// ([`Backend::clocked_frames`]).
+    pub fn clocked_frames(&self) -> Vec<ClockedFrame> {
+        self.backend().clocked_frames()
+    }
+
     /// What the backends hold of their own between runs
     /// ([`Backend::memory`]): each part named after its backend, in bytes.
     pub fn backend_memory(&self) -> Vec<(String, u64)> {

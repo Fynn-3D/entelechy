@@ -4,14 +4,15 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use entelechy_graph::NodeId;
 use entelechy_kernel::ClockedFrame;
 
 /// The frames ended and not yet told, each its nodes' runs: as many as the
-/// device's clock keeps waiting.
-const FRAMES_KEPT: usize = 8;
+/// device's clock keeps waiting. Sized for multi-session warm devices.
+const FRAMES_KEPT: usize = 16;
 
 /// A clocked frame's device time, node by node.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +36,7 @@ type Owned = Vec<(NodeId, Range<usize>)>;
 #[derive(Debug, Default)]
 pub(crate) struct NodeClock {
     frames: VecDeque<(u64, Owned)>,
+    last_times: Mutex<Option<DeviceTimes>>,
 }
 
 impl NodeClock {
@@ -46,9 +48,18 @@ impl NodeClock {
         }
     }
 
+    /// Whether this session has recorded any clocked frames yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     /// Forgets the frames kept, as clocking stops.
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
+        *self
+            .last_times
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// The device's frame `done`, its runs shared out to the nodes that
@@ -81,6 +92,23 @@ impl NodeClock {
             nodes,
             between,
         })
+    }
+
+    /// Matches the newest completed frame in `done` belonging to this session,
+    /// retaining the last matched result while clocked (for example, while the
+    /// target world is paused and an active Shell keeps rendering UI frames).
+    pub(crate) fn latest_times(&self, done: &[ClockedFrame]) -> Option<DeviceTimes> {
+        if let Some(matched) = done.iter().rev().find_map(|frame| self.times(frame)) {
+            *self
+                .last_times
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(matched.clone());
+            return Some(matched);
+        }
+        self.last_times
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -121,5 +149,48 @@ mod tests {
             clock.ended(n, Vec::new());
         }
         assert_eq!(clock.times(&done), None);
+    }
+
+    #[test]
+    fn interleaved_sessions_match_only_their_own_frames_and_retain_when_paused() {
+        let mut world = NodeClock::default();
+        let mut shell = NodeClock::default();
+        world.ended(10, vec![(NodeId("lighting".into()), 0..2)]);
+        shell.ended(11, vec![(NodeId("view".into()), 0..1)]);
+        let done = vec![
+            ClockedFrame {
+                frame: 10,
+                runs: vec![ms(6), ms(5)],
+            },
+            ClockedFrame {
+                frame: 11,
+                runs: vec![ms(1)],
+            },
+        ];
+        let w = world.latest_times(&done).expect("world matched frame 10");
+        assert_eq!(w.frame, 10);
+        assert_eq!(w.busy, ms(11));
+        assert_eq!(w.nodes, vec![(NodeId("lighting".into()), ms(11))]);
+
+        let s = shell.latest_times(&done).expect("shell matched frame 11");
+        assert_eq!(s.frame, 11);
+        assert_eq!(s.busy, ms(1));
+        assert_eq!(s.nodes, vec![(NodeId("view".into()), ms(1))]);
+
+        // Even if the shell produces newer frames while the world is paused,
+        // the world retains its last matched device timings instead of dropping
+        // to `None` or picking up the shell's runs.
+        let shell_only = vec![ClockedFrame {
+            frame: 99,
+            runs: vec![ms(1)],
+        }];
+        let held = world
+            .latest_times(&shell_only)
+            .expect("retained while paused");
+        assert_eq!(held.frame, 10);
+        assert_eq!(held.busy, ms(11));
+
+        world.clear();
+        assert_eq!(world.latest_times(&shell_only), None);
     }
 }

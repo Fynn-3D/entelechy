@@ -117,7 +117,6 @@ impl WorldTable {
                 .float("gpu_ms", -1.0)
                 .float("wait_ms", 0.0)
                 .float("present_ms", 0.0)
-                .float("shell_ms", 0.0)
                 .int("node_count", 0)
                 .int("edge_count", 0)
                 .int("param_count", 0)
@@ -236,7 +235,6 @@ pub(super) struct StatusSnapshot<'a> {
     pub(super) swatch_count: i32,
     pub(super) proto_log_count: i32,
     pub(super) proto_error: Option<&'a str>,
-    pub(super) shell_ms: f32,
 }
 
 pub(super) fn build_status_rows(target: &Session, snap: &StatusSnapshot<'_>) -> Vec<Row> {
@@ -288,7 +286,6 @@ pub(super) fn build_status_rows(target: &Session, snap: &StatusSnapshot<'_>) -> 
             .float("gpu_ms", snap.meta.gpu_ms.unwrap_or(-1.0))
             .float("wait_ms", snap.meta.wait_ms)
             .float("present_ms", snap.meta.present_ms)
-            .float("shell_ms", snap.shell_ms)
             .int("node_count", node_count)
             .int("edge_count", snap.graph_meta.edge_count)
             .int("param_count", param_count)

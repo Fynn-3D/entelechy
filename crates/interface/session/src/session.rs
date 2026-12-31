@@ -1600,14 +1600,26 @@ impl Session {
         self.runtime.device_clock_source()
     }
 
-    /// The device's busy time for the latest clocked frame it has done.
+    /// The device's busy time for the latest clocked frame this session ran.
     pub fn frame_device_time(&self) -> Option<std::time::Duration> {
+        if !self.is_clocked() {
+            return None;
+        }
+        if !self.node_clock.is_empty() {
+            return self.device_times().map(|times| times.busy);
+        }
         self.runtime.frame_device_time()
     }
 
-    /// The latest clocked frame the device has done, node by node.
+    /// The latest clocked frame the device has done for this session, node by
+    /// node. On a warm device shared by multiple sessions (e.g. world + Shell),
+    /// matches only frames ended by this session.
     pub fn device_times(&self) -> Option<crate::DeviceTimes> {
-        self.node_clock.times(&self.runtime.clocked_frame()?)
+        if !self.is_clocked() {
+            return None;
+        }
+        let frames = self.runtime.clocked_frames();
+        self.node_clock.latest_times(&frames)
     }
 
     /// How long callers have been blocked on the device's work in all.

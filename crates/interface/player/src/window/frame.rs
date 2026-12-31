@@ -91,8 +91,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .host()
                     .image_size(display_handle)
                     .unwrap_or(self.last_size);
-                let presenting = clock();
-                let (placement, path, downloaded) = if self.hooks.shell_active()
+                let (placement, path, downloaded, present_elapsed) = if self.hooks.shell_active()
                     && let Some(shell_pic) = self.hooks.shell_step(
                         &mut self.session,
                         &mut self.play,
@@ -101,7 +100,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                         Some(display_handle),
                         world_size,
                     ) {
+                    let presenting = clock();
                     let (shell_placement, path, downloaded) = self.present_handle(true, shell_pic);
+                    let present_elapsed = clock() - presenting;
                     self.sync_audio_pause();
                     self.sync_shell_cursor();
                     let target_placement = self
@@ -121,18 +122,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                             }
                         })
                         .or(shell_placement);
-                    (target_placement, path, downloaded)
+                    (target_placement, path, downloaded, present_elapsed)
                 } else {
                     self.sync_shell_cursor();
-                    self.present_handle(false, display_handle)
+                    let presenting = clock();
+                    let (placement, path, downloaded) = self.present_handle(false, display_handle);
+                    (placement, path, downloaded, clock() - presenting)
                 };
-                self.play.placed(
-                    placement,
-                    world_size,
-                    path,
-                    downloaded,
-                    clock() - presenting,
-                );
+                self.play
+                    .placed(placement, world_size, path, downloaded, present_elapsed);
                 if self.shell_cursor == 0
                     && let Some(look) = self.play.pointer_look(&mut self.session, &shown.report)
                 {

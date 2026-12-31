@@ -224,8 +224,9 @@ pub(crate) struct Frames {
     /// The end of the last run counted, which a run after it starts from
     /// at the earliest.
     last_end: Mutex<Option<std::time::Instant>>,
-    /// The latest frame done.
-    last: Mutex<Option<entelechy_rules::ClockedFrame>>,
+    /// Recently completed frames, oldest to newest, so multiple sessions
+    /// sharing one warm device can each match their own frame numbers.
+    completed: Mutex<std::collections::VecDeque<entelechy_rules::ClockedFrame>>,
     /// A page's frames, timed by the device's stamps.
     stamped: Mutex<Stamped>,
 }
@@ -244,15 +245,15 @@ impl Default for Frames {
             ended: Mutex::new(std::collections::VecDeque::new()),
             frames: std::sync::atomic::AtomicU64::new(0),
             last_end: Mutex::new(None),
-            last: Mutex::new(None),
+            completed: Mutex::new(std::collections::VecDeque::new()),
             stamped: Mutex::new(Stamped::default()),
         }
     }
 }
 
 /// At most this many ended frames wait for their runs; an older one is
-/// let go uncounted.
-const FRAMES_WAITING: usize = 8;
+/// let go uncounted. Sized for multi-session warm devices (e.g. world + shell).
+const FRAMES_WAITING: usize = 16;
 
 impl Frames {
     pub(crate) fn clocked(&self) -> bool {
@@ -279,7 +280,7 @@ impl Frames {
             lock(&self.open).clear();
             lock(&self.ended).clear();
             *lock(&self.last_end) = None;
-            *lock(&self.last) = None;
+            lock(&self.completed).clear();
             *lock(&self.stamped) = Stamped::default();
         }
     }
@@ -344,20 +345,26 @@ impl Frames {
         Some(number)
     }
 
-    /// The latest frame whose runs are all done, each run's busy time.
-    pub(crate) fn done(
+    /// Recently completed frames, oldest to newest, each run's busy time.
+    pub(crate) fn done_all(
         &self,
         device: &wgpu::Device,
         wait: crate::Wait,
-    ) -> Option<entelechy_rules::ClockedFrame> {
+    ) -> Vec<entelechy_rules::ClockedFrame> {
         if self.stamps() {
-            if let Some(frame) = lock(&self.stamped).done(device, wait) {
-                *lock(&self.last) = Some(frame);
+            let newly_done = lock(&self.stamped).done(device, wait);
+            let mut completed = lock(&self.completed);
+            for frame in newly_done {
+                completed.push_back(frame);
+                while completed.len() > FRAMES_WAITING {
+                    completed.pop_front();
+                }
             }
-            return lock(&self.last).clone();
+            return completed.iter().cloned().collect();
         }
         let mut ended = lock(&self.ended);
         let mut last_end = lock(&self.last_end);
+        let mut completed = lock(&self.completed);
         while let Some((number, runs)) = ended.front() {
             let told: Option<Vec<(std::time::Instant, std::time::Instant)>> = runs
                 .iter()
@@ -375,13 +382,25 @@ impl Frames {
                 busy.push(end.saturating_duration_since(from));
                 *last_end = Some(end.max(last_end.unwrap_or(end)));
             }
-            *lock(&self.last) = Some(entelechy_rules::ClockedFrame {
+            completed.push_back(entelechy_rules::ClockedFrame {
                 frame: *number,
                 runs: busy,
             });
+            while completed.len() > FRAMES_WAITING {
+                completed.pop_front();
+            }
             ended.pop_front();
         }
-        lock(&self.last).clone()
+        completed.iter().cloned().collect()
+    }
+
+    /// The latest frame whose runs are all done, each run's busy time.
+    pub(crate) fn done(
+        &self,
+        device: &wgpu::Device,
+        wait: crate::Wait,
+    ) -> Option<entelechy_rules::ClockedFrame> {
+        self.done_all(device, wait).pop()
     }
 }
 
@@ -528,14 +547,14 @@ impl Stamped {
         }
     }
 
-    /// The latest frame read back, if one has been since last asked: each
-    /// run its first stamp to its last.
+    /// All frames read back since last asked, oldest to newest: each run its
+    /// first stamp to its last.
     fn done(
         &mut self,
         device: &wgpu::Device,
         wait: crate::Wait,
-    ) -> Option<entelechy_rules::ClockedFrame> {
-        let mut latest = None;
+    ) -> Vec<entelechy_rules::ClockedFrame> {
+        let mut finished = Vec::new();
         while let Some((_, _, stamps)) = self.ended.front() {
             let state = stamps.as_ref().map_or(MAPPED, |s| {
                 s.state.load(std::sync::atomic::Ordering::Relaxed)
@@ -588,13 +607,13 @@ impl Stamped {
                 }
             }
             if whole {
-                latest = Some(entelechy_rules::ClockedFrame {
+                finished.push(entelechy_rules::ClockedFrame {
                     frame: number,
                     runs: busy,
                 });
             }
         }
-        latest
+        finished
     }
 }
 

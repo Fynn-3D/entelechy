@@ -1120,6 +1120,10 @@ impl Backend for WgpuBackend {
         self.frames.done(&self.device, self.wait)
     }
 
+    fn clocked_frames(&self) -> Vec<entelechy_rules::ClockedFrame> {
+        self.frames.done_all(&self.device, self.wait)
+    }
+
     fn evaluation_begun(&self) {
         self.spare.evaluation_begun();
         self.mirrors.evaluation_begun();
@@ -2329,6 +2333,10 @@ impl Backend for GpuBackend {
 
     fn clocked_frame(&self) -> Option<entelechy_rules::ClockedFrame> {
         self.inner().clocked_frame()
+    }
+
+    fn clocked_frames(&self) -> Vec<entelechy_rules::ClockedFrame> {
+        self.inner().clocked_frames()
     }
 
     fn evaluation_begun(&self) {
