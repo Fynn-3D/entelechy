@@ -20,15 +20,11 @@ use std::collections::{HashMap, HashSet};
 use entelechy_abi::{Encoding, Type};
 use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op};
 
-use super::asm::{Asm, CpuFeatures, Reg, Xmm};
+use super::asm::{Asm, Reg, X64Target, Xmm};
 use crate::layout::{self, Lane, field_offset};
 use crate::native::analysis::{
     RowInvariantPlan, collect_const_fn_words, collect_types, scalar_if_is_select_safe,
 };
-
-/// Reserved outgoing C-ABI shadow + stack-arg area at `[RSP + 0..OUTGOING_ARG_BYTES]`.
-/// Windows x64 requires 32 B shadow space + up to 7 stack args (`entelechy_jit_filtered`).
-pub(crate) const OUTGOING_ARG_BYTES: u32 = if cfg!(target_os = "windows") { 96 } else { 0 };
 
 /// Where one SSA scalar lane lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,19 +47,22 @@ pub(crate) struct ClobberMask {
 }
 
 impl ClobberMask {
-    /// Conservative host C-ABI clobber mask (all caller-saved GPRs & XMMs).
-    pub(crate) const ALL_CALLER: Self = Self {
-        gprs: if cfg!(target_os = "windows") {
-            0x0F0F // RAX, RCX, RDX, R8..R11
-        } else {
-            0x0FCF // RAX, RCX, RDX, RSI, RDI, R8..R11
-        },
-        fprs: if cfg!(target_os = "windows") {
-            0xC03F // XMM0..XMM5, XMM14..XMM15
-        } else {
-            0xFFFF // XMM0..XMM15
-        },
-    };
+    /// Conservative C-ABI clobber mask (all caller-saved GPRs & XMMs for `win64` or SysV AMD64).
+    #[inline]
+    pub(crate) const fn all_caller(win64: bool) -> Self {
+        Self {
+            gprs: if win64 {
+                0x0F0F // RAX, RCX, RDX, R8..R11
+            } else {
+                0x0FCF // RAX, RCX, RDX, RSI, RDI, R8..R11
+            },
+            fprs: if win64 {
+                0xC03F // XMM0..XMM5, XMM14..XMM15
+            } else {
+                0xFFFF // XMM0..XMM15
+            },
+        }
+    }
 
     #[inline]
     pub(crate) const fn union(self, other: Self) -> Self {
@@ -88,18 +87,13 @@ pub(crate) struct RegPlan {
     pub(crate) has_calls: bool,
 }
 
-#[cfg(target_os = "windows")]
-const CALLEE_GPRS: [Reg; 3] = [Reg::RBX, Reg::RSI, Reg::RDI];
-#[cfg(not(target_os = "windows"))]
-const CALLEE_GPRS: [Reg; 1] = [Reg::RBX];
+const WIN64_CALLEE_GPRS: [Reg; 3] = [Reg::RBX, Reg::RSI, Reg::RDI];
+const SYSV_CALLEE_GPRS: [Reg; 1] = [Reg::RBX];
 
-#[cfg(target_os = "windows")]
-const CALLER_GPRS: [Reg; 3] = [Reg::R8, Reg::R9, Reg::R10];
-#[cfg(not(target_os = "windows"))]
-const CALLER_GPRS: [Reg; 5] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9, Reg::R10];
+const WIN64_CALLER_GPRS: [Reg; 3] = [Reg::R8, Reg::R9, Reg::R10];
+const SYSV_CALLER_GPRS: [Reg; 5] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9, Reg::R10];
 
-#[cfg(target_os = "windows")]
-const CALLEE_FPRS: [Xmm; 8] = [
+const WIN64_CALLEE_FPRS: [Xmm; 8] = [
     Xmm::XMM6,
     Xmm::XMM7,
     Xmm::XMM8,
@@ -109,13 +103,10 @@ const CALLEE_FPRS: [Xmm; 8] = [
     Xmm::XMM12,
     Xmm::XMM13,
 ];
-#[cfg(not(target_os = "windows"))]
-const CALLEE_FPRS: [Xmm; 0] = [];
+const SYSV_CALLEE_FPRS: [Xmm; 0] = [];
 
-#[cfg(target_os = "windows")]
-const CALLER_FPRS: [Xmm; 5] = [Xmm::XMM1, Xmm::XMM2, Xmm::XMM3, Xmm::XMM4, Xmm::XMM5];
-#[cfg(not(target_os = "windows"))]
-const CALLER_FPRS: [Xmm; 13] = [
+const WIN64_CALLER_FPRS: [Xmm; 5] = [Xmm::XMM1, Xmm::XMM2, Xmm::XMM3, Xmm::XMM4, Xmm::XMM5];
+const SYSV_CALLER_FPRS: [Xmm; 13] = [
     Xmm::XMM1,
     Xmm::XMM2,
     Xmm::XMM3,
@@ -131,15 +122,39 @@ const CALLER_FPRS: [Xmm; 13] = [
     Xmm::XMM13,
 ];
 
-impl Lane {
-    #[inline]
-    pub(crate) fn is_float(self) -> bool {
-        matches!(self, Lane::F32 | Lane::F64)
+#[inline]
+const fn callee_gprs_pool(win64: bool) -> &'static [Reg] {
+    if win64 {
+        &WIN64_CALLEE_GPRS
+    } else {
+        &SYSV_CALLEE_GPRS
     }
+}
 
-    #[inline]
-    pub(crate) fn is_wide(self) -> bool {
-        matches!(self, Lane::I64 | Lane::F64)
+#[inline]
+const fn caller_gprs_pool(win64: bool) -> &'static [Reg] {
+    if win64 {
+        &WIN64_CALLER_GPRS
+    } else {
+        &SYSV_CALLER_GPRS
+    }
+}
+
+#[inline]
+const fn callee_fprs_pool(win64: bool) -> &'static [Xmm] {
+    if win64 {
+        &WIN64_CALLEE_FPRS
+    } else {
+        &SYSV_CALLEE_FPRS
+    }
+}
+
+#[inline]
+const fn caller_fprs_pool(win64: bool) -> &'static [Xmm] {
+    if win64 {
+        &WIN64_CALLER_FPRS
+    } else {
+        &SYSV_CALLER_FPRS
     }
 }
 
@@ -162,7 +177,12 @@ struct Interval {
 
 /// Returns `true` if lowering `inst` may invoke an external C-ABI helper or
 /// internal IR function (clobbering caller-saved registers).
-pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type]) -> bool {
+pub(crate) fn op_may_call(
+    module: &Module,
+    inst: &Instruction,
+    arg_types: &[Type],
+    has_fma: bool,
+) -> bool {
     match &inst.op {
         Op::Call(..)
         | Op::AtLinear(..)
@@ -199,7 +219,7 @@ pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type
         }
         Op::Intrinsic(intrinsic, _) => {
             if matches!(intrinsic, Intrinsic::Fma) {
-                !CpuFeatures::host().fma
+                !has_fma
             } else {
                 matches!(
                     intrinsic,
@@ -227,6 +247,7 @@ pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type
 
 /// Computes liveness and runs IPRA-aware linear-scan allocation over `function`.
 pub(crate) fn allocate(
+    target: X64Target,
     module: &Module,
     function: &Function,
     row_inv: Option<&RowInvariantPlan>,
@@ -254,6 +275,7 @@ pub(crate) fn allocate(
     let mut array_slot_sizes: Vec<(u32, u32)> = Vec::new();
 
     struct Walk<'a> {
+        target: X64Target,
         module: &'a Module,
         types: &'a [Type],
         subscript_targets: &'a HashSet<u32>,
@@ -353,7 +375,7 @@ pub(crate) fn allocate(
                             &then.body,
                             &otherwise.body,
                             self.types,
-                            CpuFeatures::host().fma,
+                            self.target.features.fma,
                         ))
                 }
                 Op::Match { .. } => true,
@@ -549,7 +571,7 @@ pub(crate) fn allocate(
                                 &then.body,
                                 &otherwise.body,
                                 self.types,
-                                CpuFeatures::host().fma,
+                                self.target.features.fma,
                             );
                         let (child_root, coalesced) = if let Some((root_id, is_lc)) = coalesce_dst
                             && nlanes > 0
@@ -714,20 +736,21 @@ pub(crate) fn allocate(
                     _ => {}
                 }
 
-                if op_may_call(self.module, inst, self.types) {
+                if op_may_call(self.module, inst, self.types, self.target.features.fma) {
+                    let all_caller = ClobberMask::all_caller(self.target.win64);
                     let call_mask = match &inst.op {
                         Op::Call(callee, _) => self
                             .callee_clobbers
                             .get(*callee as usize)
                             .copied()
-                            .unwrap_or(ClobberMask::ALL_CALLER),
-                        _ => ClobberMask::ALL_CALLER,
+                            .unwrap_or(all_caller),
+                        _ => all_caller,
                     };
                     self.pos += 1;
                     self.call_sites.push((self.pos, call_mask));
                     self.pos += 1;
                     let is_fma_call = matches!(&inst.op, Op::Intrinsic(Intrinsic::Fma, _))
-                        && !CpuFeatures::host().fma;
+                        && !self.target.features.fma;
                     let multi_call = (is_fma_call
                         || matches!(
                             &inst.op,
@@ -786,6 +809,7 @@ pub(crate) fn allocate(
     }
 
     let mut walk = Walk {
+        target,
         module,
         types: &types,
         subscript_targets: &subscript_targets,
@@ -842,7 +866,7 @@ pub(crate) fn allocate(
         }
     }
 
-    let mut local_bytes = OUTGOING_ARG_BYTES;
+    let mut local_bytes = target.outgoing_arg_bytes();
     let mut alloc_stack = |bytes: u32, align: u32| -> i32 {
         let mask = align - 1;
         local_bytes = (local_bytes + mask) & !mask;
@@ -868,7 +892,7 @@ pub(crate) fn allocate(
                 break;
             }
             mask = mask.union(cm);
-            if mask == ClobberMask::ALL_CALLER {
+            if mask == ClobberMask::all_caller(target.win64) {
                 break;
             }
             idx += 1;
@@ -989,7 +1013,7 @@ pub(crate) fn allocate(
     };
 
     let has_calls = !call_sites.is_empty();
-    let mut callee_gprs = CALLEE_GPRS.to_vec();
+    let mut callee_gprs = callee_gprs_pool(target.win64).to_vec();
     if free_r14 {
         callee_gprs.push(Reg::R14);
     }
@@ -1000,7 +1024,7 @@ pub(crate) fn allocate(
     let (used_callee_gprs, used_caller_gprs) = linear_scan(
         gpr_intervals,
         &callee_gprs,
-        &CALLER_GPRS,
+        caller_gprs_pool(target.win64),
         has_calls,
         |r| r.0,
         Loc::Gpr,
@@ -1009,8 +1033,8 @@ pub(crate) fn allocate(
     );
     let (used_callee_fprs, used_caller_fprs) = linear_scan(
         fpr_intervals,
-        &CALLEE_FPRS,
-        &CALLER_FPRS,
+        callee_fprs_pool(target.win64),
+        caller_fprs_pool(target.win64),
         has_calls,
         |v| v.0,
         Loc::Fpr,

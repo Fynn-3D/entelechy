@@ -158,18 +158,6 @@ struct Interval {
     weight: u32,
 }
 
-impl Lane {
-    #[inline]
-    pub(crate) fn is_float(self) -> bool {
-        matches!(self, Lane::F32 | Lane::F64)
-    }
-
-    #[inline]
-    pub(crate) fn is_wide(self) -> bool {
-        matches!(self, Lane::I64 | Lane::F64)
-    }
-}
-
 /// Returns `true` if lowering `inst` may invoke an external C-ABI helper or
 /// internal IR function (clobbering caller-saved registers `X0..X15`, `V0..V7`, `V16..V31`).
 pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type]) -> bool {

@@ -3,7 +3,7 @@
 use entelechy_abi::{Encoding, Type, encoding};
 use entelechy_ir::{BinaryOp, Intrinsic, Step, UnaryOp, ValueId};
 
-use super::asm::{Cc, CpuFeatures, Reg, Xmm, round_mode};
+use super::asm::{Cc, Reg, Xmm, round_mode};
 use super::compile::{Fx, port_encoding};
 use super::regalloc::{
     Loc, commit_fpr, commit_gpr, dst_fpr, dst_gpr, emit_parallel_moves, load_fpr, load_gpr,
@@ -769,7 +769,7 @@ pub(crate) fn emit_intrinsic(
         }
 
         Intrinsic::Fma => {
-            if CpuFeatures::host().fma {
+            if fx.target.features.fma {
                 zip3(
                     fx,
                     &w[0],
@@ -850,7 +850,7 @@ pub(crate) fn emit_intrinsic(
             let (s, la) = w[0][0];
             let wide = la.is_wide();
             let ra = read_gpr(fx.asm, s, la, Reg::RAX);
-            if CpuFeatures::host().bmi1 {
+            if fx.target.features.bmi1 {
                 let rd = dst_gpr(dst_locs[0].0, Reg::RAX);
                 fx.asm.tzcnt(wide, rd, ra);
                 commit_gpr(fx.asm, dst_locs[0].0, rd, la);
@@ -1365,11 +1365,7 @@ fn emit_field_loads(fx: &mut Fx<'_>, input: u32, ptr_reg: Reg, dst_locs: &[(Loc,
     if enc == Encoding::F16 {
         let save_off = fx.scratch_off;
         fx.asm.mov_mr(true, Reg::RSP, save_off, ptr_reg);
-        let arg0 = if cfg!(target_os = "windows") {
-            Reg::RCX
-        } else {
-            Reg::RDI
-        };
+        let arg0 = if fx.target.win64 { Reg::RCX } else { Reg::RDI };
         for (k, &(d, lane)) in dst_locs.iter().enumerate() {
             fx.asm.mov_rm(true, Reg::RAX, Reg::RSP, save_off);
             fx.asm.movzx_rm16(arg0, Reg::RAX, (k as i32) * unit);
@@ -1757,7 +1753,7 @@ pub(crate) fn emit_at_linear(
     let pos_ty = fx.types[position.0 as usize];
     let pos_locs = fx.plan.values[position.0 as usize].clone();
     // Signature: `(ctx, input, x: f32, y: f32, z: f32, out: *mut u32)`.
-    if cfg!(target_os = "windows") {
+    if fx.target.win64 {
         let mut fmoves = vec![(Loc::Fpr(Xmm::XMM2), pos_locs[0].0, Lane::F32)];
         if pos_ty != Type::Float {
             fmoves.push((Loc::Fpr(Xmm::XMM3), pos_locs[1].0, Lane::F32));
@@ -1831,7 +1827,7 @@ pub(crate) fn emit_at_filtered(
             0
         };
     // Signature: `(ctx, input, x, y, z, flags, a0, a1, a2, a3, out)`.
-    if cfg!(target_os = "windows") {
+    if fx.target.win64 {
         // Store a0..a3 & z & flags & out into `[RSP+32..88]` before loading regs.
         if let Some(l) = lod {
             load_fpr(
@@ -2169,7 +2165,7 @@ pub(crate) fn emit_put(
     let addr_locs = fx.plan.values[address.0 as usize].clone();
     match addr_ty {
         Type::Int => {
-            if cfg!(target_os = "windows") {
+            if fx.target.win64 {
                 load_gpr(fx.asm, Reg::R8, addr_locs[0].0, Lane::I32);
                 fx.asm.mov_rr(true, Reg::RCX, Reg::R12);
                 fx.asm.mov_imm32(Reg::RDX, input);
@@ -2186,7 +2182,7 @@ pub(crate) fn emit_put(
             );
         }
         _ => {
-            if cfg!(target_os = "windows") {
+            if fx.target.win64 {
                 if addr_ty == Type::Vec3 {
                     load_fpr(fx.asm, Xmm::XMM14, addr_locs[2].0, Lane::F32);
                     fx.asm.movss_mr(Reg::RSP, 32, Xmm::XMM14);

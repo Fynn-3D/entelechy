@@ -33,7 +33,6 @@ const MACHINES: [(&str, &[&str]); 2] = [
             "cranelift-jit",
             "cranelift-module",
             "cranelift-native",
-            "cranelift-object",
         ],
     ),
 ];

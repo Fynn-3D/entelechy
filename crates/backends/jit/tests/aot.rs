@@ -346,22 +346,75 @@ fn aot_object_links_and_matches_cpu_across_all_modes_and_simd() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
-fn aot_cross_compiles_valid_arm64_ios_macho_object() {
-    let kernel = compile(
-        "kernel test.ios_arm64_simd@1 {
+fn aot_cross_compiles_valid_macho_elf_and_coff_objects() {
+    let simd_kernel = compile(
+        "kernel test.cross_simd@1 {
             requires { field.read; field.write; }
             input src: Rows<Float>;
-            output out: Rows<Float>;
-            compute { return sample(src) * 2.5 + 1.0; }
+            output out: Rows<Vec2>;
+            compute {
+                let x = sample(src);
+                return vec2(sin(x) * 2.5 + 1.0, cos(x));
+            }
         }",
     );
-    let obj = compile_object(&[&kernel], Some("aarch64-apple-ios"))
+    let scan_kernel = compile(
+        "kernel test.cross_scan@1 {
+            requires { field.read; field.write; }
+            input xs: Rows<Int>;
+            output out: Rows<Int>;
+            scan over xs with acc = 0 {
+                return acc + at(xs, index());
+            }
+        }",
+    );
+    let mods = [&simd_kernel, &scan_kernel];
+
+    // 1. ARM64 iOS Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`).
+    let ios = compile_object(&mods, Some("aarch64-apple-ios"))
         .expect("cross-compile aarch64-apple-ios Mach-O object");
-    assert_eq!(obj.kernels, 1);
-    assert_eq!(obj.simd_kernels, 1);
-    assert!(obj.bytes.len() > 64);
-    // Mach-O 64-bit little-endian magic `MH_MAGIC_64` (0xfeedfacf) & `CPU_TYPE_ARM64` (0x0100000c).
-    assert_eq!(&obj.bytes[0..4], &0xfeed_facfu32.to_le_bytes());
-    assert_eq!(&obj.bytes[4..8], &0x0100_000cu32.to_le_bytes());
+    assert_eq!(ios.kernels, 2);
+    assert_eq!(ios.simd_kernels, 1);
+    assert_eq!(&ios.bytes[0..4], &0xfeed_facfu32.to_le_bytes());
+    assert_eq!(&ios.bytes[4..8], &0x0100_000cu32.to_le_bytes());
+
+    // 2. x86-64 macOS Mach-O (`MH_MAGIC_64` + `CPU_TYPE_X86_64`).
+    let x64_mac = compile_object(&mods, Some("x86_64-apple-darwin"))
+        .expect("cross-compile x86_64-apple-darwin Mach-O object");
+    assert_eq!(x64_mac.kernels, 2);
+    assert_eq!(x64_mac.simd_kernels, 1);
+    assert_eq!(&x64_mac.bytes[0..4], &0xfeed_facfu32.to_le_bytes());
+    assert_eq!(&x64_mac.bytes[4..8], &0x0100_0007u32.to_le_bytes());
+
+    // 3. AArch64 Linux ELF64 (`\x7fELF`, `ET_REL=1`, `EM_AARCH64=183`).
+    let arm_elf = compile_object(&mods, Some("aarch64-unknown-linux-gnu"))
+        .expect("cross-compile aarch64-unknown-linux-gnu ELF64 object");
+    assert_eq!(arm_elf.kernels, 2);
+    assert_eq!(arm_elf.simd_kernels, 1);
+    assert_eq!(&arm_elf.bytes[0..4], b"\x7fELF");
+    assert_eq!(&arm_elf.bytes[16..18], &1u16.to_le_bytes());
+    assert_eq!(&arm_elf.bytes[18..20], &183u16.to_le_bytes());
+
+    // 4. x86-64 Linux ELF64 (`\x7fELF`, `ET_REL=1`, `EM_X86_64=62`).
+    let x64_elf = compile_object(&mods, Some("x86_64-unknown-linux-gnu"))
+        .expect("cross-compile x86_64-unknown-linux-gnu ELF64 object");
+    assert_eq!(x64_elf.kernels, 2);
+    assert_eq!(x64_elf.simd_kernels, 1);
+    assert_eq!(&x64_elf.bytes[0..4], b"\x7fELF");
+    assert_eq!(&x64_elf.bytes[16..18], &1u16.to_le_bytes());
+    assert_eq!(&x64_elf.bytes[18..20], &62u16.to_le_bytes());
+
+    // 5. x86-64 Windows COFF (`IMAGE_FILE_MACHINE_AMD64=0x8664`, Win64 ABI).
+    let x64_coff = compile_object(&mods, Some("x86_64-pc-windows-msvc"))
+        .expect("cross-compile x86_64-pc-windows-msvc COFF object");
+    assert_eq!(x64_coff.kernels, 2);
+    assert_eq!(x64_coff.simd_kernels, 1);
+    assert_eq!(&x64_coff.bytes[0..2], &0x8664u16.to_le_bytes());
+
+    // 6. ARM64 Windows COFF (`IMAGE_FILE_MACHINE_ARM64=0xAA64`).
+    let arm_coff = compile_object(&mods, Some("aarch64-pc-windows-msvc"))
+        .expect("cross-compile aarch64-pc-windows-msvc COFF object");
+    assert_eq!(arm_coff.kernels, 2);
+    assert_eq!(arm_coff.simd_kernels, 1);
+    assert_eq!(&arm_coff.bytes[0..2], &0xAA64u16.to_le_bytes());
 }

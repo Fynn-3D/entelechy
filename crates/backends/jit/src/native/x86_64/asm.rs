@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_arch = "x86_64")]
 use std::sync::OnceLock;
 
 /// Runtime-detected x86-64 ISA extensions above the universal SSE4.2 baseline.
@@ -26,49 +27,95 @@ pub(crate) struct CpuFeatures {
     pub(crate) bmi1: bool,
 }
 
+/// Target ABI & ISA configuration for x86-64 code generation (host JIT or cross-target AOT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct X64Target {
+    /// Uses Microsoft x64 calling convention (`RCX/RDX/R8/R9`, 32 B shadow space, callee-saved `XMM6..XMM15`).
+    pub(crate) win64: bool,
+    /// Enabled optional ISA extensions (`AVX2`, `FMA3`, `BMI1`).
+    pub(crate) features: CpuFeatures,
+}
+
+impl X64Target {
+    /// Configuration matching the current host x86-64 machine.
+    pub(crate) fn host() -> Self {
+        Self {
+            win64: cfg!(target_os = "windows"),
+            features: CpuFeatures::host(),
+        }
+    }
+
+    /// Portable baseline x86-64 + SSE4.2 configuration for cross-compiled AOT objects.
+    #[cfg_attr(not(feature = "aot-compile"), allow(dead_code))]
+    pub(crate) const fn portable(win64: bool) -> Self {
+        Self {
+            win64,
+            features: CpuFeatures {
+                avx: false,
+                avx2: false,
+                fma: false,
+                bmi1: false,
+            },
+        }
+    }
+
+    /// Reserved outgoing C-ABI shadow + stack-arg area at `[RSP + 0..outgoing_arg_bytes()]`.
+    #[inline]
+    pub(crate) const fn outgoing_arg_bytes(self) -> u32 {
+        if self.win64 { 96 } else { 0 }
+    }
+}
+
 impl CpuFeatures {
     /// Detects host x86-64 extensions once via zero-dependency `CPUID` + `XGETBV`.
     pub(crate) fn host() -> Self {
-        static HOST: OnceLock<CpuFeatures> = OnceLock::new();
-        *HOST.get_or_init(|| {
-            // SAFETY: `CPUID` is mandatory on every x86-64 CPU; `XGETBV` is
-            // guarded by CPUID.01H:ECX.OSXSAVE[bit 27].
-            unsafe {
-                let leaf0 = core::arch::x86_64::__cpuid(0);
-                let leaf1 = core::arch::x86_64::__cpuid(1);
-                let osxsave = (leaf1.ecx & (1 << 27)) != 0;
-                let avx_bit = (leaf1.ecx & (1 << 28)) != 0;
-                let fma_bit = (leaf1.ecx & (1 << 12)) != 0;
-                let os_avx = if osxsave {
-                    let lo: u32;
-                    let _hi: u32;
-                    core::arch::asm!(
-                        "xgetbv",
-                        in("ecx") 0u32,
-                        out("eax") lo,
-                        out("edx") _hi,
-                        options(nomem, nostack, preserves_flags),
-                    );
-                    (lo & 0x6) == 0x6
-                } else {
-                    false
-                };
-                let leaf7_ebx = if leaf0.eax >= 7 {
-                    core::arch::x86_64::__cpuid_count(7, 0).ebx
-                } else {
-                    0
-                };
-                let bmi1 = (leaf7_ebx & (1 << 3)) != 0;
-                let avx2_bit = (leaf7_ebx & (1 << 5)) != 0;
-                let avx = avx_bit && os_avx;
-                Self {
-                    avx,
-                    avx2: avx && avx2_bit,
-                    fma: avx && fma_bit,
-                    bmi1,
+        #[cfg(target_arch = "x86_64")]
+        {
+            static HOST: OnceLock<CpuFeatures> = OnceLock::new();
+            *HOST.get_or_init(|| {
+                // SAFETY: `CPUID` is mandatory on every x86-64 CPU; `XGETBV` is
+                // guarded by CPUID.01H:ECX.OSXSAVE[bit 27].
+                unsafe {
+                    let leaf0 = core::arch::x86_64::__cpuid(0);
+                    let leaf1 = core::arch::x86_64::__cpuid(1);
+                    let osxsave = (leaf1.ecx & (1 << 27)) != 0;
+                    let avx_bit = (leaf1.ecx & (1 << 28)) != 0;
+                    let fma_bit = (leaf1.ecx & (1 << 12)) != 0;
+                    let os_avx = if osxsave {
+                        let lo: u32;
+                        let _hi: u32;
+                        core::arch::asm!(
+                            "xgetbv",
+                            in("ecx") 0u32,
+                            out("eax") lo,
+                            out("edx") _hi,
+                            options(nomem, nostack, preserves_flags),
+                        );
+                        (lo & 0x6) == 0x6
+                    } else {
+                        false
+                    };
+                    let leaf7_ebx = if leaf0.eax >= 7 {
+                        core::arch::x86_64::__cpuid_count(7, 0).ebx
+                    } else {
+                        0
+                    };
+                    let bmi1 = (leaf7_ebx & (1 << 3)) != 0;
+                    let avx2_bit = (leaf7_ebx & (1 << 5)) != 0;
+                    let avx = avx_bit && os_avx;
+                    Self {
+                        avx,
+                        avx2: avx && avx2_bit,
+                        fma: avx && fma_bit,
+                        bmi1,
+                    }
                 }
-            }
-        })
+            })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::default()
+        }
     }
 }
 
@@ -180,6 +227,8 @@ pub(crate) struct Asm {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    aot: bool,
+    ext_relocs: Vec<crate::native::object::CodeReloc>,
 }
 
 impl Asm {
@@ -188,6 +237,19 @@ impl Asm {
             code: Vec::with_capacity(4096),
             labels: Vec::new(),
             fixups: Vec::new(),
+            aot: false,
+            ext_relocs: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(not(feature = "aot-compile"), allow(dead_code))]
+    pub(crate) fn new_aot() -> Self {
+        Self {
+            code: Vec::with_capacity(4096),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            aot: true,
+            ext_relocs: Vec::new(),
         }
     }
 
@@ -249,7 +311,14 @@ impl Asm {
     }
 
     /// Resolves all label fixups and returns the finalized machine-code image.
-    pub(crate) fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub(crate) fn finish(self) -> Result<Vec<u8>, String> {
+        self.finish_with_relocs().map(|(bytes, _)| bytes)
+    }
+
+    /// Resolves all label fixups and returns finalized bytes plus any AOT external relocations.
+    pub(crate) fn finish_with_relocs(
+        mut self,
+    ) -> Result<(Vec<u8>, Vec<crate::native::object::CodeReloc>), String> {
         for fix in self.fixups {
             match fix {
                 Fixup::Rel32 { at, target } => {
@@ -272,7 +341,7 @@ impl Asm {
                 }
             }
         }
-        Ok(self.code)
+        Ok((self.code, self.ext_relocs))
     }
 
     // -------------------------------------------------------------------------
@@ -414,8 +483,19 @@ impl Asm {
         self.modrm_rr(2, reg.0);
     }
 
-    /// Loads `addr` into `scratch` (default `RAX`) and emits `CALL scratch`.
+    /// Loads `addr` into `scratch` and emits `CALL scratch` (JIT), or emits a
+    /// relocatable `CALL rel32` targeting the exported C symbol (AOT).
     pub(crate) fn call_abs(&mut self, addr: usize, scratch: Reg) {
+        if self.aot {
+            let symbol = crate::helper_symbol_name(addr)
+                .unwrap_or_else(|| panic!("unknown AOT helper address {addr:#x}"));
+            self.emit_u8(0xE8);
+            let offset = self.code.len();
+            self.emit_i32(0);
+            self.ext_relocs
+                .push(crate::native::object::CodeReloc { offset, symbol });
+            return;
+        }
         self.mov_imm64(scratch, addr as u64);
         self.call_r(scratch);
     }

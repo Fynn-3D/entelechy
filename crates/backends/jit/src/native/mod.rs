@@ -5,14 +5,21 @@
 //! dependencies** (no Cranelift), reusing the shared multi-threaded work-stealing
 //! executors and C-ABI runtime helpers in `entelechy-jit`.
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-mod analysis;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_arch = "aarch64", feature = "aot-compile")
+))]
+pub(crate) mod aarch64;
+pub(crate) mod analysis;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod mem;
-#[cfg(target_arch = "x86_64")]
-mod x86_64;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod object;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_arch = "x86_64", feature = "aot-compile")
+))]
+pub(crate) mod x86_64;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -642,4 +649,106 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
     }
     consts.hash(&mut hasher);
     (hasher.finish(), key, consts)
+}
+
+/// Zero-Cranelift first-party ahead-of-time native object compiler (`Mach-O 64` / `ELF64` / `COFF`).
+///
+/// Compiles `modules` for `target_triple` (or the host architecture when `None`)
+/// through the native AArch64 NEON or x86-64 AVX2/SSE4.1 pipeline and packages
+/// all unique Kernels into a single linkable relocatable object file exporting
+/// [`crate::aot::AOT_REGISTRY_SYMBOL`].
+#[cfg(all(not(target_arch = "wasm32"), feature = "aot-compile"))]
+pub(crate) fn compile_aot_object(
+    modules: &[&Validated],
+    target_triple: Option<&str>,
+) -> Result<crate::aot::AotObject, String> {
+    use std::collections::HashSet;
+
+    let target = object::parse_aot_target(target_triple)?;
+    let x64_target = if target.host_native && cfg!(target_arch = "x86_64") {
+        x86_64::asm::X64Target::host()
+    } else {
+        x86_64::asm::X64Target::portable(target.win64)
+    };
+
+    let compile_one = |m: &Validated| -> Result<object::RawNativeCode, String> {
+        match target.arch {
+            object::NativeArch::Aarch64 => aarch64::compile::compile_module_raw(m, true),
+            object::NativeArch::X86_64 => x86_64::compile::compile_module_raw(m, x64_target, true),
+        }
+    };
+
+    let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
+    let mut compiled_mods: Vec<object::AotModuleInput> = Vec::new();
+    let mut simd_kernels = 0usize;
+    let mut scalar_kernels = 0usize;
+    let mut elided_checks = 0usize;
+    let mut const_match_tables = 0usize;
+
+    for module in modules {
+        let hash = *module.semantic_hash().as_bytes();
+        if !seen_hashes.insert(hash) {
+            continue;
+        }
+        let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
+        check_ports(&laned)?;
+
+        let cpu_opt;
+        let (primary, conservative) =
+            if !laned.functions.is_empty() && !matches!(laned.manifest.mode, Mode::Group { .. }) {
+                let opt = entelechy_ir::optimize_for_cpu((*laned).clone());
+                match entelechy_ir::validate(opt) {
+                    Ok(validated) if frame::bound(&validated) <= frame::MAX_FRAME_BYTES => {
+                        cpu_opt = validated;
+                        (&cpu_opt, Some(&laned))
+                    }
+                    _ => (&laned, None),
+                }
+            } else {
+                (&laned, None)
+            };
+
+        let mut built = match compile_one(primary) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(cons) = conservative {
+                    compile_one(cons).map_err(|e| format!("{}: {e}", module.manifest.id))?
+                } else {
+                    return Err(format!("{}: {err}", module.manifest.id));
+                }
+            }
+        };
+
+        // Mirror Tier-1 conservative SIMD rescue when aggressive inlining caused
+        // SIMD frame bloat.
+        if built.entry_simd_off.is_none()
+            && built.simd_outgrown
+            && let Some(cons) = conservative
+            && let Ok(retry) = compile_one(cons)
+            && retry.entry_simd_off.is_some()
+        {
+            built = retry;
+        }
+
+        if built.entry_simd_off.is_some() {
+            simd_kernels += 1;
+        } else {
+            scalar_kernels += 1;
+        }
+        elided_checks += built.elided_checks;
+        const_match_tables += built.const_match_tables;
+
+        compiled_mods.push(object::AotModuleInput { hash, code: built });
+    }
+
+    let bytes = object::emit_object_file(&target, &compiled_mods)?;
+    Ok(crate::aot::AotObject {
+        bytes,
+        target: target.triple,
+        kernels: compiled_mods.len(),
+        simd_kernels,
+        scalar_kernels,
+        elided_checks,
+        const_match_tables,
+    })
 }

@@ -188,6 +188,8 @@ pub(crate) struct Asm {
     buf: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    aot: bool,
+    ext_relocs: Vec<crate::native::object::CodeReloc>,
 }
 
 #[inline]
@@ -207,6 +209,19 @@ impl Asm {
             buf: Vec::with_capacity(1024),
             labels: Vec::with_capacity(64),
             fixups: Vec::with_capacity(64),
+            aot: false,
+            ext_relocs: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(not(feature = "aot-compile"), allow(dead_code))]
+    pub(crate) fn new_aot() -> Self {
+        Self {
+            buf: Vec::with_capacity(1024),
+            labels: Vec::with_capacity(64),
+            fixups: Vec::with_capacity(64),
+            aot: true,
+            ext_relocs: Vec::new(),
         }
     }
 
@@ -269,7 +284,14 @@ impl Asm {
     }
 
     /// Resolves all label fixups and returns the finalized bytes.
-    pub(crate) fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub(crate) fn finish(self) -> Result<Vec<u8>, String> {
+        self.finish_with_relocs().map(|(bytes, _)| bytes)
+    }
+
+    /// Resolves all label fixups and returns finalized bytes plus any AOT external relocations.
+    pub(crate) fn finish_with_relocs(
+        mut self,
+    ) -> Result<(Vec<u8>, Vec<crate::native::object::CodeReloc>), String> {
         for fixup in &self.fixups {
             let target = self.labels[fixup.target.0 as usize]
                 .ok_or_else(|| format!("unbound label {}", fixup.target.0))?;
@@ -337,7 +359,7 @@ impl Asm {
                 }
             }
         }
-        Ok(self.buf)
+        Ok((self.buf, self.ext_relocs))
     }
 
     // -------------------------------------------------------------------------
@@ -1004,8 +1026,18 @@ impl Asm {
         self.emit(0xD65F_03C0);
     }
 
-    /// Calls an absolute C-ABI function pointer via scratch register `X16`.
+    /// Calls an absolute C-ABI function pointer via scratch register `X16` (JIT)
+    /// or emits a relocatable `BL #0` instruction targeting the C symbol (AOT).
     pub(crate) fn call_abs(&mut self, addr: usize) {
+        if self.aot {
+            let symbol = crate::helper_symbol_name(addr)
+                .unwrap_or_else(|| panic!("unknown AOT helper address {addr:#x}"));
+            let offset = self.buf.len();
+            self.emit(0x9400_0000); // BL #0
+            self.ext_relocs
+                .push(crate::native::object::CodeReloc { offset, symbol });
+            return;
+        }
         self.mov_imm64(Reg::X16, addr as u64);
         self.blr(Reg::X16);
     }

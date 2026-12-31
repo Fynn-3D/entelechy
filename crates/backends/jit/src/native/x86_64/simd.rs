@@ -32,8 +32,7 @@ use entelechy_ir::{
     BinaryOp, Function, Instruction, Intrinsic, Module, Op, Step, UnaryOp, Validated, ValueId,
 };
 
-use super::asm::{Asm, Cc, CpuFeatures, Label, Reg, Xmm, cmp_ps, round_mode};
-use super::regalloc::OUTGOING_ARG_BYTES;
+use super::asm::{Asm, Cc, Label, Reg, X64Target, Xmm, cmp_ps, round_mode};
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::native::analysis::{
     RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns,
@@ -167,13 +166,14 @@ pub(crate) fn compile_simd_into(
     asm: &mut Asm,
     module: &Validated,
     safety: &entelechy_ir::proof::SafetyFacts,
+    target: X64Target,
 ) -> (Option<usize>, NativeSimdOutcome) {
-    let host_avx2 = CpuFeatures::host().avx2;
-    let (entry, outcome) = compile_simd_with_mode(asm, module, safety, host_avx2);
-    if entry.is_none() && host_avx2 && outcome.loss == Some("simd_frame_budget") {
+    let want_avx2 = target.features.avx2;
+    let (entry, outcome) = compile_simd_with_mode(asm, module, safety, target, want_avx2);
+    if entry.is_none() && want_avx2 && outcome.loss == Some("simd_frame_budget") {
         // If a large kernel exceeds the 256-bit frame budget, fall back to
         // 4-wide SSE4.1 rather than dropping all the way to scalar.
-        return compile_simd_with_mode(asm, module, safety, false);
+        return compile_simd_with_mode(asm, module, safety, target, false);
     }
     (entry, outcome)
 }
@@ -182,6 +182,7 @@ fn compile_simd_with_mode(
     asm: &mut Asm,
     module: &Validated,
     safety: &entelechy_ir::proof::SafetyFacts,
+    target: X64Target,
     avx2: bool,
 ) -> (Option<usize>, NativeSimdOutcome) {
     for port in module
@@ -310,6 +311,7 @@ fn compile_simd_with_mode(
             continue;
         };
         let plan = allocate_vregs(
+            target,
             module,
             &module.functions[idx],
             &meta.types,
@@ -322,6 +324,7 @@ fn compile_simd_with_mode(
             avx2,
         );
         let est = estimate_frame(
+            target,
             meta,
             &plan,
             SimdFnKind::Helper(idx),
@@ -344,6 +347,7 @@ fn compile_simd_with_mode(
     }
 
     let entry_plan = allocate_vregs(
+        target,
         module,
         &module.entry,
         &entry_meta.types,
@@ -356,6 +360,7 @@ fn compile_simd_with_mode(
         avx2,
     );
     let entry_est = estimate_frame(
+        target,
         &entry_meta,
         &entry_plan,
         SimdFnKind::Entry,
@@ -385,6 +390,7 @@ fn compile_simd_with_mode(
         asm.align(16);
         asm.bind(vfn_labels[idx]);
         emit_simd_function(
+            target,
             asm,
             module,
             &module.functions[idx],
@@ -403,6 +409,7 @@ fn compile_simd_with_mode(
     asm.align(16);
     let entry_off = asm.pos();
     emit_simd_function(
+        target,
         asm,
         module,
         &module.entry,
@@ -429,6 +436,7 @@ fn compile_simd_with_mode(
 }
 
 fn estimate_frame(
+    target: X64Target,
     meta: &FnMeta,
     plan: &VRegPlan,
     kind: SimdFnKind,
@@ -437,7 +445,7 @@ fn estimate_frame(
     avx2: bool,
 ) -> u32 {
     let vb = if avx2 { 32u32 } else { 16u32 };
-    let mut bytes = OUTGOING_ARG_BYTES + ((plan.stack_bytes + 15) & !15);
+    let mut bytes = target.outgoing_arg_bytes() + ((plan.stack_bytes + 15) & !15);
     bytes += 19 * vb;
     bytes += (meta.max_cf_depth as u32) * (3 * vb);
     if meta.has_inline_linear_2d {
@@ -829,8 +837,8 @@ fn is_pure_branchless_safe(
     body: &[Instruction],
     types: &[Type],
     global_safe_arith: &HashSet<u32>,
+    has_fma: bool,
 ) -> bool {
-    let has_fma = CpuFeatures::host().fma;
     fn walk(
         body: &[Instruction],
         types: &[Type],
@@ -1104,6 +1112,7 @@ fn until_zero_lane(until: &entelechy_ir::Block, module: &Module, types: &[Type])
 
 #[allow(clippy::too_many_arguments)]
 fn allocate_vregs(
+    target: X64Target,
     module: &Module,
     func: &Function,
     types: &[Type],
@@ -1117,7 +1126,7 @@ fn allocate_vregs(
 ) -> VRegPlan {
     let vec_bytes: u32 = if avx2 { 32 } else { 16 };
     // Under AVX2, C-ABI calls clobber upper 128 bits of ALL YMM0..YMM15 even on Win64!
-    let ext_call_clobbers_all = avx2 || !cfg!(target_os = "windows");
+    let ext_call_clobbers_all = avx2 || !target.win64;
     let slots = func.slot_count();
     let mut nlanes_of = vec![0usize; slots];
     let mut def_pos = vec![u32::MAX; slots];
@@ -1152,6 +1161,7 @@ fn allocate_vregs(
     }
 
     struct Walk<'a> {
+        target: X64Target,
         module: &'a Module,
         types: &'a [Type],
         uniform: &'a [bool],
@@ -1394,13 +1404,17 @@ fn allocate_vregs(
                     otherwise,
                 } => {
                     self.mark_use(*condition, self.pos, depth, cond_depth);
-                    let pure_branchless =
-                        is_pure_branchless_safe(&then.body, self.types, self.global_safe_arith)
-                            && is_pure_branchless_safe(
-                                &otherwise.body,
-                                self.types,
-                                self.global_safe_arith,
-                            );
+                    let pure_branchless = is_pure_branchless_safe(
+                        &then.body,
+                        self.types,
+                        self.global_safe_arith,
+                        self.target.features.fma,
+                    ) && is_pure_branchless_safe(
+                        &otherwise.body,
+                        self.types,
+                        self.global_safe_arith,
+                        self.target.features.fma,
+                    );
                     let uniform_cond = self.uniform[condition.0 as usize];
                     let mut pure_then_heavy_else = false;
                     let (coalesced, child_then_target, child_else_target) =
@@ -1442,6 +1456,7 @@ fn allocate_vregs(
                                     &then.body,
                                     self.types,
                                     self.global_safe_arith,
+                                    self.target.features.fma,
                                 )
                                 && !otherwise.body.is_empty()
                                 && !is_branchless_safe(&otherwise.body)
@@ -1590,7 +1605,7 @@ fn allocate_vregs(
             );
             let is_vfn_call = matches!(inst.op, Op::Call(..));
             let is_fma_call =
-                matches!(&inst.op, Op::Intrinsic(Intrinsic::Fma, _)) && !CpuFeatures::host().fma;
+                matches!(&inst.op, Op::Intrinsic(Intrinsic::Fma, _)) && !self.target.features.fma;
             let is_ext_call = is_fallback_linear
                 || is_fma_call
                 || matches!(
@@ -1671,6 +1686,7 @@ fn allocate_vregs(
     }
 
     let mut w = Walk {
+        target,
         module,
         types,
         uniform,
@@ -1878,7 +1894,7 @@ fn allocate_vregs(
     let mut active: Vec<(VInterval, Xmm, bool)> = Vec::new();
     let mut active_spills: Vec<(u32, i32)> = Vec::new();
     let mut free_spills: Vec<(u32, i32)> = Vec::new();
-    let mut stack_cursor = (OUTGOING_ARG_BYTES + 15) & !15;
+    let mut stack_cursor = (target.outgoing_arg_bytes() + 15) & !15;
     let mut used_callee_xmms: Vec<Xmm> = Vec::new();
 
     for &iv in &intervals {
@@ -2086,6 +2102,7 @@ fn allocate_vregs(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_simd_function(
+    target: X64Target,
     asm: &mut Asm,
     module: &Module,
     func: &Function,
@@ -2220,7 +2237,7 @@ fn emit_simd_function(
     };
 
     let saved_xmms: Vec<Xmm> = if is_entry {
-        if cfg!(target_os = "windows") {
+        if target.win64 {
             let mut v = plan.used_callee_xmms.clone();
             if any_trap && !v.contains(&TRAP_XMM) {
                 v.push(TRAP_XMM);
@@ -2231,7 +2248,7 @@ fn emit_simd_function(
         } else {
             Vec::new()
         }
-    } else if plan.has_ext_calls && (avx2 || !cfg!(target_os = "windows")) {
+    } else if plan.has_ext_calls && (avx2 || !target.win64) {
         // C-ABI calls clobber upper YMM bits on ALL OSes (and full XMM6..XMM13 on SysV).
         let end = if any_trap { 7 } else { 8 };
         CALLEE_XMMS_8[..end].to_vec()
@@ -2256,7 +2273,7 @@ fn emit_simd_function(
     // Entry early check: if `count < lanes`, return 0 immediately before allocating frame!
     if is_entry {
         let do_run = asm.label();
-        if cfg!(target_os = "windows") {
+        if target.win64 {
             // Before `push rbp`, arg 4 (`count`) is at `[RSP + 40]`.
             asm.mov_rm(false, Reg::RAX, Reg::RSP, 40);
             asm.cmp_ri(false, Reg::RAX, lanes as i32);
@@ -2347,7 +2364,7 @@ fn emit_simd_function(
     if is_entry {
         // Save pinned state: R12=ctx, R13=views, R14=params, R15=out_ptr, EBX=x_cur.
         // Put y -> R10D, z -> R11D, count -> RAX temporarily.
-        if cfg!(target_os = "windows") {
+        if target.win64 {
             // RCX=ctx, EDX=x0, R8D=y, R9D=z, [RBP+48]=count, [RBP+56]=out0
             asm.mov_rr(true, Reg::R12, Reg::RCX);
             asm.mov_rr(false, Reg::RBX, Reg::RDX); // x_cur
@@ -2560,6 +2577,7 @@ fn emit_simd_function(
     let mut xmm_lits: Vec<(Label, u32)> = Vec::new();
 
     let mut sfx = Sfx {
+        target,
         avx2,
         lanes,
         vbytes,
@@ -2812,6 +2830,7 @@ fn emit_simd_function(
 }
 
 struct Sfx<'a> {
+    target: X64Target,
     avx2: bool,
     lanes: usize,
     vbytes: i32,
@@ -3419,7 +3438,7 @@ impl Sfx<'_> {
                 }
             }
         }
-        if self.any_trap && (self.avx2 || !cfg!(target_os = "windows")) {
+        if self.any_trap && (self.avx2 || !self.target.win64) {
             self.v_store_m(Reg::RSP, self.trap_vec_off, TRAP_XMM);
         }
         if self.avx2 {
@@ -3440,7 +3459,7 @@ impl Sfx<'_> {
                 }
             }
         }
-        if self.any_trap && (self.avx2 || !cfg!(target_os = "windows")) {
+        if self.any_trap && (self.avx2 || !self.target.win64) {
             self.v_load_m(TRAP_XMM, Reg::RSP, self.trap_vec_off);
         }
     }
@@ -3708,7 +3727,7 @@ impl Sfx<'_> {
                 self.splat_ctx_u32(offsets::WINDOW + 4, dst[1]);
             }
             Op::PointerDown => {
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -3726,7 +3745,7 @@ impl Sfx<'_> {
                     Op::Button(_) => crate::entelechy_jit_button as *const () as usize,
                     _ => crate::entelechy_jit_typed as *const () as usize,
                 };
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -4133,9 +4152,17 @@ impl Sfx<'_> {
         let coalesce = self.if_coalesce.get(&id).copied();
 
         // Fast branchless select for empty or small pure fault-free `if/else`.
-        if is_pure_branchless_safe(&then.body, self.types, self.global_safe_arith)
-            && is_pure_branchless_safe(&otherwise.body, self.types, self.global_safe_arith)
-        {
+        if is_pure_branchless_safe(
+            &then.body,
+            self.types,
+            self.global_safe_arith,
+            self.target.features.fma,
+        ) && is_pure_branchless_safe(
+            &otherwise.body,
+            self.types,
+            self.global_safe_arith,
+            self.target.features.fma,
+        ) {
             self.emit_block(&then.body);
             self.emit_block(&otherwise.body);
             if self.mask_bools[condition.0 as usize] {
@@ -5278,7 +5305,7 @@ impl Sfx<'_> {
                     self.v_store_m(Reg::RSP, self.math_a_off, va);
                     let vb = self.read_v(sb, Xmm::XMM15);
                     self.v_store_m(Reg::RSP, self.math_b_off, vb);
-                    let (a0, a1) = if cfg!(target_os = "windows") {
+                    let (a0, a1) = if self.target.win64 {
                         (Reg::RCX, Reg::RDX)
                     } else {
                         (Reg::RDI, Reg::RSI)
@@ -5558,7 +5585,7 @@ impl Sfx<'_> {
                 }
             }
             Intrinsic::Fma => {
-                if CpuFeatures::host().fma {
+                if self.target.features.fma {
                     for (k, &d) in dst.iter().enumerate() {
                         let sa = if w[0].len() == 1 { w[0][0] } else { w[0][k] };
                         let sb = if w[1].len() == 1 { w[1][0] } else { w[1][k] };
@@ -5674,7 +5701,7 @@ impl Sfx<'_> {
             }
             Intrinsic::Ctz => {
                 let va = self.read_v(w[0][0], Xmm::XMM15);
-                let has_bmi1 = CpuFeatures::host().bmi1;
+                let has_bmi1 = self.target.features.bmi1;
                 if self.avx2 {
                     self.v_store_m(Reg::RSP, self.scratch_vec_off, va);
                     for lane_i in 0..self.lanes as i32 {
@@ -6013,7 +6040,7 @@ impl Sfx<'_> {
                     return;
                 }
                 let addr = unary4_addr(intrinsic);
-                let a0 = if cfg!(target_os = "windows") {
+                let a0 = if self.target.win64 {
                     Reg::RCX
                 } else {
                     Reg::RDI
@@ -6063,7 +6090,7 @@ impl Sfx<'_> {
                 } else {
                     crate::entelechy_jit_atan2_4f as *const () as usize
                 };
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -7173,7 +7200,7 @@ impl Sfx<'_> {
         for lane_i in 0..self.lanes as u8 {
             let lane_off = (lane_i as i32) * 4;
             self.save_ext_xmms(inst_id);
-            if cfg!(target_os = "windows") {
+            if self.target.win64 {
                 self.asm
                     .movss_rm(Xmm::XMM2, Reg::RSP, self.linear_save_x_off + lane_off);
                 if pos_ty != Type::Float {

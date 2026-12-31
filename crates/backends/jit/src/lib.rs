@@ -2840,7 +2840,7 @@ pub(crate) fn anchor_runtime_helpers() {
         entelechy_jit_log as *const u8,
         entelechy_jit_pow as *const u8,
     ];
-    let fns2: [*const u8; 8] = [
+    let fns2: [*const u8; 9] = [
         entelechy_jit_exp2 as *const u8,
         entelechy_jit_log2 as *const u8,
         entelechy_jit_sinh as *const u8,
@@ -2849,12 +2849,27 @@ pub(crate) fn anchor_runtime_helpers() {
         entelechy_jit_atan2 as *const u8,
         entelechy_jit_fmod as *const u8,
         entelechy_jit_fmaf as *const u8,
+        entelechy_jit_fma as *const u8,
     ];
     std::hint::black_box((fns, fns2));
 }
 
-/// The helpers by symbol name, for the JIT to import.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+/// Resolves a runtime helper function address back to its exported C symbol name
+/// for zero-Cranelift native AOT relocations.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub(crate) fn helper_symbol_name(addr: usize) -> Option<&'static str> {
+    static BY_ADDR: std::sync::OnceLock<HashMap<usize, &'static str>> = std::sync::OnceLock::new();
+    let map = BY_ADDR.get_or_init(|| {
+        symbols()
+            .into_iter()
+            .map(|(name, ptr)| (ptr as usize, name))
+            .collect()
+    });
+    map.get(&addr).copied()
+}
+
+/// The helpers by symbol name, for the JIT and native AOT emitter to import.
+#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         (

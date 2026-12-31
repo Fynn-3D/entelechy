@@ -23,6 +23,18 @@ impl Lane {
             Lane::F64 | Lane::I64 => 8,
         }
     }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_float(self) -> bool {
+        matches!(self, Lane::F32 | Lane::F64)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_wide(self) -> bool {
+        matches!(self, Lane::I64 | Lane::F64)
+    }
 }
 
 /// The lanes of a value of `ty`, in layout order.

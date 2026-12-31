@@ -27,8 +27,8 @@ cranelift = [
 ]
 # First-party zero-dependency native machine-code JIT (AArch64 4-wide NEON + x86-64 8-wide AVX2 / 4-wide SSE4.1).
 native = []
-# Ahead-of-time static native object emitter (`.o` via `cranelift-object`).
-aot-compile = ["cranelift", "dep:cranelift-object"]
+# Ahead-of-time static native object emitter (first-party zero-Cranelift Mach-O / ELF64 / COFF `.o`).
+aot-compile = ["native"]
 # On WebAssembly, the code the JIT makes is WebAssembly, which the host
 # loads (`entelechy.load`, an import the host provides); without this the JIT
 # is absent there, and a WebAssembly build imports nothing.
@@ -49,7 +49,6 @@ cranelift-frontend = { version = "0.131", optional = true }
 cranelift-jit = { version = "0.131", optional = true }
 cranelift-module = { version = "0.131", optional = true }
 cranelift-native = { version = "0.131", optional = true }
-cranelift-object = { version = "0.131", optional = true }
 
 [dev-dependencies]
 entelechy-cpu = { path = "../../backends/cpu" }

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use entelechy_abi::{Encoding, Type};
 use entelechy_ir::{Function, Instruction, Mode, Module, Op, Validated};
 
-use super::asm::{Asm, Cc, CpuFeatures, Label, Reg, Xmm};
+use super::asm::{Asm, Cc, Label, Reg, X64Target, Xmm};
 use super::ops;
 use super::regalloc::{
     self, ClobberMask, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr,
@@ -26,13 +26,16 @@ use crate::layout::{
     self, Lane, byte_offsets, byte_size, const_match_table, field_offset, holds_wide,
 };
 use crate::native::analysis::{
-    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, collect_types,
-    pure_row_inv_functions, scalar_if_is_select_safe,
+    RowInvariantPlan, collect_constants, collect_global_safe_ints, collect_row_invariant,
+    collect_types, pure_row_inv_functions, scalar_if_is_select_safe,
 };
+#[cfg(target_arch = "x86_64")]
 use crate::native::mem::CodeArena;
+use crate::native::object::RawNativeCode;
 use crate::offsets;
 
 /// Compiled native x86-64 image for one [`Validated`] module.
+#[cfg(target_arch = "x86_64")]
 pub(crate) struct NativeCode {
     pub(crate) arena: CodeArena,
     pub(crate) entry: usize,
@@ -66,6 +69,7 @@ const HELPER_ARG_XMMS: [Xmm; 6] = [
 
 /// Per-function compilation state shared with [`super::ops`].
 pub(crate) struct Fx<'a> {
+    pub(crate) target: X64Target,
     pub(crate) module: &'a Module,
     pub(crate) safety: &'a entelechy_ir::proof::FunctionSafety,
     pub(crate) asm: &'a mut Asm,
@@ -159,7 +163,38 @@ pub(crate) struct GroupSlots {
 }
 
 /// Compiles a complete [`Validated`] module into a native x86-64 [`NativeCode`] arena.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
+    let raw = compile_module_raw(module, X64Target::host(), false)?;
+    let arena = CodeArena::from_bytes(&raw.bytes)?;
+    let entry = arena.addr_at(raw.entry_off);
+    let entry_simd = raw.entry_simd_off.map(|off| arena.addr_at(off));
+    let init = raw.init_off.map(|off| arena.addr_at(off));
+    let merge = raw.merge_off.map(|off| arena.addr_at(off));
+
+    Ok(NativeCode {
+        arena,
+        entry,
+        entry_simd,
+        init,
+        merge,
+        elided_checks: raw.elided_checks,
+        const_match_tables: raw.const_match_tables,
+        simd_outcome: simd::NativeSimdOutcome {
+            loss: raw.simd_loss,
+            pass: raw.simd_pass,
+            reason: raw.simd_reason,
+            elided_checks_extra: None,
+        },
+    })
+}
+
+/// Compiles a complete [`Validated`] module into raw x86-64 machine code (JIT or AOT).
+pub(crate) fn compile_module_raw(
+    module: &Validated,
+    target: X64Target,
+    aot: bool,
+) -> Result<RawNativeCode, String> {
     let safety = entelechy_ir::proof::derive_safety_facts(module);
     let fn_uses_work = functions_use_work(module);
     let fn_reg_return: Vec<bool> = module
@@ -188,7 +223,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         .max(pair_words)
         .max(1);
 
-    let mut asm = Asm::new();
+    let mut asm = if aot { Asm::new_aot() } else { Asm::new() };
     let fn_labels: Vec<Label> = (0..module.functions.len()).map(|_| asm.label()).collect();
 
     let mut measured = frame::Measured {
@@ -206,6 +241,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         asm.align(16);
         asm.bind(fn_labels[idx]);
         let stats = compile_function(
+            target,
             module,
             func,
             &safety.functions[idx],
@@ -284,6 +320,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         None
     };
     let entry_stats = compile_function(
+        target,
         module,
         &module.entry,
         &safety.entry,
@@ -307,6 +344,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         asm.align(16);
         let off = asm.pos();
         let stats = compile_function(
+            target,
             module,
             init_fn,
             &safety.init,
@@ -334,6 +372,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         asm.align(16);
         let off = asm.pos();
         let stats = compile_function(
+            target,
             module,
             merge_fn,
             &safety.merge,
@@ -359,29 +398,28 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         return Err(reason);
     }
 
-    // 6. Optional 4-wide SSE4.1 SIMD entry for eligible `Mode::Map` kernels.
+    // 6. Optional 8-wide AVX2 / 4-wide SSE4.1 SIMD entry for eligible `Mode::Map` kernels.
     let (entry_simd_off, simd_outcome) = if module.manifest.mode == Mode::Map {
-        simd::compile_simd_into(&mut asm, module, &safety)
+        simd::compile_simd_into(&mut asm, module, &safety, target)
     } else {
         (None, simd::NativeSimdOutcome::not_map())
     };
 
-    let bytes = asm.finish()?;
-    let arena = CodeArena::from_bytes(&bytes)?;
-    let entry = arena.addr_at(entry_off);
-    let entry_simd = entry_simd_off.map(|off| arena.addr_at(off));
-    let init = init_off.map(|off| arena.addr_at(off));
-    let merge = merge_off.map(|off| arena.addr_at(off));
-
-    Ok(NativeCode {
-        arena,
-        entry,
-        entry_simd,
-        init,
-        merge,
+    let (bytes, relocs) = asm.finish_with_relocs()?;
+    let simd_outgrown = simd_outcome.loss == Some("simd_frame_budget");
+    Ok(RawNativeCode {
+        bytes,
+        relocs,
+        entry_off,
+        entry_simd_off,
+        init_off,
+        merge_off,
         elided_checks,
         const_match_tables,
-        simd_outcome,
+        simd_pass: simd_outcome.pass,
+        simd_loss: simd_outcome.loss,
+        simd_reason: simd_outcome.reason,
+        simd_outgrown,
     })
 }
 
@@ -394,6 +432,7 @@ struct FnStats {
 
 #[allow(clippy::too_many_arguments)]
 fn compile_function(
+    target: X64Target,
     module: &Module,
     function: &Function,
     safety: &entelechy_ir::proof::FunctionSafety,
@@ -408,7 +447,15 @@ fn compile_function(
 ) -> Result<FnStats, String> {
     let free_r14 = module.manifest.params.is_empty();
     let free_r15 = matches!(kind, FnKind::Function(idx) if fn_reg_return[idx]);
-    let mut plan = regalloc::allocate(module, function, row_inv, fn_clobbers, free_r14, free_r15);
+    let mut plan = regalloc::allocate(
+        target,
+        module,
+        function,
+        row_inv,
+        fn_clobbers,
+        free_r14,
+        free_r15,
+    );
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
@@ -671,7 +718,7 @@ fn compile_function(
 
     // Callee-saved XMMs: on Win64 preserve scratch XMM14/XMM15 + allocated XMM6..XMM13.
     let mut saved_fprs: Vec<Xmm> = Vec::new();
-    if cfg!(target_os = "windows") {
+    if target.win64 {
         saved_fprs.extend(plan.used_callee_fprs.iter().copied());
         if !matches!(kind, FnKind::Function(_)) {
             saved_fprs.push(Xmm::XMM14);
@@ -689,7 +736,7 @@ fn compile_function(
         && !plan.has_calls
         && saved_gprs.is_empty()
         && saved_fprs.is_empty()
-        && local_cursor == regalloc::OUTGOING_ARG_BYTES;
+        && local_cursor == target.outgoing_arg_bytes();
 
     // Maintain exact 16-byte RSP alignment:
     // Entry has RSP%16 == 8; `push rbp` -> 0; `n_push` pushes -> (n_push*8)%16.
@@ -715,11 +762,7 @@ fn compile_function(
 
     // Pin invariants for C-ABI entry points (`Function` inherits R12..R14 from caller).
     if !matches!(kind, FnKind::Function(_)) {
-        let arg0 = if cfg!(target_os = "windows") {
-            Reg::RCX
-        } else {
-            Reg::RDI
-        };
+        let arg0 = if target.win64 { Reg::RCX } else { Reg::RDI };
         asm.mov_rr(true, Reg::R12, arg0);
         asm.mov_rm(true, Reg::R13, Reg::R12, offsets::VIEWS);
         if !free_r14 {
@@ -729,7 +772,11 @@ fn compile_function(
 
     let epilogue = asm.label();
 
+    let mut constants = HashMap::new();
+    collect_constants(module, &function.body, &types, &mut constants);
+
     let mut fx = Fx {
+        target,
         module,
         safety,
         asm,
@@ -754,7 +801,7 @@ fn compile_function(
         work_slots,
         group: group_slots,
         running_lane_off: None,
-        constants: HashMap::new(),
+        constants,
         const_array_labels: HashMap::new(),
         cold_stubs: Vec::new(),
         rodata_tables: Vec::new(),
@@ -774,7 +821,7 @@ fn compile_function(
         FnKind::Scan => {
             let (idx_off, zero_off, carried_locs) = scan_slots.unwrap();
             // Signature: `(ctx, index: u32, carried_ptr: *const u32, out_ptr: *mut u32)`.
-            let (idx_r, car_r, out_r) = if cfg!(target_os = "windows") {
+            let (idx_r, car_r, out_r) = if target.win64 {
                 (Reg::RDX, Reg::R8, Reg::R9)
             } else {
                 (Reg::RSI, Reg::RDX, Reg::RCX)
@@ -806,11 +853,7 @@ fn compile_function(
         }
         FnKind::Init => {
             // Signature: `(ctx, out_ptr: *mut u32)`.
-            let out_r = if cfg!(target_os = "windows") {
-                Reg::RDX
-            } else {
-                Reg::RSI
-            };
+            let out_r = if target.win64 { Reg::RDX } else { Reg::RSI };
             fx.asm.mov_rr(true, Reg::R15, out_r);
             fx.load_work_from_ctx();
             fx.emit_block(&function.body);
@@ -819,7 +862,7 @@ fn compile_function(
         }
         FnKind::Merge => {
             // Signature: `(ctx, a_ptr: *const u32, b_ptr: *const u32, out_ptr: *mut u32)`.
-            let (a_r, b_r, out_r) = if cfg!(target_os = "windows") {
+            let (a_r, b_r, out_r) = if target.win64 {
                 (Reg::RDX, Reg::R8, Reg::R9)
             } else {
                 (Reg::RSI, Reg::RDX, Reg::RCX)
@@ -1045,7 +1088,7 @@ impl Fx<'_> {
         taken_off: i32,
         row_inv: Option<&RowInvariantPlan>,
     ) {
-        if cfg!(target_os = "windows") {
+        if self.target.win64 {
             // RCX=ctx (already in R12), EDX=x0, R8D=y, R9D=z, [RBP+48]=count, [RBP+56]=out0.
             self.asm.mov_rm(false, Reg::RAX, Reg::RBP, 48); // count
             self.asm.test_rr(false, Reg::RAX, Reg::RAX);
@@ -1666,7 +1709,7 @@ impl Fx<'_> {
                         &then.body,
                         &otherwise.body,
                         &self.types,
-                        CpuFeatures::host().fma,
+                        self.target.features.fma,
                     )
                 {
                     self.emit_block(&then.body);
@@ -1887,7 +1930,7 @@ impl Fx<'_> {
                 regalloc::store_fpr(self.asm, dst_locs[1].0, Xmm::XMM15, Lane::F32);
             }
             Op::PointerDown => {
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -1900,7 +1943,7 @@ impl Fx<'_> {
             }
             Op::Button(code) => {
                 let (c_loc, c_lane) = self.plan.values[code.0 as usize][0];
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -1913,7 +1956,7 @@ impl Fx<'_> {
             }
             Op::Key(code) => {
                 let (c_loc, c_lane) = self.plan.values[code.0 as usize][0];
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -1926,7 +1969,7 @@ impl Fx<'_> {
             }
             Op::Typed(k) => {
                 let (k_loc, k_lane) = self.plan.values[k.0 as usize][0];
-                let (a0, a1) = if cfg!(target_os = "windows") {
+                let (a0, a1) = if self.target.win64 {
                     (Reg::RCX, Reg::RDX)
                 } else {
                     (Reg::RDI, Reg::RSI)
@@ -2020,7 +2063,7 @@ impl Fx<'_> {
                     word_count += lane.bytes() / 4;
                 }
                 self.emit_element_index(Reg::RAX);
-                if cfg!(target_os = "windows") {
+                if self.target.win64 {
                     self.asm.mov_rr(false, Reg::RDX, Reg::RAX);
                     self.asm.mov_rr(true, Reg::RCX, Reg::R12);
                     self.asm.lea(Reg::R8, Reg::RSP, self.scratch_off);

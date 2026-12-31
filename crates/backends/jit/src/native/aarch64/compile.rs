@@ -25,13 +25,16 @@ use crate::layout::{
     self, Lane, byte_offsets, byte_size, const_match_table, field_offset, holds_wide,
 };
 use crate::native::analysis::{
-    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, count_value_uses,
-    pure_row_inv_functions, scalar_if_is_select_safe,
+    RowInvariantPlan, collect_constants, collect_global_safe_ints, collect_row_invariant,
+    count_value_uses, pure_row_inv_functions, scalar_if_is_select_safe,
 };
+#[cfg(target_arch = "aarch64")]
 use crate::native::mem::CodeArena;
+use crate::native::object::RawNativeCode;
 use crate::offsets;
 
 /// Compiled native AArch64 image for one [`Validated`] module.
+#[cfg(target_arch = "aarch64")]
 pub(crate) struct NativeCode {
     pub(crate) arena: CodeArena,
     pub(crate) entry: usize,
@@ -171,7 +174,34 @@ pub(crate) struct GroupSlots {
 }
 
 /// Compiles a complete [`Validated`] module into a native AArch64 [`NativeCode`] arena.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
+    let raw = compile_module_raw(module, false)?;
+    let arena = CodeArena::from_bytes(&raw.bytes)?;
+    let entry = arena.addr_at(raw.entry_off);
+    let entry_simd = raw.entry_simd_off.map(|off| arena.addr_at(off));
+    let init = raw.init_off.map(|off| arena.addr_at(off));
+    let merge = raw.merge_off.map(|off| arena.addr_at(off));
+
+    Ok(NativeCode {
+        arena,
+        entry,
+        entry_simd,
+        init,
+        merge,
+        elided_checks: raw.elided_checks,
+        const_match_tables: raw.const_match_tables,
+        simd_outcome: simd::NativeSimdOutcome {
+            loss: raw.simd_loss,
+            pass: raw.simd_pass,
+            reason: raw.simd_reason,
+            elided_checks_extra: None,
+        },
+    })
+}
+
+/// Compiles a complete [`Validated`] module into raw AArch64 machine code (JIT or AOT).
+pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNativeCode, String> {
     let safety = entelechy_ir::proof::derive_safety_facts(module);
     let fn_uses_work = functions_use_work(module);
     let fn_reg_return: Vec<bool> = module
@@ -200,7 +230,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         .max(pair_words)
         .max(1);
 
-    let mut asm = Asm::new();
+    let mut asm = if aot { Asm::new_aot() } else { Asm::new() };
     let fn_labels: Vec<Label> = (0..module.functions.len()).map(|_| asm.label()).collect();
 
     let mut measured = frame::Measured {
@@ -381,22 +411,21 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         let _ = extra_elided;
     }
 
-    let bytes = asm.finish()?;
-    let arena = CodeArena::from_bytes(&bytes)?;
-    let entry = arena.addr_at(entry_off);
-    let entry_simd = entry_simd_off.map(|off| arena.addr_at(off));
-    let init = init_off.map(|off| arena.addr_at(off));
-    let merge = merge_off.map(|off| arena.addr_at(off));
-
-    Ok(NativeCode {
-        arena,
-        entry,
-        entry_simd,
-        init,
-        merge,
+    let (bytes, relocs) = asm.finish_with_relocs()?;
+    let simd_outgrown = simd_outcome.loss == Some("simd_frame_budget");
+    Ok(RawNativeCode {
+        bytes,
+        relocs,
+        entry_off,
+        entry_simd_off,
+        init_off,
+        merge_off,
         elided_checks,
         const_match_tables,
-        simd_outcome,
+        simd_pass: simd_outcome.pass,
+        simd_loss: simd_outcome.loss,
+        simd_reason: simd_outcome.reason,
+        simd_outgrown,
     })
 }
 
@@ -755,6 +784,9 @@ fn compile_function(
 
     let epilogue = asm.label();
 
+    let mut constants = HashMap::new();
+    collect_constants(module, &function.body, &types, &mut constants);
+
     let mut fx = Fx {
         module,
         safety,
@@ -781,7 +813,7 @@ fn compile_function(
         work_slots,
         group: group_slots,
         running_lane_off: None,
-        constants: HashMap::new(),
+        constants,
         const_array_labels: HashMap::new(),
         cold_stubs: Vec::new(),
         rodata_tables: Vec::new(),
