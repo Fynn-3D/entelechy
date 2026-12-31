@@ -48,14 +48,43 @@ pub(super) const BEST: &[&str] = &["gpu", "jit", "cpu"];
 pub(super) const BEST: &[&str] = &["gpu", "jit"];
 #[cfg(all(
     not(all(feature = "jit", not(target_os = "ios"))),
+    all(
+        feature = "native-jit",
+        not(target_arch = "wasm32"),
+        not(target_os = "ios")
+    ),
+    any(feature = "cpu", target_os = "ios")
+))]
+pub(super) const BEST: &[&str] = &["gpu", "native", "aot", "cpu"];
+#[cfg(all(
+    not(all(feature = "jit", not(target_os = "ios"))),
+    all(
+        feature = "native-jit",
+        not(target_arch = "wasm32"),
+        not(target_os = "ios")
+    ),
+    not(any(feature = "cpu", target_os = "ios"))
+))]
+pub(super) const BEST: &[&str] = &["gpu", "native"];
+#[cfg(all(
+    not(all(feature = "jit", not(target_os = "ios"))),
+    not(all(
+        feature = "native-jit",
+        not(target_arch = "wasm32"),
+        not(target_os = "ios")
+    )),
     any(feature = "cpu", target_os = "ios")
 ))]
 pub(super) const BEST: &[&str] = &["gpu", "aot", "cpu"];
-#[cfg(not(any(
-    all(feature = "jit", not(target_os = "ios")),
-    feature = "cpu",
-    target_os = "ios"
-)))]
+#[cfg(all(
+    not(all(feature = "jit", not(target_os = "ios"))),
+    not(all(
+        feature = "native-jit",
+        not(target_arch = "wasm32"),
+        not(target_os = "ios")
+    )),
+    not(any(feature = "cpu", target_os = "ios"))
+))]
 pub(super) const BEST: &[&str] = &["gpu"];
 
 /// One live world's document/bundle backing, warm graph evaluator, and
@@ -655,7 +684,13 @@ impl Session {
     /// any dynamic Kernel not present in the registered AOT tables.
     #[cfg(all(
         not(target_arch = "wasm32"),
-        any(feature = "jit", feature = "cpu", feature = "aot", target_os = "ios")
+        any(
+            feature = "jit",
+            feature = "native-jit",
+            feature = "cpu",
+            feature = "aot",
+            target_os = "ios"
+        )
     ))]
     pub(super) fn aot() -> Result<Box<dyn Backend>, String> {
         if entelechy_jit::aot::registered_aot_count() == 0 {
@@ -670,7 +705,13 @@ impl Session {
 
     #[cfg(not(all(
         not(target_arch = "wasm32"),
-        any(feature = "jit", feature = "cpu", feature = "aot", target_os = "ios")
+        any(
+            feature = "jit",
+            feature = "native-jit",
+            feature = "cpu",
+            feature = "aot",
+            target_os = "ios"
+        )
     )))]
     pub(super) fn aot() -> Result<Box<dyn Backend>, String> {
         Err("the AOT backend is unavailable in this build".into())
@@ -716,11 +757,15 @@ impl Session {
     }
 
     /// The processor backend kept beside a GPU for small or ordered runs:
-    /// prefers runtime JIT when available, else statically linked AOT native
-    /// code (on iOS and slim runners), else the CPU bytecode interpreter.
+    /// prefers runtime JIT (Cranelift or first-party zero-Cranelift native JIT)
+    /// when available, else statically linked AOT native code (on iOS and slim
+    /// runners), else the CPU bytecode interpreter.
     fn ordered_beside_gpu() -> Option<Box<dyn Backend>> {
         if let Ok(jit) = Self::jit() {
             return Some(jit);
+        }
+        if let Ok(native) = Self::native() {
+            return Some(native);
         }
         if let Ok(aot) = Self::aot() {
             return Some(aot);

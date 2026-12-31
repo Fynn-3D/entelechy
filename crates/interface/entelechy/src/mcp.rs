@@ -70,9 +70,9 @@ pub fn run(config: Config) -> Result<(), String> {
 
 pub(crate) fn validate_backend(backend: &str) -> Result<(), String> {
     match backend {
-        "cpu" | "jit" | "gpu" => Ok(()),
+        "cpu" | "jit" | "native" | "gpu" => Ok(()),
         other => Err(format!(
-            "--backend takes `cpu`, `jit`, or `gpu`, not `{other}`"
+            "--backend takes `cpu`, `jit`, `native`, or `gpu`, not `{other}`"
         )),
     }
 }
@@ -1145,7 +1145,7 @@ impl McpHost for LocalMcpHost {
                         "fork": { "type": "boolean", "description": "For `.entc` / `ent://` capsules: omit for automatic mode (forks signed sources into a live writable overlay, falling back to read-only bundle for `--no-source` capsules); pass `true` to require a live fork or `false` to run the compiled bundle read-only." },
                         "overlay": { "type": "boolean", "description": "Mount a `.esn` scene read-only under a writable in-memory overlay so disk files stay untouched." },
                         "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to open a separate local headless session instead of switching the Player window." },
-                        "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
+                        "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height] for a local session." },
                         "scale": { "type": "number", "description": "Display scale factor for a local session (default 1.0)." },
                         "library": { "type": "string", "description": "Optional extra Kernel directory or `.ent` file for a local session." },

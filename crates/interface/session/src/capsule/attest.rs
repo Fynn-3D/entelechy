@@ -393,6 +393,22 @@ output main <- step.out;
             assert_eq!(verified_jit.end_state_hash, attest.end_state_hash);
         }
 
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_os = "ios"),
+            any(feature = "jit", feature = "native-jit")
+        ))]
+        {
+            let verified_native = verify_replay_attestation_in(
+                Arc::clone(&mem) as Arc<dyn Store>,
+                &decoded,
+                &replay_path,
+                "native",
+            )
+            .expect("cpu-attested replay must verify bit-identically on native");
+            assert_eq!(verified_native.end_state_hash, attest.end_state_hash);
+        }
+
         let mut tampered = decoded.clone();
         tampered.end_state_hash[0] ^= 0xff;
         assert!(tampered.verify_signature().is_err());

@@ -344,10 +344,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             "--backend" => {
                 let b = iter
                     .next()
-                    .ok_or_else(|| "--backend needs jit or cpu".to_owned())?;
-                if b != "jit" && b != "cpu" {
+                    .ok_or_else(|| "--backend needs jit, native, or cpu".to_owned())?;
+                if !matches!(b.as_str(), "jit" | "native" | "cpu") {
                     return Err(format!(
-                        "--backend for deterministic verification must be `jit` or `cpu`, got `{b}`"
+                        "--backend for deterministic verification must be `jit`, `native`, or `cpu`, got `{b}`"
                     ));
                 }
                 backend = b.clone();
@@ -760,10 +760,10 @@ pub fn attest(args: &[String]) -> Result<(), String> {
             "--backend" => {
                 let b = iter
                     .next()
-                    .ok_or_else(|| "--backend needs jit or cpu".to_owned())?;
-                if b != "jit" && b != "cpu" {
+                    .ok_or_else(|| "--backend needs jit, native, or cpu".to_owned())?;
+                if !matches!(b.as_str(), "jit" | "native" | "cpu") {
                     return Err(format!(
-                        "--backend for deterministic attestation must be `jit` or `cpu`, got `{b}`"
+                        "--backend for deterministic attestation must be `jit`, `native`, or `cpu`, got `{b}`"
                     ));
                 }
                 backend = b.clone();

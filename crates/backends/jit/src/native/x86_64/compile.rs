@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use entelechy_abi::{Encoding, Type};
 use entelechy_ir::{Function, Instruction, Mode, Module, Op, Validated};
 
-use super::asm::{Asm, Cc, Label, Reg, Xmm};
+use super::asm::{Asm, Cc, CpuFeatures, Label, Reg, Xmm};
 use super::ops;
 use super::regalloc::{self, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr};
 use super::simd;
@@ -1450,7 +1450,12 @@ impl Fx<'_> {
             } => {
                 let (c_loc, c_lane) = self.plan.values[condition.0 as usize][0];
                 if dst_locs.len() <= 4
-                    && scalar_if_is_select_safe(&then.body, &otherwise.body, &self.types, false)
+                    && scalar_if_is_select_safe(
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        CpuFeatures::host().fma,
+                    )
                 {
                     self.emit_block(&then.body);
                     self.emit_block(&otherwise.body);
@@ -1764,8 +1769,8 @@ impl Fx<'_> {
             }
 
             Op::Sample(input) => ops::emit_sample(self, *input, &dst_locs),
-            Op::At(input, address) => ops::emit_at(self, *input, *address, &dst_locs),
-            Op::Part { input, at, path } => ops::emit_part(self, *input, *at, path, &dst_locs),
+            Op::At(input, address) => ops::emit_at(self, id, *input, *address, &dst_locs),
+            Op::Part { input, at, path } => ops::emit_part(self, id, *input, *at, path, &dst_locs),
             Op::AtLinear(input, position) => {
                 ops::emit_at_linear(self, *input, *position, &dst_locs)
             }
@@ -2205,8 +2210,12 @@ impl Fx<'_> {
         emit_parallel_moves(self.asm, &init_moves);
 
         let idx_loc = self.plan.loop_idx[&id.0];
-        self.asm.xor_rr(false, Reg::RAX, Reg::RAX);
-        store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
+        if let Loc::Gpr(ri) = idx_loc {
+            self.asm.xor_rr(false, ri, ri);
+        } else {
+            self.asm.xor_rr(false, Reg::RAX, Reg::RAX);
+            store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
+        }
 
         let exit_lbl = self.asm.label();
         let limit_loc = if let Some(b_id) = bound {
@@ -2248,14 +2257,20 @@ impl Fx<'_> {
             .collect();
         emit_parallel_moves(self.asm, &step_moves);
 
-        load_gpr(self.asm, Reg::RAX, idx_loc, Lane::I32);
-        self.asm.add_ri(false, Reg::RAX, 1);
-        store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
+        let idx_reg = if let Loc::Gpr(ri) = idx_loc {
+            self.asm.add_ri(false, ri, 1);
+            ri
+        } else {
+            load_gpr(self.asm, Reg::RAX, idx_loc, Lane::I32);
+            self.asm.add_ri(false, Reg::RAX, 1);
+            store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
+            Reg::RAX
+        };
         if let Some(lim_loc) = limit_loc {
             let rlim = regalloc::read_gpr(self.asm, lim_loc, Lane::I32, Reg::RCX);
-            self.asm.cmp_rr(false, Reg::RAX, rlim);
+            self.asm.cmp_rr(false, idx_reg, rlim);
         } else {
-            self.asm.cmp_ri(false, Reg::RAX, count as i32);
+            self.asm.cmp_ri(false, idx_reg, count as i32);
         }
         self.asm.jcc(Cc::B, hdr_lbl);
 
@@ -2315,10 +2330,16 @@ impl Fx<'_> {
             }
         }
 
-        load_gpr(self.asm, Reg::RAX, idx_loc, Lane::I32);
-        self.asm.add_ri(false, Reg::RAX, 1);
-        store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
-        self.asm.cmp_ri(false, Reg::RAX, count as i32);
+        let idx_reg = if let Loc::Gpr(ri) = idx_loc {
+            self.asm.add_ri(false, ri, 1);
+            ri
+        } else {
+            load_gpr(self.asm, Reg::RAX, idx_loc, Lane::I32);
+            self.asm.add_ri(false, Reg::RAX, 1);
+            store_gpr(self.asm, idx_loc, Reg::RAX, Lane::I32);
+            Reg::RAX
+        };
+        self.asm.cmp_ri(false, idx_reg, count as i32);
         self.asm.jcc(Cc::B, hdr_lbl);
 
         self.loops.pop();

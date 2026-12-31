@@ -32,7 +32,7 @@ use winit::event_loop::ActiveEventLoop;
 
 const USAGE: &str = "\
 usage:
-  entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|best]
+  entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|native|cpu|best]
                    [--window <w>x<h>] [--fullscreen] [--scale <n>] [--no-audio]
                    [--hold-pointer | --lock-pointer] [--save-dir <dir>]
                    [--frames <n>]
@@ -72,8 +72,10 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         match arg.as_str() {
             "--backend" => {
                 let name = iter.next().ok_or("--backend needs a value")?;
-                if !matches!(name.as_str(), "gpu" | "jit" | "cpu" | "best") {
-                    return Err(format!("--backend is gpu, jit, cpu or best, not `{name}`"));
+                if !matches!(name.as_str(), "gpu" | "jit" | "native" | "cpu" | "best") {
+                    return Err(format!(
+                        "--backend is gpu, jit, native, cpu or best, not `{name}`"
+                    ));
                 }
                 parsed.backend = Some(name.clone());
             }

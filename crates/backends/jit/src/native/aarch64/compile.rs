@@ -1836,10 +1836,10 @@ impl<'a> Fx<'a> {
                 ops::emit_sample(self, *input, &dst_locs);
             }
             Op::At(input, address) => {
-                ops::emit_at(self, *input, *address, &dst_locs);
+                ops::emit_at(self, id, *input, *address, &dst_locs);
             }
             Op::Part { input, at, path } => {
-                ops::emit_part(self, *input, *at, path, &dst_locs);
+                ops::emit_part(self, id, *input, *at, path, &dst_locs);
             }
             Op::AtLinear(input, position) => {
                 ops::emit_at_linear(self, *input, *position, &dst_locs);
@@ -2227,11 +2227,19 @@ impl<'a> Fx<'a> {
             self.jump_tables.push((jt_lbl, entries));
 
             if lo != 0 {
-                self.asm.mov_imm32(Reg::X1, lo as u32);
-                self.asm.sub(false, Reg::X0, Reg::X0, Reg::X1);
+                if (0..4096).contains(&lo) {
+                    self.asm.sub_imm(false, Reg::X0, Reg::X0, lo as u32);
+                } else {
+                    self.asm.mov_imm32(Reg::X1, lo as u32);
+                    self.asm.sub(false, Reg::X0, Reg::X0, Reg::X1);
+                }
             }
-            self.asm.mov_imm32(Reg::X2, span as u32);
-            self.asm.cmp(false, Reg::X0, Reg::X2);
+            if span < 4096 {
+                self.asm.cmp_imm(false, Reg::X0, span as u32);
+            } else {
+                self.asm.mov_imm32(Reg::X2, span as u32);
+                self.asm.cmp(false, Reg::X0, Reg::X2);
+            }
             self.asm.b_cond(Cond::Hs, default_lbl);
             self.asm.uxtw(Reg::X0, Reg::X0);
             self.asm.adr(Reg::X17, jt_lbl);
@@ -2328,8 +2336,8 @@ impl<'a> Fx<'a> {
         if let Some(u_block) = until {
             self.emit_block(&u_block.body);
             let (u_loc, u_lane) = self.plan.values[u_block.result.0 as usize][0];
-            load_gpr(self.asm, Reg::X0, u_loc, u_lane);
-            self.asm.cbnz(false, Reg::X0, exit_lbl);
+            let ru = regalloc::read_gpr(self.asm, u_loc, u_lane, Reg::X0);
+            self.asm.cbnz(false, ru, exit_lbl);
         }
 
         self.emit_block(&body.body);
@@ -2341,16 +2349,28 @@ impl<'a> Fx<'a> {
             .collect();
         emit_parallel_moves(self.asm, &step_moves);
 
-        // idx += 1; branch back if idx < limit (unsigned).
-        load_gpr(self.asm, Reg::X0, idx_loc, Lane::I32);
-        self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
-        store_gpr(self.asm, idx_loc, Reg::X0, Lane::I32);
+        // idx += 1; branch back if idx < limit (unsigned) — direct-register when in GPR!
+        let r_idx = match idx_loc {
+            Loc::Gpr(r) => {
+                self.asm.add_imm(false, r, r, 1);
+                r
+            }
+            _ => {
+                load_gpr(self.asm, Reg::X0, idx_loc, Lane::I32);
+                self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+                store_gpr(self.asm, idx_loc, Reg::X0, Lane::I32);
+                Reg::X0
+            }
+        };
         if let Some(lim_loc) = limit_loc {
-            load_gpr(self.asm, Reg::X1, lim_loc, Lane::I32);
+            let r_lim = regalloc::read_gpr(self.asm, lim_loc, Lane::I32, Reg::X1);
+            self.asm.cmp(false, r_idx, r_lim);
+        } else if count < 4096 {
+            self.asm.cmp_imm(false, r_idx, count);
         } else {
             self.asm.mov_imm32(Reg::X1, count);
+            self.asm.cmp(false, r_idx, Reg::X1);
         }
-        self.asm.cmp(false, Reg::X0, Reg::X1);
         self.asm.b_cond(Cond::Lo, hdr_lbl);
 
         self.loops.pop();

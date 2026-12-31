@@ -26,7 +26,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "kind": { "type": "string", "enum": ["picture", "sound", "game"], "description": "Starter template kind (default `picture`)." },
                     "name": { "type": "string", "description": "Kernel namespace and file stem (defaults to directory name or `world`)." },
                     "open": { "type": "boolean", "description": "Open the newly created scene right away (default true; always true when `dir` is omitted)." },
-                    "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Backend when opening locally (ignored when attached to a live Player)." },
+                    "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Backend when opening locally (ignored when attached to a live Player)." },
                     "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Optional logical window size [width, height] for a pure-memory local session." }
                 },
                 "additionalProperties": false
@@ -61,7 +61,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "pack_ir": { "type": "string", "description": "Write a pre-linked binary IR pack (`organ.ir`) for the active local session's compiled Kernels to this path so future mounts skip IR compilation." },
                     "dirs": { "type": "array", "items": { "type": "string" }, "description": "Optional extra directories (or `.json` archive files) to search for this call." },
                     "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to mount into a local headless session instead of switching the Player window." },
-                    "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
+                    "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
                     "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Optional logical window size [width, height] for a local session (defaults to the organ's declared `window` or CLI `--window`)." },
                     "scale": { "type": "number", "description": "Display scale factor for a local session (default 1.0)." }
                 },
@@ -79,7 +79,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "scenes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 9, "description": "Optional list of `.esn` scenes or project folders (up to 9) to launch side-by-side on the live split-screen Multiverse Stage sharing one GPU device." },
                     "organ": { "type": "string", "description": "Optional Creation Organ id (from `ENTELECHY_ORGANS`) or `.json`/directory path to mount read-only under a writable overlay." },
                     "window": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Initial logical window size [width, height], e.g. [1152, 648]." },
-                    "backend": { "type": "string", "enum": ["gpu", "jit", "cpu", "best"], "description": "Execution backend (default `best`)." },
+                    "backend": { "type": "string", "enum": ["gpu", "jit", "native", "cpu", "best"], "description": "Execution backend (default `best`)." },
                     "no_audio": { "type": "boolean", "description": "Leave the audio device closed." },
                     "hold_pointer": { "type": "boolean", "description": "Hold and hide the cursor inside the window once clicked." },
                     "lock_pointer": { "type": "boolean", "description": "Lock and hide the cursor with unbounded relative motion (360-degree camera aim)." },
@@ -97,7 +97,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Paths to `.replay` files to run together." },
-                    "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend (defaults to CLI `--backend` or `jit`)." },
+                    "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Execution backend (defaults to CLI `--backend` or `jit`)." },
                     "fusion": { "type": "boolean", "description": "Whether pointwise kernel fusion is enabled (default true)." },
                     "save_dir": { "type": "string", "description": "Optional output directory for `save` steps inside the replays." }
                 },
@@ -142,7 +142,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "out": { "type": "string", "description": "Target output path; its extension selects the export format (e.g. `game.html`, `game.bundle`, `game.app`, `model.glb`, `song.wav`, `frame.png`)." },
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "Input `.esn`, `.bundle`, `.field`, or `.png` paths. When omitted, defaults to the currently active scene." },
                     "name": { "type": "string", "description": "Page title, application display name, or font family name." },
-                    "backend": { "type": "string", "enum": ["gpu", "jit", "cpu", "best"], "description": "Playback backend for `.html` or native app exports." },
+                    "backend": { "type": "string", "enum": ["gpu", "jit", "native", "cpu", "best"], "description": "Playback backend for `.html` or native app exports." },
                     "window": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Initial logical window size [width, height] for native desktop exports." },
                     "hold_pointer": { "type": "boolean", "description": "Hold and hide the pointer inside the viewport once clicked." },
                     "lock_pointer": { "type": "boolean", "description": "Lock and hide the pointer for unbounded 360-degree camera aim." },
@@ -1086,9 +1086,9 @@ impl LocalMcpHost {
         }
         cmd.args(["--serve", "--listen", "127.0.0.1:0"]);
         if let Some(backend) = args.get("backend").and_then(Json::as_str) {
-            if !matches!(backend, "gpu" | "jit" | "cpu" | "best") {
+            if !matches!(backend, "gpu" | "jit" | "native" | "cpu" | "best") {
                 return Err(json!({
-                    "message": format!("`backend` takes `gpu`, `jit`, `cpu`, or `best`, not `{backend}`"),
+                    "message": format!("`backend` takes `gpu`, `jit`, `native`, `cpu`, or `best`, not `{backend}`"),
                 }));
             }
             cmd.args(["--backend", backend]);

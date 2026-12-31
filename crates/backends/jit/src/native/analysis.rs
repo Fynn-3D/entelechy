@@ -878,14 +878,16 @@ pub(crate) fn scalar_if_is_select_safe(
 // -----------------------------------------------------------------------------
 
 #[inline]
-pub(crate) fn can_inline_linear_2d(
+/// Returns whether `Op::AtLinear` can be lowered inline in 4-wide SIMD
+/// (1D linear, 2D bilinear, or 3D trilinear over up to 4 float words).
+pub(crate) fn can_inline_linear(
     enc: Encoding,
     pos_ty: Type,
     result_ty: Type,
     words: usize,
 ) -> bool {
     enc != Encoding::F16
-        && pos_ty == Type::Vec2
+        && matches!(pos_ty, Type::Float | Type::Vec2 | Type::Vec3)
         && result_ty.is_float_kind()
         && (1..=4).contains(&words)
 }

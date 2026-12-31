@@ -1173,6 +1173,54 @@ impl Asm {
         self.emit(0x6D40_0000 | (imm7 << 15) | (vt2.idx() << 10) | (rn.idx() << 5) | vt1.idx());
     }
 
+    /// `STP Qt1, Qt2, [Xn, #off]` (off multiple of 16, `-1024..=1008`).
+    pub(crate) fn stp_q(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
+        debug_assert!((off & 15) == 0 && (-1024..=1008).contains(&off));
+        let imm7 = ((off / 16) as u32) & 0x7F;
+        self.emit(0xAD00_0000 | (imm7 << 15) | (vt2.idx() << 10) | (rn.idx() << 5) | vt1.idx());
+    }
+
+    /// `LDP Qt1, Qt2, [Xn, #off]` (off multiple of 16, `-1024..=1008`).
+    pub(crate) fn ldp_q(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
+        debug_assert!((off & 15) == 0 && (-1024..=1008).contains(&off));
+        let imm7 = ((off / 16) as u32) & 0x7F;
+        self.emit(0xAD40_0000 | (imm7 << 15) | (vt2.idx() << 10) | (rn.idx() << 5) | vt1.idx());
+    }
+
+    /// Saves a list of 128-bit `Q` registers into `[rn + base_off..]` using
+    /// paired `STP Q, Q` where in range (32 bytes per instruction).
+    pub(crate) fn save_q_regs(&mut self, regs: &[VReg], rn: Reg, base_off: i32) {
+        let mut off = base_off;
+        for pair in regs.chunks(2) {
+            if pair.len() == 2 && (off & 15) == 0 && (-1024..=1008).contains(&off) {
+                self.stp_q(pair[0], pair[1], rn, off);
+            } else {
+                self.str_q(pair[0], rn, off);
+                if pair.len() == 2 {
+                    self.str_q(pair[1], rn, off + 16);
+                }
+            }
+            off += 32;
+        }
+    }
+
+    /// Restores a list of 128-bit `Q` registers from `[rn + base_off..]` using
+    /// paired `LDP Q, Q` where in range (32 bytes per instruction).
+    pub(crate) fn restore_q_regs(&mut self, regs: &[VReg], rn: Reg, base_off: i32) {
+        let mut off = base_off;
+        for pair in regs.chunks(2) {
+            if pair.len() == 2 && (off & 15) == 0 && (-1024..=1008).contains(&off) {
+                self.ldp_q(pair[0], pair[1], rn, off);
+            } else {
+                self.ldr_q(pair[0], rn, off);
+                if pair.len() == 2 {
+                    self.ldr_q(pair[1], rn, off + 16);
+                }
+            }
+            off += 32;
+        }
+    }
+
     /// `LDAXR Wt, [Xn]`.
     #[inline]
     pub(crate) fn ldaxr_w(&mut self, wt: Reg, xn: Reg) {
@@ -1363,10 +1411,39 @@ impl Asm {
         self.emit(0x9E67_0000 | (rn.idx() << 5) | vd.idx());
     }
 
-    /// Materializes an `f32` constant into `Sd` via `X16`.
+    /// `FMOV Sd, #imm8` (8-bit modified IEEE-754 float immediate, 1 cycle).
+    #[inline]
+    pub(crate) fn fmov_s_imm8(&mut self, vd: VReg, imm8: u32) {
+        debug_assert!(imm8 < 256);
+        self.emit(0x1E20_1000 | (imm8 << 13) | vd.idx());
+    }
+
+    /// Encodes an IEEE-754 `f32` bit pattern as an ARMv8 8-bit float immediate
+    /// (`FMOV Sd, #imm8` / `FMOV Vd.4S, #imm8`), covering `±(1 + n/16) * 2^e`
+    /// for `e in -3..=4` (e.g. `±0.125, ±0.25, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±6.0, ±10.0, ±15.0`).
+    #[inline]
+    pub(crate) const fn encode_fmov_imm8(bits: u32) -> Option<u32> {
+        if (bits & 0x0007_FFFF) != 0 {
+            return None;
+        }
+        let exp = (bits >> 23) & 0xFF;
+        if exp < 124 || exp > 131 {
+            return None;
+        }
+        let a = (bits >> 31) & 1;
+        let b = if exp < 128 { 1 } else { 0 };
+        let cd = exp & 3;
+        let efgh = (bits >> 19) & 0xF;
+        Some((a << 7) | (b << 6) | (cd << 4) | efgh)
+    }
+
+    /// Materializes an `f32` constant into `Sd` (1-cycle `FMOV Sd, #imm8` when
+    /// representable, zero GP->FP stall; otherwise via `X16`).
     pub(crate) fn fmov_imm32(&mut self, vd: VReg, bits: u32) {
         if bits == 0 {
             self.fmov_w_to_s(vd, Reg::XZR);
+        } else if let Some(imm8) = Self::encode_fmov_imm8(bits) {
+            self.fmov_s_imm8(vd, imm8);
         } else {
             self.mov_imm32(Reg::X16, bits);
             self.fmov_w_to_s(vd, Reg::X16);
@@ -1755,6 +1832,68 @@ impl Asm {
     #[inline]
     pub(crate) fn vuminv_4s(&mut self, vd: VReg, vn: VReg) {
         self.emit(0x6EB1_A800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `LDR Qt, label` (PC-relative 128-bit literal load, ±1 MiB range, 1 instruction).
+    pub(crate) fn ldr_q_lit(&mut self, vt: VReg, target: Label) {
+        let at_byte = self.buf.len();
+        self.emit(0x9C00_0000 | vt.idx());
+        self.fixups.push(Fixup {
+            at_byte,
+            target,
+            kind: FixupKind::Branch19,
+        });
+    }
+
+    /// `MOVI Vd.4S, #imm8, LSL #(shift_idx * 8)` (`shift_idx` in `0..=3`, 1-cycle NEON imm).
+    #[inline]
+    pub(crate) fn vmovi_4s(&mut self, vd: VReg, imm8: u32, shift_idx: u32) {
+        debug_assert!(imm8 < 256 && shift_idx < 4);
+        let abc = (imm8 >> 5) & 7;
+        let defgh = imm8 & 0x1F;
+        let cmode = shift_idx << 1;
+        self.emit(0x4F00_0400 | (abc << 16) | (cmode << 12) | (defgh << 5) | vd.idx());
+    }
+
+    /// `MOVI Vd.4S, #imm8, MSL #(8 or 16)` (`msl_16`: false = MSL #8, true = MSL #16).
+    #[inline]
+    pub(crate) fn vmovi_4s_msl(&mut self, vd: VReg, imm8: u32, msl_16: bool) {
+        debug_assert!(imm8 < 256);
+        let abc = (imm8 >> 5) & 7;
+        let defgh = imm8 & 0x1F;
+        let cmode = if msl_16 { 0xD } else { 0xC };
+        self.emit(0x4F00_0400 | (abc << 16) | (cmode << 12) | (defgh << 5) | vd.idx());
+    }
+
+    /// `MVNI Vd.4S, #imm8, LSL #(shift_idx * 8)` (`shift_idx` in `0..=3`, 1-cycle NEON inverted imm).
+    #[inline]
+    pub(crate) fn vmvni_4s(&mut self, vd: VReg, imm8: u32, shift_idx: u32) {
+        debug_assert!(imm8 < 256 && shift_idx < 4);
+        let abc = (imm8 >> 5) & 7;
+        let defgh = imm8 & 0x1F;
+        let cmode = shift_idx << 1;
+        self.emit(0x6F00_0400 | (abc << 16) | (cmode << 12) | (defgh << 5) | vd.idx());
+    }
+
+    /// `FMOV Vd.4S, #imm8` (1-cycle 4-wide IEEE-754 float immediate splat).
+    #[inline]
+    pub(crate) fn vfmov_4s_imm8(&mut self, vd: VReg, imm8: u32) {
+        debug_assert!(imm8 < 256);
+        let abc = (imm8 >> 5) & 7;
+        let defgh = imm8 & 0x1F;
+        self.emit(0x4F00_F400 | (abc << 16) | (defgh << 5) | vd.idx());
+    }
+
+    /// `LD1R {Vt.4S}, [Xn]` (single-instruction 32-bit load and replicate across 4 lanes).
+    #[inline]
+    pub(crate) fn ld1r_4s(&mut self, vt: VReg, rn: Reg) {
+        self.emit(0x4D40_C800 | (rn.idx() << 5) | vt.idx());
+    }
+
+    /// `LD1R {Vt.4S}, [Xn], #4` (load-and-replicate 32-bit word + post-increment `Xn += 4`).
+    #[inline]
+    pub(crate) fn ld1r_4s_post4(&mut self, vt: VReg, rn: Reg) {
+        self.emit(0x4DDF_C800 | (rn.idx() << 5) | vt.idx());
     }
 
     /// De-interleaving NEON structure loads/stores (contiguous consecutive elements!).

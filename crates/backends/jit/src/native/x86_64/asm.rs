@@ -1,12 +1,76 @@
-//! First-party zero-dependency x86-64 + SSE4.1/4.2 machine-code assembler.
+//! First-party zero-dependency x86-64 + SSE4.1/4.2 (+ runtime-dispatched
+//! FMA3 & BMI1) machine-code assembler.
 //!
 //! Emits exact Intel/AMD64 encodings directly into a growable byte buffer with
-//! forward/backward `Rel32` branches, RIP-relative `LEA` addressing for inline
-//! read-only tables, and PC-relative `TableRel32` jump tables. Targets the
-//! universal x86-64 + SSE4.2 baseline (supported on every modern Intel/AMD CPU
-//! and Apple Rosetta 2).
+//! forward/backward `Rel32` branches, RIP-relative `LEA`/`MOVUPS` addressing
+//! for inline read-only tables and 128-bit literal pools, and PC-relative
+//! `TableRel32` jump tables. Targets the universal x86-64 + SSE4.2 baseline
+//! (supported on every modern Intel/AMD CPU and Apple Rosetta 2) and safely
+//! enables hardware FMA3 (`VFMADD213SS/SD/PS`) and BMI1 (`TZCNT`) when
+//! detected at runtime via `CPUID` + `XGETBV` OSXSAVE verification.
 
 #![allow(dead_code)]
+
+use std::sync::OnceLock;
+
+/// Runtime-detected x86-64 ISA extensions above the universal SSE4.2 baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuFeatures {
+    /// AVX + OSXSAVE XCR0[2:1] enabled by OS.
+    pub(crate) avx: bool,
+    /// AVX2 + OSXSAVE enabled by OS.
+    pub(crate) avx2: bool,
+    /// FMA3 (`VFMADD213SS/SD/PS`) + OSXSAVE enabled by OS.
+    pub(crate) fma: bool,
+    /// BMI1 (`TZCNT`).
+    pub(crate) bmi1: bool,
+}
+
+impl CpuFeatures {
+    /// Detects host x86-64 extensions once via zero-dependency `CPUID` + `XGETBV`.
+    pub(crate) fn host() -> Self {
+        static HOST: OnceLock<CpuFeatures> = OnceLock::new();
+        *HOST.get_or_init(|| {
+            // SAFETY: `CPUID` is mandatory on every x86-64 CPU; `XGETBV` is
+            // guarded by CPUID.01H:ECX.OSXSAVE[bit 27].
+            unsafe {
+                let leaf0 = core::arch::x86_64::__cpuid(0);
+                let leaf1 = core::arch::x86_64::__cpuid(1);
+                let osxsave = (leaf1.ecx & (1 << 27)) != 0;
+                let avx_bit = (leaf1.ecx & (1 << 28)) != 0;
+                let fma_bit = (leaf1.ecx & (1 << 12)) != 0;
+                let os_avx = if osxsave {
+                    let lo: u32;
+                    let _hi: u32;
+                    core::arch::asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        out("eax") lo,
+                        out("edx") _hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                    (lo & 0x6) == 0x6
+                } else {
+                    false
+                };
+                let leaf7_ebx = if leaf0.eax >= 7 {
+                    core::arch::x86_64::__cpuid_count(7, 0).ebx
+                } else {
+                    0
+                };
+                let bmi1 = (leaf7_ebx & (1 << 3)) != 0;
+                let avx2_bit = (leaf7_ebx & (1 << 5)) != 0;
+                let avx = avx_bit && os_avx;
+                Self {
+                    avx,
+                    avx2: avx && avx2_bit,
+                    fma: avx && fma_bit,
+                    bmi1,
+                }
+            }
+        })
+    }
+}
 
 /// 64-bit general-purpose register (`0..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1192,6 +1256,55 @@ impl Asm {
         self.sse_rr(None, 0x50, dst.0, src.0);
     }
 
+    /// `MOVUPS dst_xmm, [RIP + target]` (1-instruction PC-relative 128-bit literal load).
+    pub(crate) fn movups_rip(&mut self, dst: Xmm, target: Label) {
+        self.rex(false, dst.0, 0, 0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.emit_u8(((dst.0 & 7) << 3) | 0b101);
+        let at = self.code.len();
+        self.emit_u32(0);
+        self.fixups.push(Fixup::Rel32 { at, target });
+    }
+
+    /// `TZCNT dst, src` (BMI1: counts trailing zeros, returns 32/64 for 0 in 1 instruction).
+    pub(crate) fn tzcnt(&mut self, wide: bool, dst: Reg, src: Reg) {
+        self.emit_u8(0xF3);
+        self.rex(wide, dst.0, 0, src.0, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.modrm_rr(dst.0, src.0);
+    }
+
+    /// 3-byte VEX (`0F 38`, `66`, `L=0`) FMA3 helper: `dst = src1 * dst + src2`.
+    #[inline]
+    fn vex_fma3_128(&mut self, w1: bool, opcode: u8, dst: Xmm, src1: Xmm, src2: Xmm) {
+        let r_inv = u8::from(dst.0 < 8);
+        let b_inv = u8::from(src2.0 < 8);
+        let b1 = (r_inv << 7) | (1 << 6) | (b_inv << 5) | 0x02; // mmmmm = 00010 (0F 38)
+        let b2 = (u8::from(w1) << 7) | ((!src1.0 & 0xF) << 3) | 0x01; // L=0 (128), pp=01 (66)
+        self.emit_u8(0xC4);
+        self.emit_u8(b1);
+        self.emit_u8(b2);
+        self.emit_u8(opcode);
+        self.modrm_rr(dst.0, src2.0);
+    }
+
+    /// `VFMADD213SS dst, src1, src2`: `dst[0] = src1[0] * dst[0] + src2[0]` (IEEE-754 single rounding).
+    pub(crate) fn vfmadd213ss(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex_fma3_128(false, 0xA9, dst, src1, src2);
+    }
+
+    /// `VFMADD213SD dst, src1, src2`: `dst[0] = src1[0] * dst[0] + src2[0]` (IEEE-754 single rounding).
+    pub(crate) fn vfmadd213sd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex_fma3_128(true, 0xA9, dst, src1, src2);
+    }
+
+    /// `VFMADD213PS dst, src1, src2`: 4-wide `dst = src1 * dst + src2` (IEEE-754 single rounding).
+    pub(crate) fn vfmadd213ps(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex_fma3_128(false, 0xA8, dst, src1, src2);
+    }
+
     /// Broadcasts `imm32` into all 4 lanes of `dst` using scratch GPR `tmp`.
     pub(crate) fn splat_u32(&mut self, dst: Xmm, bits: u32, tmp: Reg) {
         if bits == 0 {
@@ -1270,5 +1383,41 @@ mod tests {
         assert_eq!(&bytes[12..16], &[0x48, 0x8B, 0x4D, 0x00]); // mov rcx, [rbp+0]
         assert_eq!(&bytes[16..20], &[0x49, 0x8B, 0x55, 0x00]); // mov rdx, [r13+0]
         assert_eq!(*bytes.last().unwrap(), 0xC3); // ret
+    }
+
+    #[test]
+    fn x86_64_vex_fma3_bmi1_and_rip_movups_match_clang_encodings() {
+        let mut a = Asm::new();
+        a.vfmadd213ss(Xmm::XMM0, Xmm::XMM1, Xmm::XMM2);
+        a.vfmadd213ss(Xmm::XMM13, Xmm::XMM14, Xmm::XMM15);
+        a.vfmadd213sd(Xmm::XMM0, Xmm::XMM1, Xmm::XMM2);
+        a.vfmadd213sd(Xmm::XMM13, Xmm::XMM14, Xmm::XMM15);
+        a.vfmadd213ps(Xmm::XMM0, Xmm::XMM1, Xmm::XMM2);
+        a.vfmadd213ps(Xmm::XMM13, Xmm::XMM14, Xmm::XMM15);
+        a.tzcnt(false, Reg::RAX, Reg::RCX);
+        a.tzcnt(false, Reg::R8, Reg::R9);
+        a.tzcnt(true, Reg::RAX, Reg::RCX);
+        a.tzcnt(true, Reg::R8, Reg::R9);
+        let lit = a.label();
+        a.movups_rip(Xmm::XMM0, lit);
+        a.movups_rip(Xmm::XMM15, lit);
+        a.align(16);
+        a.bind(lit);
+        a.emit_u32(0x7feb_352d);
+        let bytes = a.finish().expect("finish");
+        assert_eq!(&bytes[0..5], &[0xC4, 0xE2, 0x71, 0xA9, 0xC2]); // vfmadd213ss xmm0, xmm1, xmm2
+        assert_eq!(&bytes[5..10], &[0xC4, 0x42, 0x09, 0xA9, 0xEF]); // vfmadd213ss xmm13, xmm14, xmm15
+        assert_eq!(&bytes[10..15], &[0xC4, 0xE2, 0xF1, 0xA9, 0xC2]); // vfmadd213sd xmm0, xmm1, xmm2
+        assert_eq!(&bytes[15..20], &[0xC4, 0x42, 0x89, 0xA9, 0xEF]); // vfmadd213sd xmm13, xmm14, xmm15
+        assert_eq!(&bytes[20..25], &[0xC4, 0xE2, 0x71, 0xA8, 0xC2]); // vfmadd213ps xmm0, xmm1, xmm2
+        assert_eq!(&bytes[25..30], &[0xC4, 0x42, 0x09, 0xA8, 0xEF]); // vfmadd213ps xmm13, xmm14, xmm15
+        assert_eq!(&bytes[30..34], &[0xF3, 0x0F, 0xBC, 0xC1]); // tzcntl eax, ecx
+        assert_eq!(&bytes[34..39], &[0xF3, 0x45, 0x0F, 0xBC, 0xC1]); // tzcntl r8d, r9d
+        assert_eq!(&bytes[39..44], &[0xF3, 0x48, 0x0F, 0xBC, 0xC1]); // tzcntq rax, rcx
+        assert_eq!(&bytes[44..49], &[0xF3, 0x4D, 0x0F, 0xBC, 0xC1]); // tzcntq r8, r9
+        assert_eq!(&bytes[49..52], &[0x0F, 0x10, 0x05]); // movups xmm0, [rip + rel32]
+        assert_eq!(&bytes[56..60], &[0x44, 0x0F, 0x10, 0x3D]); // movups xmm15, [rip + rel32]
+        // Verify runtime feature detection executes cleanly without crashing on any x86-64 host.
+        let _ = CpuFeatures::host();
     }
 }

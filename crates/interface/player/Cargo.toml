@@ -38,6 +38,7 @@ documents = [
 # Native OS dialogs (`rfd` folder picker and fatal startup error alerts).
 dialogs = ["dep:rfd"]
 jit = ["entelechy-session/jit"]
+native-jit = ["entelechy-session/native-jit"]
 cpu = ["entelechy-session/cpu"]
 gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
 gpu-dx12 = ["entelechy-gpu/dx12", "entelechy-session/gpu-dx12"]

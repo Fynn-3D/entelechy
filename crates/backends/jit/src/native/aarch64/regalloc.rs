@@ -10,9 +10,9 @@
 //! - Callee-saved allocatable pool (survive all calls and loops):
 //!   GPR `X23..X28` (6), FPR `V8..V15` (8, lower 64-bit `D8..D15`)
 //! - Caller-saved allocatable pool (zero prologue save cost, for call-free ranges):
-//!   GPR `X10..X15` (6), FPR `V16..V27` (12)
+//!   GPR `X10..X15` (6), FPR `V0..V7, V16..V27` (20 -> 28 total scalar FPRs!)
 //! - Reserved scratch & ABI registers (never allocated):
-//!   GPR `X0..X9, X16, X17`, FPR `V0..V7, V28..V31`, plus `X18` (Darwin reserved),
+//!   GPR `X0..X9, X16, X17`, FPR `V28..V31`, plus `X18` (Darwin reserved),
 //!   `FP`, `LR`, `SP`.
 
 use std::collections::{HashMap, HashSet};
@@ -74,7 +74,15 @@ const CALLEE_FPRS: [VReg; 8] = [
     VReg::V14,
     VReg::V15,
 ];
-const CALLER_FPRS: [VReg; 12] = [
+const CALLER_FPRS: [VReg; 20] = [
+    VReg::V0,
+    VReg::V1,
+    VReg::V2,
+    VReg::V3,
+    VReg::V4,
+    VReg::V5,
+    VReg::V6,
+    VReg::V7,
     VReg::V16,
     VReg::V17,
     VReg::V18,
@@ -237,12 +245,22 @@ pub(crate) fn allocate(
             }
         }
 
-        fn use_val(&mut self, id: entelechy_ir::ValueId, depth: u32) {
+        #[inline]
+        fn weight_for(depth: u32, cond_depth: u32) -> u32 {
+            let base = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+            if cond_depth > 0 {
+                (base >> 1).max(1)
+            } else {
+                base
+            }
+        }
+
+        fn use_val(&mut self, id: entelechy_ir::ValueId, depth: u32, cond_depth: u32) {
             let idx = id.0 as usize;
             if idx >= self.last_use.len() {
                 return;
             }
-            let boost = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+            let boost = Self::weight_for(depth, cond_depth);
             if let Some(roots) = self.alias_of[idx].clone() {
                 for (rid, rlane) in roots {
                     let r = rid as usize;
@@ -288,15 +306,65 @@ pub(crate) fn allocate(
             }
         }
 
-        fn walk_block(&mut self, body: &[Instruction], depth: u32) -> (u32, u32) {
-            self.walk_slice(body, depth, None)
+        fn is_coalesceable_tail(&self, inst: &Instruction, is_loop_carried: bool) -> bool {
+            if self.subscript_targets.contains(&inst.id.0) {
+                return false;
+            }
+            match &inst.op {
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    if !is_loop_carried {
+                        return true;
+                    }
+                    let nlanes = layout::lanes(self.module, inst.ty).len();
+                    !(nlanes <= 4
+                        && scalar_if_is_select_safe(&then.body, &otherwise.body, self.types, true))
+                }
+                Op::Match { .. } => true,
+                _ => false,
+            }
+        }
+
+        fn walk_block_into(
+            &mut self,
+            block: &entelechy_ir::Block,
+            depth: u32,
+            cond_depth: u32,
+            target_root: Option<(u32, bool)>,
+        ) {
+            let tail_target = target_root.filter(|&(_, is_loop_carried)| {
+                block.body.last().is_some_and(|last| {
+                    last.id == block.result && self.is_coalesceable_tail(last, is_loop_carried)
+                })
+            });
+            if let Some((root_id, is_loop_carried)) = tail_target {
+                let split = block.body.len() - 1;
+                self.walk_slice(&block.body[..split], depth, cond_depth, None, None);
+                self.walk_slice(
+                    &block.body[split..],
+                    depth,
+                    cond_depth,
+                    None,
+                    Some((root_id, is_loop_carried)),
+                );
+            } else {
+                self.walk_slice(&block.body, depth, cond_depth, None, None);
+            }
+            self.use_val(block.result, depth, cond_depth);
+        }
+
+        fn walk_block(&mut self, body: &[Instruction], depth: u32, cond_depth: u32) -> (u32, u32) {
+            self.walk_slice(body, depth, cond_depth, None, None)
         }
 
         fn walk_slice(
             &mut self,
             body: &[Instruction],
             depth: u32,
+            cond_depth: u32,
             coord_yz: Option<&HashMap<u32, (u32, bool)>>,
+            coalesce_dst: Option<(u32, bool)>,
         ) -> (u32, u32) {
             let block_start = self.pos;
             for inst in body {
@@ -308,7 +376,7 @@ pub(crate) fn allocate(
                 if must_be_contiguous {
                     self.stack_only[id] = true;
                 }
-                let weight = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+                let weight = Self::weight_for(depth, cond_depth);
 
                 if coord_yz.is_some_and(|m| m.contains_key(&inst.id.0)) {
                     self.pos += 1;
@@ -376,15 +444,15 @@ pub(crate) fn allocate(
                 // Record operand uses at this instruction's program point.
                 match &inst.op {
                     Op::Unary(_, a) | Op::Extract(a, _) | Op::Emit(a) | Op::Spend(a) => {
-                        self.use_val(*a, depth);
+                        self.use_val(*a, depth, cond_depth);
                     }
                     Op::Binary(_, a, b) | Op::Subscript(a, b) | Op::Exchange(a, b) => {
-                        self.use_val(*a, depth);
-                        self.use_val(*b, depth);
+                        self.use_val(*a, depth, cond_depth);
+                        self.use_val(*b, depth, cond_depth);
                     }
                     Op::Construct(parts) | Op::Call(_, parts) | Op::Intrinsic(_, parts) => {
                         for p in parts {
-                            self.use_val(*p, depth);
+                            self.use_val(*p, depth, cond_depth);
                         }
                     }
                     Op::Button(a)
@@ -393,57 +461,88 @@ pub(crate) fn allocate(
                     | Op::Stick(a)
                     | Op::At(_, a)
                     | Op::AtLinear(_, a) => {
-                        self.use_val(*a, depth);
+                        self.use_val(*a, depth, cond_depth);
                     }
                     Op::Part { at, path, .. } => {
                         if let Some(a) = at {
-                            self.use_val(*a, depth);
+                            self.use_val(*a, depth, cond_depth);
                         }
                         for step in path {
                             if let entelechy_ir::Step::Index(i) = step {
-                                self.use_val(*i, depth);
+                                self.use_val(*i, depth, cond_depth);
                             }
                         }
                     }
                     Op::AtFiltered { at, lod, grad, .. } => {
-                        self.use_val(*at, depth);
+                        self.use_val(*at, depth, cond_depth);
                         if let Some(l) = lod {
-                            self.use_val(*l, depth);
+                            self.use_val(*l, depth, cond_depth);
                         }
                         if let Some((gx, gy)) = grad {
-                            self.use_val(*gx, depth);
-                            self.use_val(*gy, depth);
+                            self.use_val(*gx, depth, cond_depth);
+                            self.use_val(*gy, depth, cond_depth);
                         }
                     }
                     Op::Put(_, a, v) => {
-                        self.use_val(*a, depth);
-                        self.use_val(*v, depth);
+                        self.use_val(*a, depth, cond_depth);
+                        self.use_val(*v, depth, cond_depth);
                     }
-                    Op::Meet(Some(v)) => self.use_val(*v, depth),
+                    Op::Meet(Some(v)) => self.use_val(*v, depth, cond_depth),
                     Op::If {
                         condition,
                         then,
                         otherwise,
                     } => {
-                        self.use_val(*condition, depth);
-                        // Result is defined at branch start so branches can write directly into it.
+                        self.use_val(*condition, depth, cond_depth);
+                        let is_select = nlanes <= 4
+                            && scalar_if_is_select_safe(
+                                &then.body,
+                                &otherwise.body,
+                                self.types,
+                                true,
+                            );
+                        let (child_root, coalesced) = if let Some((root_id, is_lc)) = coalesce_dst
+                            && nlanes > 0
+                        {
+                            let roots: Vec<(u32, usize)> =
+                                (0..nlanes).map(|k| self.resolve_lane(root_id, k)).collect();
+                            self.alias_of[id] = Some(roots);
+                            (
+                                if is_select {
+                                    None
+                                } else {
+                                    Some((root_id, is_lc))
+                                },
+                                true,
+                            )
+                        } else {
+                            self.pos += 1;
+                            self.init_lanes(id, self.pos, weight);
+                            (
+                                if is_select || must_be_contiguous {
+                                    None
+                                } else {
+                                    Some((inst.id.0, false))
+                                },
+                                false,
+                            )
+                        };
                         self.pos += 1;
-                        self.init_lanes(id, self.pos, weight);
+                        let branch_cd = cond_depth.saturating_add(1);
+                        self.walk_block_into(then, depth, branch_cd, child_root);
                         self.pos += 1;
-                        self.walk_block(&then.body, depth);
-                        self.use_val(then.result, depth);
-                        self.pos += 1;
-                        self.walk_block(&otherwise.body, depth);
-                        self.use_val(otherwise.result, depth);
+                        self.walk_block_into(otherwise, depth, branch_cd, child_root);
                         // Keep `condition` and `then.result` live across `otherwise` for tiny
                         // pure `if` chains lowered to branchless `CSEL`/`FCSEL`.
-                        if scalar_if_is_select_safe(&then.body, &otherwise.body, self.types, true) {
-                            self.use_val(*condition, depth);
-                            self.use_val(then.result, depth);
+                        if is_select {
+                            self.use_val(*condition, depth, cond_depth);
+                            self.use_val(then.result, depth, branch_cd);
                         }
                         self.pos += 1;
-                        for lu in &mut self.last_use[id] {
-                            *lu = (*lu).max(self.pos);
+                        if !coalesced {
+                            for lu in &mut self.last_use[id] {
+                                *lu = (*lu).max(self.pos);
+                            }
                         }
                         continue;
                     }
@@ -452,20 +551,32 @@ pub(crate) fn allocate(
                         arms,
                         otherwise,
                     } => {
-                        self.use_val(*scrutinee, depth);
+                        self.use_val(*scrutinee, depth, cond_depth);
+                        let (child_root, coalesced) = if let Some((root_id, is_lc)) = coalesce_dst
+                            && nlanes > 0
+                        {
+                            let roots: Vec<(u32, usize)> =
+                                (0..nlanes).map(|k| self.resolve_lane(root_id, k)).collect();
+                            self.alias_of[id] = Some(roots);
+                            (Some((root_id, is_lc)), true)
+                        } else {
+                            self.pos += 1;
+                            self.init_lanes(id, self.pos, weight);
+                            ((!must_be_contiguous).then_some((inst.id.0, false)), false)
+                        };
                         self.pos += 1;
-                        self.init_lanes(id, self.pos, weight);
-                        self.pos += 1;
+                        // Keep full loop weight inside `Match` arms (emulator opcode dispatch
+                        // executes one arm on 100% of iterations).
                         for (_, arm) in arms {
-                            self.walk_block(&arm.body, depth);
-                            self.use_val(arm.result, depth);
+                            self.walk_block_into(arm, depth, cond_depth, child_root);
                             self.pos += 1;
                         }
-                        self.walk_block(&otherwise.body, depth);
-                        self.use_val(otherwise.result, depth);
+                        self.walk_block_into(otherwise, depth, cond_depth, child_root);
                         self.pos += 1;
-                        for lu in &mut self.last_use[id] {
-                            *lu = (*lu).max(self.pos);
+                        if !coalesced {
+                            for lu in &mut self.last_use[id] {
+                                *lu = (*lu).max(self.pos);
+                            }
                         }
                         continue;
                     }
@@ -478,23 +589,23 @@ pub(crate) fn allocate(
                     } => {
                         let loop_start = self.pos;
                         if let Some(b) = bound {
-                            self.use_val(*b, depth);
+                            self.use_val(*b, depth, cond_depth);
                         }
-                        self.use_val(*init, depth);
+                        self.use_val(*init, depth, cond_depth);
                         // Carried state IS the loop's own result locations; defined at `loop_start`
                         // so `bound`/`init` (`end >= loop_start`) never share a register with
                         // `carried`, `loop_idx`, or `loop_limit`.
-                        let base_w = weight.saturating_add(8u32 << depth.min(4));
+                        let base_w = weight.saturating_add(4u32 << depth.min(4));
                         self.init_lanes(id, loop_start, base_w);
                         self.loop_stack.push(inst.id.0);
                         self.pos += 1;
                         if let Some(u) = until {
-                            self.walk_block(&u.body, depth + 1);
-                            self.use_val(u.result, depth + 1);
+                            self.walk_block(&u.body, depth + 1, cond_depth);
+                            self.use_val(u.result, depth + 1, cond_depth);
                             self.pos += 1;
                         }
-                        self.walk_block(&body.body, depth + 1);
-                        self.use_val(body.result, depth + 1);
+                        let loop_target = (!must_be_contiguous).then_some((inst.id.0, true));
+                        self.walk_block_into(body, depth + 1, cond_depth, loop_target);
                         self.pos += 1;
                         let loop_end = self.pos;
                         self.loop_stack.pop();
@@ -518,8 +629,8 @@ pub(crate) fn allocate(
                         self.array_slot_sizes.push((inst.id.0, array_bytes));
                         self.stack_only[id] = true;
                         self.pos += 1;
-                        self.walk_block(&body.body, depth + 1);
-                        self.use_val(body.result, depth + 1);
+                        self.walk_block(&body.body, depth + 1, cond_depth);
+                        self.use_val(body.result, depth + 1, cond_depth);
                         self.pos += 1;
                         let each_end = self.pos;
                         self.extend_loop_outer(each_start, each_end);
@@ -535,8 +646,8 @@ pub(crate) fn allocate(
                         self.array_slot_sizes.push((inst.id.0, array_bytes));
                         self.stack_only[id] = true;
                         self.pos += 1;
-                        self.walk_block(&body.body, depth + 1);
-                        self.use_val(body.result, depth + 1);
+                        self.walk_block(&body.body, depth + 1, cond_depth);
+                        self.use_val(body.result, depth + 1, cond_depth);
                         self.pos += 1;
                         let lanes_end = self.pos;
                         self.extend_loop_outer(lanes_start, lanes_end);
@@ -556,7 +667,7 @@ pub(crate) fn allocate(
                     }
                     Op::Carried => {
                         if let Some(&loop_id) = self.loop_stack.last() {
-                            self.use_val(entelechy_ir::ValueId(loop_id), depth);
+                            self.use_val(entelechy_ir::ValueId(loop_id), depth, cond_depth);
                         }
                     }
                     _ => {}
@@ -583,12 +694,12 @@ pub(crate) fn allocate(
                     if multi_call {
                         match &inst.op {
                             Op::Binary(_, a, b) => {
-                                self.use_val(*a, depth);
-                                self.use_val(*b, depth);
+                                self.use_val(*a, depth, cond_depth);
+                                self.use_val(*b, depth, cond_depth);
                             }
                             Op::Intrinsic(_, parts) => {
                                 for p in parts {
-                                    self.use_val(*p, depth);
+                                    self.use_val(*p, depth, cond_depth);
                                 }
                             }
                             _ => {}
@@ -632,27 +743,27 @@ pub(crate) fn allocate(
     {
         for inst in &function.body {
             if ri.hoisted.contains(&inst.id.0) {
-                walker.walk_slice(std::slice::from_ref(inst), 0, Some(&ri.coord_yz));
+                walker.walk_slice(std::slice::from_ref(inst), 0, 0, Some(&ri.coord_yz), None);
             }
         }
         walker.pos += 1;
         let row_loop_start = walker.pos;
         for inst in &function.body {
             if !ri.hoisted.contains(&inst.id.0) {
-                walker.walk_slice(std::slice::from_ref(inst), 1, None);
+                walker.walk_slice(std::slice::from_ref(inst), 1, 0, None, None);
             }
         }
         walker.pos += 1;
         for res in &function.results {
-            walker.use_val(*res, 1);
+            walker.use_val(*res, 1, 0);
         }
         let row_loop_end = walker.pos;
         walker.extend_loop_outer(row_loop_start, row_loop_end);
     } else {
-        walker.walk_block(&function.body, 0);
+        walker.walk_block(&function.body, 0, 0);
         walker.pos += 1;
         for res in &function.results {
-            walker.use_val(*res, 0);
+            walker.use_val(*res, 0, 0);
         }
     }
 
