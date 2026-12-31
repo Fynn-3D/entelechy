@@ -1430,8 +1430,12 @@ impl Play {
             Replayed::Frame(context) => Some(*context),
             Replayed::Not => None,
         };
+        #[cfg(feature = "documents")]
+        let scene_rev = session.position().0;
+        #[cfg(not(feature = "documents"))]
+        let scene_rev = 0u64;
         let eval_sig = (
-            session.position().0,
+            scene_rev,
             params_digest(session.params()),
             [view.window[0].to_bits(), view.window[1].to_bits()],
             view.scale.to_bits(),
