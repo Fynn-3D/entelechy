@@ -11,8 +11,7 @@ use entelechy_formats::png;
 use entelechy_kernel::{Domain, Handle, Scalar, Schema};
 use entelechy_session::Session;
 use entelechy_stage::attention::{
-    AgentPresence, AttentionEvent, AttentionEventKind, AttentionPoint, MentionRecord,
-    MentionStatus, StrokeRecord,
+    AgentPresence, AttentionEvent, AttentionEventKind, AttentionPoint, MentionRecord, MentionStatus,
 };
 use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
@@ -87,37 +86,12 @@ fn event_json(ev: &AttentionEvent, now: f64) -> Json {
             "kind": "focus",
             "focused": focused,
         }),
-        AttentionEventKind::Stroke {
-            id,
-            universe,
-            color,
-            point_count,
-            center,
-            lo,
-            hi,
-            closed,
-        } => json!({
-            "kind": "stroke",
-            "id": id,
-            "universe": universe,
-            "color": color.as_str(),
-            "point_count": point_count,
-            "closed": closed,
-            "center": [round_n(f64::from(center.x), 100.0), round_n(f64::from(center.y), 100.0)],
-            "center_uv": [round_n(f64::from(center.u), 10_000.0), round_n(f64::from(center.v), 10_000.0)],
-            "bbox": {
-                "min": [round_n(f64::from(lo.x), 100.0), round_n(f64::from(lo.y), 100.0)],
-                "max": [round_n(f64::from(hi.x), 100.0), round_n(f64::from(hi.y), 100.0)],
-                "size": [round_n(f64::from(hi.x - lo.x), 100.0), round_n(f64::from(hi.y - lo.y), 100.0)],
-            },
-        }),
         AttentionEventKind::Mention {
             id,
             role,
             sender,
             target,
             text,
-            stroke_ids,
             selected_node,
             reply_to,
         } => json!({
@@ -127,7 +101,6 @@ fn event_json(ev: &AttentionEvent, now: f64) -> Json {
             "sender": sender,
             "target": target,
             "text": text,
-            "stroke_ids": stroke_ids,
             "selected_node": selected_node,
             "reply_to": reply_to,
         }),
@@ -156,7 +129,6 @@ fn mention_json(m: &MentionRecord, now: f64) -> Json {
         "reply_to": m.reply_to,
         "claimed_by": m.claimed_by,
         "progress": m.progress,
-        "stroke_ids": m.stroke_ids,
         "selected_node": m.selected_node,
         "preview": m.preview_node,
         "universe": m.universe,
@@ -175,35 +147,6 @@ fn agent_json(a: &AgentPresence, now: f64) -> Json {
     })
 }
 
-fn stroke_json(s: &StrokeRecord, now: f64) -> Json {
-    let pts: Vec<Json> = s
-        .points
-        .iter()
-        .map(|p| json!([round_n(f64::from(p.x), 10.0), round_n(f64::from(p.y), 10.0)]))
-        .collect();
-    json!({
-        "id": s.id,
-        "universe": s.universe,
-        "color": s.color.as_str(),
-        "closed": s.closed,
-        "point_count": s.points.len(),
-        "center": [round_n(f64::from(s.center.x), 100.0), round_n(f64::from(s.center.y), 100.0)],
-        "center_uv": [round_n(f64::from(s.center.u), 10_000.0), round_n(f64::from(s.center.v), 10_000.0)],
-        "bbox": {
-            "min": [round_n(f64::from(s.lo.x), 100.0), round_n(f64::from(s.lo.y), 100.0)],
-            "max": [round_n(f64::from(s.hi.x), 100.0), round_n(f64::from(s.hi.y), 100.0)],
-            "size": [round_n(f64::from(s.hi.x - s.lo.x), 100.0), round_n(f64::from(s.hi.y - s.lo.y), 100.0)],
-        },
-        "uv_bbox": {
-            "min": [round_n(f64::from(s.lo.u), 10_000.0), round_n(f64::from(s.lo.v), 10_000.0)],
-            "max": [round_n(f64::from(s.hi.u), 10_000.0), round_n(f64::from(s.hi.v), 10_000.0)],
-        },
-        "points": pts,
-        "age_s": round_age(now - s.at),
-        "frame": s.frame,
-    })
-}
-
 /// Compact read-only shared-attention summary attached to `status.attention`
 /// when served from a live `entelechy-player --serve` window.
 pub fn summary_json(play: &Play) -> Json {
@@ -217,7 +160,6 @@ pub fn summary_json(play: &Play) -> Json {
         "scale": att.scale(),
         "focused": att.focused(),
         "paused": play.paused(),
-        "hud": play.hud(),
         "preview": play.preview_node().map(ToString::to_string),
         "selected_node": att.selected_node(),
         "pointer_mode": att.pointer_mode(),
@@ -226,9 +168,6 @@ pub fn summary_json(play: &Play) -> Json {
         "pointer_inside": ptr.inside,
         "buttons": play.held_buttons(),
         "active_age_s": att.active_age_s(now).map(round_age),
-        "pen_active": att.pen_active(),
-        "pen_color": att.pen_color().as_str(),
-        "stroke_count": att.strokes().len(),
         "pending_mentions": att.pending_mentions().len(),
         "agents_online": att
             .online_agents(now)
@@ -240,18 +179,6 @@ pub fn summary_json(play: &Play) -> Json {
         "visual_reason": play.visual_reason(),
         "resting": play.resting(),
     });
-    if let Some(stroke) = att.latest_stroke(None) {
-        out["last_stroke"] = json!({
-            "id": stroke.id,
-            "universe": stroke.universe,
-            "color": stroke.color.as_str(),
-            "closed": stroke.closed,
-            "center": [round_n(f64::from(stroke.center.x), 100.0), round_n(f64::from(stroke.center.y), 100.0)],
-            "center_uv": [round_n(f64::from(stroke.center.u), 10_000.0), round_n(f64::from(stroke.center.v), 10_000.0)],
-            "age_s": round_age(now - stroke.at),
-            "frame": stroke.frame,
-        });
-    }
     if let Some(click) = att.last_click() {
         out["last_click"] = json!({
             "at": [round_n(f64::from(click.point.x), 100.0), round_n(f64::from(click.point.y), 100.0)],
@@ -284,37 +211,15 @@ pub fn summary_json(play: &Play) -> Json {
 struct ResolvedPoint {
     point: AttentionPoint,
     source: &'static str,
-    stroke_id: Option<u64>,
 }
 
 fn parse_point_spec(
     obj: &Json,
     size: (u32, u32),
     play: Option<&Play>,
-    active_universe: Option<&str>,
     now: f64,
     default_target: &str,
 ) -> Result<Option<ResolvedPoint>, Json> {
-    if let Some(id_val) = obj.get("stroke_id") {
-        let id = id_val
-            .as_u64()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| failure("`stroke_id` must be a positive integer"))?;
-        let Some(play) = play else {
-            return Err(failure(
-                "`stroke_id` requires a live `entelechy-player --serve` window",
-            ));
-        };
-        let stroke = play
-            .attention()
-            .stroke_by_id(id)
-            .ok_or_else(|| failure(format!("no Atom Pen stroke with id {id}")))?;
-        return Ok(Some(ResolvedPoint {
-            point: stroke.center,
-            source: "stroke",
-            stroke_id: Some(stroke.id),
-        }));
-    }
     if let Some(at) = obj.get("at").and_then(Json::as_array) {
         if at.len() != 2 {
             return Err(failure("`at` must be `[x, y]` in output pixels"));
@@ -333,7 +238,6 @@ fn parse_point_spec(
         return Ok(Some(ResolvedPoint {
             point: AttentionPoint::from_output(cx, cy, size, true),
             source: "at",
-            stroke_id: None,
         }));
     }
     if let Some(uv) = obj.get("uv").and_then(Json::as_array) {
@@ -352,7 +256,6 @@ fn parse_point_spec(
         return Ok(Some(ResolvedPoint {
             point: AttentionPoint::from_uv(u, v, size),
             source: "uv",
-            stroke_id: None,
         }));
     }
     let Some(play) = play else {
@@ -363,58 +266,36 @@ fn parse_point_spec(
         .get("target")
         .and_then(Json::as_str)
         .unwrap_or(default_target);
-    let make = |point, source, stroke_id| {
-        Ok(Some(ResolvedPoint {
-            point,
-            source,
-            stroke_id,
-        }))
-    };
+    let make = |point, source| Ok(Some(ResolvedPoint { point, source }));
     match target {
-        "stroke" => {
-            if let Some(stroke) = att.latest_stroke(active_universe) {
-                make(stroke.center, "stroke", Some(stroke.id))
-            } else if let Some(click) = att.last_click() {
-                make(click.point, "click", None)
-            } else {
-                make(att.pointer(), "pointer", None)
-            }
-        }
         "click" => {
             if let Some(click) = att.last_click() {
-                make(click.point, "click", None)
+                make(click.point, "click")
             } else {
-                make(att.pointer(), "pointer", None)
+                make(att.pointer(), "pointer")
             }
         }
-        "pointer" => make(att.pointer(), "pointer", None),
+        "pointer" => make(att.pointer(), "pointer"),
         "mark" => {
             if let Some(mark) = att.mark(now) {
-                make(mark.point, "mark", None)
+                make(mark.point, "mark")
             } else if let Some(click) = att.last_click() {
-                make(click.point, "click", None)
+                make(click.point, "click")
             } else {
-                make(att.pointer(), "pointer", None)
+                make(att.pointer(), "pointer")
             }
         }
         "auto" => {
-            let stroke = att.latest_stroke(active_universe);
-            let click = att.last_click();
-            match (stroke, click) {
-                (Some(s), Some(c)) if s.at >= c.at => make(s.center, "stroke", Some(s.id)),
-                (Some(s), None) => make(s.center, "stroke", Some(s.id)),
-                (_, Some(c)) => make(c.point, "click", None),
-                (None, None) => {
-                    if let Some(mark) = att.mark(now) {
-                        make(mark.point, "mark", None)
-                    } else {
-                        make(att.pointer(), "pointer", None)
-                    }
-                }
+            if let Some(click) = att.last_click() {
+                make(click.point, "click")
+            } else if let Some(mark) = att.mark(now) {
+                make(mark.point, "mark")
+            } else {
+                make(att.pointer(), "pointer")
             }
         }
         other => Err(failure(format!(
-            "`target` is \"stroke\", \"click\", \"pointer\", or \"mark\", not `{other}`"
+            "`target` is \"click\", \"pointer\", or \"mark\", not `{other}`"
         ))),
     }
 }
@@ -455,16 +336,6 @@ pub fn handle_window(
                 view.window[1].max(1.0) as u32,
             )),
     };
-
-    let active_universe: Option<String> = session
-        .stage_status()
-        .focused_branch
-        .or_else(|| {
-            session
-                .multiverse_head()
-                .and_then(|(b, ..)| b.map(str::to_owned))
-        })
-        .or_else(|| Some("main".to_owned()));
 
     // Register optional agent heartbeat and apply mention status/reply updates.
     let agent_name = request
@@ -531,22 +402,30 @@ pub fn handle_window(
             (None, false)
         };
 
+    // Apply optional human pixel pin (e.g. from a self-hosted Shell's Pixel
+    // Atom Pen) before reading state so watching AI agents wake immediately.
+    let pin = request.get("pin").and_then(Json::as_bool).unwrap_or(false);
+    let mut pinned_point = None;
+    if pin {
+        let Some(resolved) = parse_point_spec(request, output_size, Some(play), now, "auto")?
+        else {
+            return Err(failure(
+                "`pin` requires `at`, `uv`, or an active focus point",
+            ));
+        };
+        play.pin_attention_pixel(resolved.point);
+        pinned_point = Some(resolved.point);
+    }
+
     // Apply optional AI visual reticle update before reading state.
     if let Some(mark_val) = request.get("mark") {
         if mark_val.is_null() {
             play.clear_attention_mark();
         } else if mark_val.is_object() {
-            let Some(resolved) = parse_point_spec(
-                mark_val,
-                output_size,
-                Some(play),
-                active_universe.as_deref(),
-                now,
-                "auto",
-            )?
+            let Some(resolved) = parse_point_spec(mark_val, output_size, Some(play), now, "auto")?
             else {
                 return Err(failure(
-                    "`mark` needs `at`, `uv`, or an existing human stroke/click/pointer target",
+                    "`mark` needs `at`, `uv`, or an existing human click/pointer target",
                 ));
             };
             let label = mark_val
@@ -560,11 +439,6 @@ pub fn handle_window(
         }
     }
 
-    let clear_strokes = request
-        .get("clear_strokes")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-
     let since = request.get("since").and_then(Json::as_u64).unwrap_or(0);
     let att = play.attention();
     let recent: Vec<Json> = att
@@ -572,7 +446,6 @@ pub fn handle_window(
         .into_iter()
         .map(|ev| event_json(ev, now))
         .collect();
-    let strokes_json: Vec<Json> = att.strokes().iter().map(|s| stroke_json(s, now)).collect();
     let mentions_json: Vec<Json> = att
         .mentions()
         .iter()
@@ -596,7 +469,6 @@ pub fn handle_window(
         "focused": att.focused(),
         "paused": play.paused(),
         "time": round_n(play.time(), 10_000.0),
-        "hud": play.hud(),
         "preview": play.preview_node().map(ToString::to_string),
         "selected_node": att.selected_node(),
         "pointer_mode": att.pointer_mode(),
@@ -605,9 +477,6 @@ pub fn handle_window(
         "buttons": play.held_buttons(),
         "keys": play.held_keys(),
         "active_age_s": att.active_age_s(now).map(round_age),
-        "pen_active": att.pen_active(),
-        "pen_color": att.pen_color().as_str(),
-        "strokes": strokes_json,
         "mentions": mentions_json,
         "pending_mentions": pending_mentions_json,
         "agents_online": agents_online_json,
@@ -683,34 +552,43 @@ pub fn handle_window(
     attach_probe_and_crop(
         session,
         Some(play),
-        active_universe.as_deref(),
         pic_handle,
         output_size,
         now,
         request,
         &mut out,
     )?;
+    // When `pin: true` is sent without an explicit `mark`, automatically place
+    // a persistent Solar-Gold reticle labeled with the exact pixel & hex color.
+    if let Some(pt) = pinned_point
+        && request.get("mark").is_none()
+    {
+        let label = out.get("probe").and_then(|p| {
+            let px = p.get("pixel")?.as_array()?;
+            let x = px.first()?.as_u64()?;
+            let y = px.get(1)?.as_u64()?;
+            let hex = p.get("hex").and_then(Json::as_str);
+            Some(match hex {
+                Some(h) => format!("({x},{y}) {h}"),
+                None => format!("({x},{y})"),
+            })
+        });
+        play.set_attention_mark(pt, label.clone(), Some(0.0));
+        out["mark"] = json!({
+            "at": [round_n(f64::from(pt.x), 100.0), round_n(f64::from(pt.y), 100.0)],
+            "uv": [round_n(f64::from(pt.u), 10_000.0), round_n(f64::from(pt.v), 10_000.0)],
+            "label": label,
+            "remaining_s": Json::Null,
+        });
+    }
     attach_viewport_frame(
         session,
-        Some(play),
-        active_universe.as_deref(),
         pic_handle,
         play.visual_seq(),
         play.attention().seq(),
         request,
         &mut out,
     )?;
-    if clear_strokes {
-        let cleared = play.pen_clear(active_universe.as_deref());
-        let remaining: Vec<Json> = play
-            .attention()
-            .strokes()
-            .iter()
-            .map(|s| stroke_json(s, now))
-            .collect();
-        out["strokes_cleared"] = json!(cleared);
-        out["strokes"] = Json::Array(remaining);
-    }
     Ok(out)
 }
 
@@ -737,8 +615,6 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
         "window": false,
         "output_size": [output_size.0, output_size.1],
         "selected_node": null,
-        "pen_active": false,
-        "strokes": [],
         "mentions": [],
         "pending_mentions": [],
         "agents_online": [],
@@ -749,26 +625,8 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
         "recent": [],
     });
     attach_universe_context(session, &mut out);
-    attach_probe_and_crop(
-        session,
-        None,
-        None,
-        pic_handle,
-        output_size,
-        0.0,
-        raw,
-        &mut out,
-    )?;
-    attach_viewport_frame(
-        session,
-        None,
-        None,
-        pic_handle,
-        headless_vseq,
-        0,
-        raw,
-        &mut out,
-    )?;
+    attach_probe_and_crop(session, None, pic_handle, output_size, 0.0, raw, &mut out)?;
+    attach_viewport_frame(session, pic_handle, headless_vseq, 0, raw, &mut out)?;
     Ok(out)
 }
 
@@ -801,7 +659,6 @@ fn attach_universe_context(session: &Session, out: &mut Json) {
 fn attach_probe_and_crop(
     session: &mut Session,
     play: Option<&Play>,
-    active_universe: Option<&str>,
     pic_handle: Option<Handle>,
     output_size: (u32, u32),
     now: f64,
@@ -844,22 +701,15 @@ fn attach_probe_and_crop(
     let Some(ResolvedPoint {
         point,
         source: resolved_from,
-        stroke_id,
-    }) = parse_point_spec(request, output_size, play, active_universe, now, "auto")?
+    }) = parse_point_spec(request, output_size, play, now, "auto")?
     else {
         return Err(failure(
             "probing without a live Player window requires explicit `at: [x, y]` or `uv: [u, v]`",
         ));
     };
 
-    let resolved_stroke: Option<&StrokeRecord> =
-        stroke_id.and_then(|id| play.and_then(|p| p.attention().stroke_by_id(id)));
-
     let mut probe_obj = serde_json::Map::new();
     probe_obj.insert("source".to_owned(), json!(resolved_from));
-    if let Some(id) = stroke_id {
-        probe_obj.insert("stroke_id".to_owned(), json!(id));
-    }
     probe_obj.insert(
         "at".to_owned(),
         json!([
@@ -905,27 +755,8 @@ fn attach_probe_and_crop(
             probe_obj.insert("srgb8".to_owned(), json!(srgb));
             probe_obj.insert("hex".to_owned(), json!(hex));
 
-            if let Some(stroke) = resolved_stroke
-                && let Some(region) = probe_image_region(&image, stroke)
-            {
-                probe_obj.insert("region".to_owned(), region);
-            }
-
             if let Some(side) = crop_size {
-                let burn_strokes: Vec<&StrokeRecord> = play
-                    .map(|p| {
-                        p.attention()
-                            .strokes()
-                            .iter()
-                            .filter(|s| {
-                                stroke_id.is_some_and(|id| s.id == id)
-                                    || s.matches_universe(active_universe)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let crop_json = build_crop_png(&image, px, py, side, &burn_strokes);
-                out["crop"] = crop_json;
+                out["crop"] = build_crop_png(&image, px, py, side);
             }
         }
     }
@@ -933,7 +764,7 @@ fn attach_probe_and_crop(
     if !extra_nodes.is_empty() {
         let mut sampled = serde_json::Map::new();
         for spec in &extra_nodes {
-            let entry = sample_node_at(session, spec, point, resolved_stroke)?;
+            let entry = sample_node_at(session, spec, point)?;
             sampled.insert(spec.clone(), entry);
         }
         probe_obj.insert("nodes".to_owned(), Json::Object(sampled));
@@ -943,17 +774,10 @@ fn attach_probe_and_crop(
     Ok(())
 }
 
-/// Crops a square `side x side` patch centered at `(cx, cy)` from `image`, burns
-/// any intersecting Atom Pen strokes cleanly onto the crop, adds subtle 1px
-/// Solar-Gold gap ticks pointing at the probed center pixel (never overwriting
-/// the center pixel itself), and encodes it as base64 PNG.
-fn build_crop_png(
-    image: &entelechy_kernel::Image,
-    cx: u32,
-    cy: u32,
-    side: u32,
-    strokes: &[&StrokeRecord],
-) -> Json {
+/// Crops a square `side x side` patch centered at `(cx, cy)` from `image`, adds
+/// subtle 1px Solar-Gold gap ticks pointing at the probed center pixel (never
+/// overwriting the center pixel itself), and encodes it as base64 PNG.
+fn build_crop_png(image: &entelechy_kernel::Image, cx: u32, cy: u32, side: u32) -> Json {
     let w = image.width();
     let h = image.height();
     let cw = side.min(w).max(1);
@@ -966,23 +790,6 @@ fn build_crop_png(
         let row = (y0 + dy) as usize * w as usize;
         for dx in 0..cw {
             pixels.push(src[row + (x0 + dx) as usize]);
-        }
-    }
-    // Burn active Atom Pen strokes into the crop so the AI sees the exact
-    // circled boundary directly inside the visual patch.
-    let mut burned = 0usize;
-    let mut canvas = CropCanvas {
-        pixels: &mut pixels,
-        cw,
-        ch,
-        x0,
-        y0,
-        img_w: w.max(1) as f32,
-        img_h: h.max(1) as f32,
-    };
-    for stroke in strokes {
-        if canvas.burn_stroke(stroke) {
-            burned += 1;
         }
     }
     // Subtle high-contrast Solar-Gold targeting ticks leaving a 5px clear window
@@ -1002,25 +809,18 @@ fn build_crop_png(
         mark(i64::from(lx), i64::from(ly) + offset);
     }
     let bytes = png::encode(cw, ch, &pixels);
-    let mut obj = json!({
+    json!({
         "width": cw,
         "height": ch,
         "origin": [x0, y0],
         "center": [cx, cy],
         "format": "png",
         "data": base64(&bytes),
-    });
-    if burned > 0 {
-        obj["strokes_drawn"] = json!(burned);
-    }
-    obj
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn attach_viewport_frame(
     session: &mut Session,
-    play: Option<&Play>,
-    active_universe: Option<&str>,
     pic_handle: Option<Handle>,
     visual_seq: u64,
     event_seq: u64,
@@ -1072,11 +872,11 @@ fn attach_viewport_frame(
         .map_err(|e| failure(e.to_string()))?;
     let w = image.width();
     let h = image.height();
-    let mut pixels = image.pixels().to_vec();
+    let pixels = image.pixels();
     let mut luma_sum = 0.0f64;
     let mut finite_count = 0u64;
     let mut nonfinite_count = 0u64;
-    for &[r, g, b, _] in &pixels {
+    for &[r, g, b, _] in pixels {
         if r.is_finite() && g.is_finite() && b.is_finite() {
             luma_sum += 0.2126 * f64::from(r.clamp(0.0, 1.0))
                 + 0.7152 * f64::from(g.clamp(0.0, 1.0))
@@ -1086,37 +886,8 @@ fn attach_viewport_frame(
             nonfinite_count += 1;
         }
     }
-    let mut burned = 0usize;
-    if let Some(play) = play {
-        let strokes: Vec<&StrokeRecord> = play
-            .attention()
-            .strokes()
-            .iter()
-            .filter(|s| {
-                active_universe.is_none()
-                    || s.universe.is_none()
-                    || s.universe.as_deref() == active_universe
-            })
-            .collect();
-        if !strokes.is_empty() {
-            let mut canvas = CropCanvas {
-                pixels: &mut pixels,
-                cw: w,
-                ch: h,
-                x0: 0,
-                y0: 0,
-                img_w: w.max(1) as f32,
-                img_h: h.max(1) as f32,
-            };
-            for stroke in &strokes {
-                if canvas.burn_stroke(stroke) {
-                    burned += 1;
-                }
-            }
-        }
-    }
-    let bytes = png::encode(w, h, &pixels);
-    let mut frame_obj = json!({
+    let bytes = png::encode(w, h, pixels);
+    out["frame"] = json!({
         "width": w,
         "height": h,
         "visual_seq": visual_seq,
@@ -1125,262 +896,12 @@ fn attach_viewport_frame(
         "format": "png",
         "data": base64(&bytes),
     });
-    if burned > 0 {
-        frame_obj["strokes_drawn"] = json!(burned);
-    }
-    out["frame"] = frame_obj;
     Ok(())
 }
 
-struct CropCanvas<'a> {
-    pixels: &'a mut [[f32; 4]],
-    cw: u32,
-    ch: u32,
-    x0: u32,
-    y0: u32,
-    img_w: f32,
-    img_h: f32,
-}
-
-impl CropCanvas<'_> {
-    fn burn_stroke(&mut self, stroke: &StrokeRecord) -> bool {
-        if stroke.points.is_empty() {
-            return false;
-        }
-        let (cw, ch, x0, y0, img_w, img_h) =
-            (self.cw, self.ch, self.x0, self.y0, self.img_w, self.img_h);
-        let pts: Vec<(f32, f32)> = stroke
-            .points
-            .iter()
-            .map(|p| (p.u * img_w - x0 as f32, p.v * img_h - y0 as f32))
-            .collect();
-        let ink = stroke.color.rgba_f32();
-        let halo = [0.04f32, 0.04, 0.06, 1.0];
-        let blend = |dst: &mut [f32; 4], src: [f32; 4], a: f32| {
-            let a = a.clamp(0.0, 1.0);
-            if a <= 0.001 {
-                return;
-            }
-            let inv = 1.0 - a;
-            dst[0] = dst[0] * inv + src[0] * a;
-            dst[1] = dst[1] * inv + src[1] * a;
-            dst[2] = dst[2] * inv + src[2] * a;
-            dst[3] = 1.0;
-        };
-        let smoothstep = |e0: f32, e1: f32, x: f32| {
-            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let mut touched = false;
-        if pts.len() == 1 {
-            let (px, py) = pts[0];
-            let reach = 8i32;
-            let bx0 = (px.floor() as i32 - reach).max(0) as u32;
-            let by0 = (py.floor() as i32 - reach).max(0) as u32;
-            let bx1 = (px.ceil() as i32 + reach).min(cw as i32 - 1);
-            let by1 = (py.ceil() as i32 + reach).min(ch as i32 - 1);
-            if bx1 < bx0 as i32 || by1 < by0 as i32 {
-                return false;
-            }
-            for y in by0..=(by1 as u32) {
-                for x in bx0..=(bx1 as u32) {
-                    let d = (x as f32 + 0.5 - px).hypot(y as f32 + 0.5 - py);
-                    let ring = (d - 5.0).abs();
-                    let a = 1.0 - smoothstep(0.6, 1.7, ring);
-                    if a > 0.01 {
-                        touched = true;
-                        blend(&mut self.pixels[(y * cw + x) as usize], ink, a);
-                    }
-                }
-            }
-            return touched;
-        }
-        let seg_count = if stroke.closed && pts.len() >= 3 {
-            pts.len()
-        } else {
-            pts.len() - 1
-        };
-        let core_r = 1.15f32;
-        let halo_r = 2.35f32;
-        let aa = 0.7f32;
-        let pad = (halo_r + aa + 1.0).ceil() as i32;
-        for seg in 0..seg_count {
-            let (ax, ay) = pts[seg];
-            let (bx, by) = pts[(seg + 1) % pts.len()];
-            let bx0 = (ax.min(bx).floor() as i32 - pad).max(0) as u32;
-            let by0 = (ay.min(by).floor() as i32 - pad).max(0) as u32;
-            let bx1 = (ax.max(bx).ceil() as i32 + pad).min(cw as i32 - 1);
-            let by1 = (ay.max(by).ceil() as i32 + pad).min(ch as i32 - 1);
-            if bx1 < bx0 as i32 || by1 < by0 as i32 {
-                continue;
-            }
-            let abx = bx - ax;
-            let aby = by - ay;
-            let len2 = abx * abx + aby * aby;
-            for y in by0..=(by1 as u32) {
-                let fy = y as f32 + 0.5;
-                for x in bx0..=(bx1 as u32) {
-                    let fx = x as f32 + 0.5;
-                    let t = if len2 > 1e-6 {
-                        ((fx - ax) * abx + (fy - ay) * aby) / len2
-                    } else {
-                        0.0
-                    }
-                    .clamp(0.0, 1.0);
-                    let d = (fx - (ax + abx * t)).hypot(fy - (ay + aby * t));
-                    if d > halo_r + aa {
-                        continue;
-                    }
-                    touched = true;
-                    let idx = (y * cw + x) as usize;
-                    let ha = (1.0 - smoothstep(halo_r - aa, halo_r + aa, d)) * 0.55;
-                    blend(&mut self.pixels[idx], halo, ha);
-                    let ia = 1.0 - smoothstep(core_r - aa, core_r + aa, d);
-                    blend(&mut self.pixels[idx], ink, ia);
-                }
-            }
-        }
-        touched
-    }
-}
-
-fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let crosses = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
-        if crosses {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-/// Computes 2D spatial color, luminance, and non-finite statistics across an
-/// Atom Pen stroke's interior polygon (falling back to its bounding box for
-/// open lines or narrow loops).
-fn probe_image_region(image: &entelechy_kernel::Image, stroke: &StrokeRecord) -> Option<Json> {
-    let w = image.width();
-    let h = image.height();
-    if w == 0 || h == 0 || stroke.points.is_empty() {
-        return None;
-    }
-    let wf = w as f32;
-    let hf = h as f32;
-    let x0 = ((stroke.lo.u * wf).floor() as i64).clamp(0, i64::from(w - 1)) as u32;
-    let y0 = ((stroke.lo.v * hf).floor() as i64).clamp(0, i64::from(h - 1)) as u32;
-    let x1 = ((stroke.hi.u * wf).ceil() as i64).clamp(i64::from(x0), i64::from(w - 1)) as u32;
-    let y1 = ((stroke.hi.v * hf).ceil() as i64).clamp(i64::from(y0), i64::from(h - 1)) as u32;
-    let bw = x1 - x0 + 1;
-    let bh = y1 - y0 + 1;
-    let step = (((u64::from(bw) * u64::from(bh)) as f64) / 16_384.0)
-        .sqrt()
-        .ceil()
-        .max(1.0) as u32;
-    let poly: Vec<(f32, f32)> = stroke.points.iter().map(|p| (p.u * wf, p.v * hf)).collect();
-    let try_poly = stroke.closed && poly.len() >= 3 && bw >= 3 && bh >= 3;
-    let pixels = image.pixels();
-
-    let scan = |use_poly: bool| -> (u64, u64, [f64; 4], f64, f64) {
-        let mut samples = 0u64;
-        let mut nonfinite = 0u64;
-        let mut sum = [0.0f64; 4];
-        let mut min_luma = f64::INFINITY;
-        let mut max_luma = f64::NEG_INFINITY;
-        let mut y = y0;
-        while y <= y1 {
-            let fy = y as f32 + 0.5;
-            let row = (y as usize) * (w as usize);
-            let mut x = x0;
-            while x <= x1 {
-                if !use_poly || point_in_polygon(x as f32 + 0.5, fy, &poly) {
-                    let c = pixels[row + x as usize];
-                    samples += 1;
-                    if c.iter().all(|v| v.is_finite()) {
-                        for k in 0..4 {
-                            sum[k] += f64::from(c[k]);
-                        }
-                        let luma = 0.2126 * f64::from(c[0])
-                            + 0.7152 * f64::from(c[1])
-                            + 0.0722 * f64::from(c[2]);
-                        min_luma = min_luma.min(luma);
-                        max_luma = max_luma.max(luma);
-                    } else {
-                        nonfinite += 1;
-                    }
-                }
-                x = x.saturating_add(step);
-            }
-            y = y.saturating_add(step);
-        }
-        (samples, nonfinite, sum, min_luma, max_luma)
-    };
-
-    let (used_poly, (samples, nonfinite, sum, min_luma, max_luma)) = if try_poly {
-        let res = scan(true);
-        if res.0 > 0 {
-            (true, res)
-        } else {
-            (false, scan(false))
-        }
-    } else {
-        (false, scan(false))
-    };
-
-    if samples == 0 {
-        return None;
-    }
-    let finite = samples.saturating_sub(nonfinite);
-    let mean = if finite > 0 {
-        let inv = 1.0 / finite as f64;
-        [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv]
-    } else {
-        [0.0; 4]
-    };
-    let mean_hex = format!(
-        "#{:02X}{:02X}{:02X}",
-        entelechy_formats::byte(mean[0] as f32),
-        entelechy_formats::byte(mean[1] as f32),
-        entelechy_formats::byte(mean[2] as f32),
-    );
-    Some(json!({
-        "bbox": {
-            "min": [x0, y0],
-            "max": [x1, y1],
-            "size": [bw, bh],
-        },
-        "samples": samples,
-        "inside_polygon": used_poly,
-        "mean_rgba": [
-            round_n(mean[0], 10_000.0),
-            round_n(mean[1], 10_000.0),
-            round_n(mean[2], 10_000.0),
-            round_n(mean[3], 10_000.0),
-        ],
-        "mean_hex": mean_hex,
-        "min_luma": if min_luma.is_finite() { json!(round_n(min_luma, 10_000.0)) } else { Json::Null },
-        "max_luma": if max_luma.is_finite() { json!(round_n(max_luma, 10_000.0)) } else { Json::Null },
-        "nonfinite_count": nonfinite,
-    }))
-}
-
 /// Samples a `Grid` port at `point`'s UV (or element `0` for `Rows(1)` state
-/// ports such as `cam.result` / `lens.result` / `energy.next`), and attaches
-/// 2D region `min`/`max`/`mean`/`nonfinite_count` stats when probing a `Grid`
-/// through an Atom Pen stroke.
-fn sample_node_at(
-    session: &mut Session,
-    spec: &str,
-    point: AttentionPoint,
-    stroke: Option<&StrokeRecord>,
-) -> Result<Json, Json> {
+/// ports such as `cam.result` / `lens.result` / `energy.next`).
+fn sample_node_at(session: &mut Session, spec: &str, point: AttentionPoint) -> Result<Json, Json> {
     let (node_id, port_name) = session.resolve_port(spec).map_err(failure)?;
     session
         .warm(&node_id, &port_name)
@@ -1425,169 +946,11 @@ fn sample_node_at(
     let start = elem_idx.saturating_mul(stride);
     let elem_words = &words[start..(start + stride).min(words.len())];
     let decoded = decode_element_json(schema, elem_words, field_names.as_deref());
-    let mut entry = json!({
+    Ok(json!({
         "node": node_id.to_string(),
         "port": port_name,
         "at": coord_json,
         "value": decoded,
-    });
-    if let (Domain::Grid(w, h), Some(stroke)) = (domain, stroke)
-        && let Some(region) = probe_grid_region(data, w, h, stroke, field_names.as_deref())
-    {
-        entry["region"] = region;
-    }
-    Ok(entry)
-}
-
-fn probe_grid_region(
-    data: &entelechy_kernel::FieldData,
-    w: u32,
-    h: u32,
-    stroke: &StrokeRecord,
-    names: Option<&[String]>,
-) -> Option<Json> {
-    if w == 0 || h == 0 || stroke.points.is_empty() {
-        return None;
-    }
-    let schema = data.schema();
-    let scalars = schema.scalars();
-    let stride = schema.value_words();
-    if stride == 0 || scalars.is_empty() {
-        return None;
-    }
-    let mut chan_offsets: Vec<(usize, Scalar)> = Vec::new();
-    let mut w_idx = 0usize;
-    while w_idx < scalars.len() {
-        let s = scalars[w_idx];
-        chan_offsets.push((w_idx, s));
-        w_idx += s.words();
-    }
-    let n_ch = chan_offsets.len();
-    let wf = w as f32;
-    let hf = h as f32;
-    let gx0 = ((stroke.lo.u * wf).floor() as i64).clamp(0, i64::from(w - 1)) as u32;
-    let gy0 = ((stroke.lo.v * hf).floor() as i64).clamp(0, i64::from(h - 1)) as u32;
-    let gx1 = ((stroke.hi.u * wf).ceil() as i64).clamp(i64::from(gx0), i64::from(w - 1)) as u32;
-    let gy1 = ((stroke.hi.v * hf).ceil() as i64).clamp(i64::from(gy0), i64::from(h - 1)) as u32;
-    let bw = gx1 - gx0 + 1;
-    let bh = gy1 - gy0 + 1;
-    let step = (((u64::from(bw) * u64::from(bh)) as f64) / 4_096.0)
-        .sqrt()
-        .ceil()
-        .max(1.0) as u32;
-    let poly: Vec<(f32, f32)> = stroke.points.iter().map(|p| (p.u * wf, p.v * hf)).collect();
-    let try_poly = stroke.closed && poly.len() >= 3 && bw >= 3 && bh >= 3;
-    let words = data.values();
-
-    let scan = |use_poly: bool| {
-        let mut samples = 0u64;
-        let mut nonfinite = 0u64;
-        let mut mins = vec![f64::INFINITY; n_ch];
-        let mut maxs = vec![f64::NEG_INFINITY; n_ch];
-        let mut sums = vec![0.0f64; n_ch];
-        let mut counts = vec![0u64; n_ch];
-        let mut y = gy0;
-        while y <= gy1 {
-            let fy = y as f32 + 0.5;
-            let row = (y as usize) * (w as usize);
-            let mut x = gx0;
-            while x <= gx1 {
-                if !use_poly || point_in_polygon(x as f32 + 0.5, fy, &poly) {
-                    let start = (row + x as usize).saturating_mul(stride);
-                    if start + stride <= words.len() {
-                        let ew = &words[start..start + stride];
-                        samples += 1;
-                        let mut cell_bad = false;
-                        for (ci, &(off, sc)) in chan_offsets.iter().enumerate() {
-                            let val = match sc {
-                                Scalar::Float => Some(f64::from(f32::from_bits(ew[off]))),
-                                Scalar::Int => Some(f64::from(ew[off] as i32)),
-                                Scalar::Bool => Some(if ew[off] != 0 { 1.0 } else { 0.0 }),
-                                Scalar::Double => {
-                                    let bits = u64::from(ew[off]) | (u64::from(ew[off + 1]) << 32);
-                                    Some(f64::from_bits(bits))
-                                }
-                                Scalar::Long => {
-                                    let bits = u64::from(ew[off]) | (u64::from(ew[off + 1]) << 32);
-                                    Some((bits as i64) as f64)
-                                }
-                            };
-                            if let Some(v) = val {
-                                if v.is_finite() {
-                                    mins[ci] = mins[ci].min(v);
-                                    maxs[ci] = maxs[ci].max(v);
-                                    sums[ci] += v;
-                                    counts[ci] += 1;
-                                } else {
-                                    cell_bad = true;
-                                }
-                            }
-                        }
-                        if cell_bad {
-                            nonfinite += 1;
-                        }
-                    }
-                }
-                x = x.saturating_add(step);
-            }
-            y = y.saturating_add(step);
-        }
-        (samples, nonfinite, mins, maxs, sums, counts)
-    };
-
-    let (samples, nonfinite, mins, maxs, sums, counts) = if try_poly {
-        let res = scan(true);
-        if res.0 > 0 { res } else { scan(false) }
-    } else {
-        scan(false)
-    };
-    if samples == 0 {
-        return None;
-    }
-    let pack = |vals: Vec<Json>| -> Json {
-        if vals.len() == 1 {
-            return vals.into_iter().next().unwrap_or(Json::Null);
-        }
-        if let Some(names) = names
-            && names.len() == vals.len()
-            && names.iter().all(|n| !n.is_empty())
-        {
-            let mut map = serde_json::Map::new();
-            for (name, v) in names.iter().zip(vals) {
-                map.insert(name.clone(), v);
-            }
-            return Json::Object(map);
-        }
-        Json::Array(vals)
-    };
-    let fmt_opt = |v: f64| {
-        if v.is_finite() {
-            json!(round_n(v, 100_000.0))
-        } else {
-            Json::Null
-        }
-    };
-    let min_j = pack(mins.into_iter().map(fmt_opt).collect());
-    let max_j = pack(maxs.into_iter().map(fmt_opt).collect());
-    let mean_j = pack(
-        sums.into_iter()
-            .zip(counts)
-            .map(|(s, c)| {
-                if c > 0 {
-                    fmt_opt(s / c as f64)
-                } else {
-                    Json::Null
-                }
-            })
-            .collect(),
-    );
-    Some(json!({
-        "bbox": [[gx0, gy0], [gx1, gy1]],
-        "samples": samples,
-        "min": min_j,
-        "max": max_j,
-        "mean": mean_j,
-        "nonfinite_count": nonfinite,
     }))
 }
 
@@ -1659,8 +1022,7 @@ mod tests {
             Session::open(std::path::Path::new("mem://test/scene.esn"), None, 1 << 20);
         let mut play = Play::new(|| 10.0);
         play.set_selected_node(Some("fire".into()));
-        let mention =
-            play.push_human_mention("gemini", "让火焰更柔和", vec![1], Some("main".into()));
+        let mention = play.push_human_mention("gemini", "让火焰更柔和", Some("main".into()));
         assert_eq!(mention.id, 1);
 
         let view = View {
@@ -1733,7 +1095,7 @@ mod tests {
 
         // Cancelling an active mention surfaces `cancelled: true` on late updates
         // and refuses to append a stale reply.
-        let m3 = play.push_human_mention("gemini", "误发指令", vec![], Some("main".into()));
+        let m3 = play.push_human_mention("gemini", "误发指令", Some("main".into()));
         assert_eq!(m3.id, 3);
         let _ = handle_window(
             &mut session,

@@ -1,10 +1,9 @@
 //! The Player's frame, device-free. Every interface that plays a scene
 //! hands its keys, pointer, wheel and pads here, asks for a frame, and
 //! shows the picture and plays the sound it names. This module owns the
-//! meaning of F5, Tab and F10, of F7, F8 and F9 (the scene's clock held
+//! meaning of F5 and F6, of F7, F8 and F9 (the scene's clock held
 //! still and stepped a frame at a time), the pad
-//! mapping, the picture and sound choice, replay driving and the
-//! frame-data line.
+//! mapping, the picture and sound choice, and replay driving.
 
 #![warn(missing_docs)]
 
@@ -425,10 +424,9 @@ pub struct Play {
     shown_size: (u32, u32),
     /// The node shown instead of the graph's picture.
     preview: Option<NodeId>,
-    /// Whether developer hotkeys (F5–F10) are turned off, as in a standalone
+    /// Whether developer hotkeys (F5–F9) are turned off, as in a standalone
     /// exported app where every key belongs to the scene.
     standalone: bool,
-    hud: bool,
     /// Optional centered Entelechy boot or empty-stage card shown before a scene
     /// finishes loading or on an empty startup stage.
     stage_card: Option<hud::StageCard>,
@@ -436,18 +434,10 @@ pub struct Play {
     fault_place: Option<String>,
     stats: hud::Stats,
     panel: Option<hud::Panel>,
-    /// Key `(lines, scale, min_columns)` for the currently rasterized F10 HUD
-    /// `panel`, avoiding per-frame CPU bitmap rasterization between 4 Hz updates.
-    panel_cache: Option<(Vec<String>, u32, usize)>,
     reported: Reporting,
     /// A replay and when its first frame was shown.
     #[cfg(feature = "documents")]
     replaying: Option<(Replayer, Option<f64>)>,
-    /// How the last picture reached the window.
-    path: String,
-    downloads: u64,
-    /// The open sound device's description.
-    sound: Option<String>,
     status: String,
     /// Lines for the device to print or show.
     said: Vec<String>,
@@ -472,8 +462,8 @@ pub struct Play {
     pointer_refused: Option<String>,
     /// Passive human interaction state and active AI co-creation reticle.
     attention: attention::Attention,
-    /// Keep asynchronous GPU frame clocking active even when the F10 HUD is hidden
-    /// (for example in `--serve` sessions attached by an AI agent).
+    /// Keep asynchronous GPU hardware timestamp clocking active (for example
+    /// while a mounted Shell or live `--serve` AI telemetry is active).
     keep_clocked: bool,
     /// Monotonic counter advanced whenever a rendered frame actually changes
     /// visually (new evaluation work, state commit, scene/kernel edit, or input).
@@ -524,18 +514,13 @@ impl Play {
             shown_size: (0, 0),
             preview: None,
             standalone: false,
-            hud: false,
             stage_card: None,
             fault_place: None,
             stats: hud::Stats::default(),
             panel: None,
-            panel_cache: None,
             reported: Reporting::default(),
             #[cfg(feature = "documents")]
             replaying: None,
-            path: String::new(),
-            downloads: 0,
-            sound: None,
             status: "starting".into(),
             said: Vec::new(),
             synced: None,
@@ -726,7 +711,7 @@ impl Play {
         }
     }
 
-    /// Turns developer hotkeys (F5–F10) off when `standalone` is true, so every
+    /// Turns developer hotkeys (F5–F9) off when `standalone` is true, so every
     /// key reaches a shipped application's scene untouched.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
@@ -740,29 +725,14 @@ impl Play {
         }
     }
 
-    /// Whether the F10 frame-data overlay is currently shown.
-    pub fn hud(&self) -> bool {
-        self.hud
-    }
-
-    /// Sets whether the F10 frame-data overlay is shown, syncing device clocking.
-    pub fn set_hud(&mut self, session: &mut Session, on: bool) {
-        self.hud = on;
-        self.panel = None;
-        self.panel_cache = None;
-        self.resting = false;
-        session.set_clocked(on || self.keep_clocked);
-    }
-
-    /// Keeps asynchronous GPU hardware timestamp clocking enabled even while
-    /// the F10 HUD overlay is hidden (e.g. for live `--serve` AI telemetry).
+    /// Keeps asynchronous GPU hardware timestamp clocking enabled (for example
+    /// while a mounted Shell or live `--serve` AI telemetry is active).
     pub fn set_always_clocked(&mut self, session: &mut Session, on: bool) {
         self.keep_clocked = on;
-        session.set_clocked(self.hud || self.keep_clocked);
+        session.set_clocked(self.keep_clocked);
     }
 
-    /// Whether asynchronous GPU hardware timestamp clocking is kept active
-    /// independently of the F10 HUD overlay.
+    /// Whether asynchronous GPU hardware timestamp clocking is kept active.
     pub fn always_clocked(&self) -> bool {
         self.keep_clocked
     }
@@ -773,23 +743,22 @@ impl Play {
     }
 
     /// Short cause of the latest visual change (`"init"`, `"first_frame"`,
-    /// `"eval"`, `"state"`, `"input"`, `"stroke"`, etc.).
+    /// `"eval"`, `"state"`, `"input"`, `"pin"`, etc.).
     pub fn visual_reason(&self) -> &'static str {
         self.visual_reason
     }
 
-    /// Marks an external visual change (e.g. Atom Pen stroke or protocol edit).
+    /// Marks an external visual change (e.g. Pixel Atom Pen pin or protocol edit).
     pub fn mark_visual_change(&mut self, reason: &'static str) {
         self.visual_seq = self.visual_seq.wrapping_add(1);
         self.visual_reason = reason;
     }
 
     /// A key by name (`a`, `ArrowLeft`, `F5`). F5 resets state, F6
-    /// moves the preview, F10 toggles the frame-data line; F8 holds the
-    /// scene's time still or lets it run, F9 steps it a frame on and F7 a
-    /// frame back (while a replay plays, its inputs keep the time). Every
-    /// other key goes to the scene, Tab and Escape among them; in standalone
-    /// mode every key goes to the scene.
+    /// moves the preview; F8 holds the scene's time still or lets it run,
+    /// F9 steps it a frame on and F7 a frame back (while a replay plays,
+    /// its inputs keep the time). Every other key goes to the scene, Tab
+    /// and Escape among them; in standalone mode every key goes to the scene.
     pub fn key(&mut self, session: &mut Session, name: &str, down: bool) {
         if self.standalone {
             if let Some(code) = key_code(name) {
@@ -822,16 +791,6 @@ impl Play {
                 if down {
                     self.resting = false;
                     self.cycle_preview(session);
-                }
-            }
-            "F10" => {
-                if down {
-                    self.resting = false;
-                    self.hud = !self.hud;
-                    self.panel = None;
-                    self.panel_cache = None;
-                    // Keep device clocking active while either the HUD shows or `--serve` asks for it.
-                    session.set_clocked(self.hud || self.keep_clocked);
                 }
             }
             _ => {
@@ -992,7 +951,6 @@ impl Play {
         &mut self,
         target: &str,
         text: &str,
-        stroke_ids: Vec<u64>,
         universe: Option<String>,
     ) -> attention::MentionRecord {
         let now = (self.clock)();
@@ -1000,7 +958,7 @@ impl Play {
         let preview = self.preview.as_ref().map(ToString::to_string);
         let record = self
             .attention
-            .push_human_mention(target, text, stroke_ids, selected, preview, universe, now);
+            .push_human_mention(target, text, selected, preview, universe, now);
         self.resting = false;
         record
     }
@@ -1073,91 +1031,12 @@ impl Play {
         self.resting = false;
     }
 
-    /// Whether the native Atom Pen annotation mode (`F4`) is armed.
-    pub fn pen_active(&self) -> bool {
-        self.attention.pen_active()
-    }
-
-    /// Arms or disarms the native Atom Pen annotation mode.
-    pub fn set_pen_active(&mut self, active: bool) {
-        self.attention.set_pen_active(active, (self.clock)());
+    /// Records a human pixel pin (e.g. from a self-hosted Shell's Pixel Atom
+    /// Pen), advancing `seq` and `visual_seq` so watching AI agents wake on it.
+    pub fn pin_attention_pixel(&mut self, point: attention::AttentionPoint) {
+        self.attention.on_pin(point, (self.clock)());
+        self.mark_visual_change("pin");
         self.resting = false;
-    }
-
-    /// Toggles the native Atom Pen annotation mode and returns the new state.
-    pub fn toggle_pen(&mut self) -> bool {
-        let next = !self.attention.pen_active();
-        self.set_pen_active(next);
-        next
-    }
-
-    /// Active Atom Pen ink color.
-    pub fn pen_color(&self) -> attention::PenColor {
-        self.attention.pen_color()
-    }
-
-    /// Sets the Atom Pen ink color.
-    pub fn set_pen_color(&mut self, color: attention::PenColor) {
-        self.attention.set_pen_color(color);
-        self.resting = false;
-    }
-
-    /// Cycles to the next Atom Pen ink color and returns it.
-    pub fn cycle_pen_color(&mut self) -> attention::PenColor {
-        let next = self.attention.cycle_pen_color();
-        self.resting = false;
-        next
-    }
-
-    /// Monotonic revision bumped whenever Atom Pen state or strokes change.
-    pub fn pen_revision(&self) -> u64 {
-        self.attention.pen_revision()
-    }
-
-    /// Begins a new live Atom Pen stroke at `point` on `universe`.
-    pub fn pen_begin_at(&mut self, point: attention::AttentionPoint, universe: Option<String>) {
-        self.attention.pen_begin(point, universe, (self.clock)());
-        self.resting = false;
-    }
-
-    /// Appends a sample to the active Atom Pen stroke.
-    pub fn pen_move_at(&mut self, point: attention::AttentionPoint) {
-        self.attention.pen_move(point, (self.clock)());
-        self.resting = false;
-    }
-
-    /// Commits the active Atom Pen stroke, if any.
-    pub fn pen_end(&mut self) -> Option<&attention::StrokeRecord> {
-        self.resting = false;
-        let committed = self.attention.pen_end((self.clock)()).is_some();
-        if committed {
-            self.mark_visual_change("stroke");
-            self.attention.latest_stroke(None)
-        } else {
-            None
-        }
-    }
-
-    /// Removes the latest committed Atom Pen stroke on `universe` (or overall
-    /// when `None`).
-    pub fn pen_undo(&mut self, universe: Option<&str>) -> bool {
-        let removed = self.attention.pen_undo(universe);
-        if removed {
-            self.resting = false;
-            self.mark_visual_change("stroke");
-        }
-        removed
-    }
-
-    /// Clears committed Atom Pen strokes on `universe` (or across all universes
-    /// when `None`), returning how many were removed.
-    pub fn pen_clear(&mut self, universe: Option<&str>) -> usize {
-        let removed = self.attention.pen_clear(universe);
-        if removed > 0 {
-            self.resting = false;
-            self.mark_visual_change("stroke");
-        }
-        removed
     }
 
     /// Currently held pointer button indices (`0` left, `1` right, `2` middle).
@@ -1278,9 +1157,7 @@ impl Play {
     }
 
     /// Records the opened sound device's description.
-    pub fn sound_opened(&mut self, description: impl Into<String>) {
-        self.sound = Some(description.into());
-    }
+    pub fn sound_opened(&mut self, _description: impl Into<String>) {}
 
     /// Smoothed presentation frame rate in frames per second.
     pub fn fps(&self) -> f32 {
@@ -1378,9 +1255,8 @@ impl Play {
             && let Some(card) = &self.stage_card
         {
             let scale = view.scale.round().max(1.0) as u32;
-            self.panel_cache = None;
             self.panel = Some(hud::stage_card(card, scale));
-            self.resting = !self.hud && card.progress.is_none();
+            self.resting = card.progress.is_none();
             return Frame::Wait;
         }
         // Kernels waiting their turn (a page) are prepared by syncs: every
@@ -1401,7 +1277,6 @@ impl Play {
         {
             if let Some(card) = &self.stage_card {
                 let scale = view.scale.round().max(1.0) as u32;
-                self.panel_cache = None;
                 self.panel = Some(hud::stage_card(card, scale));
             }
             return Frame::Wait;
@@ -1411,7 +1286,6 @@ impl Play {
             && let Some(why) = session.why_no_scene()
         {
             self.failed(&format!("scene not loaded: {why}"), || None);
-            self.panel_cache = None;
             self.panel = Some(self.failure_overlay(session, &view));
             self.resting = session.is_quiescent();
             return Frame::Failed;
@@ -1449,7 +1323,6 @@ impl Play {
             && let Some(frozen_base) = self.last_eval_picture
         {
             self.settle_pad();
-            let context = self.context(view);
             self.typing.clear();
             self.input.wheel = [0.0, 0.0];
             self.pressed.clear();
@@ -1472,11 +1345,9 @@ impl Play {
             let frame_index = session.eval_frames();
             self.attention
                 .sync_frame(frame_index, view.window, view.scale, self.shown_size);
-            let mark_alive =
-                self.refresh_overlay(session, &last_report, picture, &context, view, begun);
+            let mark_alive = self.refresh_overlay(view, begun);
             self.status = "paused".into();
-            self.resting = !self.hud
-                && !mark_alive
+            self.resting = !mark_alive
                 && !self.replaying()
                 && self
                     .stage_card
@@ -1549,8 +1420,7 @@ impl Play {
                 let frame_index = session.eval_frames();
                 self.attention
                     .sync_frame(frame_index, view.window, view.scale, self.shown_size);
-                let mark_alive =
-                    self.refresh_overlay(session, &report, picture, &context, view, begun);
+                let mark_alive = self.refresh_overlay(view, begun);
                 // The frame's own work on the processor: all of it but its
                 // waits for the device, which are the device's time, not
                 // its. The device's own time is its clock's, read for a
@@ -1560,11 +1430,9 @@ impl Play {
                     .saturating_sub(waited_before)
                     .as_secs_f64();
                 let working = (self.clock)() - begun - waited;
-                self.stats.waited(
-                    std::time::Duration::from_secs_f64(waited.max(0.0)),
-                    &report.waits,
-                );
-                let clocked = self.hud || self.keep_clocked;
+                self.stats
+                    .waited(std::time::Duration::from_secs_f64(waited.max(0.0)));
+                let clocked = self.keep_clocked;
                 self.stats.record(
                     std::time::Duration::from_secs_f64(working.max(0.0)),
                     if clocked {
@@ -1573,9 +1441,6 @@ impl Play {
                         None
                     },
                 );
-                if clocked && let Some(times) = session.device_times() {
-                    self.stats.told(&times);
-                }
                 if self.reported.worked() {
                     self.said.push("evaluating again".into());
                 }
@@ -1604,8 +1469,7 @@ impl Play {
                     self.mark_visual_change(reason);
                 }
                 let clock_settled = self.paused() || !session.reads_clock_for(None);
-                self.resting = !self.hud
-                    && !mark_alive
+                self.resting = !mark_alive
                     && !self.replaying()
                     && self
                         .stage_card
@@ -1639,27 +1503,15 @@ impl Play {
                 });
                 #[cfg(not(feature = "documents"))]
                 self.failed(&told, || None);
-                self.panel_cache = None;
                 self.panel = Some(self.failure_overlay(session, &view));
                 Frame::Failed
             }
         }
     }
 
-    fn refresh_overlay(
-        &mut self,
-        session: &mut Session,
-        report: &entelechy_graph::Report,
-        picture: Handle,
-        context: &Context,
-        view: View,
-        begun: f64,
-    ) -> bool {
+    fn refresh_overlay(&mut self, view: View, begun: f64) -> bool {
         let mark_alive = self.attention.expire_mark(begun);
-        if self.hud {
-            self.update_hud_panel(session, report, picture, context);
-        } else if let Some(card) = &self.stage_card {
-            self.panel_cache = None;
+        if let Some(card) = &self.stage_card {
             self.panel = Some(hud::stage_card(card, view.scale.round().max(1.0) as u32));
         } else if mark_alive
             && let Some(active) =
@@ -1683,10 +1535,8 @@ impl Play {
                 .clamp(0, win_h.saturating_sub(pill.height) as i32) as u32;
             let mut pill = pill;
             pill.origin = Some((px, py));
-            self.panel_cache = None;
             self.panel = Some(pill);
         } else {
-            self.panel_cache = None;
             self.panel = None;
         }
         mark_alive
@@ -1862,15 +1712,11 @@ impl Play {
         &mut self,
         placement: Option<Placement>,
         size: (u32, u32),
-        path: &str,
-        downloaded: bool,
+        _path: &str,
+        _downloaded: bool,
         presenting: f64,
     ) {
         self.landed(placement, size);
-        path.clone_into(&mut self.path);
-        if downloaded {
-            self.downloads += 1;
-        }
         self.stats
             .presented(std::time::Duration::from_secs_f64(presenting.max(0.0)));
     }
@@ -1885,7 +1731,8 @@ impl Play {
         self.update_pointer();
     }
 
-    /// The frame-data line, when F10 shows it.
+    /// Active bare-metal overlay panel (boot/loading stage card, fault banner,
+    /// or shared-attention reticle label pill).
     pub fn panel(&self) -> Option<&hud::Panel> {
         self.panel.as_ref()
     }
@@ -2015,125 +1862,6 @@ impl Play {
     #[cfg(not(feature = "documents"))]
     fn replay_frame(&mut self, _session: &mut Session) -> Replayed {
         Replayed::Not
-    }
-
-    /// Updates the F10 panel: groups laid left to right as the window has room,
-    /// each number in a fixed width, made again four times a second
-    /// (`hud::Stats::held`), the panel never narrowing past its widest line
-    /// within the window: the smoothed times; backend, window and the image
-    /// shown; what ran; the Host's memory and what a frame let go to make room;
-    /// presenting; then the nodes that kept the device busiest.
-    fn update_hud_panel(
-        &mut self,
-        session: &Session,
-        report: &Report,
-        shown: Handle,
-        context: &Context,
-    ) {
-        let host = session.runtime().host();
-        let (width, height) = host.image_size(shown).unwrap_or((0, 0));
-        let fused: usize = report
-            .fused
-            .iter()
-            .map(|(_, absorbed)| absorbed.len())
-            .sum();
-        let view = self.showing(report, shown);
-        let sound = match &self.sound {
-            Some(sound) => format!(" | sound {sound}"),
-            None => String::new(),
-        };
-        // Nodes routed off the main backend, and the bytes carried.
-        let routed: Vec<&entelechy_graph::Placed> = report
-            .placements
-            .iter()
-            .filter(|placed| placed.routed.is_some())
-            .collect();
-        let off = if routed.is_empty() {
-            String::new()
-        } else {
-            let carried: u64 = routed.iter().map(|p| p.uploaded + p.downloaded).sum();
-            let carried = carried
-                + report
-                    .placements
-                    .iter()
-                    .filter(|placed| placed.routed.is_none())
-                    .map(|p| p.uploaded)
-                    .sum::<u64>();
-            let named: Vec<String> = routed.iter().take(4).map(|p| p.node.to_string()).collect();
-            let more = if routed.len() > 4 {
-                format!(" +{}", routed.len() - 4)
-            } else {
-                String::new()
-            };
-            format!(
-                " | off {} {:>3}: {}{more} ({})",
-                routed[0].backend,
-                routed.len(),
-                named.join(", "),
-                entelechy_session::bench::bytes_text(carried)
-            )
-        };
-        let mib = |bytes: u64| format!("{:>6.1} MiB", bytes as f64 / (1024.0 * 1024.0));
-        let used = host.used_words() as u64 * 4;
-        let budget = host.budget_words() as u64 * 4;
-        let share = (used * 100).checked_div(budget).unwrap_or(0);
-        let groups = [
-            format!(
-                "{}{off} | window {}x{} x{:.0} | {view} {width}x{height}",
-                session.runtime().backend_name(),
-                context.window[0],
-                context.window[1],
-                context.scale,
-            ),
-            format!(
-                "ran {:>4} reused {:>4} fused {fused:>3} | async {:>2}",
-                report.executed.len(),
-                report.reused.len(),
-                report.pending.len(),
-            ),
-            format!(
-                "mem {} / {} ({share:>3}%){}",
-                mib(used),
-                mib(budget),
-                if report.let_go > 0 {
-                    format!(" let go {:>3} past the budget", report.let_go)
-                } else {
-                    String::new()
-                }
-            ),
-            format!("{} | downloads {:>5}{sound}", self.path, self.downloads),
-            format!(
-                "t {:>8.1} s{}",
-                context.time,
-                if self.paused() { " paused" } else { "" }
-            ),
-        ];
-        // As many groups to a line as the physical window width has room for
-        // (`context.window` is already in physical pixels on native and web).
-        let scale = context.scale.round().max(1.0) as u32;
-        let columns =
-            ((context.window[0] as u32).saturating_sub(scale) / (6 * scale)).max(40) as usize;
-        let said = self.stats.held(|stats| {
-            let mut first = vec![stats.times()];
-            first.extend(groups);
-            let mut said = hud::flow(&first, columns);
-            said.extend(hud::flow(&stats.waiting(8), columns));
-            said.extend(hud::flow(&stats.busiest(12), columns));
-            said
-        });
-        let min_cols = self.stats.widest().min(columns);
-        if self.panel.is_some()
-            && self
-                .panel_cache
-                .as_ref()
-                .is_some_and(|(prev, prev_scale, prev_cols)| {
-                    *prev_scale == scale && *prev_cols == min_cols && prev == &said
-                })
-        {
-            return;
-        }
-        self.panel = Some(hud::lines_at_least(&said, scale, min_cols));
-        self.panel_cache = Some((said, scale, min_cols));
     }
 }
 
@@ -2469,41 +2197,5 @@ output sound <- snd.result to sound;
         assert_eq!(words.len(), 8);
         assert_eq!(f32::from_bits(words[0]), 0.25);
         assert_eq!(f32::from_bits(words[1]), -0.25);
-    }
-
-    #[cfg(feature = "documents")]
-    #[test]
-    fn f10_panel_fits_physical_window_on_hidpi() {
-        fn zero_clock() -> f64 {
-            0.0
-        }
-        let store = std::sync::Arc::new(entelechy_session::Memory::default());
-        let scene = std::path::Path::new("scene.esn");
-        store.put(
-            scene,
-            b"node k: kernel { requires { field.write; } output result: Image; domain = vec2(4, 4); compute { return vec4(0.0, 0.0, 0.0, 1.0); } }\noutput result <- k.result;\n"
-                .to_vec(),
-        );
-        let runtime =
-            entelechy_session::Session::runtime_for("cpu", entelechy_session::Limits::default())
-                .unwrap();
-        let mut session = entelechy_session::Session::open_in(store, scene, None, runtime);
-        let _ = session.sync();
-        let mut play = Play::new(zero_clock);
-        play.key(&mut session, "F10", true);
-        // 1440x900 @ 2x Retina passes physical pixels [2880, 1800] and scale 2.0.
-        let view = View {
-            window: [2880.0, 1800.0],
-            scale: 2.0,
-            rate: 0.0,
-            queued: 0,
-        };
-        assert!(matches!(play.frame(&mut session, view), Frame::Shown(_)));
-        let panel = play.panel().expect("F10 panel rendered");
-        assert!(
-            panel.width <= 2880,
-            "F10 panel width {} must fit inside physical 2880px Retina window",
-            panel.width
-        );
     }
 }

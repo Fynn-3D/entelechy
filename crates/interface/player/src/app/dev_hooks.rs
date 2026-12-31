@@ -58,10 +58,10 @@ pub(crate) struct DevHooks {
 
 fn attention_is_mutating(req: &Json) -> bool {
     req.get("mark").is_some()
+        || req.get("pin").and_then(Json::as_bool) == Some(true)
         || req.get("reply").is_some()
         || req.get("progress").is_some()
         || req.get("intent_status").is_some()
-        || req.get("clear_strokes").and_then(Json::as_bool) == Some(true)
 }
 
 fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
@@ -180,11 +180,10 @@ impl DevHooks {
             Target::Capsule { .. } => "capsule",
             Target::Scene(_) | Target::EmptyStage => "scene",
         };
-        let keep_hud = play.hud();
         let _ = play.confirm(session);
         let pending = self
             .stage
-            .spawn_load(target, Vec::new(), false, keep_hud, view, label)?;
+            .spawn_load(target, Vec::new(), false, view, label)?;
         let title = pending.title.clone();
 
         if let Some(superseded) = self.pending_open.take() {
@@ -193,7 +192,7 @@ impl DevHooks {
                 Err(json!({ "message": "superseded by another `open`" })),
             ));
         }
-        if let Ok((stage_session, mut stage_play)) = self.stage.open_placeholder(keep_hud) {
+        if let Ok((stage_session, mut stage_play)) = self.stage.open_placeholder() {
             let badge = self.stage.badge();
             let card = loading_card(&badge, &pending.title, &pending.progress);
             stage_play.set_stage_card(Some(card));
@@ -466,9 +465,7 @@ impl WindowHooks for DevHooks {
                             Err(json!({ "message": &why })),
                         ));
                     }
-                    let keep_hud = runner.play.hud();
-                    if let Ok((stage_session, stage_play)) = runner.hooks.stage.open_empty(keep_hud)
-                    {
+                    if let Ok((stage_session, stage_play)) = runner.hooks.stage.open_empty() {
                         runner.session = stage_session;
                         runner.play = stage_play;
                     }
@@ -1011,10 +1008,10 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
                 request,
             );
             if (request.get("mark").is_some()
+                || request.get("pin").and_then(Json::as_bool) == Some(true)
                 || request.get("reply").is_some()
                 || request.get("progress").is_some()
-                || request.get("intent_status").is_some()
-                || request.get("clear_strokes").and_then(Json::as_bool) == Some(true))
+                || request.get("intent_status").is_some())
                 && result.is_ok()
             {
                 self.0.play.wake();
@@ -1271,7 +1268,7 @@ output result <- view.result;
             listen_bound: None,
             show_while_building: false,
         };
-        let (session, mut play) = stage.open_empty(false).expect("empty session");
+        let (session, mut play) = stage.open_empty().expect("empty session");
         let mut hooks = DevHooks {
             stage,
             empty_stage: false,

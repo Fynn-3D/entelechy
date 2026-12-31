@@ -1,7 +1,6 @@
-//! The F10 frame data, rendered on the CPU with a 5x7 font into
-//! `0x00RRGGBB` pixels for a presenter to overlay: a line of the frame's
-//! times, then the nodes that kept the device busiest. Times come from the
-//! host's clock, and the device's own where it keeps one.
+//! Bare-metal software overlays rendered on the CPU with a 5x7 font into
+//! `0x00RRGGBB` pixels for boot/loading cards, fault banners, Multiverse tile
+//! labels, and the optional shared-attention reticle.
 
 mod stage_ui;
 mod stats;
@@ -11,7 +10,7 @@ mod tests;
 pub use stage_ui::{
     MultiverseTileBadge, StageCard, attention_pill, loading_card, multiverse_overlay, stage_card,
 };
-pub use stats::{HELD_FOR, Stats, flow};
+pub use stats::Stats;
 
 /// A glyph: seven rows of five bits, the high bit leftmost.
 type Glyph = [u8; 7];
@@ -212,25 +211,15 @@ pub struct Panel {
     pub origin: Option<(u32, u32)>,
 }
 
-/// Renders `text` at `scale` device pixels per font pixel, uppercase as
-/// lowercase; a character outside the font is a gap.
-pub fn panel(text: &str, scale: u32) -> Panel {
-    lines(&[text.to_owned()], scale)
-}
-
-/// Renders `texts`, a line each, one under another, as [`panel`] does.
+/// Renders `texts`, one line under another, at `scale` device pixels per font
+/// pixel (uppercase drawn as lowercase; a character outside the font is a gap).
 pub fn lines(texts: &[String], scale: u32) -> Panel {
-    lines_at_least(texts, scale, 0)
-}
-
-/// [`lines`], the panel at least `columns` wide.
-pub fn lines_at_least(texts: &[String], scale: u32, columns: usize) -> Panel {
     let scale = scale.max(1);
     let rows: Vec<Vec<char>> = texts
         .iter()
         .map(|text| text.chars().map(|c| c.to_ascii_lowercase()).collect())
         .collect();
-    let longest = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns) as u32;
+    let longest = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
     let width = (longest * CELL.0 + 1) * scale;
     let height = CELL.1 * scale * rows.len().max(1) as u32;
     let mut pixels = vec![PAPER; (width * height) as usize];

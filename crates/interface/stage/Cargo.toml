@@ -1,6 +1,6 @@
 [package]
 name = "entelechy-stage"
-description = "Hardware-independent interactive stage for Entelechy: Play viewport loop, input and gamepad mapping, shared attention and Atom Pen, and software HUD/Stage panels"
+description = "Hardware-independent interactive stage for Entelechy: Play viewport loop, input and gamepad mapping, shared human-AI attention, and boot/fault stage panels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

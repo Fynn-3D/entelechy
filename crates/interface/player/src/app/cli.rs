@@ -47,7 +47,6 @@ usage:
       may take as `window()`; --window opens the window at that logical size
       instead of the output's size times --scale. F5 resets state;
       F6 cycles the preview through the graph's nodes and back to the output;
-      F10 shows a line of frame data over the picture, naming the port shown.
       F8 holds the scene's time still or lets it run on; F9 steps it a
       frame (1/60 s) on, F7 a frame back. Frames go on while it is held,
       so the scene still takes the keys and pointer: what it draws from

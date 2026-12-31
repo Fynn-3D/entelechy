@@ -530,8 +530,7 @@ fn presenting_is_for_a_page() {
 }
 
 /// Play through the C ABI on a host without a GPU: a replay handed in as
-/// files plays to its end and says so, and each frame draws on the CPU,
-/// with the frame-data line once F10 asks.
+/// files plays to its end and says so, and each frame draws on the CPU.
 #[test]
 fn a_host_plays_a_replay_through_the_play() {
     // A count fed back frame to frame and a picture of it, and a replay
@@ -600,11 +599,7 @@ expect 1 1 = 0.5 0.5 0.25 0.02
         frames += 1;
     }
     assert!(said.contains("replay: ok (2 frames, 4 checks)"), "{said}");
-    // F10, and a CPU frame drawn with its line.
-    assert_eq!(
-        unsafe { entelechy_ffi::entelechy_play_key(session, c("F10").as_ptr(), 1) },
-        0
-    );
+    // CPU frame renders cleanly without any built-in F10 HUD overlay.
     assert_eq!(
         unsafe { entelechy_ffi::entelechy_play_frame(session, 400.0, 300.0, 1.0, 0.0) },
         0
@@ -613,8 +608,8 @@ expect 1 1 = 0.5 0.5 0.25 0.02
     assert!(!pixels.is_null());
     let frame = unsafe { std::slice::from_raw_parts(pixels, 400 * 300) };
     assert!(
-        frame[..400 * 9].contains(&0x00E0_E0E0),
-        "the line's ink in the top rows"
+        frame.iter().any(|&px| px != 0),
+        "CPU frame rendered scene pixels"
     );
     // Escape is the scene's: nothing to stop.
     assert_eq!(

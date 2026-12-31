@@ -130,11 +130,11 @@ fn the_keys_mean_what_they_mean_in_every_interface() {
     );
     assert_eq!(play.showing(&back.report, back.picture), "output view");
 
+    // F10 no longer toggles any built-in software HUD (telemetry lives in self-hosted Shells).
     assert!(play.panel().is_none());
     play.key(&mut session, "F10", true);
     shown(&mut play, &mut session);
-    let panel = play.panel().expect("F10 shows the line");
-    assert!(panel.width > 0 && panel.height > 0);
+    assert!(play.panel().is_none());
     // Tab and Escape are the scene's: neither previews nor stops.
     play.key(&mut session, "Tab", true);
     play.key(&mut session, "Escape", true);
@@ -370,16 +370,18 @@ kernel t.blank@1 { requires { field.write; } output result: Image; compute { ret
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The host's clock for the pause test: what it reads is set by the test,
-/// in thousandths of a second.
-static NOW: AtomicU64 = AtomicU64::new(0);
+// The host's clock for the pause test: what it reads is set by the test,
+// in thousandths of a second.
+thread_local! {
+    static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn set_now(seconds: f64) {
-    NOW.store((seconds * 1000.0).round() as u64, Ordering::Relaxed);
+    NOW.with(|c| c.set((seconds * 1000.0).round() as u64));
 }
 
 fn now() -> f64 {
-    NOW.load(Ordering::Relaxed) as f64 / 1000.0
+    NOW.with(|c| c.get()) as f64 / 1000.0
 }
 
 /// F8 holds the scene's time still and lets it run on from there; F9

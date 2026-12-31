@@ -499,7 +499,15 @@ impl ShellBridge {
             0.0
         };
         let req_snip = compact_wire_snippet(request, 96);
-        let rep_snip = compact_wire_snippet(response, 96);
+        let probe_snip = (op == "attention" && ok)
+            .then(|| {
+                serde_json::from_str::<Json>(response)
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(|r| r.get("probe")).cloned())
+                    .map(|p| compact_wire_snippet(&p.to_string(), 96))
+            })
+            .flatten();
+        let rep_snip = probe_snip.unwrap_or_else(|| compact_wire_snippet(response, 96));
         let coalesced = if let (Some(key), Some(last)) =
             (target_key.as_ref(), self.proto_log.back_mut())
             && last.origin == 0
@@ -583,9 +591,9 @@ impl ShellBridge {
 
         // Keep asynchronous GPU hardware timestamp clocking enabled on the
         // target world while the Shell overlay is visible so live profilers
-        // display real hardware GPU + CPU + wait + present breakdowns matching
-        // the native F10 HUD. Never toggle `self.session.set_clocked` because
-        // both sessions share the same `Warm` GPU backend.
+        // display real hardware GPU + CPU + wait + present breakdowns. Never
+        // toggle `self.session.set_clocked` because both sessions share the
+        // same `Warm` GPU backend.
         if let Some(play) = target_play.as_deref_mut() {
             if !play.always_clocked() {
                 play.set_always_clocked(target, true);

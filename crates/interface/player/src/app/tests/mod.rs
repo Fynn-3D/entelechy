@@ -39,7 +39,7 @@ fn empty_stage_renders_centered_logo_card_and_rests() {
         listen_bound: Some("127.0.0.1:7788".into()),
         show_while_building: false,
     };
-    let (mut session, mut play) = stage.open_empty(false).unwrap();
+    let (mut session, mut play) = stage.open_empty().unwrap();
     let view = entelechy_stage::View {
         window: [960.0, 540.0],
         scale: 2.0,
@@ -334,7 +334,6 @@ fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
             },
             vec![ExtraWorld::Capsule(cap2.display().to_string())],
             true,
-            false,
             view,
             None,
         )
@@ -389,7 +388,7 @@ fn placeholder_stage_renders_loading_card_without_compiling_empty_stage() {
         listen_bound: None,
         show_while_building: false,
     };
-    let (mut session, mut play) = stage.open_placeholder(false).unwrap();
+    let (mut session, mut play) = stage.open_placeholder().unwrap();
     assert!(
         session.graph().is_none(),
         "placeholder skips compiling EMPTY_STAGE void Kernel"
@@ -431,7 +430,7 @@ fn standalone_empty_stage_skips_compiling_void_kernel_and_rests() {
         listen_bound: None,
         show_while_building: false,
     };
-    let (mut session, mut play) = stage.open_empty(false).unwrap();
+    let (mut session, mut play) = stage.open_empty().unwrap();
     assert!(
         session.graph().is_none(),
         "standalone zero-arg empty stage skips compiling EMPTY_STAGE"

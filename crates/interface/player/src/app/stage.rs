@@ -79,12 +79,12 @@ impl StageEnv {
         }
     }
 
-    pub(crate) fn open_empty(&self, keep_hud: bool) -> Result<(Session, Play), String> {
+    pub(crate) fn open_empty(&self) -> Result<(Session, Play), String> {
         if !self.serve {
             // Standalone zero-arg empty stage renders the Living Seed card directly
             // via `present_blank`, skipping package directory scanning and
             // `EMPTY_STAGE` shader compilation entirely.
-            let (mut session, mut play) = self.open_placeholder(keep_hud)?;
+            let (mut session, mut play) = self.open_placeholder()?;
             session.give_clipboard(Box::new(SystemClipboard));
             play.set_stage_card(Some(self.empty_card(None)));
             return Ok((session, play));
@@ -109,9 +109,6 @@ impl StageEnv {
         let mut play = Play::new(clock);
         play.set_stage_card(Some(self.empty_card(None)));
         play.set_always_clocked(&mut session, true);
-        if keep_hud {
-            play.set_hud(&mut session, true);
-        }
         Ok((session, play))
     }
 
@@ -119,7 +116,7 @@ impl StageEnv {
     /// compiles on the background loader thread. Skips `EMPTY_STAGE` Kernel
     /// compilation and package directory scanning; `Play::frame` renders the
     /// active `loading_card` directly via `Frame::Wait`.
-    pub(crate) fn open_placeholder(&self, keep_hud: bool) -> Result<(Session, Play), String> {
+    pub(crate) fn open_placeholder(&self) -> Result<(Session, Play), String> {
         let mut session_options = self.base_options.clone();
         session_options.library = None;
         session_options.overrides = Default::default();
@@ -135,9 +132,6 @@ impl StageEnv {
         let mut play = Play::new(clock);
         if self.serve {
             play.set_always_clocked(&mut session, true);
-        }
-        if keep_hud {
-            play.set_hud(&mut session, true);
         }
         Ok((session, play))
     }
@@ -293,7 +287,6 @@ impl StageEnv {
         extra_worlds: Vec<ExtraWorld>,
         title: String,
         from_cli: bool,
-        keep_hud: bool,
         warm_view: View,
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
@@ -469,9 +462,6 @@ impl StageEnv {
                     if serve {
                         play.set_always_clocked(&mut session, true);
                     }
-                    if keep_hud {
-                        play.set_hud(&mut session, true);
-                    }
                     if session.stage_is_active() {
                         let st = session.stage_status();
                         play.say(format!(
@@ -515,7 +505,6 @@ impl StageEnv {
         target: Target,
         extra_worlds: Vec<ExtraWorld>,
         from_cli: bool,
-        keep_hud: bool,
         warm_view: View,
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
@@ -530,7 +519,6 @@ impl StageEnv {
                 extra_worlds,
                 title,
                 from_cli,
-                keep_hud,
                 warm_view,
                 label,
             );
@@ -592,9 +580,6 @@ impl StageEnv {
                 session.set_background(true);
                 if serve {
                     play.set_always_clocked(&mut session, true);
-                }
-                if keep_hud {
-                    play.set_hud(&mut session, true);
                 }
                 if let Some(replay) = &replay_to_run {
                     play.replay(replay, &mut session);

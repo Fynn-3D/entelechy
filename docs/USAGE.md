@@ -249,9 +249,10 @@ pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
 Start Enter, Select Escape. F11 (or Alt+Enter) toggles native borderless
 fullscreen. Hotkeys F2/F3 (Multiverse stage),
-F4 (Atom Pen), F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
-available directly on the keyboard and in `SESSION`. Every other key is the
-scene's.
+F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
+available directly on the keyboard; F12 toggles a mounted `--shell` overlay
+(Cmd/Ctrl+Z/Y/S/P route to an active Shell, e.g. toggling `proto`'s Pixel Atom
+Pen). Every other key is the scene's.
 
 ## Post-Quantum World Capsules and Attestations
 

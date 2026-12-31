@@ -129,7 +129,6 @@ impl BootHooks<DevHooks> for PlayerBoot {
                             initial_target,
                             options.extra_worlds,
                             true,
-                            false,
                             initial_view,
                             None,
                         )?;
@@ -138,12 +137,12 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     }
 
                     let (session, play) = if let Some(pending) = &loading {
-                        let (session, mut play) = stage.open_placeholder(false)?;
+                        let (session, mut play) = stage.open_placeholder()?;
                         let card = loading_card(&stage.badge(), &pending.title, &pending.progress);
                         play.set_stage_card(Some(card));
                         (session, play)
                     } else {
-                        stage.open_empty(false)?
+                        stage.open_empty()?
                     };
 
                     let shell = if let Some(shell_path) = options.shell {

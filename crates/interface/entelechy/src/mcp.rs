@@ -962,7 +962,7 @@ impl LocalMcpHost {
         poll_args.remove("crop");
         poll_args.remove("probe");
         poll_args.remove("nodes");
-        poll_args.remove("clear_strokes");
+        poll_args.remove("pin");
         poll_args.remove("mark");
         poll_args.remove("intent_id");
         poll_args.remove("intent_status");
