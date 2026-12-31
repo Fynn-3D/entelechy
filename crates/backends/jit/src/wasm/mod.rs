@@ -39,12 +39,14 @@ unsafe fn unload(_: *const u32, _: u32) {}
 
 /// A loaded module: the entry, an optional 4-wide `v128` SIMD entry for
 /// `Mode::Map`, a scan's `init`, and a reduction's `merge` as table indices,
-/// plus the slot and constant-table memory, which lives as long as the code.
+/// plus the immutable constant-table memory (which lives as long as the code)
+/// and the per-thread mutable scratch byte size bound into `Ctx::scratch`.
 pub struct Compiled {
     pub entry: usize,
     pub entry_simd: Option<usize>,
     pub init: Option<usize>,
     pub merge: Option<usize>,
+    pub scratch_bytes: usize,
     slots: Vec<u32>,
     _frame: Vec<u64>,
 }
@@ -58,7 +60,8 @@ impl Drop for Compiled {
 
 struct Encoded {
     bytes: Vec<u8>,
-    frame_bytes: u32,
+    rodata_bytes: u32,
+    scratch_bytes: usize,
     tables: Vec<(u32, Vec<u32>)>,
     has_simd: bool,
     has_init: bool,
@@ -70,6 +73,28 @@ struct Encoded {
 /// `Mode::Map` Kernel, appends 4-wide `v128` SPMD SIMD helpers and exports the
 /// SIMD entry point as `"1"`.
 fn encode_module(module: &Validated, allow_simd: bool) -> Result<Encoded, String> {
+    const MAX_WASM_OPT_SLOTS: usize = 4096;
+    let cpu_module;
+    let module =
+        if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
+            let opt = entelechy_ir::optimize_for_cpu((**module).clone());
+            match entelechy_ir::validate(opt) {
+                Ok(validated)
+                    if crate::frame::bound(&validated) <= crate::frame::MAX_FRAME_BYTES
+                        && validated.entry.slot_count() <= MAX_WASM_OPT_SLOTS
+                        && validated
+                            .functions
+                            .iter()
+                            .all(|f| f.slot_count() <= MAX_WASM_OPT_SLOTS) =>
+                {
+                    cpu_module = validated;
+                    &cpu_module
+                }
+                _ => module,
+            }
+        } else {
+            module
+        };
     for port in module
         .manifest
         .inputs
@@ -205,7 +230,8 @@ fn encode_module(module: &Validated, allow_simd: bool) -> Result<Encoded, String
     .encode();
     Ok(Encoded {
         bytes,
-        frame_bytes: shared.frame,
+        rodata_bytes: shared.rodata,
+        scratch_bytes: shared.scratch as usize,
         tables: shared.tables,
         has_simd,
         has_init,
@@ -226,8 +252,8 @@ pub fn bytes(module: &Validated) -> Result<Vec<u8>, String> {
 }
 
 fn load_encoded(encoded: Encoded) -> Result<Compiled, String> {
-    // The slots and the constant tables, in the Kernel's own memory.
-    let mut frame = vec![0u64; (encoded.frame_bytes as usize).div_ceil(8).max(1)];
+    // Immutable constant tables, kept read-only in the Kernel's own memory.
+    let mut frame = vec![0u64; (encoded.rodata_bytes as usize).div_ceil(8).max(1)];
     for (offset, words) in &encoded.tables {
         for (k, word) in words.iter().enumerate() {
             let at = *offset as usize / 4 + k;
@@ -263,6 +289,7 @@ fn load_encoded(encoded: Encoded) -> Result<Compiled, String> {
         entry_simd,
         init,
         merge,
+        scratch_bytes: encoded.scratch_bytes,
         slots,
         _frame: frame,
     })

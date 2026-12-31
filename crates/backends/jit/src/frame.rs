@@ -33,7 +33,6 @@ pub struct Measured {
 /// twice (held and spilled) and the words of each array subscripted from
 /// a stack slot. A function calls only those before it, so no chain
 /// returns to a function already on it.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn bound(module: &Module) -> usize {
     deepest(module, None).iter().map(|frame| frame.bytes).sum()
 }

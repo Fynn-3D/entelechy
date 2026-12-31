@@ -22,9 +22,10 @@ use entelechy_ir::{
 use super::encode::{Body, Signature, Val, signed, unsigned};
 use super::translate::Shared;
 use crate::analysis::{
-    RowInvariantPlan, SignedDivMagic, collect_called_fns, collect_constants,
+    RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns, collect_constants,
     collect_global_safe_ints, collect_mask_bools, collect_row_invariant, collect_stencil_2d,
-    collect_types, collect_uniform_vals, pure_row_inv_functions, signed_div_magic,
+    collect_types, collect_uniform_vals, port_encoding, pure_row_inv_functions,
+    scalar_if_is_select_safe, signed_div_magic,
 };
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::offsets;
@@ -172,6 +173,7 @@ const F32X4_MIN: u32 = 232;
 const F32X4_MAX: u32 = 233;
 
 const I32X4_TRUNC_SAT_F32X4_S: u32 = 248;
+const I32X4_TRUNC_SAT_F32X4_U: u32 = 249;
 const F32X4_CONVERT_I32X4_S: u32 = 250;
 const F32X4_CONVERT_I32X4_U: u32 = 251;
 
@@ -441,13 +443,17 @@ fn check_block(
             Op::Sample(input) | Op::At(input, _) | Op::Part { input, .. } => {
                 meta.read_inputs.insert(*input);
             }
-            Op::AtLinear(input, _) => {
+            Op::AtLinear(input, position) => {
                 meta.read_inputs.insert(*input);
                 let words = module.manifest.inputs[*input as usize]
                     .ty
                     .schema
                     .value_words();
-                meta.max_linear_words = meta.max_linear_words.max(words);
+                let enc = port_encoding(module, *input);
+                let pos_ty = meta.types[position.0 as usize];
+                if !can_inline_linear(enc, pos_ty, inst.ty, words) {
+                    meta.max_linear_words = meta.max_linear_words.max(words);
+                }
             }
             Op::Subscript(array, _) => {
                 if let Some(words) = constants.get(&array.0) {
@@ -569,12 +575,13 @@ struct Sfx<'a> {
     num_params: u32,
     locals: Vec<Val>,
 
-    ctx: u32,        // i32
-    views_ptr: u32,  // i32
-    params_ptr: u32, // i32
-    active: u32,     // v128
-    trap: u32,       // v128
-    work: u32,       // v128
+    ctx: u32,         // i32
+    views_ptr: u32,   // i32
+    params_ptr: u32,  // i32
+    scratch_ptr: u32, // i32
+    active: u32,      // v128
+    trap: u32,        // v128
+    work: u32,        // v128
     any_trap: bool,
     counts_work: bool,
     predicated: bool,
@@ -593,7 +600,7 @@ struct Sfx<'a> {
     ones_v: u32,   // v128 = [1; 4]
     all_ones: u32, // v128 = [-1; 4]
 
-    // Scratch memory offsets in `frame` global
+    // Per-thread mutable scratch offsets in `ctx.scratch`
     math_a_off: u32,     // 16 B
     math_b_off: u32,     // 16 B
     call_trap_off: u32,  // 16 B
@@ -632,31 +639,31 @@ fn emit_simd_function(
         .unwrap_or(1)
         .max(1);
 
-    let math_a_off = shared.reserve(16);
-    let math_b_off = shared.reserve(16);
-    let call_trap_off = shared.reserve(16);
-    let call_work_off = shared.reserve(16);
-    let call_ret_off = shared.reserve((max_ret_lanes as u32) * 16);
+    let math_a_off = shared.reserve_scratch(16);
+    let math_b_off = shared.reserve_scratch(16);
+    let call_trap_off = shared.reserve_scratch(16);
+    let call_work_off = shared.reserve_scratch(16);
+    let call_ret_off = shared.reserve_scratch((max_ret_lanes as u32) * 16);
     let linear_tmp_off = if meta.max_linear_words > 0 {
-        shared.reserve((meta.max_linear_words as u32) * 4)
+        shared.reserve_scratch((meta.max_linear_words as u32) * 4)
     } else {
         math_a_off
     };
     let subscript_off = if meta.max_subscript_lanes > 0 {
-        shared.reserve((meta.max_subscript_lanes as u32) * 16)
+        shared.reserve_scratch((meta.max_subscript_lanes as u32) * 16)
     } else {
         math_a_off
     };
 
     let mut const_table_offsets = HashMap::new();
     for (&id, tbl) in &meta.const_tables {
-        let off = shared.reserve((tbl.words.len() as u32) * 4);
+        let off = shared.reserve_rodata((tbl.words.len() as u32) * 4);
         shared.tables.push((off, tbl.words.clone()));
         const_table_offsets.insert(id, off);
     }
     let mut const_array_offsets = HashMap::new();
     for (&id, words) in &meta.const_arrays {
-        let off = shared.reserve((words.len() as u32) * 4);
+        let off = shared.reserve_rodata((words.len() as u32) * 4);
         shared.tables.push((off, words.clone()));
         const_array_offsets.insert(id, off);
     }
@@ -693,6 +700,7 @@ fn emit_simd_function(
         ctx: 0,
         views_ptr: 0,
         params_ptr: 0,
+        scratch_ptr: 0,
         active: 0,
         trap: 0,
         work: 0,
@@ -729,6 +737,7 @@ fn emit_simd_function(
     // Core constant & state locals.
     sfx.views_ptr = sfx.local(Val::I32);
     sfx.params_ptr = sfx.local(Val::I32);
+    sfx.scratch_ptr = sfx.local(Val::I32);
     sfx.zero_v = sfx.local(Val::V128);
     sfx.ones_v = sfx.local(Val::V128);
     sfx.all_ones = sfx.local(Val::V128);
@@ -744,13 +753,16 @@ fn emit_simd_function(
     sfx.v128_const_u32x4([u32::MAX; 4]);
     sfx.local_set(sfx.all_ones);
 
-    // Load ctx.views & ctx.params.
+    // Load ctx.views, ctx.params & ctx.scratch.
     sfx.local_get(sfx.ctx);
     sfx.i32_load(offsets::VIEWS as u32);
     sfx.local_set(sfx.views_ptr);
     sfx.local_get(sfx.ctx);
     sfx.i32_load(offsets::PARAMS as u32);
     sfx.local_set(sfx.params_ptr);
+    sfx.local_get(sfx.ctx);
+    sfx.i32_load(offsets::SCRATCH as u32);
+    sfx.local_set(sfx.scratch_ptr);
 
     if is_entry {
         // Params: 0=ctx, 1=x0, 2=y, 3=z, 4=count, 5=out0
@@ -1228,9 +1240,19 @@ impl Sfx<'_> {
         dst
     }
 
+    /// Address of an immutable rodata table in the `"frame"` global.
     fn push_frame_addr(&mut self, offset: u32) {
         self.byte(GLOBAL_GET);
         self.uleb(0);
+        if offset != 0 {
+            self.i32_const(offset as i32);
+            self.byte(I32_ADD);
+        }
+    }
+
+    /// Address of a per-thread mutable scratch slot in `ctx.scratch`.
+    fn push_scratch_addr(&mut self, offset: u32) {
+        self.local_get(self.scratch_ptr);
         if offset != 0 {
             self.i32_const(offset as i32);
             self.byte(I32_ADD);
@@ -2274,12 +2296,12 @@ impl Sfx<'_> {
             self.simd_op(F32X4_SPLAT);
             self.local_set(dst);
         } else {
-            self.push_frame_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_a_off);
             self.local_get(v);
             self.v128_store(0);
-            self.push_frame_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_a_off);
             self.helper_call(batch_name, &[Val::I32], None);
-            self.push_frame_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_a_off);
             self.v128_load(0);
             self.local_set(dst);
         }
@@ -2304,16 +2326,16 @@ impl Sfx<'_> {
             self.simd_op(F32X4_SPLAT);
             self.local_set(dst);
         } else {
-            self.push_frame_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_a_off);
             self.local_get(a);
             self.v128_store(0);
-            self.push_frame_addr(self.math_b_off);
+            self.push_scratch_addr(self.math_b_off);
             self.local_get(b);
             self.v128_store(0);
-            self.push_frame_addr(self.math_a_off);
-            self.push_frame_addr(self.math_b_off);
+            self.push_scratch_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_b_off);
             self.helper_call(batch_name, &[Val::I32, Val::I32], None);
-            self.push_frame_addr(self.math_a_off);
+            self.push_scratch_addr(self.math_a_off);
             self.v128_load(0);
             self.local_set(dst);
         }
@@ -3352,6 +3374,206 @@ impl Sfx<'_> {
         n: usize,
         kinds: &[Scalar],
     ) -> Vec<u32> {
+        let has_bool = kinds.contains(&Scalar::Bool);
+
+        // Fast path: 4-word wide elements (Vec4 / IVec4 / RGBA32F) via 4x `v128.load` + 4x4 transpose.
+        if enc == Encoding::Word && n == 4 {
+            let mut pix = [0u32; 4];
+            let ptr = self.local(Val::I32);
+            for (lane, slot) in pix.iter_mut().enumerate() {
+                self.local_get(v.words);
+                self.local_get(idx_v);
+                self.simd_op_lane(I32X4_EXTRACT_LANE, lane as u8);
+                self.local_get(v.element);
+                self.byte(I32_MUL);
+                self.byte(I32_ADD);
+                if byte_off != 0 {
+                    self.i32_const(byte_off as i32);
+                    self.byte(I32_ADD);
+                }
+                self.local_set(ptr);
+                let p = self.local(Val::V128);
+                self.local_get(ptr);
+                self.v128_load(0);
+                self.local_set(p);
+                *slot = p;
+            }
+            let t0 = self.shuffle(
+                pix[0],
+                pix[1],
+                [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23],
+            );
+            let t1 = self.shuffle(
+                pix[0],
+                pix[1],
+                [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31],
+            );
+            let t2 = self.shuffle(
+                pix[2],
+                pix[3],
+                [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23],
+            );
+            let t3 = self.shuffle(
+                pix[2],
+                pix[3],
+                [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31],
+            );
+            let c0 = self.shuffle(
+                t0,
+                t2,
+                [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23],
+            );
+            let c1 = self.shuffle(
+                t0,
+                t2,
+                [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31],
+            );
+            let c2 = self.shuffle(
+                t1,
+                t3,
+                [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23],
+            );
+            let c3 = self.shuffle(
+                t1,
+                t3,
+                [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31],
+            );
+            return vec![c0, c1, c2, c3];
+        }
+
+        // Fast path: 2-word wide elements (Vec2 / IVec2) via 4x `v128.load64_zero` + 2x2 transpose.
+        if enc == Encoding::Word && n == 2 {
+            let mut pix = [0u32; 4];
+            let ptr = self.local(Val::I32);
+            for (lane, slot) in pix.iter_mut().enumerate() {
+                self.local_get(v.words);
+                self.local_get(idx_v);
+                self.simd_op_lane(I32X4_EXTRACT_LANE, lane as u8);
+                self.local_get(v.element);
+                self.byte(I32_MUL);
+                self.byte(I32_ADD);
+                if byte_off != 0 {
+                    self.i32_const(byte_off as i32);
+                    self.byte(I32_ADD);
+                }
+                self.local_set(ptr);
+                let p = self.local(Val::V128);
+                self.local_get(ptr);
+                self.v128_load_align0(V128_LOAD64_ZERO, 0);
+                self.local_set(p);
+                *slot = p;
+            }
+            let q0 = self.shuffle(
+                pix[0],
+                pix[1],
+                [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23],
+            );
+            let q1 = self.shuffle(
+                pix[2],
+                pix[3],
+                [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23],
+            );
+            let c0 = self.shuffle(
+                q0,
+                q1,
+                [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23],
+            );
+            let c1 = self.shuffle(
+                q0,
+                q1,
+                [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31],
+            );
+            return vec![c0, c1];
+        }
+
+        // Fast path: RGBA8 (`Unorm8`, 4 channels) via 4x packed `i32.load` + SIMD byte deinterleave.
+        if enc == Encoding::Unorm8 && n == 4 && !has_bool {
+            let packed = self.local(Val::V128);
+            let ptr = self.local(Val::I32);
+            for lane in 0..4u8 {
+                self.local_get(v.words);
+                self.local_get(idx_v);
+                self.simd_op_lane(I32X4_EXTRACT_LANE, lane);
+                self.local_get(v.element);
+                self.byte(I32_MUL);
+                self.byte(I32_ADD);
+                if byte_off != 0 {
+                    self.i32_const(byte_off as i32);
+                    self.byte(I32_ADD);
+                }
+                self.local_set(ptr);
+                if lane == 0 {
+                    self.local_get(ptr);
+                    self.v128_load_align0(V128_LOAD32_ZERO, 0);
+                } else {
+                    self.local_get(packed);
+                    self.local_get(ptr);
+                    self.byte(I32_LOAD);
+                    self.uleb(0);
+                    self.uleb(0);
+                    self.simd_op_lane(I32X4_REPLACE_LANE, lane);
+                }
+                self.local_set(packed);
+            }
+            let scale = self.v128_splat_const(encoding::UNORM8.to_bits());
+            let mut out = Vec::with_capacity(4);
+            for k in 0..4u8 {
+                let bytes = self.shuffle(
+                    packed,
+                    self.zero_v,
+                    [
+                        k,
+                        16,
+                        16,
+                        16,
+                        4 + k,
+                        16,
+                        16,
+                        16,
+                        8 + k,
+                        16,
+                        16,
+                        16,
+                        12 + k,
+                        16,
+                        16,
+                        16,
+                    ],
+                );
+                let flt = self.v_un(bytes, F32X4_CONVERT_I32X4_U);
+                out.push(self.v_bin(flt, scale, F32X4_MUL));
+            }
+            return out;
+        }
+
+        // Fast path: single-channel R8 (`Unorm8`, 1 channel) via 4x `i32.load8_u` + 1 SIMD convert/mul.
+        if enc == Encoding::Unorm8 && n == 1 && !has_bool {
+            let acc = self.local(Val::V128);
+            self.local_get(self.zero_v);
+            self.local_set(acc);
+            for lane in 0..4u8 {
+                self.local_get(acc);
+                self.local_get(v.words);
+                self.local_get(idx_v);
+                self.simd_op_lane(I32X4_EXTRACT_LANE, lane);
+                self.local_get(v.element);
+                self.byte(I32_MUL);
+                self.byte(I32_ADD);
+                if byte_off != 0 {
+                    self.i32_const(byte_off as i32);
+                    self.byte(I32_ADD);
+                }
+                self.byte(I32_LOAD8_U);
+                self.uleb(0);
+                self.uleb(0);
+                self.simd_op_lane(I32X4_REPLACE_LANE, lane);
+                self.local_set(acc);
+            }
+            let scale = self.v128_splat_const(encoding::UNORM8.to_bits());
+            let flt = self.v_un(acc, F32X4_CONVERT_I32X4_U);
+            return vec![self.v_bin(flt, scale, F32X4_MUL)];
+        }
+
         let out: Vec<u32> = (0..n).map(|_| self.local(Val::V128)).collect();
         for &d in &out {
             self.local_get(self.zero_v);
@@ -3382,10 +3604,163 @@ impl Sfx<'_> {
         out
     }
 
+    /// Computes `(lower_u32x4, upper_u32x4, weight_f32x4)` matching
+    /// [`entelechy_rules::linear_axis`] bit-for-bit across all 4 SIMD lanes.
+    fn emit_linear_axis(&mut self, val: u32, last_scalar: u32) -> (u32, u32, u32) {
+        let half = self.v128_splat_const(0.5f32.to_bits());
+        let one_f = self.v128_splat_const(1.0f32.to_bits());
+        let last_v = self.local(Val::V128);
+        self.local_get(last_scalar);
+        self.simd_op(I32X4_SPLAT);
+        self.local_set(last_v);
+
+        let is_ord = self.v_bin(val, val, F32X4_EQ);
+        let shifted = self.v_bin(val, half, F32X4_SUB);
+        let t = self.v_bitselect(shifted, self.zero_v, is_ord);
+        let fl = self.v_un(t, F32X4_FLOOR);
+        let trunc_u = self.v_un(fl, I32X4_TRUNC_SAT_F32X4_U);
+        let lower = self.v_bin(trunc_u, last_v, I32X4_MIN_U);
+        let plus1 = self.v_bin(lower, self.ones_v, I32X4_ADD);
+        let upper = self.v_bin(plus1, last_v, I32X4_MIN_U);
+        let diff = self.v_bin(t, fl, F32X4_SUB);
+        let ge_zero = self.v_bin(diff, self.zero_v, F32X4_MAX);
+        let clamped = self.v_bin(ge_zero, one_f, F32X4_MIN);
+        let lt_zero = self.v_bin(t, self.zero_v, F32X4_LT);
+        let weight = self.v_bitselect(self.zero_v, clamped, lt_zero);
+        (lower, upper, weight)
+    }
+
+    fn emit_linear_corner(
+        &mut self,
+        v: SettledView,
+        enc: Encoding,
+        idx_v: u32,
+        weight_v: u32,
+        sums: &[u32],
+        is_uniform: bool,
+    ) {
+        let nz = self.v_bin(weight_v, self.zero_v, F32X4_NE);
+        self.local_get(nz);
+        self.simd_op(V128_ANY_TRUE);
+        self.byte(IF);
+        self.byte(0x40);
+        let tex = if is_uniform {
+            self.emit_load_uniform_element(v, enc, idx_v, 0, sums.len(), &[])
+        } else {
+            self.emit_gather_elements(v, enc, idx_v, 0, sums.len(), &[])
+        };
+        for (&sum, t) in sums.iter().zip(tex) {
+            let prod = self.v_bin(t, weight_v, F32X4_MUL);
+            let added = self.v_bin(sum, prod, F32X4_ADD);
+            let next = self.v_bitselect(added, sum, nz);
+            self.local_get(next);
+            self.local_set(sum);
+        }
+        self.byte(END);
+    }
+
     fn emit_at_linear(&mut self, ty: Type, input: u32, position: ValueId) -> Vec<u32> {
         let pos_ty = self.types[position.0 as usize];
         let pv = self.values[position.0 as usize].clone();
         let n = layout::lanes(self.module, ty).len();
+        let enc = port_encoding(self.module, input);
+        let is_uniform = self.uniform[position.0 as usize];
+
+        if can_inline_linear(enc, pos_ty, ty, n)
+            && let Some(v) = self.views[input as usize]
+        {
+            let one_f = self.v128_splat_const(1.0f32.to_bits());
+            let (x0, x1, fx) = self.emit_linear_axis(pv[0], v.last_x);
+            let omx = self.v_bin(one_f, fx, F32X4_SUB);
+            let sums: Vec<u32> = (0..n).map(|_| self.local(Val::V128)).collect();
+            for &s in &sums {
+                self.local_get(self.zero_v);
+                self.local_set(s);
+            }
+            match pos_ty {
+                Type::Float => {
+                    self.emit_linear_corner(v, enc, x0, omx, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, x1, fx, &sums, is_uniform);
+                }
+                Type::Vec2 => {
+                    let (y0, y1, fy) = self.emit_linear_axis(pv[1], v.last_y);
+                    let omy = self.v_bin(one_f, fy, F32X4_SUB);
+                    let w_v = self.local(Val::V128);
+                    self.local_get(v.width);
+                    self.simd_op(I32X4_SPLAT);
+                    self.local_set(w_v);
+                    let row0 = self.v_bin(y0, w_v, I32X4_MUL);
+                    let row1 = self.v_bin(y1, w_v, I32X4_MUL);
+                    let idx00 = self.v_bin(row0, x0, I32X4_ADD);
+                    let idx10 = self.v_bin(row0, x1, I32X4_ADD);
+                    let idx01 = self.v_bin(row1, x0, I32X4_ADD);
+                    let idx11 = self.v_bin(row1, x1, I32X4_ADD);
+                    let w00 = self.v_bin(omx, omy, F32X4_MUL);
+                    let w10 = self.v_bin(fx, omy, F32X4_MUL);
+                    let w01 = self.v_bin(omx, fy, F32X4_MUL);
+                    let w11 = self.v_bin(fx, fy, F32X4_MUL);
+                    self.emit_linear_corner(v, enc, idx00, w00, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, idx10, w10, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, idx01, w01, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, idx11, w11, &sums, is_uniform);
+                }
+                Type::Vec3 => {
+                    let (y0, y1, fy) = self.emit_linear_axis(pv[1], v.last_y);
+                    let omy = self.v_bin(one_f, fy, F32X4_SUB);
+                    let (z0, z1, fz) = self.emit_linear_axis(pv[2], v.last_z);
+                    let omz = self.v_bin(one_f, fz, F32X4_SUB);
+                    let w_v = self.local(Val::V128);
+                    self.local_get(v.width);
+                    self.simd_op(I32X4_SPLAT);
+                    self.local_set(w_v);
+                    let h_v = self.local(Val::V128);
+                    self.local_get(v.height);
+                    self.simd_op(I32X4_SPLAT);
+                    self.local_set(h_v);
+                    let z0h = self.v_bin(z0, h_v, I32X4_MUL);
+                    let z1h = self.v_bin(z1, h_v, I32X4_MUL);
+                    let z0y0 = self.v_bin(z0h, y0, I32X4_ADD);
+                    let z0y1 = self.v_bin(z0h, y1, I32X4_ADD);
+                    let z1y0 = self.v_bin(z1h, y0, I32X4_ADD);
+                    let z1y1 = self.v_bin(z1h, y1, I32X4_ADD);
+                    let r00 = self.v_bin(z0y0, w_v, I32X4_MUL);
+                    let r10 = self.v_bin(z0y1, w_v, I32X4_MUL);
+                    let r01 = self.v_bin(z1y0, w_v, I32X4_MUL);
+                    let r11 = self.v_bin(z1y1, w_v, I32X4_MUL);
+                    let w00 = self.v_bin(omx, omy, F32X4_MUL);
+                    let w10 = self.v_bin(fx, omy, F32X4_MUL);
+                    let w01 = self.v_bin(omx, fy, F32X4_MUL);
+                    let w11 = self.v_bin(fx, fy, F32X4_MUL);
+                    let i000 = self.v_bin(r00, x0, I32X4_ADD);
+                    let i100 = self.v_bin(r00, x1, I32X4_ADD);
+                    let i010 = self.v_bin(r10, x0, I32X4_ADD);
+                    let i110 = self.v_bin(r10, x1, I32X4_ADD);
+                    let i001 = self.v_bin(r01, x0, I32X4_ADD);
+                    let i101 = self.v_bin(r01, x1, I32X4_ADD);
+                    let i011 = self.v_bin(r11, x0, I32X4_ADD);
+                    let i111 = self.v_bin(r11, x1, I32X4_ADD);
+                    let w000 = self.v_bin(w00, omz, F32X4_MUL);
+                    let w100 = self.v_bin(w10, omz, F32X4_MUL);
+                    let w010 = self.v_bin(w01, omz, F32X4_MUL);
+                    let w110 = self.v_bin(w11, omz, F32X4_MUL);
+                    let w001 = self.v_bin(w00, fz, F32X4_MUL);
+                    let w101 = self.v_bin(w10, fz, F32X4_MUL);
+                    let w011 = self.v_bin(w01, fz, F32X4_MUL);
+                    let w111 = self.v_bin(w11, fz, F32X4_MUL);
+                    self.emit_linear_corner(v, enc, i000, w000, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i100, w100, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i010, w010, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i110, w110, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i001, w001, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i101, w101, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i011, w011, &sums, is_uniform);
+                    self.emit_linear_corner(v, enc, i111, w111, &sums, is_uniform);
+                }
+                _ => unreachable!("guarded by can_inline_linear"),
+            }
+            return sums;
+        }
+
         let half = self.v128_splat_const(0.5f32.to_bits());
         let px = pv[0];
         let py = if pos_ty == Type::Float { half } else { pv[1] };
@@ -3400,7 +3775,7 @@ impl Sfx<'_> {
             s.simd_op_lane(F32X4_EXTRACT_LANE, lane);
             s.local_get(pz);
             s.simd_op_lane(F32X4_EXTRACT_LANE, lane);
-            s.push_frame_addr(s.linear_tmp_off);
+            s.push_scratch_addr(s.linear_tmp_off);
             s.helper_call(
                 "entelechy_jit_linear",
                 &[Val::I32, Val::I32, Val::F32, Val::F32, Val::F32, Val::I32],
@@ -3408,12 +3783,12 @@ impl Sfx<'_> {
             );
         };
 
-        if self.uniform[position.0 as usize] {
+        if is_uniform {
             call_one(self, 0);
             (0..n)
                 .map(|k| {
                     let dst = self.local(Val::V128);
-                    self.push_frame_addr(self.linear_tmp_off);
+                    self.push_scratch_addr(self.linear_tmp_off);
                     self.v128_load_align0(V128_LOAD32_SPLAT, (k * 4) as u32);
                     self.local_set(dst);
                     dst
@@ -3429,7 +3804,7 @@ impl Sfx<'_> {
                 call_one(self, lane);
                 for (k, &d) in out.iter().enumerate() {
                     self.local_get(d);
-                    self.push_frame_addr(self.linear_tmp_off);
+                    self.push_scratch_addr(self.linear_tmp_off);
                     self.i32_load((k * 4) as u32);
                     self.simd_op_lane(I32X4_REPLACE_LANE, lane);
                     self.local_set(d);
@@ -3503,7 +3878,7 @@ impl Sfx<'_> {
         // Dynamic array: store all v128 lanes to `subscript_off` (SoA layout: `lane_k` at `k*16 + lane*4`).
         let arr_vecs = self.values[array.0 as usize].clone();
         for (k, &v) in arr_vecs.iter().enumerate() {
-            self.push_frame_addr(self.subscript_off);
+            self.push_scratch_addr(self.subscript_off);
             self.local_get(v);
             self.v128_store((k * 16) as u32);
         }
@@ -3515,7 +3890,7 @@ impl Sfx<'_> {
         let base_slot = self.local(Val::I32);
         for lane in 0..4u8 {
             // Element `e`, field `k`, SIMD lane `lane` lives at `subscript_off + (e * elem_lanes + k) * 16 + lane * 4`.
-            self.push_frame_addr(self.subscript_off);
+            self.push_scratch_addr(self.subscript_off);
             self.local_get(clamped);
             self.simd_op_lane(I32X4_EXTRACT_LANE, lane);
             self.i32_const((elem_lanes * 16) as i32);
@@ -3544,12 +3919,12 @@ impl Sfx<'_> {
     fn emit_call(&mut self, id: ValueId, ty: Type, callee: usize, args: &[ValueId]) -> Vec<u32> {
         let fn_idx = self.vfn_indices[callee].expect("SIMD helper compiled");
         if self.any_trap {
-            self.push_frame_addr(self.call_trap_off);
+            self.push_scratch_addr(self.call_trap_off);
             self.local_get(self.trap);
             self.v128_store(0);
         }
         if self.counts_work {
-            self.push_frame_addr(self.call_work_off);
+            self.push_scratch_addr(self.call_work_off);
             self.local_get(self.work);
             self.v128_store(0);
         }
@@ -3557,9 +3932,9 @@ impl Sfx<'_> {
         // Push args: (ctx, active, trap_ptr, work_ptr, ret_ptr, arg_lanes...)
         self.local_get(self.ctx);
         self.local_get(self.active);
-        self.push_frame_addr(self.call_trap_off);
-        self.push_frame_addr(self.call_work_off);
-        self.push_frame_addr(self.call_ret_off);
+        self.push_scratch_addr(self.call_trap_off);
+        self.push_scratch_addr(self.call_work_off);
+        self.push_scratch_addr(self.call_ret_off);
         for &a in args {
             let aty = self.types[a.0 as usize];
             let av = self.values[a.0 as usize].clone();
@@ -3576,12 +3951,12 @@ impl Sfx<'_> {
         self.uleb(fn_idx);
 
         if self.any_trap {
-            self.push_frame_addr(self.call_trap_off);
+            self.push_scratch_addr(self.call_trap_off);
             self.v128_load(0);
             self.local_set(self.trap);
         }
         if self.counts_work {
-            self.push_frame_addr(self.call_work_off);
+            self.push_scratch_addr(self.call_work_off);
             self.v128_load(0);
             self.local_set(self.work);
         }
@@ -3590,7 +3965,7 @@ impl Sfx<'_> {
         let mut out = Vec::with_capacity(n);
         for k in 0..n {
             let dst = self.local(Val::V128);
-            self.push_frame_addr(self.call_ret_off);
+            self.push_scratch_addr(self.call_ret_off);
             self.v128_load((k * 16) as u32);
             self.local_set(dst);
             if ty == Type::Bool && k == 0 && self.mask_bools[id.0 as usize] {
@@ -3649,6 +4024,24 @@ impl Sfx<'_> {
                 self.local_set(d);
             }
             self.byte(END);
+            return out;
+        }
+
+        // Small pure divergent `If`: evaluate both sides branchlessly and blend
+        // via `v128.bitselect`, skipping `v128.any_true` guards and active-mask saves.
+        if scalar_if_is_select_safe(self.module, &then.body, &otherwise.body, self.types, false) {
+            let cond_m = self.as_mask(condition, cond_v);
+            self.emit_block(&then.body);
+            let tr = self.values[then.result.0 as usize].clone();
+            self.emit_block(&otherwise.body);
+            let er = self.values[otherwise.result.0 as usize].clone();
+            for k in 0..n {
+                let tv = normalize_res(self, then.result, tr[k], k);
+                let ev = normalize_res(self, otherwise.result, er[k], k);
+                let blended = self.v_bitselect(tv, ev, cond_m);
+                self.local_get(blended);
+                self.local_set(out[k]);
+            }
             return out;
         }
 
@@ -3871,7 +4264,7 @@ impl Sfx<'_> {
     fn emit_each(&mut self, ty: Type, count: u32, body: &Block) -> Vec<u32> {
         let total_lanes = layout::lanes(self.module, ty).len();
         let elem_lanes = total_lanes / (count as usize).max(1);
-        let slot_off = self.shared.reserve((total_lanes as u32) * 16);
+        let slot_off = self.shared.reserve_scratch((total_lanes as u32) * 16);
 
         let idx_s = self.local(Val::I32);
         let idx_v = self.local(Val::V128);
@@ -3886,7 +4279,7 @@ impl Sfx<'_> {
         self.loops.push((outer_carried, idx_v));
 
         let dst_ptr = self.local(Val::I32);
-        self.push_frame_addr(slot_off);
+        self.push_scratch_addr(slot_off);
         self.local_set(dst_ptr);
 
         self.byte(LOOP);
@@ -3932,7 +4325,7 @@ impl Sfx<'_> {
         (0..total_lanes)
             .map(|k| {
                 let v = self.local(Val::V128);
-                self.push_frame_addr(slot_off);
+                self.push_scratch_addr(slot_off);
                 self.v128_load((k * 16) as u32);
                 self.local_set(v);
                 v

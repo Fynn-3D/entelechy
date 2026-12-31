@@ -6,10 +6,12 @@
 //! helpers through Entelechy's function table.
 //!
 //! Stack data in `codegen` (the scratch, a callee's result, an array
-//! indexed at run time) is here a slot in memory the prepared Kernel
-//! owns, based at the module's one global. WebAssembly runs on one
-//! thread and Kernel functions never recurse, so each slot has one user
-//! at a time.
+//! indexed at run time) lives in per-thread scratch memory pointed to by
+//! `ctx.scratch`, while immutable constant lookup tables live in the
+//! Kernel's read-only `"frame"` global. Because Kernel functions never
+//! recurse and each worker thread binds its own `ctx.scratch`, every slot
+//! is race-free under both single-threaded and multi-threaded (`+atomics`)
+//! WebAssembly execution.
 
 use std::collections::HashMap;
 
@@ -30,15 +32,16 @@ const OVERRUN: i32 = failure::OVERRUN as i32;
 /// A word: the local that holds it, and its type.
 pub type W = (u32, Val);
 
-/// What a module's functions share: function types, slot memory, and
-/// constant-table contents.
+/// What a module's functions share: function types, read-only constant-table
+/// layout, and per-thread mutable scratch size.
 #[derive(Default)]
 pub struct Shared {
     pub types: Vec<Signature>,
-    /// Bytes of slots so far.
-    pub frame: u32,
-    /// The constant tables' words, written into their slots before the
-    /// code runs.
+    /// Bytes of immutable rodata tables so far (indexed from the `"frame"` global).
+    pub rodata: u32,
+    /// Bytes of per-thread mutable scratch slots so far (indexed from `ctx.scratch`).
+    pub scratch: u32,
+    /// The constant tables' words, written into `"frame"` before the code runs.
     pub tables: Vec<(u32, Vec<u32>)>,
 }
 
@@ -51,10 +54,17 @@ impl Shared {
         (self.types.len() - 1) as u32
     }
 
-    /// A slot of `bytes`, eight-aligned.
-    pub fn reserve(&mut self, bytes: u32) -> u32 {
-        let at = self.frame;
-        self.frame += bytes.max(8).div_ceil(8) * 8;
+    /// An immutable rodata slot of `bytes`, eight-aligned, in the `"frame"` global.
+    pub fn reserve_rodata(&mut self, bytes: u32) -> u32 {
+        let at = self.rodata;
+        self.rodata += bytes.max(8).div_ceil(8) * 8;
+        at
+    }
+
+    /// A per-thread mutable scratch slot of `bytes`, sixteen-aligned, in `ctx.scratch`.
+    pub fn reserve_scratch(&mut self, bytes: u32) -> u32 {
+        let at = self.scratch;
+        self.scratch += bytes.max(16).div_ceil(16) * 16;
         at
     }
 }
@@ -200,6 +210,7 @@ pub struct Fx<'a> {
     loops: Vec<(Vec<W>, W)>,
     scan: Option<(Vec<W>, W)>,
     ctx: W,
+    scratch_base: W,
     coords: Option<(W, W, W, W)>,
     settled: Vec<Option<Settled>>,
     scratch: u32,
@@ -236,7 +247,7 @@ impl<'a> Fx<'a> {
         params: Vec<Val>,
         max_stride: u32,
     ) -> Self {
-        let scratch = shared.reserve(max_stride * 4);
+        let scratch = shared.reserve_scratch(max_stride * 4);
         Self {
             module,
             safety,
@@ -253,6 +264,7 @@ impl<'a> Fx<'a> {
             loops: Vec::new(),
             scan: None,
             ctx: (0, Val::I32),
+            scratch_base: (0, Val::I32),
             coords: None,
             settled: Vec::new(),
             scratch,
@@ -411,10 +423,24 @@ impl<'a> Fx<'a> {
         self.uleb(offset);
     }
 
-    /// The address of a slot: the module's global plus its offset.
-    fn slot(&mut self, offset: u32) -> W {
+    /// The address of an immutable rodata table: the `"frame"` global plus its offset.
+    fn rodata(&mut self, offset: u32) -> W {
         self.byte(GLOBAL_GET);
         self.uleb(0);
+        if offset != 0 {
+            self.push_i32(offset as i32);
+            self.byte(I32_ADD);
+        }
+        self.take(Val::I32)
+    }
+
+    /// The address of a per-thread mutable scratch slot: `ctx.scratch` plus its offset.
+    fn scratch_slot(&mut self, offset: u32) -> W {
+        if offset == 0 {
+            return self.scratch_base;
+        }
+        let base = self.scratch_base;
+        self.get(base);
         self.push_i32(offset as i32);
         self.byte(I32_ADD);
         self.take(Val::I32)
@@ -422,7 +448,7 @@ impl<'a> Fx<'a> {
 
     fn scratch_addr(&mut self) -> W {
         let at = self.scratch;
-        self.slot(at)
+        self.scratch_slot(at)
     }
 
     /// Calls a helper through the table at its pointer's index.
@@ -495,7 +521,7 @@ impl<'a> Fx<'a> {
 
     /// The address of word `index` of the slot at `offset`.
     fn lane_word(&mut self, offset: u32, index: W) -> W {
-        let base = self.slot(offset);
+        let base = self.scratch_slot(offset);
         let scaled = self.mul_imm(index, 4);
         self.bin(base, scaled, I32_ADD, Val::I32)
     }
@@ -523,10 +549,10 @@ impl<'a> Fx<'a> {
     /// A group's lanes laid out for its entry: none has worked or failed,
     /// none is held; lane 0 is the element the entry was called at.
     fn open_lanes(&mut self, size: u32) {
-        let work = self.shared.reserve(size * 4);
-        let seen = self.shared.reserve(size * 4);
-        let failed = self.shared.reserve(size * 4);
-        let held = self.shared.reserve(12);
+        let work = self.shared.reserve_scratch(size * 4);
+        let seen = self.shared.reserve_scratch(size * 4);
+        let failed = self.shared.reserve_scratch(size * 4);
+        let held = self.shared.reserve_scratch(12);
         let first = self.element_index();
         self.over_lanes(size, |fx, lane| {
             let zero = fx.i32c(0);
@@ -536,7 +562,7 @@ impl<'a> Fx<'a> {
             }
         });
         let none = self.i32c(size as i32);
-        let at = self.slot(held);
+        let at = self.scratch_slot(held);
         self.store(at, 0, none);
         self.group = Some(GroupSlots {
             size,
@@ -579,7 +605,7 @@ impl<'a> Fx<'a> {
         let array_types = word_types(self.module, ty);
         let element_types = array_types[..array_types.len() / size as usize].to_vec();
         let stride = byte_size(&element_types) as i32;
-        let array = self.shared.reserve(byte_size(&array_types));
+        let array = self.shared.reserve_scratch(byte_size(&array_types));
         let around = self.coords;
         let counted = self.work.is_some();
         self.over_lanes(size, |fx, lane| {
@@ -610,7 +636,7 @@ impl<'a> Fx<'a> {
             });
             fx.block(&body.body);
             let words = fx.words(&body.result);
-            let base = fx.slot(array);
+            let base = fx.scratch_slot(array);
             let scaled = fx.mul_imm(lane, stride);
             let at = fx.bin(base, scaled, I32_ADD, Val::I32);
             for (word, offset) in words.iter().zip(byte_offsets(&element_types)) {
@@ -627,7 +653,7 @@ impl<'a> Fx<'a> {
             {
                 let one = fx.i32c(1);
                 fx.store(flag_at, 0, one);
-                let held = fx.slot(group.held);
+                let held = fx.scratch_slot(group.held);
                 let held_lane = fx.load(Val::I32, held, 0);
                 let held_code = fx.load(Val::I32, held, 4);
                 let held_element = fx.load(Val::I32, held, 8);
@@ -646,7 +672,7 @@ impl<'a> Fx<'a> {
         });
         self.coords = around;
         self.running = None;
-        let base = self.slot(array);
+        let base = self.scratch_slot(array);
         self.loads(&array_types, base, 0)
     }
 
@@ -654,7 +680,7 @@ impl<'a> Fx<'a> {
     /// element named, and the entry returns.
     fn meet(&mut self) -> Vec<W> {
         let group = self.group.expect("a group's entry meets");
-        let held = self.slot(group.held);
+        let held = self.scratch_slot(group.held);
         let held_lane = self.load(Val::I32, held, 0);
         let any = self.compare_imm(held_lane, i64::from(group.size), [I32_LT_U, 0, 0, 0]);
         self.get(any);
@@ -752,10 +778,27 @@ impl<'a> Fx<'a> {
                 let filled = self.bin(now, before, I32_SUB, Val::I32);
                 let blocks = self.ctx_load(Val::I32, offsets::RUN_BLOCKS);
                 let limit = self.ctx_load(Val::I32, offsets::RUN_LIMIT);
-                // One thread: the run's total is updated in place.
-                let handed = self.load(Val::I32, blocks, 0);
-                let total = self.bin(handed, filled, I32_ADD, Val::I32);
-                self.store(blocks, 0, total);
+                #[cfg(target_feature = "atomics")]
+                let total = {
+                    // Multi-threaded WebAssembly (`+atomics`): atomically add
+                    // `filled` into `*ctx.run_blocks` (`i32.atomic.rmw.add`).
+                    self.get(blocks);
+                    self.get(filled);
+                    self.byte(0xfe);
+                    self.uleb(0x1e);
+                    self.uleb(2);
+                    self.uleb(0);
+                    let handed = self.take(Val::I32);
+                    self.bin(handed, filled, I32_ADD, Val::I32)
+                };
+                #[cfg(not(target_feature = "atomics"))]
+                let total = {
+                    // One thread: the run's total is updated in place.
+                    let handed = self.load(Val::I32, blocks, 0);
+                    let total = self.bin(handed, filled, I32_ADD, Val::I32);
+                    self.store(blocks, 0, total);
+                    total
+                };
                 let passed = self.compare(total, limit, [0x4b, 0, 0, 0]);
                 self.fail_if(passed, OVERRUN);
                 self.get(passed);
@@ -799,6 +842,7 @@ impl<'a> Fx<'a> {
             .enumerate()
             .map(|(k, ty)| (k as u32, *ty))
             .collect();
+        self.scratch_base = self.ctx_load(Val::I32, offsets::SCRATCH);
         self.begin_count();
         if kind == Kind::Map {
             return self.map_run(function, &params);
@@ -997,13 +1041,13 @@ impl<'a> Fx<'a> {
             Some(offset) => *offset,
             None => {
                 let words = self.constants.get(&id).cloned().unwrap_or_default();
-                let offset = self.shared.reserve(words.len() as u32 * 4);
+                let offset = self.shared.reserve_rodata(words.len() as u32 * 4);
                 self.shared.tables.push((offset, words));
                 self.tables.insert(id, offset);
                 offset
             }
         };
-        self.slot(offset)
+        self.rodata(offset)
     }
 
     fn words(&self, id: &entelechy_ir::ValueId) -> Vec<W> {
@@ -1410,11 +1454,11 @@ impl<'a> Fx<'a> {
                 {
                     (self.table(array.0), true)
                 } else {
-                    // Stored in its own slot and indexed there.
+                    // Stored in its own per-thread scratch slot and indexed there.
                     let words = self.words(array);
                     let array_types = word_types(self.module, self.ty(array));
-                    let offset = self.shared.reserve(byte_size(&array_types));
-                    let address = self.slot(offset);
+                    let offset = self.shared.reserve_scratch(byte_size(&array_types));
+                    let address = self.scratch_slot(offset);
                     self.stores(&words, address);
                     (address, false)
                 };
@@ -1438,8 +1482,8 @@ impl<'a> Fx<'a> {
             }
             Op::Call(callee, args) => {
                 let tys = word_types(self.module, ty);
-                let offset = self.shared.reserve(byte_size(&tys));
-                let out = self.slot(offset);
+                let offset = self.shared.reserve_scratch(byte_size(&tys));
+                let out = self.scratch_slot(offset);
                 self.store_count();
                 let ctx = self.ctx;
                 self.get(ctx);
@@ -1921,9 +1965,9 @@ impl<'a> Fx<'a> {
         if let Some((lo, span, words)) = self.const_match_table(ty, arms, otherwise) {
             let tys = word_types(self.module, ty);
             let nwords = tys.len() as i32;
-            let offset = self.shared.reserve(words.len() as u32 * 4);
+            let offset = self.shared.reserve_rodata(words.len() as u32 * 4);
             self.shared.tables.push((offset, words));
-            let base = self.slot(offset);
+            let base = self.rodata(offset);
             let delta = if lo == 0 {
                 value
             } else {
@@ -2098,8 +2142,8 @@ impl<'a> Fx<'a> {
         let array_types = word_types(self.module, ty);
         let element_types = array_types[..array_types.len() / count as usize].to_vec();
         let stride = byte_size(&element_types) as i32;
-        let offset = self.shared.reserve(byte_size(&array_types));
-        let base = self.slot(offset);
+        let offset = self.shared.reserve_scratch(byte_size(&array_types));
+        let base = self.scratch_slot(offset);
         let index = self.local(Val::I32);
         self.push_i32(0);
         self.set(index);

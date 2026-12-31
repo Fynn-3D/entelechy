@@ -10,7 +10,7 @@
 //! another thread owns the pool dispatch lock, execute inline on the caller
 //! thread so deadlocks are structurally impossible.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 mod native {
     use std::any::Any;
     use std::cell::{Cell, UnsafeCell};
@@ -143,10 +143,13 @@ mod native {
             for i in 0..worker_count {
                 let slot = Arc::new(WorkerSlot::new());
                 let worker_slot = Arc::clone(&slot);
-                let _ = thread::Builder::new()
+                if thread::Builder::new()
                     .name(format!("entelechy-jit-{i}"))
-                    .spawn(move || worker_loop(worker_slot));
-                workers.push(slot);
+                    .spawn(move || worker_loop(worker_slot))
+                    .is_ok()
+                {
+                    workers.push(slot);
+                }
             }
             Pool {
                 dispatch_lock: Mutex::new(()),
@@ -347,7 +350,7 @@ mod native {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod native {
     pub(crate) fn parallel_for<R, F>(count: usize, _max_workers: usize, f: F) -> Vec<R>
     where

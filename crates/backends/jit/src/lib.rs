@@ -153,6 +153,9 @@ pub struct Ctx {
     emitted: *mut Pieces,
     /// The run's hold against the Host's room, covering emitted pairs.
     held: *const entelechy_rules::Held,
+    /// Per-thread 16-byte-aligned scratch buffer for WebAssembly compiled code.
+    #[cfg(target_arch = "wasm32")]
+    scratch: *mut u8,
 }
 
 /// A map entry's native signature: the context, a run's first element
@@ -938,6 +941,8 @@ impl Backend for JitBackend {
             return run(
                 compiled.entry,
                 compiled.simd_entry(),
+                #[cfg(target_arch = "wasm32")]
+                compiled.scratch_bytes,
                 module,
                 mipmapped,
                 invocation,
@@ -950,6 +955,8 @@ impl Backend for JitBackend {
             Mode::Group { size } => run(
                 compiled.entry,
                 None,
+                #[cfg(target_arch = "wasm32")]
+                compiled.scratch_bytes,
                 module,
                 mipmapped,
                 invocation,
@@ -959,14 +966,34 @@ impl Backend for JitBackend {
             Mode::Map => unreachable!("handled above"),
             Mode::Scan => {
                 let init = compiled.init.expect("a scan compiles its init");
-                run_scan(compiled.entry, init, module, mipmapped, invocation, scope)
+                run_scan(
+                    compiled.entry,
+                    init,
+                    #[cfg(target_arch = "wasm32")]
+                    compiled.scratch_bytes,
+                    module,
+                    mipmapped,
+                    invocation,
+                    scope,
+                )
             }
             Mode::Reduce => {
                 let merge = compiled.merge.expect("a reduction compiles its merge");
-                run_reduce(compiled.entry, merge, module, mipmapped, invocation, scope)
+                run_reduce(
+                    compiled.entry,
+                    merge,
+                    #[cfg(target_arch = "wasm32")]
+                    compiled.scratch_bytes,
+                    module,
+                    mipmapped,
+                    invocation,
+                    scope,
+                )
             }
             Mode::Prefix { combine } => run_prefix(
                 compiled.entry,
+                #[cfg(target_arch = "wasm32")]
+                compiled.scratch_bytes,
                 module,
                 mipmapped,
                 invocation,
@@ -975,6 +1002,8 @@ impl Backend for JitBackend {
             ),
             Mode::Scatter { base, combine } => run_scatter(
                 compiled.entry,
+                #[cfg(target_arch = "wasm32")]
+                compiled.scratch_bytes,
                 module,
                 mipmapped,
                 invocation,
@@ -1040,6 +1069,9 @@ struct Shared {
     /// The run's hold beyond its Fields against the Host's room; boxed
     /// for the same reason.
     held: Box<entelechy_rules::Held>,
+    /// Per-thread mutable scratch size required by WebAssembly compiled code.
+    #[cfg(target_arch = "wasm32")]
+    scratch_bytes: usize,
 }
 
 // The views point into the scope's Fields, borrowed for the run, and the
@@ -1096,6 +1128,7 @@ fn shared(
     invocation: &Invocation,
     scope: &mut Scope<'_>,
     domain: Domain,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
 ) -> Result<Shared, ExecutionError> {
     let mut views = Vec::with_capacity(invocation.inputs.len());
     let mut memories = Vec::new();
@@ -1224,6 +1257,8 @@ fn shared(
         error_at: 0,
         emitted: std::ptr::null_mut(),
         held: &*held,
+        #[cfg(target_arch = "wasm32")]
+        scratch: std::ptr::null_mut(),
     };
     Ok(Shared {
         views,
@@ -1234,6 +1269,8 @@ fn shared(
         budget: module.manifest.budget,
         run,
         held,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
     })
 }
 
@@ -1341,7 +1378,18 @@ fn fresh(t: &Ctx) -> Ctx {
         error_at: 0,
         emitted: std::ptr::null_mut(),
         held: t.held,
+        #[cfg(target_arch = "wasm32")]
+        scratch: std::ptr::null_mut(),
     }
+}
+
+/// Allocates a thread-local 16-byte-aligned scratch buffer and binds it to
+/// `ctx.scratch` for the duration of a worker's execution on WebAssembly.
+#[cfg(target_arch = "wasm32")]
+fn bind_wasm_scratch(ctx: &mut Ctx, bytes: usize) -> Vec<u128> {
+    let mut buf = vec![0u128; bytes.div_ceil(16).max(1)];
+    ctx.scratch = buf.as_mut_ptr().cast::<u8>();
+    buf
 }
 
 /// The place of element `element` in `domain`, `x` fastest; past the end
@@ -1377,6 +1425,8 @@ fn compute_group_into(
     let per_thread = groups.div_ceil(threads).max(1);
     let run_groups = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
         let mut ctx = fresh(&shared.template);
+        #[cfg(target_arch = "wasm32")]
+        let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let mut lanes = vec![0u32; size * stride.max(1)];
         let group_words = size * stride.max(1);
         for (offset, at) in (0..chunk.len()).step_by(group_words).enumerate() {
@@ -1451,6 +1501,8 @@ fn compute_map_into(
     let threads = pool::jit_workers(element_count, 512);
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
         let mut ctx = fresh(&shared.template);
+        #[cfg(target_arch = "wasm32")]
+        let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let elements = chunk.len() / stride.max(1);
         let mut done = 0usize;
         while done < elements {
@@ -1543,6 +1595,8 @@ fn compute_into(
     // One call per run of elements sharing a row.
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<Emitted, ExecutionError> {
         let mut ctx = fresh(&shared.template);
+        #[cfg(target_arch = "wasm32")]
+        let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let mut emitted = Pieces::default();
         ctx.emitted = &mut emitted;
         let elements = chunk.len() / stride.max(1);
@@ -1617,9 +1671,11 @@ fn compute_into(
 
 /// A map: the entry over the invocation's domain, its words split into
 /// the outputs.
+#[allow(clippy::too_many_arguments)]
 fn run(
     entry: usize,
     entry_simd: Option<usize>,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -1630,7 +1686,15 @@ fn run(
     let entry_simd: Option<SimdEntry> =
         entry_simd.map(|addr| unsafe { std::mem::transmute::<usize, SimdEntry>(addr) });
     let domain = invocation.domain;
-    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
+    let shared = shared(
+        module,
+        mipmapped_inputs,
+        invocation,
+        scope,
+        domain,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
+    )?;
     let strides: Vec<usize> = module
         .manifest
         .outputs
@@ -1712,6 +1776,7 @@ fn run(
 fn run_reduce(
     entry: usize,
     merge: usize,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -1720,7 +1785,15 @@ fn run_reduce(
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
     let merge: Merge = unsafe { std::mem::transmute::<usize, Merge>(merge) };
     let domain = scope.size(invocation.inputs[0])?;
-    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
+    let shared = shared(
+        module,
+        mipmapped_inputs,
+        invocation,
+        scope,
+        domain,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
+    )?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
     let count = domain.count();
@@ -1740,6 +1813,8 @@ fn run_reduce(
         let per = pairs.div_ceil(entelechy_rules::workers(pairs)).max(1);
         let merge_run = |first: usize, outs: &mut [u32]| -> Result<(), (usize, ExecutionError)> {
             let mut ctx = Ctx { ..shared.template };
+            #[cfg(target_arch = "wasm32")]
+            let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
             for (k, out) in outs.chunks_exact_mut(stride).enumerate() {
                 let pair = first + k;
                 let a = level[2 * pair * stride..].as_ptr();
@@ -1791,6 +1866,7 @@ fn run_reduce(
 /// is associative, so any grouping gives the reference's words.
 fn run_prefix(
     entry: usize,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -1801,7 +1877,15 @@ fn run_prefix(
     let domain = scope.size(invocation.inputs[0])?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
-    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
+    let shared = shared(
+        module,
+        mipmapped_inputs,
+        invocation,
+        scope,
+        domain,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
+    )?;
     if !shared
         .held
         .take(entelechy_rules::held_values(false, domain.count(), stride))
@@ -1922,8 +2006,10 @@ fn fold_prefix<E: Send>(
 
 /// A scatter: the entry over the first input into address-value pairs,
 /// applied to a copy of the target in element order by the CPU's rule.
+#[allow(clippy::too_many_arguments)]
 fn run_scatter(
     entry: usize,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -1937,7 +2023,15 @@ fn run_scatter(
     let address = entelechy_rules::address_words(target);
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
-    let shared = shared(module, mipmapped_inputs, invocation, scope, sources)?;
+    let shared = shared(
+        module,
+        mipmapped_inputs,
+        invocation,
+        scope,
+        sources,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
+    )?;
     let pair_words = address + stride;
     // Held against the Host's room: the returned pairs (one an element)
     // before the run, emitted pairs as they come, and the parts' copies
@@ -2150,6 +2244,7 @@ fn keep_left(ctx: &mut Ctx, shared: &Shared) -> Result<(), ExecutionError> {
 fn run_scan(
     entry: usize,
     init: usize,
+    #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
     invocation: &Invocation,
@@ -2158,11 +2253,21 @@ fn run_scan(
     let entry: ScanEntry = unsafe { std::mem::transmute::<usize, ScanEntry>(entry) };
     let init: Init = unsafe { std::mem::transmute::<usize, Init>(init) };
     let domain = entelechy_rules::check_scan(invocation, scope)?;
-    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
+    let shared = shared(
+        module,
+        mipmapped_inputs,
+        invocation,
+        scope,
+        domain,
+        #[cfg(target_arch = "wasm32")]
+        scratch_bytes,
+    )?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
     let count = domain.count();
     let mut ctx = Ctx { ..shared.template };
+    #[cfg(target_arch = "wasm32")]
+    let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
     let mut carried = vec![0u32; stride];
     let failure = |ctx: &Ctx, index: u32| -> Result<(), ExecutionError> {
         if ctx.error == 0 {
@@ -2974,6 +3079,8 @@ pub(crate) mod offsets {
     pub const RUN_BLOCKS: i32 = std::mem::offset_of!(Ctx, run_blocks) as i32;
     pub const RUN_LIMIT: i32 = std::mem::offset_of!(Ctx, run_limit) as i32;
     pub const LEFT: i32 = std::mem::offset_of!(Ctx, left) as i32;
+    #[cfg(target_arch = "wasm32")]
+    pub const SCRATCH: i32 = std::mem::offset_of!(Ctx, scratch) as i32;
     pub const VIEW_SIZE: i64 = std::mem::size_of::<View>() as i64;
     pub const VIEW_WORDS: i32 = std::mem::offset_of!(View, words) as i32;
     pub const VIEW_BYTES: i32 = std::mem::offset_of!(View, bytes) as i32;
@@ -3758,6 +3865,7 @@ mod wasm_tests {
         let out_scalar = run(
             comp_s.entry,
             None,
+            comp_s.scratch_bytes,
             &laned_s,
             &mipmapped,
             &inv,
@@ -3771,6 +3879,7 @@ mod wasm_tests {
         let out_simd = run(
             comp_s.entry,
             comp_s.entry_simd,
+            comp_s.scratch_bytes,
             &laned_s,
             &mipmapped,
             &inv,
@@ -3799,5 +3908,155 @@ mod wasm_tests {
             compiled64.entry_simd.is_none(),
             "64-bit Double Map kernel must stay scalar"
         );
+    }
+
+    #[test]
+    fn wasm_v128_inline_linear_branchless_if_and_inlined_helpers_match_scalar() {
+        let src = entelechy_compiler::compile(
+            "kernel demo.v128_bilinear@1 {
+                requires { field.read; field.write; }
+                input tex_f: Grid<Vec4>;
+                input tex_u8: Grid<Vec4 as unorm8>;
+                input coords: Rows<Vec2>;
+                output out: Rows<Vec4>;
+                fn shade(a: Vec4, b: Vec4, t: Float) -> Vec4 {
+                    let k = if t > 0.5 { t * 1.25 - 0.125 } else { t * 0.75 + 0.125 };
+                    return mix(a, b, k);
+                }
+                compute {
+                    let uv = sample(coords);
+                    let a = at_linear(tex_f, uv);
+                    let b = at_linear(tex_u8, uv);
+                    return shade(a, b, fract(uv.x));
+                }
+            }",
+        )
+        .expect("valid bilinear kernel");
+        let laned = entelechy_ir::lanes(&src).expect("laned");
+        let compiled = wasm::compile(&laned).expect("compile bilinear kernel");
+        assert!(
+            compiled.entry_simd.is_some(),
+            "expected v128 SIMD entry for inline bilinear + helper kernel"
+        );
+
+        let (tw, th) = (4u32, 4u32);
+        let tex_domain = Domain::Grid(tw, th);
+        let mut tex_f_words = Vec::with_capacity((tw * th * 4) as usize);
+        let mut tex_u8_vals = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = (x as f32 + 0.25) / 4.0;
+                let g = (y as f32 + 0.5) / 4.0;
+                let b = ((x ^ y) as f32) / 4.0;
+                let a = if x == 0 && y == 0 { -0.0f32 } else { 1.0 };
+                tex_f_words.extend([r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]);
+                tex_u8_vals.extend([r.to_bits(), g.to_bits(), b.to_bits(), 1.0f32.to_bits()]);
+            }
+        }
+        let coords: Vec<[f32; 2]> = vec![
+            [-1.5, -0.5],
+            [0.0, 0.0],
+            [0.5, 0.5],
+            [1.25, 2.75],
+            [2.5, 1.5],
+            [3.5, 3.5],
+            [4.5, 4.5],
+            [10.0, -3.0],
+            [f32::NAN, 1.5],
+            [1.5, f32::NAN],
+            [f32::NEG_INFINITY, 2.25],
+            [2.25, f32::NEG_INFINITY],
+            [f32::INFINITY, 1.25],
+            [0.5, f32::INFINITY],
+            [1.0, 2.0],
+            [2.999, 0.001],
+        ];
+        let coord_words: Vec<u32> = coords
+            .iter()
+            .flat_map(|c| [c[0].to_bits(), c[1].to_bits()])
+            .collect();
+
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let h_tex_f = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    src.manifest.inputs[0].ty.schema.clone(),
+                    tex_domain,
+                    tex_f_words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let h_tex_u8 = host
+            .adopt(
+                entelechy_abi::FieldData::from_values(
+                    src.manifest.inputs[1].ty.schema.clone(),
+                    tex_domain,
+                    &tex_u8_vals,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let h_coords = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    src.manifest.inputs[2].ty.schema.clone(),
+                    Domain::Rows(coords.len() as u32),
+                    coord_words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let inv = Invocation {
+            inputs: vec![h_tex_f, h_tex_u8, h_coords],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(coords.len() as u32),
+        };
+        let caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mipmapped = collect_mipmapped_inputs(&laned);
+
+        let mut scope = Scope::new(&mut host, caps);
+        let out_scalar = run(
+            compiled.entry,
+            None,
+            compiled.scratch_bytes,
+            &laned,
+            &mipmapped,
+            &inv,
+            &mut scope,
+            None,
+        )
+        .expect("scalar bilinear")[0];
+        let scalar_words = host.data(out_scalar).unwrap().storage().to_vec();
+
+        let mut scope = Scope::new(&mut host, caps);
+        let out_simd = run(
+            compiled.entry,
+            compiled.entry_simd,
+            compiled.scratch_bytes,
+            &laned,
+            &mipmapped,
+            &inv,
+            &mut scope,
+            None,
+        )
+        .expect("simd bilinear")[0];
+        let simd_words = host.data(out_simd).unwrap().storage().to_vec();
+
+        assert_eq!(scalar_words.len(), simd_words.len());
+        for (i, (&a, &b)) in scalar_words.iter().zip(&simd_words).enumerate() {
+            let fa = f32::from_bits(a);
+            let fb = f32::from_bits(b);
+            if fa.is_nan() && fb.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                a, b,
+                "word {i} mismatch: scalar={fa} (0x{a:08x}) vs simd={fb} (0x{b:08x})"
+            );
+        }
     }
 }
