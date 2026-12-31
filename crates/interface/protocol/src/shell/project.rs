@@ -113,6 +113,11 @@ impl WorldTable {
                 .int("frame", 0)
                 .float("fps", 0.0)
                 .float("frame_ms", 0.0)
+                .float("cpu_ms", 0.0)
+                .float("gpu_ms", -1.0)
+                .float("wait_ms", 0.0)
+                .float("present_ms", 0.0)
+                .float("shell_ms", 0.0)
                 .int("node_count", 0)
                 .int("edge_count", 0)
                 .int("param_count", 0)
@@ -181,7 +186,8 @@ impl WorldTable {
                 .int("node_index", -1)
                 .str("id", "")
                 .float("ms", 0.0)
-                .float("pct", 0.0),
+                .float("pct", 0.0)
+                .bool("on_gpu", false),
             Self::Kernels => Row::new()
                 .int("index", -1)
                 .bool("valid", false)
@@ -230,6 +236,7 @@ pub(super) struct StatusSnapshot<'a> {
     pub(super) swatch_count: i32,
     pub(super) proto_log_count: i32,
     pub(super) proto_error: Option<&'a str>,
+    pub(super) shell_ms: f32,
 }
 
 pub(super) fn build_status_rows(target: &Session, snap: &StatusSnapshot<'_>) -> Vec<Row> {
@@ -277,6 +284,11 @@ pub(super) fn build_status_rows(target: &Session, snap: &StatusSnapshot<'_>) -> 
             .int("frame", (frame.min(i32::MAX as u64)) as i32)
             .float("fps", snap.meta.fps)
             .float("frame_ms", snap.meta.frame_ms)
+            .float("cpu_ms", snap.meta.cpu_ms)
+            .float("gpu_ms", snap.meta.gpu_ms.unwrap_or(-1.0))
+            .float("wait_ms", snap.meta.wait_ms)
+            .float("present_ms", snap.meta.present_ms)
+            .float("shell_ms", snap.shell_ms)
             .int("node_count", node_count)
             .int("edge_count", snap.graph_meta.edge_count)
             .int("param_count", param_count)
@@ -571,7 +583,7 @@ pub(super) fn build_timings_rows(target: &Session) -> Vec<Row> {
     let total: f32 = graph
         .nodes
         .iter()
-        .map(|n| timings.get(n.id.0.as_str()).copied().unwrap_or(0.0))
+        .map(|n| timings.get(n.id.0.as_str()).map_or(0.0, |(ms, _)| *ms))
         .sum();
     // Canonical `node_index` order (`0..nodes.len()`) so Shells read live
     // per-node `ms` in O(1) (`at(timings, node_idx).ms`) without invalidating
@@ -582,7 +594,7 @@ pub(super) fn build_timings_rows(target: &Session) -> Vec<Row> {
         .enumerate()
         .map(|(node_index, n)| {
             let id = n.id.to_string();
-            let ms = timings.get(id.as_str()).copied().unwrap_or(0.0);
+            let (ms, on_gpu) = timings.get(id.as_str()).copied().unwrap_or((0.0, false));
             let pct = if total > 1e-6 {
                 (ms / total) * 100.0
             } else {
@@ -595,6 +607,7 @@ pub(super) fn build_timings_rows(target: &Session) -> Vec<Row> {
                 .str("id", id)
                 .float("ms", ms)
                 .float("pct", pct)
+                .bool("on_gpu", on_gpu)
         })
         .collect()
 }

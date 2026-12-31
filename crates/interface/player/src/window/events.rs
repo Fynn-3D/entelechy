@@ -262,7 +262,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         && !self.modifiers.control_key()
                         && !self.modifiers.alt_key()
                         && !self.modifiers.super_key();
-                    if is_f12 && self.hooks.shell_toggle().is_some() {
+                    if is_f12 && let Some(active) = self.hooks.shell_toggle() {
+                        if !active && !self.hooks.is_serving() {
+                            self.play.set_always_clocked(&mut self.session, false);
+                        }
                         self.pointer_owner = None;
                         self.buttons_down = 0;
                         self.play.release_all();

@@ -99,6 +99,10 @@ impl Held {
             paused: self.play.paused(),
             fps: self.play.fps(),
             frame_ms: self.play.frame_ms(),
+            cpu_ms: self.play.cpu_ms(),
+            gpu_ms: self.play.gpu_ms(),
+            wait_ms: self.play.wait_ms(),
+            present_ms: self.play.present_ms(),
             world_size,
             status_line: self.play.status().to_owned(),
         };

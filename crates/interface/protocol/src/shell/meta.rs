@@ -438,17 +438,20 @@ pub(super) fn node_port_counts(target: &Session, node: &Node) -> (usize, usize) 
     }
 }
 
-pub(super) fn node_timings_map(target: &Session) -> HashMap<String, f32> {
+pub(super) fn node_timings_map(target: &Session) -> HashMap<String, (f32, bool)> {
     let mut map = HashMap::new();
     if let Some(device) = target.device_times() {
         for (node, dur) in &device.nodes {
-            map.insert(node.to_string(), (dur.as_secs_f64() * 1000.0) as f32);
+            map.insert(
+                node.to_string(),
+                ((dur.as_secs_f64() * 1000.0) as f32, true),
+            );
         }
     }
     if let Some(rep) = target.last_report() {
         for (node, dur) in &rep.timings {
             map.entry(node.to_string())
-                .or_insert_with(|| (dur.as_secs_f64() * 1000.0) as f32);
+                .or_insert_with(|| ((dur.as_secs_f64() * 1000.0) as f32, false));
         }
     }
     map

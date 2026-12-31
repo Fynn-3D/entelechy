@@ -819,6 +819,10 @@ impl WindowHooks for DevHooks {
             paused: target_play.paused(),
             fps: target_play.fps(),
             frame_ms: target_play.frame_ms(),
+            cpu_ms: target_play.cpu_ms(),
+            gpu_ms: target_play.gpu_ms(),
+            wait_ms: target_play.wait_ms(),
+            present_ms: target_play.present_ms(),
             world_size,
             status_line: target_play.status().to_owned(),
         };

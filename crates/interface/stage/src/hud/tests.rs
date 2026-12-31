@@ -160,3 +160,24 @@ fn stamp_keyed_blends_alpha_overlay_pixels() {
     let b = frame[1] & 0xFF;
     assert!((126..=130).contains(&r) && (125..=129).contains(&b));
 }
+
+#[test]
+fn stats_exposes_separate_cpu_gpu_wait_and_present_ms() {
+    let mut stats = Stats::default();
+    stats.begin(0.0);
+    stats.waited(Duration::from_micros(350), &[]);
+    stats.record(Duration::from_micros(1200), None);
+    stats.presented(Duration::from_micros(400));
+    assert!((stats.cpu_ms() - 1.2).abs() < 1e-3);
+    assert_eq!(stats.gpu_ms(), None);
+    assert!((stats.wait_ms() - 0.35).abs() < 1e-3);
+    assert!((stats.present_ms() - 0.4).abs() < 1e-3);
+    assert!((stats.frame_ms() - 1.2).abs() < 1e-3);
+
+    stats.record(
+        Duration::from_micros(1200),
+        Some(Duration::from_micros(2800)),
+    );
+    assert!((stats.gpu_ms().expect("gpu_ms present") - 2.8).abs() < 1e-3);
+    assert!((stats.frame_ms() - 2.8).abs() < 1e-3);
+}

@@ -275,6 +275,27 @@ impl Stats {
         self.gpu.unwrap_or(self.cpu) as f32
     }
 
+    /// Smoothed CPU evaluation work in milliseconds (device waits excluded).
+    pub fn cpu_ms(&self) -> f32 {
+        self.cpu as f32
+    }
+
+    /// Smoothed GPU hardware execution time in milliseconds when timestamp
+    /// clocking is active, or `None` on unclocked/CPU backends.
+    pub fn gpu_ms(&self) -> Option<f32> {
+        self.gpu.map(|g| g as f32)
+    }
+
+    /// Smoothed CPU-waiting-on-device stall time in milliseconds.
+    pub fn wait_ms(&self) -> f32 {
+        self.wait as f32
+    }
+
+    /// Smoothed swapchain presentation time in milliseconds (including VSync).
+    pub fn present_ms(&self) -> f32 {
+        self.present as f32
+    }
+
     /// The smoothed times, each number in a fixed width.
     pub fn times(&self) -> String {
         let fps = if self.interval > 0.0 {

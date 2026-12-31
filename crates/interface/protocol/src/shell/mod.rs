@@ -107,8 +107,16 @@ pub struct TargetMeta {
     pub paused: bool,
     /// Smoothed presentation frame rate in frames per second.
     pub fps: f32,
-    /// Last frame evaluation time in milliseconds.
+    /// Last frame evaluation time in milliseconds (GPU when clocked, else CPU).
     pub frame_ms: f32,
+    /// Smoothed target CPU evaluation time in milliseconds (waits excluded).
+    pub cpu_ms: f32,
+    /// Smoothed target GPU hardware busy time in milliseconds when clocked.
+    pub gpu_ms: Option<f32>,
+    /// Smoothed target CPU-waiting-on-device stall time in milliseconds.
+    pub wait_ms: f32,
+    /// Smoothed swapchain presentation time in milliseconds.
+    pub present_ms: f32,
     /// Target world's last rendered picture size in pixels.
     pub world_size: (u32, u32),
     /// Short status or error summary from the target world, if any.
@@ -173,6 +181,7 @@ pub struct ShellBridge {
     last_status_tick: Option<Moment>,
     last_sync: Option<Moment>,
     last_error: Option<String>,
+    shell_ms: f32,
 }
 
 impl ShellBridge {
@@ -250,6 +259,7 @@ impl ShellBridge {
             last_status_tick: None,
             last_sync: clock::now(),
             last_error: None,
+            shell_ms: 0.0,
         };
         bridge.seed_initial_virtual_tables();
         let events = if turns {
@@ -295,6 +305,7 @@ impl ShellBridge {
     /// input/viewport routing to passthrough so the target world owns the window.
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
+        self.session.set_clocked(active);
         if !active {
             self.route = ShellRoute::default();
         }
@@ -499,6 +510,18 @@ impl ShellBridge {
         target.enable_working_buffer();
         self.sync_disk_history(target);
 
+        // Keep asynchronous GPU hardware timestamp clocking enabled on both the
+        // target world and Shell while the Shell overlay is visible so live
+        // profilers display real hardware GPU + CPU + wait + Shell breakdowns.
+        if let Some(play) = target_play.as_deref_mut() {
+            if !play.always_clocked() {
+                play.set_always_clocked(target, true);
+            }
+        } else {
+            target.set_clocked(true);
+        }
+        self.session.set_clocked(true);
+
         // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
         //    by live world data updates since `W -> S` feeds native Typed Fields!).
         let now = clock::now();
@@ -531,6 +554,7 @@ impl ShellBridge {
         }
         self.session
             .set_window(Some((shell_ctx.window, shell_ctx.scale)));
+        let eval_t0 = clock::now();
         let report = match self.session.evaluate(shell_ctx) {
             Ok(report) => report,
             Err(error) => {
@@ -541,6 +565,17 @@ impl ShellBridge {
                     .unwrap_or_else(|| format!("shell evaluation failed: {error}"));
                 return self.fallback(msg);
             }
+        };
+        let eval_cpu_ms = clock::since(eval_t0).as_secs_f32() * 1000.0;
+        let eval_sample_ms = self
+            .session
+            .frame_device_time()
+            .map(|d| (d.as_secs_f64() * 1000.0) as f32)
+            .unwrap_or(eval_cpu_ms);
+        self.shell_ms = if self.shell_ms <= 0.0001 {
+            eval_sample_ms
+        } else {
+            self.shell_ms * 0.9 + eval_sample_ms * 0.1
         };
 
         let Some(picture) = self.session.picture_of(&report) else {
@@ -863,6 +898,7 @@ impl ShellBridge {
             swatch_count: self.graph_meta.last_swatch_count,
             proto_log_count: self.proto_log.len() as i32,
             proto_error: self.last_proto_error.as_deref(),
+            shell_ms: self.shell_ms,
         };
         for inp in &self.bound_inputs {
             let Some(layout) = inp.layout.as_ref() else {

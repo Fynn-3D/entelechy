@@ -723,6 +723,12 @@ impl Play {
         session.set_clocked(self.hud || self.keep_clocked);
     }
 
+    /// Whether asynchronous GPU hardware timestamp clocking is kept active
+    /// independently of the F10 HUD overlay.
+    pub fn always_clocked(&self) -> bool {
+        self.keep_clocked
+    }
+
     /// Monotonic visual-change sequence number; stays constant while resting.
     pub fn visual_seq(&self) -> u64 {
         self.visual_seq
@@ -1248,6 +1254,26 @@ impl Play {
         self.stats.frame_ms()
     }
 
+    /// Smoothed CPU evaluation duration in milliseconds (device waits excluded).
+    pub fn cpu_ms(&self) -> f32 {
+        self.stats.cpu_ms()
+    }
+
+    /// Smoothed GPU hardware execution duration in milliseconds when clocked.
+    pub fn gpu_ms(&self) -> Option<f32> {
+        self.stats.gpu_ms()
+    }
+
+    /// Smoothed CPU-waiting-on-device stall duration in milliseconds.
+    pub fn wait_ms(&self) -> f32 {
+        self.stats.wait_ms()
+    }
+
+    /// Smoothed swapchain presentation duration in milliseconds.
+    pub fn present_ms(&self) -> f32 {
+        self.stats.present_ms()
+    }
+
     /// Builds a [`Context`] for a Shell session on `view`, draining one-frame
     /// typing, scroll wheel, and press-release impulses, and marking the Shell
     /// input state resting until the next OS input arrives.
@@ -1468,17 +1494,16 @@ impl Play {
                     std::time::Duration::from_secs_f64(waited.max(0.0)),
                     &report.waits,
                 );
+                let clocked = self.hud || self.keep_clocked;
                 self.stats.record(
                     std::time::Duration::from_secs_f64(working.max(0.0)),
-                    if self.hud {
+                    if clocked {
                         session.frame_device_time()
                     } else {
                         None
                     },
                 );
-                if self.hud
-                    && let Some(times) = session.device_times()
-                {
+                if clocked && let Some(times) = session.device_times() {
                     self.stats.told(&times);
                 }
                 if self.reported.worked() {
