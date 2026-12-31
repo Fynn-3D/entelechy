@@ -1,6 +1,8 @@
 //! The feature matrix on the JIT: every feature under every mode, bit
 //! for bit against the interpreter.
 
+#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+
 use entelechy_abi::{Capabilities, Capability, Host, Invocation, Scope};
 use entelechy_compiler::compile;
 use entelechy_cpu::CpuBackend;

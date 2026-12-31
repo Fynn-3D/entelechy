@@ -345,7 +345,7 @@ impl Session {
         let store: Arc<dyn Store> = kept;
 
         let backend_choice = match backend {
-            "cpu" | "jit" | "gpu" => backend,
+            "cpu" | "jit" | "native" | "aot" | "gpu" => backend,
             _ => "best",
         };
         let limits = Limits {

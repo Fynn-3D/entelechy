@@ -643,9 +643,10 @@ impl Session {
                 Ok((Box::new(gpu), Self::ordered_beside_gpu(), Some(display)))
             }
             "jit" => Ok((Self::jit()?, None, None)),
+            "native" => Ok((Self::native()?, None, None)),
             "aot" => Ok((Self::aot()?, None, None)),
             other => Err(format!(
-                "unknown backend `{other}`; use cpu, gpu, jit, aot, or best"
+                "unknown backend `{other}`; use cpu, gpu, jit, native, aot, or best"
             )),
         }
     }
@@ -679,6 +680,26 @@ impl Session {
     #[cfg(all(feature = "jit", not(target_os = "ios")))]
     pub(super) fn jit() -> Result<Box<dyn Backend>, String> {
         entelechy_jit::JitBackend::new().map(|jit| Box::new(jit) as Box<dyn Backend>)
+    }
+
+    /// First-party zero-Cranelift native machine-code JIT (`--backend native`).
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "ios"),
+        any(feature = "jit", feature = "native-jit")
+    ))]
+    pub(super) fn native() -> Result<Box<dyn Backend>, String> {
+        entelechy_jit::native::NativeJitBackend::new()
+            .map(|native| Box::new(native) as Box<dyn Backend>)
+    }
+
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "ios"),
+        any(feature = "jit", feature = "native-jit")
+    )))]
+    pub(super) fn native() -> Result<Box<dyn Backend>, String> {
+        Err("the first-party native JIT backend is unavailable in this build".into())
     }
 
     /// Unavailable on iOS (no executable pages) or in slim runners built without `jit`.

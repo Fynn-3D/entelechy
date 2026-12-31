@@ -1,0 +1,4202 @@
+//! First-party 4-wide SPMD NEON (`4S` / `16B`) native compiler for `Mode::Map`.
+//!
+//! Emits a `SimdEntry` (`fn(*mut Ctx, u32, u32, u32, u32, *mut u32) -> u32`)
+//! and any called 4-wide NEON helper functions directly into the module's
+//! [`Asm`] buffer. Evaluates 4 horizontally adjacent elements per iteration
+//! using direct-register 128-bit ARM64 NEON (`V0..V27`):
+//!
+//! - Zero-copy SSA aliasing (`Op::Carried`, `Op::Extract`, non-converting
+//!   `Op::Construct`) and multi-lane `VLoc::Const32` literals;
+//! - Hardware `LD1..LD4`/`ST1..ST4` de-interleaving loads/stores for both
+//!   `Op::Sample` and runtime-contiguous `Op::At` / inline 2D `Op::AtLinear`;
+//! - Speculative 4-lane integer fault tracking (`SQADD`/`SQSUB`/`SMULL`/`SDIV`
+//!   -> `trap_v4`) with exact clean bailout to scalar replay on fault;
+//! - Predicated `active_mask` control flow with coherent `UMAXV` branch/arm
+//!   skipping (`Op::If`, non-const `Op::Match`, `Op::Loop` fixed & `bound`/`until`);
+//! - 4-wide NEON helper functions (`Op::Call` / `Op::Arg`), 4-lane batch
+//!   transcendentals, exact per-quad work accounting, and `ConstMatchTable` LUTs.
+
+use std::collections::{HashMap, HashSet};
+
+use entelechy_abi::{Encoding, Type, encoding};
+use entelechy_ir::{
+    BinaryOp, Function, Instruction, Intrinsic, Module, Op, Step, UnaryOp, Validated, ValueId,
+};
+
+use super::asm::{Asm, Cond, Label, Reg, VReg};
+use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
+use crate::offsets;
+
+/// Diagnostic summary of whether 4-wide NEON SIMD was emitted for a module.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeSimdOutcome {
+    pub(crate) loss: Option<&'static str>,
+    pub(crate) pass: &'static str,
+    pub(crate) reason: String,
+    pub(crate) elided_checks_extra: Option<usize>,
+}
+
+impl NativeSimdOutcome {
+    pub(crate) fn accepted() -> Self {
+        Self {
+            loss: None,
+            pass: "native.neon_4wide",
+            reason: "compiled 4-wide AArch64 NEON SPMD entry".to_owned(),
+            elided_checks_extra: None,
+        }
+    }
+
+    pub(crate) fn not_map() -> Self {
+        Self {
+            loss: None,
+            pass: "native.scalar",
+            reason: "non-Map mode uses scalar native AArch64 code".to_owned(),
+            elided_checks_extra: None,
+        }
+    }
+
+    fn declined(loss: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            loss: Some(loss),
+            pass: "native.neon_4wide",
+            reason: reason.into(),
+            elided_checks_extra: None,
+        }
+    }
+}
+
+/// Where one 4-wide (`4 x 32-bit`) vector lane lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VLoc {
+    /// Physical 128-bit NEON register (`V0..V27`).
+    Reg(VReg),
+    /// 16-byte-aligned SP-relative stack slot (`[SP, #off]`).
+    Stack(i32),
+    /// Compile-time uniform 32-bit scalar constant broadcast on demand (0 regs/stack).
+    Const32(u32),
+}
+
+#[derive(Clone, Copy)]
+struct SimdLoopSlots {
+    idx_vec_off: i32,
+    idx_scalar_off: i32,
+    active_off: i32,
+    limit_off: i32,
+    ran_off: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SimdView {
+    words_off: i32,
+    element_off: i32,
+    width_off: i32,
+    height_off: i32,
+    last_x_off: i32,
+    last_y_off: i32,
+    last_z_off: i32,
+    count_off: i32,
+    row_off: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SimdFnKind {
+    Entry,
+    Helper(usize),
+}
+
+struct FnMeta {
+    types: Vec<Type>,
+    read_inputs: HashSet<u32>,
+    const_tables: HashMap<u32, ConstMatchTable>,
+    loop_ids: Vec<u32>,
+    max_cf_depth: usize,
+    has_inline_linear_2d: bool,
+    max_fallback_linear_words: usize,
+    max_call_arg_lanes: usize,
+    max_call_ret_lanes: usize,
+    max_loop_carried_lanes: usize,
+    has_trap: bool,
+}
+
+/// Attempts to emit a 4-wide NEON `SimdEntry` (plus any called 4-wide helper
+/// functions) for `module` into `asm`.
+pub(crate) fn compile_simd_into(
+    asm: &mut Asm,
+    module: &Validated,
+    safety: &entelechy_ir::proof::SafetyFacts,
+) -> (Option<usize>, NativeSimdOutcome) {
+    // Reject modules with 64-bit ports or params up front.
+    for port in module
+        .manifest
+        .inputs
+        .iter()
+        .chain(&module.manifest.outputs)
+    {
+        if holds_wide(module, port.element()) {
+            return (
+                None,
+                NativeSimdOutcome::declined("simd_wide_port", "64-bit port uses scalar path"),
+            );
+        }
+    }
+    for param in &module.manifest.params {
+        if holds_wide(module, param.ty) {
+            return (
+                None,
+                NativeSimdOutcome::declined("simd_wide_param", "64-bit param uses scalar path"),
+            );
+        }
+    }
+
+    // Collect transitively called helpers from `module.entry`.
+    let mut called_fns = HashSet::new();
+    collect_called_fns(module, &module.entry.body, &mut called_fns);
+
+    // Check profitability gate: long-tail divergent `until` loops carrying wide structs
+    // suffer lockstep stalls and heavy NEON spill pressure; keep scalar.
+    for &idx in &called_fns {
+        if let Some((count, words)) = find_divergent_wide_loop(module, &module.functions[idx].body)
+        {
+            return (
+                None,
+                NativeSimdOutcome::declined(
+                    "simd_divergent_wide_loop",
+                    format!("divergent loop (count {count}, {words}-word carry) kept scalar"),
+                ),
+            );
+        }
+    }
+    if let Some((count, words)) = find_divergent_wide_loop(module, &module.entry.body) {
+        return (
+            None,
+            NativeSimdOutcome::declined(
+                "simd_divergent_wide_loop",
+                format!("divergent loop (count {count}, {words}-word carry) kept scalar"),
+            ),
+        );
+    }
+
+    // Analyze every called helper first, then `module.entry`.
+    let mut helper_metas: Vec<Option<FnMeta>> = (0..module.functions.len()).map(|_| None).collect();
+    let mut any_trap = false;
+
+    for (idx, slot) in helper_metas.iter_mut().enumerate() {
+        if !called_fns.contains(&idx) {
+            continue;
+        }
+        let func = &module.functions[idx];
+        if func.args.iter().any(|&t| holds_wide(module, t))
+            || holds_wide(module, func.result_type())
+        {
+            return (
+                None,
+                NativeSimdOutcome::declined("simd_wide_helper", "64-bit helper uses scalar path"),
+            );
+        }
+        let arg_lanes: usize = func
+            .args
+            .iter()
+            .map(|&t| layout::lanes(module, t).len())
+            .sum();
+        if arg_lanes > 48 {
+            return (
+                None,
+                NativeSimdOutcome::declined("simd_wide_helper", "helper exceeds SIMD arg budget"),
+            );
+        }
+        match analyze_function(module, func, &safety.functions[idx], true) {
+            Ok(meta) => {
+                any_trap |= meta.has_trap;
+                *slot = Some(meta);
+            }
+            Err((loss, why)) => return (None, NativeSimdOutcome::declined(loss, why)),
+        }
+    }
+
+    let mut entry_meta = match analyze_function(module, &module.entry, &safety.entry, false) {
+        Ok(m) => m,
+        Err((loss, why)) => return (None, NativeSimdOutcome::declined(loss, why)),
+    };
+    any_trap |= entry_meta.has_trap || (module.counts_work() && !called_fns.is_empty());
+
+    // Pre-check estimated stack frames before mutating `asm`!
+    let mut helper_plans: Vec<Option<VRegPlan>> =
+        (0..module.functions.len()).map(|_| None).collect();
+    let mut max_helper_frame = 0u32;
+    for idx in 0..module.functions.len() {
+        let Some(meta) = &helper_metas[idx] else {
+            continue;
+        };
+        let plan = allocate_vregs(
+            module,
+            &module.functions[idx],
+            &meta.types,
+            &meta.const_tables,
+            any_trap,
+        );
+        let est = estimate_frame(
+            meta,
+            &plan,
+            SimdFnKind::Helper(idx),
+            any_trap,
+            module.counts_work(),
+        );
+        if est > 64 * 1024 {
+            return (
+                None,
+                NativeSimdOutcome::declined(
+                    "simd_frame_budget",
+                    format!("4-wide NEON helper frame ({est} B) exceeded budget"),
+                ),
+            );
+        }
+        max_helper_frame = max_helper_frame.max(est);
+        helper_plans[idx] = Some(plan);
+    }
+
+    let entry_plan = allocate_vregs(
+        module,
+        &module.entry,
+        &entry_meta.types,
+        &entry_meta.const_tables,
+        any_trap,
+    );
+    let entry_est = estimate_frame(
+        &entry_meta,
+        &entry_plan,
+        SimdFnKind::Entry,
+        any_trap,
+        module.counts_work(),
+    );
+    if (entry_est + max_helper_frame) as usize > crate::frame::MAX_FRAME_BYTES / 2 {
+        return (
+            None,
+            NativeSimdOutcome::declined(
+                "simd_frame_budget",
+                format!("4-wide NEON frame ({entry_est} B) exceeded budget"),
+            ),
+        );
+    }
+
+    // All eligibility and frame checks passed! Now emit helper vfns and entry into `asm`.
+    let vfn_labels: Vec<Label> = (0..module.functions.len()).map(|_| asm.label()).collect();
+    let mut rodata_tables: Vec<(Label, Vec<u32>)> = Vec::new();
+
+    for idx in 0..module.functions.len() {
+        let (Some(mut meta), Some(plan)) = (helper_metas[idx].take(), helper_plans[idx].take())
+        else {
+            continue;
+        };
+        asm.align(16);
+        asm.bind(vfn_labels[idx]);
+        emit_simd_function(
+            asm,
+            module,
+            &module.functions[idx],
+            &safety.functions[idx],
+            SimdFnKind::Helper(idx),
+            &mut meta,
+            &plan,
+            any_trap,
+            &vfn_labels,
+            &mut rodata_tables,
+        );
+    }
+
+    asm.align(16);
+    let entry_off = asm.pos();
+    emit_simd_function(
+        asm,
+        module,
+        &module.entry,
+        &safety.entry,
+        SimdFnKind::Entry,
+        &mut entry_meta,
+        &entry_plan,
+        any_trap,
+        &vfn_labels,
+        &mut rodata_tables,
+    );
+
+    for (lbl, words) in rodata_tables {
+        asm.align(8);
+        asm.bind(lbl);
+        for w in words {
+            asm.emit_u32(w);
+        }
+    }
+
+    (Some(entry_off), NativeSimdOutcome::accepted())
+}
+
+fn estimate_frame(
+    meta: &FnMeta,
+    plan: &VRegPlan,
+    kind: SimdFnKind,
+    any_trap: bool,
+    counts_work: bool,
+) -> u32 {
+    let mut bytes = (plan.stack_bytes + 15) & !15;
+    bytes += 128; // math_a, math_b, ramp, all_ones, trap, work, init_active, x/y/z coords
+    bytes += (meta.max_cf_depth as u32) * 32;
+    if meta.has_inline_linear_2d {
+        bytes += 192;
+    }
+    if meta.max_fallback_linear_words > 0 {
+        bytes += ((meta.max_fallback_linear_words as u32 * 4).max(16) + 15) & !15;
+        bytes += 48;
+    }
+    bytes += (meta.max_call_arg_lanes as u32) * 16;
+    bytes += (meta.max_call_ret_lanes as u32) * 16;
+    bytes += (meta.max_loop_carried_lanes as u32) * 16;
+    bytes += (meta.loop_ids.len() as u32) * 80;
+    bytes += (meta.read_inputs.len() as u32) * 48;
+    if kind == SimdFnKind::Entry {
+        bytes += 96;
+    }
+    if any_trap || counts_work {
+        bytes += 32;
+    }
+    bytes + 256
+}
+
+fn analyze_function(
+    module: &Module,
+    func: &Function,
+    safety: &entelechy_ir::proof::FunctionSafety,
+    is_helper: bool,
+) -> Result<FnMeta, (&'static str, String)> {
+    let slots = func.slot_count();
+    let mut types = vec![Type::Float; slots];
+    collect_types(&func.body, &mut types);
+
+    let mut constants: HashMap<u32, Vec<u32>> = HashMap::new();
+    collect_constants(module, &func.body, &types, &mut constants);
+
+    let mut meta = FnMeta {
+        types,
+        read_inputs: HashSet::new(),
+        const_tables: HashMap::new(),
+        loop_ids: Vec::new(),
+        max_cf_depth: 0,
+        has_inline_linear_2d: false,
+        max_fallback_linear_words: 0,
+        max_call_arg_lanes: 0,
+        max_call_ret_lanes: 0,
+        max_loop_carried_lanes: 0,
+        has_trap: false,
+    };
+
+    check_eligible(
+        module, safety, &func.body, &constants, is_helper, 0, &mut meta,
+    )?;
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_eligible(
+    module: &Module,
+    safety: &entelechy_ir::proof::FunctionSafety,
+    body: &[Instruction],
+    constants: &HashMap<u32, Vec<u32>>,
+    predicated: bool,
+    cf_depth: usize,
+    meta: &mut FnMeta,
+) -> Result<(), (&'static str, String)> {
+    for inst in body {
+        if holds_wide(module, inst.ty) {
+            return Err((
+                "simd_wide_scalar",
+                "64-bit scalar requires scalar path".into(),
+            ));
+        }
+        match &inst.op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Arg(_)
+            | Op::Coord
+            | Op::Domain
+            | Op::Element
+            | Op::Time
+            | Op::Rate
+            | Op::Queued
+            | Op::Pointer
+            | Op::Wheel
+            | Op::Pads
+            | Op::Window
+            | Op::Scale
+            | Op::Construct(_)
+            | Op::Extract(..)
+            | Op::Carried
+            | Op::Index
+            | Op::Spend(_)
+            | Op::Look => {}
+            Op::Count(i) | Op::Size(i) => {
+                meta.read_inputs.insert(*i);
+            }
+            Op::Sample(i) | Op::At(i, _) => {
+                let enc = port_encoding(module, *i);
+                if enc == Encoding::F16 {
+                    return Err(("simd_f16_port", "F16 input uses scalar path".into()));
+                }
+                meta.read_inputs.insert(*i);
+            }
+            Op::Part { input, path, .. } => {
+                let enc = port_encoding(module, *input);
+                if enc == Encoding::F16 {
+                    return Err(("simd_f16_port", "F16 input uses scalar path".into()));
+                }
+                let elem_ty = module.manifest.inputs[*input as usize].element();
+                let part = entelechy_ir::part_layout(&module.structs, elem_ty, path).ok_or((
+                    "simd_part_layout",
+                    "dynamic part path uses scalar path".into(),
+                ))?;
+                if !part.steps.is_empty() {
+                    return Err((
+                        "simd_dynamic_part",
+                        "dynamic indexed part path uses scalar path".into(),
+                    ));
+                }
+                meta.read_inputs.insert(*input);
+            }
+            Op::AtLinear(input, pos) => {
+                let enc = port_encoding(module, *input);
+                let w = module.manifest.inputs[*input as usize]
+                    .ty
+                    .schema
+                    .value_words();
+                let pos_ty = meta.types[pos.0 as usize];
+                if can_inline_linear_2d(enc, pos_ty, inst.ty, w) {
+                    meta.has_inline_linear_2d = true;
+                    meta.read_inputs.insert(*input);
+                } else {
+                    meta.max_fallback_linear_words = meta.max_fallback_linear_words.max(w);
+                }
+            }
+            Op::Call(callee, _) => {
+                let f = &module.functions[*callee as usize];
+                let arg_lanes: usize = f.args.iter().map(|&t| layout::lanes(module, t).len()).sum();
+                let ret_lanes = layout::lanes(module, f.result_type()).len();
+                meta.max_call_arg_lanes = meta.max_call_arg_lanes.max(arg_lanes);
+                meta.max_call_ret_lanes = meta.max_call_ret_lanes.max(ret_lanes);
+            }
+            Op::Unary(UnaryOp::Neg, a) => {
+                if meta.types[a.0 as usize].is_int_kind()
+                    && (predicated || !safety.no_overflow_int.contains(&inst.id))
+                {
+                    meta.has_trap = true;
+                }
+            }
+            Op::Unary(UnaryOp::Not, _) => {}
+            Op::Binary(op, a, b) => {
+                let ta = meta.types[a.0 as usize];
+                let tb = meta.types[b.0 as usize];
+                let int_like = ta.is_int_kind() || tb.is_int_kind();
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_like => {
+                        if predicated || !safety.no_overflow_int.contains(&inst.id) {
+                            meta.has_trap = true;
+                        }
+                    }
+                    BinaryOp::Div | BinaryOp::Rem if int_like => {
+                        if predicated || !safety.safe_div_rem.contains(&inst.id) {
+                            meta.has_trap = true;
+                        }
+                    }
+                    BinaryOp::Equal | BinaryOp::NotEqual => {
+                        if !ta.is_float_kind() && !ta.is_int_kind() && ta != Type::Bool {
+                            return Err((
+                                "simd_struct_eq",
+                                "mixed-type equality uses scalar path".into(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Op::Intrinsic(intrinsic, _) => match intrinsic {
+                Intrinsic::Floor
+                | Intrinsic::Ceil
+                | Intrinsic::Round
+                | Intrinsic::Trunc
+                | Intrinsic::Sqrt
+                | Intrinsic::Fract
+                | Intrinsic::Abs
+                | Intrinsic::Sign
+                | Intrinsic::Fma
+                | Intrinsic::AddWrap
+                | Intrinsic::SubWrap
+                | Intrinsic::MulWrap
+                | Intrinsic::Ult
+                | Intrinsic::Min
+                | Intrinsic::Max
+                | Intrinsic::Clamp
+                | Intrinsic::Mix
+                | Intrinsic::Step
+                | Intrinsic::Smoothstep
+                | Intrinsic::ToFloat
+                | Intrinsic::ToInt
+                | Intrinsic::Bits
+                | Intrinsic::FromBits
+                | Intrinsic::StopGrad
+                | Intrinsic::Sin
+                | Intrinsic::Cos
+                | Intrinsic::Tan
+                | Intrinsic::Asin
+                | Intrinsic::Acos
+                | Intrinsic::Atan
+                | Intrinsic::Exp
+                | Intrinsic::Log
+                | Intrinsic::Exp2
+                | Intrinsic::Log2
+                | Intrinsic::Sinh
+                | Intrinsic::Cosh
+                | Intrinsic::Tanh
+                | Intrinsic::Pow
+                | Intrinsic::Atan2 => {}
+                _ => {
+                    return Err((
+                        "simd_unsupported_intrinsic",
+                        format!("intrinsic {intrinsic:?} uses scalar path"),
+                    ));
+                }
+            },
+            Op::If {
+                then, otherwise, ..
+            } => {
+                meta.max_cf_depth = meta.max_cf_depth.max(cf_depth + 1);
+                check_eligible(
+                    module,
+                    safety,
+                    &then.body,
+                    constants,
+                    true,
+                    cf_depth + 1,
+                    meta,
+                )?;
+                check_eligible(
+                    module,
+                    safety,
+                    &otherwise.body,
+                    constants,
+                    true,
+                    cf_depth + 1,
+                    meta,
+                )?;
+            }
+            Op::Match {
+                arms, otherwise, ..
+            } => {
+                if let Some(tbl) =
+                    const_match_table(module, inst.ty, arms, otherwise, constants, &meta.types)
+                {
+                    meta.const_tables.insert(inst.id.0, tbl);
+                } else {
+                    meta.max_cf_depth = meta.max_cf_depth.max(cf_depth + 1);
+                    for (_, arm) in arms {
+                        check_eligible(
+                            module,
+                            safety,
+                            &arm.body,
+                            constants,
+                            true,
+                            cf_depth + 1,
+                            meta,
+                        )?;
+                    }
+                    check_eligible(
+                        module,
+                        safety,
+                        &otherwise.body,
+                        constants,
+                        true,
+                        cf_depth + 1,
+                        meta,
+                    )?;
+                }
+            }
+            Op::Loop {
+                bound, until, body, ..
+            } => {
+                meta.loop_ids.push(inst.id.0);
+                let carried_lanes = layout::lanes(module, inst.ty).len();
+                meta.max_loop_carried_lanes = meta.max_loop_carried_lanes.max(carried_lanes);
+                let loop_pred = predicated || bound.is_some() || until.is_some();
+                if let Some(u) = until {
+                    check_eligible(
+                        module, safety, &u.body, constants, loop_pred, cf_depth, meta,
+                    )?;
+                }
+                check_eligible(
+                    module, safety, &body.body, constants, loop_pred, cf_depth, meta,
+                )?;
+            }
+            _ => {
+                return Err((
+                    "simd_unsupported_op",
+                    "control flow or host call uses scalar path".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn can_inline_linear_2d(enc: Encoding, pos_ty: Type, result_ty: Type, words: usize) -> bool {
+    enc != Encoding::F16
+        && pos_ty == Type::Vec2
+        && result_ty.is_float_kind()
+        && (1..=4).contains(&words)
+}
+
+#[inline]
+fn port_encoding(module: &Module, input: u32) -> Encoding {
+    module.manifest.inputs[input as usize]
+        .ty
+        .schema
+        .uniform_encoding()
+        .unwrap_or(Encoding::Word)
+}
+
+fn find_divergent_wide_loop(module: &Module, body: &[Instruction]) -> Option<(u32, usize)> {
+    for inst in body {
+        if let Op::Loop {
+            count,
+            until: Some(_),
+            ..
+        } = &inst.op
+            && *count >= 64
+        {
+            let words = layout::lanes(module, inst.ty).len();
+            if words >= 8 {
+                return Some((*count, words));
+            }
+        }
+        for block in inst.op.blocks() {
+            if let Some(hit) = find_divergent_wide_loop(module, &block.body) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn collect_called_fns(module: &Module, body: &[Instruction], out: &mut HashSet<usize>) {
+    for inst in body {
+        if let Op::Call(callee, _) = &inst.op {
+            let idx = *callee as usize;
+            if out.insert(idx) {
+                collect_called_fns(module, &module.functions[idx].body, out);
+            }
+        }
+        inst.op
+            .for_each_block(|b| collect_called_fns(module, &b.body, out));
+    }
+}
+
+/// Returns whether a short branch body is pure and cheap enough to execute
+/// unconditionally without `UMAXV` + `CBZ` skip jumps.
+fn is_branchless_safe(body: &[Instruction]) -> bool {
+    if body.len() > 4 {
+        return false;
+    }
+    body.iter().all(|inst| {
+        matches!(
+            &inst.op,
+            Op::Const(_)
+                | Op::Param(_)
+                | Op::Arg(_)
+                | Op::Coord
+                | Op::Domain
+                | Op::Element
+                | Op::Time
+                | Op::Rate
+                | Op::Queued
+                | Op::Pointer
+                | Op::Wheel
+                | Op::Pads
+                | Op::Window
+                | Op::Scale
+                | Op::Count(_)
+                | Op::Size(_)
+                | Op::Construct(_)
+                | Op::Extract(..)
+                | Op::Carried
+                | Op::Index
+                | Op::Unary(..)
+                | Op::Binary(
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Less
+                        | BinaryOp::LessEqual
+                        | BinaryOp::Greater
+                        | BinaryOp::GreaterEqual
+                        | BinaryOp::Equal
+                        | BinaryOp::NotEqual
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                        | BinaryOp::Ushr,
+                    ..
+                )
+        ) || matches!(
+            &inst.op,
+            Op::Intrinsic(
+                Intrinsic::Floor
+                    | Intrinsic::Ceil
+                    | Intrinsic::Round
+                    | Intrinsic::Trunc
+                    | Intrinsic::Sqrt
+                    | Intrinsic::Fract
+                    | Intrinsic::Abs
+                    | Intrinsic::Sign
+                    | Intrinsic::Fma
+                    | Intrinsic::AddWrap
+                    | Intrinsic::SubWrap
+                    | Intrinsic::MulWrap
+                    | Intrinsic::Ult
+                    | Intrinsic::Min
+                    | Intrinsic::Max
+                    | Intrinsic::Clamp
+                    | Intrinsic::Mix
+                    | Intrinsic::Step
+                    | Intrinsic::Smoothstep
+                    | Intrinsic::ToFloat
+                    | Intrinsic::ToInt
+                    | Intrinsic::Bits
+                    | Intrinsic::FromBits
+                    | Intrinsic::StopGrad,
+                _
+            )
+        )
+    })
+}
+
+/// Computes which SSA values are guaranteed lane-invariant (identical across all
+/// 4 horizontal lanes in a quad) so uniform `Op::At` and integer `Div`/`Rem`
+/// execute once in scalar + `VDUP.4S` instead of 4× per quad.
+fn collect_uniform_vals(body: &[Instruction], is_helper: bool, uniform: &mut [bool]) {
+    let mut coord_like = vec![false; uniform.len()];
+    fn walk(
+        body: &[Instruction],
+        is_helper: bool,
+        uniform: &mut [bool],
+        coord_like: &mut [bool],
+        loop_uniform: &mut Vec<bool>,
+    ) {
+        for inst in body {
+            let id = inst.id.0 as usize;
+            if !is_helper {
+                match &inst.op {
+                    Op::Coord => coord_like[id] = true,
+                    Op::Intrinsic(Intrinsic::ToInt, args)
+                        if args.len() == 1 && coord_like[args[0].0 as usize] =>
+                    {
+                        coord_like[id] = true;
+                    }
+                    _ => {}
+                }
+            }
+            let u = match &inst.op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Domain
+                | Op::Time
+                | Op::Rate
+                | Op::Queued
+                | Op::Pointer
+                | Op::Wheel
+                | Op::Pads
+                | Op::Window
+                | Op::Scale
+                | Op::Count(_)
+                | Op::Size(_)
+                | Op::Index => true,
+                // In `Mode::Map`, the 4 quad lanes share the exact same `y` and `z`!
+                Op::Extract(a, comp) if !is_helper && coord_like[a.0 as usize] && *comp >= 1 => {
+                    true
+                }
+                Op::Unary(_, a) | Op::Extract(a, _) | Op::At(_, a) => uniform[a.0 as usize],
+                Op::Part {
+                    at: Some(a), path, ..
+                } => {
+                    uniform[a.0 as usize]
+                        && path.iter().all(|s| match s {
+                            Step::Field(_) => true,
+                            Step::Index(i) => uniform[i.0 as usize],
+                        })
+                }
+                Op::Binary(_, a, b) => uniform[a.0 as usize] && uniform[b.0 as usize],
+                Op::Construct(parts) | Op::Intrinsic(_, parts) => {
+                    parts.iter().all(|p| uniform[p.0 as usize])
+                }
+                Op::Carried => loop_uniform.last().copied().unwrap_or(false),
+                _ => false,
+            };
+            uniform[id] = u;
+            match &inst.op {
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    walk(&then.body, is_helper, uniform, coord_like, loop_uniform);
+                    walk(
+                        &otherwise.body,
+                        is_helper,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    uniform[id] = uniform[condition.0 as usize]
+                        && uniform[then.result.0 as usize]
+                        && uniform[otherwise.result.0 as usize];
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    let mut all_u = uniform[scrutinee.0 as usize];
+                    for (_, arm) in arms {
+                        walk(&arm.body, is_helper, uniform, coord_like, loop_uniform);
+                        all_u &= uniform[arm.result.0 as usize];
+                    }
+                    walk(
+                        &otherwise.body,
+                        is_helper,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    all_u &= uniform[otherwise.result.0 as usize];
+                    uniform[id] = all_u;
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    let b_u = bound.is_none_or(|b| uniform[b.0 as usize]);
+                    let i_u = uniform[init.0 as usize];
+                    loop_uniform.push(false);
+                    if let Some(ub) = until {
+                        walk(&ub.body, is_helper, uniform, coord_like, loop_uniform);
+                    }
+                    walk(&body.body, is_helper, uniform, coord_like, loop_uniform);
+                    loop_uniform.pop();
+                    let u_u = until
+                        .as_ref()
+                        .is_none_or(|ub| uniform[ub.result.0 as usize]);
+                    uniform[id] = b_u && i_u && u_u && uniform[body.result.0 as usize];
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut loop_uniform = Vec::new();
+    walk(body, is_helper, uniform, &mut coord_like, &mut loop_uniform);
+}
+
+struct VRegPlan {
+    vlocs: Vec<Vec<VLoc>>,
+    aliased: Vec<bool>,
+    stack_bytes: u32,
+    used_d_callee: Vec<VReg>,
+    used_q_callee: Vec<VReg>,
+}
+
+const CALLER_VREGS_20: [VReg; 20] = [
+    VReg::V0,
+    VReg::V1,
+    VReg::V2,
+    VReg::V3,
+    VReg::V4,
+    VReg::V5,
+    VReg::V6,
+    VReg::V7,
+    VReg::V16,
+    VReg::V17,
+    VReg::V18,
+    VReg::V19,
+    VReg::V20,
+    VReg::V21,
+    VReg::V22,
+    VReg::V23,
+    VReg::V24,
+    VReg::V25,
+    VReg::V26,
+    VReg::V27,
+];
+const CALLEE_VREGS_8: [VReg; 8] = [
+    VReg::V8,
+    VReg::V9,
+    VReg::V10,
+    VReg::V11,
+    VReg::V12,
+    VReg::V13,
+    VReg::V14,
+    VReg::V15,
+];
+
+/// Allocates 128-bit NEON vector registers (`V0..V27`, with `V27` reserved for
+/// in-register `trap_vec` when `reserve_trap_reg` is true) or 16B stack slots
+/// using weight-based linear scan with victim spilling, full 128-bit `Q8..Q15`
+/// preservation across internal `vfn` calls, and zero-copy SSA aliasing.
+fn allocate_vregs(
+    module: &Module,
+    func: &Function,
+    types: &[Type],
+    const_tables: &HashMap<u32, ConstMatchTable>,
+    reserve_trap_reg: bool,
+) -> VRegPlan {
+    let slots = func.slot_count();
+    let mut nlanes_of = vec![0usize; slots];
+    let mut def_pos = vec![u32::MAX; slots];
+    let mut last_use: Vec<Vec<u32>> = vec![Vec::new(); slots];
+    let mut lane_weight: Vec<Vec<u32>> = vec![Vec::new(); slots];
+    let mut alias_of: Vec<Option<Vec<(u32, usize)>>> = vec![None; slots];
+    let mut const32_vals: Vec<Option<Vec<u32>>> = vec![None; slots];
+    let mut ext_calls: Vec<u32> = Vec::new();
+    let mut vfn_calls: Vec<u32> = Vec::new();
+    let mut pos = 1u32;
+
+    #[inline]
+    fn resolve(alias_of: &[Option<Vec<(u32, usize)>>], id: u32, lane: usize) -> (u32, usize) {
+        if let Some(roots) = &alias_of[id as usize] {
+            roots[lane]
+        } else {
+            (id, lane)
+        }
+    }
+
+    fn mark_use(
+        alias_of: &[Option<Vec<(u32, usize)>>],
+        last_use: &mut [Vec<u32>],
+        lane_weight: &mut [Vec<u32>],
+        id: ValueId,
+        p: u32,
+        depth: u32,
+    ) {
+        let idx = id.0 as usize;
+        if idx >= last_use.len() {
+            return;
+        }
+        let boost = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+        if let Some(roots) = &alias_of[idx] {
+            for &(rid, rlane) in roots {
+                let r = rid as usize;
+                if let Some(lu) = last_use[r].get_mut(rlane) {
+                    *lu = (*lu).max(p);
+                }
+                if let Some(w) = lane_weight[r].get_mut(rlane) {
+                    *w = w.saturating_add(boost);
+                }
+            }
+        } else {
+            for lu in &mut last_use[idx] {
+                *lu = (*lu).max(p);
+            }
+            for w in &mut lane_weight[idx] {
+                *w = w.saturating_add(boost);
+            }
+        }
+    }
+
+    fn init_lanes(
+        def_pos: &mut [u32],
+        last_use: &mut [Vec<u32>],
+        lane_weight: &mut [Vec<u32>],
+        id: usize,
+        n: usize,
+        p: u32,
+        weight: u32,
+    ) {
+        def_pos[id] = p;
+        last_use[id].resize(n, p);
+        for lu in &mut last_use[id] {
+            *lu = (*lu).max(p);
+        }
+        lane_weight[id].resize(n, weight);
+        for w in &mut lane_weight[id] {
+            *w = (*w).max(weight);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        module: &Module,
+        body: &[Instruction],
+        types: &[Type],
+        const_tables: &HashMap<u32, ConstMatchTable>,
+        depth: u32,
+        pos: &mut u32,
+        nlanes_of: &mut [usize],
+        def_pos: &mut [u32],
+        last_use: &mut [Vec<u32>],
+        lane_weight: &mut [Vec<u32>],
+        alias_of: &mut [Option<Vec<(u32, usize)>>],
+        const32_vals: &mut [Option<Vec<u32>>],
+        ext_calls: &mut Vec<u32>,
+        vfn_calls: &mut Vec<u32>,
+        loop_stack: &mut Vec<u32>,
+    ) {
+        let base_w = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+        for inst in body {
+            let id = inst.id.0 as usize;
+            let nlanes = layout::lanes(module, inst.ty).len();
+            nlanes_of[id] = nlanes;
+
+            // Zero-copy SSA aliasing for `Carried`, `Extract`, and non-converting `Construct`.
+            if nlanes > 0 {
+                match &inst.op {
+                    Op::Carried => {
+                        if let Some(&lid) = loop_stack.last() {
+                            let roots: Vec<(u32, usize)> =
+                                (0..nlanes).map(|k| resolve(alias_of, lid, k)).collect();
+                            alias_of[id] = Some(roots);
+                            continue;
+                        }
+                    }
+                    Op::Extract(source, component) => {
+                        let (start, n) = match types[source.0 as usize] {
+                            Type::Struct(si) => {
+                                (field_offset(module, si, *component as usize), nlanes)
+                            }
+                            other if other.order().is_some() => {
+                                let n = usize::from(other.order().unwrap_or(1));
+                                (*component as usize * n, n)
+                            }
+                            _ => (*component as usize, 1),
+                        };
+                        let roots: Vec<(u32, usize)> = (start..start + n)
+                            .map(|k| resolve(alias_of, source.0, k))
+                            .collect();
+                        alias_of[id] = Some(roots);
+                        continue;
+                    }
+                    Op::Construct(parts) => {
+                        let needs_cvt = inst.ty.components().is_some()
+                            && parts
+                                .iter()
+                                .any(|p| matches!(types[p.0 as usize], Type::Int | Type::Bool));
+                        if !needs_cvt {
+                            let mut roots = Vec::with_capacity(nlanes);
+                            for p in parts {
+                                let pn = nlanes_of[p.0 as usize];
+                                for k in 0..pn {
+                                    roots.push(resolve(alias_of, p.0, k));
+                                }
+                            }
+                            if roots.len() == nlanes {
+                                alias_of[id] = Some(roots);
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            *pos += 1;
+            match &inst.op {
+                Op::Const(v) if nlanes > 0 => {
+                    const32_vals[id] = Some(v.words());
+                    init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
+                    continue;
+                }
+                Op::Unary(_, a) | Op::Extract(a, _) | Op::At(_, a) | Op::AtLinear(_, a) => {
+                    mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
+                }
+                Op::Part { at: Some(a), .. } => {
+                    mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
+                }
+                Op::Binary(_, a, b) => {
+                    mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
+                    mark_use(alias_of, last_use, lane_weight, *b, *pos, depth);
+                }
+                Op::Construct(parts) | Op::Call(_, parts) | Op::Intrinsic(_, parts) => {
+                    for p in parts {
+                        mark_use(alias_of, last_use, lane_weight, *p, *pos, depth);
+                    }
+                }
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    mark_use(alias_of, last_use, lane_weight, *condition, *pos, depth);
+                    *pos += 1;
+                    init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
+                    *pos += 1;
+                    walk(
+                        module,
+                        &then.body,
+                        types,
+                        const_tables,
+                        depth,
+                        pos,
+                        nlanes_of,
+                        def_pos,
+                        last_use,
+                        lane_weight,
+                        alias_of,
+                        const32_vals,
+                        ext_calls,
+                        vfn_calls,
+                        loop_stack,
+                    );
+                    mark_use(alias_of, last_use, lane_weight, then.result, *pos, depth);
+                    *pos += 1;
+                    walk(
+                        module,
+                        &otherwise.body,
+                        types,
+                        const_tables,
+                        depth,
+                        pos,
+                        nlanes_of,
+                        def_pos,
+                        last_use,
+                        lane_weight,
+                        alias_of,
+                        const32_vals,
+                        ext_calls,
+                        vfn_calls,
+                        loop_stack,
+                    );
+                    mark_use(
+                        alias_of,
+                        last_use,
+                        lane_weight,
+                        otherwise.result,
+                        *pos,
+                        depth,
+                    );
+                    mark_use(alias_of, last_use, lane_weight, then.result, *pos, depth);
+                    mark_use(alias_of, last_use, lane_weight, *condition, *pos, depth);
+                    *pos += 1;
+                    for lu in &mut last_use[id] {
+                        *lu = (*lu).max(*pos);
+                    }
+                    continue;
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    mark_use(alias_of, last_use, lane_weight, *scrutinee, *pos, depth);
+                    if !const_tables.contains_key(&inst.id.0) {
+                        *pos += 1;
+                        init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
+                        *pos += 1;
+                        for (_, arm) in arms {
+                            mark_use(alias_of, last_use, lane_weight, *scrutinee, *pos, depth);
+                            walk(
+                                module,
+                                &arm.body,
+                                types,
+                                const_tables,
+                                depth,
+                                pos,
+                                nlanes_of,
+                                def_pos,
+                                last_use,
+                                lane_weight,
+                                alias_of,
+                                const32_vals,
+                                ext_calls,
+                                vfn_calls,
+                                loop_stack,
+                            );
+                            mark_use(alias_of, last_use, lane_weight, arm.result, *pos, depth);
+                            *pos += 1;
+                        }
+                        walk(
+                            module,
+                            &otherwise.body,
+                            types,
+                            const_tables,
+                            depth,
+                            pos,
+                            nlanes_of,
+                            def_pos,
+                            last_use,
+                            lane_weight,
+                            alias_of,
+                            const32_vals,
+                            ext_calls,
+                            vfn_calls,
+                            loop_stack,
+                        );
+                        mark_use(
+                            alias_of,
+                            last_use,
+                            lane_weight,
+                            otherwise.result,
+                            *pos,
+                            depth,
+                        );
+                        *pos += 1;
+                        for lu in &mut last_use[id] {
+                            *lu = (*lu).max(*pos);
+                        }
+                        continue;
+                    }
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    let loop_start = *pos;
+                    if let Some(b) = bound {
+                        mark_use(alias_of, last_use, lane_weight, *b, loop_start, depth);
+                    }
+                    mark_use(alias_of, last_use, lane_weight, *init, loop_start, depth);
+                    let carry_w = base_w.saturating_add(8u32 << depth.min(4));
+                    init_lanes(
+                        def_pos,
+                        last_use,
+                        lane_weight,
+                        id,
+                        nlanes,
+                        loop_start,
+                        carry_w,
+                    );
+                    loop_stack.push(inst.id.0);
+                    *pos += 1;
+                    if let Some(u) = until {
+                        walk(
+                            module,
+                            &u.body,
+                            types,
+                            const_tables,
+                            depth + 1,
+                            pos,
+                            nlanes_of,
+                            def_pos,
+                            last_use,
+                            lane_weight,
+                            alias_of,
+                            const32_vals,
+                            ext_calls,
+                            vfn_calls,
+                            loop_stack,
+                        );
+                        mark_use(alias_of, last_use, lane_weight, u.result, *pos, depth + 1);
+                        *pos += 1;
+                    }
+                    walk(
+                        module,
+                        &body.body,
+                        types,
+                        const_tables,
+                        depth + 1,
+                        pos,
+                        nlanes_of,
+                        def_pos,
+                        last_use,
+                        lane_weight,
+                        alias_of,
+                        const32_vals,
+                        ext_calls,
+                        vfn_calls,
+                        loop_stack,
+                    );
+                    mark_use(
+                        alias_of,
+                        last_use,
+                        lane_weight,
+                        body.result,
+                        *pos,
+                        depth + 1,
+                    );
+                    *pos += 1;
+                    let loop_end = *pos;
+                    loop_stack.pop();
+                    for slot in 0..def_pos.len() {
+                        if def_pos[slot] < loop_start {
+                            for lu in &mut last_use[slot] {
+                                if *lu >= loop_start {
+                                    *lu = (*lu).max(loop_end);
+                                }
+                            }
+                        }
+                    }
+                    for lu in &mut last_use[id] {
+                        *lu = (*lu).max(loop_end);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            let is_fallback_linear = matches!(
+                &inst.op,
+                Op::AtLinear(input, pos_id)
+                    if !can_inline_linear_2d(
+                        port_encoding(module, *input),
+                        types[pos_id.0 as usize],
+                        inst.ty,
+                        module.manifest.inputs[*input as usize].ty.schema.value_words(),
+                    )
+            );
+            let is_vfn_call = matches!(inst.op, Op::Call(..));
+            let is_ext_call = is_fallback_linear
+                || matches!(
+                    &inst.op,
+                    Op::Intrinsic(
+                        Intrinsic::Sin
+                            | Intrinsic::Cos
+                            | Intrinsic::Tan
+                            | Intrinsic::Asin
+                            | Intrinsic::Acos
+                            | Intrinsic::Atan
+                            | Intrinsic::Exp
+                            | Intrinsic::Log
+                            | Intrinsic::Exp2
+                            | Intrinsic::Log2
+                            | Intrinsic::Sinh
+                            | Intrinsic::Cosh
+                            | Intrinsic::Tanh
+                            | Intrinsic::Pow
+                            | Intrinsic::Atan2,
+                        _
+                    )
+                )
+                || matches!(
+                    &inst.op,
+                    Op::Binary(BinaryOp::Rem, a, _) if !types[a.0 as usize].is_int_kind()
+                );
+
+            if is_vfn_call {
+                *pos += 1;
+                vfn_calls.push(*pos);
+                *pos += 1;
+            } else if is_ext_call {
+                *pos += 1;
+                ext_calls.push(*pos);
+                *pos += 1;
+                let multi_call = is_fallback_linear || nlanes > 1;
+                if multi_call {
+                    match &inst.op {
+                        Op::AtLinear(_, a) => {
+                            mark_use(alias_of, last_use, lane_weight, *a, *pos, depth)
+                        }
+                        Op::Binary(_, a, b) => {
+                            mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
+                            mark_use(alias_of, last_use, lane_weight, *b, *pos, depth);
+                        }
+                        Op::Intrinsic(_, parts) => {
+                            for p in parts {
+                                mark_use(alias_of, last_use, lane_weight, *p, *pos, depth);
+                            }
+                        }
+                        _ => {}
+                    }
+                    init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
+                    *pos += 1;
+                    ext_calls.push(*pos);
+                    *pos += 1;
+                    for lu in &mut last_use[id] {
+                        *lu = (*lu).max(*pos);
+                    }
+                    continue;
+                }
+            }
+            init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
+        }
+    }
+
+    let mut loop_stack = Vec::new();
+    walk(
+        module,
+        &func.body,
+        types,
+        const_tables,
+        0,
+        &mut pos,
+        &mut nlanes_of,
+        &mut def_pos,
+        &mut last_use,
+        &mut lane_weight,
+        &mut alias_of,
+        &mut const32_vals,
+        &mut ext_calls,
+        &mut vfn_calls,
+        &mut loop_stack,
+    );
+    pos += 1;
+    for res in &func.results {
+        mark_use(&alias_of, &mut last_use, &mut lane_weight, *res, pos, 0);
+    }
+
+    let has_in = |list: &[u32], start: u32, end: u32| -> bool {
+        if start >= end || list.is_empty() {
+            return false;
+        }
+        let idx = list.partition_point(|&c| c <= start);
+        list.get(idx).is_some_and(|&c| c < end)
+    };
+
+    #[derive(Clone, Copy)]
+    struct VInterval {
+        id: u32,
+        lane: usize,
+        start: u32,
+        end: u32,
+        crosses_ext: bool,
+        crosses_vfn: bool,
+        weight: u32,
+    }
+
+    let mut vlocs: Vec<Vec<VLoc>> = vec![Vec::new(); slots];
+    let mut intervals: Vec<VInterval> = Vec::new();
+    for id in 0..slots {
+        if alias_of[id].is_some() {
+            continue;
+        }
+        if let Some(words) = &const32_vals[id] {
+            vlocs[id] = words.iter().map(|&w| VLoc::Const32(w)).collect();
+            continue;
+        }
+        let n = if def_pos[id] == u32::MAX {
+            0
+        } else {
+            nlanes_of[id]
+        };
+        vlocs[id] = vec![VLoc::Stack(0); n];
+        if n > 0 {
+            let start = def_pos[id];
+            for lane in 0..n {
+                let end = last_use[id].get(lane).copied().unwrap_or(start).max(start);
+                let weight = lane_weight[id].get(lane).copied().unwrap_or(1);
+                intervals.push(VInterval {
+                    id: id as u32,
+                    lane,
+                    start,
+                    end,
+                    crosses_ext: has_in(&ext_calls, start, end),
+                    crosses_vfn: has_in(&vfn_calls, start, end),
+                    weight,
+                });
+            }
+        }
+    }
+
+    intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.weight)));
+    let caller_slice = if reserve_trap_reg {
+        &CALLER_VREGS_20[..19] // keep V27 dedicated to in-register `trap_vec`!
+    } else {
+        &CALLER_VREGS_20[..]
+    };
+    let mut free_caller: Vec<VReg> = caller_slice.iter().rev().copied().collect();
+    let mut free_callee: Vec<VReg> = CALLEE_VREGS_8.iter().rev().copied().collect();
+    let mut active: Vec<(VInterval, VReg, bool)> = Vec::new(); // (iv, reg, is_callee_q)
+    let mut stack_bytes = 0u32;
+    let mut used_d_callee: Vec<VReg> = Vec::new();
+
+    for iv in intervals {
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].0.end < iv.start {
+                let (_, r, is_callee) = active.swap_remove(i);
+                if is_callee {
+                    free_callee.push(r);
+                } else {
+                    free_caller.push(r);
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if iv.crosses_ext {
+            let off = stack_bytes as i32;
+            stack_bytes += 16;
+            vlocs[iv.id as usize][iv.lane] = VLoc::Stack(off);
+            continue;
+        }
+
+        let picked = if iv.crosses_vfn {
+            free_callee.pop().map(|r| (r, true))
+        } else {
+            free_caller
+                .pop()
+                .map(|r| (r, false))
+                .or_else(|| free_callee.pop().map(|r| (r, true)))
+        };
+
+        if let Some((reg, is_callee)) = picked {
+            if is_callee && !used_d_callee.contains(&reg) {
+                used_d_callee.push(reg);
+            }
+            active.push((iv, reg, is_callee));
+            vlocs[iv.id as usize][iv.lane] = VLoc::Reg(reg);
+        } else {
+            // Victim spill: evict the coldest active interval in a compatible register class!
+            let victim = active
+                .iter()
+                .enumerate()
+                .filter(|(_, (act, _, is_callee))| {
+                    (!iv.crosses_vfn || *is_callee) && act.weight < iv.weight
+                })
+                .min_by_key(|(_, (act, _, _))| (act.weight, std::cmp::Reverse(act.end)))
+                .map(|(idx, _)| idx);
+
+            if let Some(vidx) = victim {
+                let (v_iv, reg, is_callee) = active.swap_remove(vidx);
+                let off = stack_bytes as i32;
+                stack_bytes += 16;
+                vlocs[v_iv.id as usize][v_iv.lane] = VLoc::Stack(off);
+                active.push((iv, reg, is_callee));
+                vlocs[iv.id as usize][iv.lane] = VLoc::Reg(reg);
+            } else {
+                let off = stack_bytes as i32;
+                stack_bytes += 16;
+                vlocs[iv.id as usize][iv.lane] = VLoc::Stack(off);
+            }
+        }
+    }
+
+    let mut aliased = vec![false; slots];
+    for (id, roots_opt) in alias_of.iter().enumerate() {
+        if let Some(roots) = roots_opt {
+            aliased[id] = true;
+            vlocs[id] = roots
+                .iter()
+                .map(|&(rid, rlane)| vlocs[rid as usize][rlane])
+                .collect();
+        }
+    }
+
+    used_d_callee.sort_by_key(|r| r.0);
+    // Helpers making external C calls must preserve all 8 `Q8..Q15` (C ABI only saves `D8..D15`).
+    let used_q_callee = if !ext_calls.is_empty() {
+        CALLEE_VREGS_8.to_vec()
+    } else {
+        used_d_callee.clone()
+    };
+
+    VRegPlan {
+        vlocs,
+        aliased,
+        stack_bytes,
+        used_d_callee,
+        used_q_callee,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_simd_function(
+    asm: &mut Asm,
+    module: &Module,
+    func: &Function,
+    safety: &entelechy_ir::proof::FunctionSafety,
+    kind: SimdFnKind,
+    meta: &mut FnMeta,
+    plan: &VRegPlan,
+    any_trap: bool,
+    vfn_labels: &[Label],
+    rodata_tables: &mut Vec<(Label, Vec<u32>)>,
+) {
+    let counts_work = module.counts_work();
+    let budget = module.manifest.budget;
+    let is_entry = kind == SimdFnKind::Entry;
+
+    let mut cursor = (plan.stack_bytes + 15) & !15;
+    let mut alloc16 = |bytes: u32| -> i32 {
+        cursor = (cursor + 15) & !15;
+        let off = cursor as i32;
+        cursor += (bytes + 15) & !15;
+        off
+    };
+
+    let math_a_off = alloc16(16);
+    let math_b_off = alloc16(16);
+    let ramp_vec_off = alloc16(16);
+    let all_ones_off = alloc16(16);
+    let trap_vec_off = alloc16(16);
+    let work_vec_off = alloc16(16);
+    let init_active_off = alloc16(16);
+
+    let mask_stack_base = if meta.max_cf_depth > 0 {
+        alloc16((meta.max_cf_depth as u32) * 32)
+    } else {
+        all_ones_off
+    };
+    let linear_2d_off = if meta.has_inline_linear_2d {
+        alloc16(12 * 16)
+    } else {
+        math_a_off
+    };
+    let linear_tmp_off = if meta.max_fallback_linear_words > 0 {
+        alloc16((meta.max_fallback_linear_words as u32 * 4).max(16))
+    } else {
+        math_a_off
+    };
+    let linear_save_x_off = alloc16(16);
+    let linear_save_y_off = alloc16(16);
+    let linear_save_z_off = alloc16(16);
+
+    let call_arg_off = if meta.max_call_arg_lanes > 0 {
+        alloc16((meta.max_call_arg_lanes as u32) * 16)
+    } else {
+        math_a_off
+    };
+    let call_ret_off = if meta.max_call_ret_lanes > 0 {
+        alloc16((meta.max_call_ret_lanes as u32) * 16)
+    } else {
+        math_a_off
+    };
+    let loop_stage_off = if meta.max_loop_carried_lanes > 1 {
+        alloc16((meta.max_loop_carried_lanes as u32) * 16)
+    } else {
+        math_a_off
+    };
+
+    let x_vec_off = alloc16(16);
+    let y_vec_off = alloc16(16);
+    let z_vec_off = alloc16(16);
+    let coord_x_off = alloc16(16);
+    let coord_y_off = alloc16(16);
+    let coord_z_off = alloc16(16);
+
+    let mut loop_slots: HashMap<u32, SimdLoopSlots> = HashMap::new();
+    for &lid in &meta.loop_ids {
+        let idx_vec_off = alloc16(16);
+        let idx_scalar_off = alloc16(16);
+        let active_off = alloc16(16);
+        let limit_off = alloc16(16);
+        let ran_off = alloc16(16);
+        loop_slots.insert(
+            lid,
+            SimdLoopSlots {
+                idx_vec_off,
+                idx_scalar_off,
+                active_off,
+                limit_off,
+                ran_off,
+            },
+        );
+    }
+
+    let mut views: Vec<Option<SimdView>> = vec![None; module.manifest.inputs.len()];
+    for (i, slot) in views.iter_mut().enumerate() {
+        if meta.read_inputs.contains(&(i as u32)) {
+            let base = alloc16(48);
+            *slot = Some(SimdView {
+                words_off: base,
+                element_off: base + 8,
+                width_off: base + 12,
+                height_off: base + 16,
+                last_x_off: base + 20,
+                last_y_off: base + 24,
+                last_z_off: base + 28,
+                count_off: base + 32,
+                row_off: base + 36,
+            });
+        }
+    }
+
+    // Entry saves X19..X25 (`ctx, views, params, out_ptr, x_cur, quads_rem, total_quads`).
+    // Helper saves X23..X26 (`arg_buf, ret_buf, trap_ptr, work_ptr`) and inherits X19..X21.
+    let saved_gprs: &[Reg] = if is_entry {
+        &[
+            Reg::X19,
+            Reg::X20,
+            Reg::X21,
+            Reg::X22,
+            Reg::X23,
+            Reg::X24,
+            Reg::X25,
+        ]
+    } else {
+        &[Reg::X23, Reg::X24, Reg::X25, Reg::X26]
+    };
+
+    let gpr_save_bytes = (saved_gprs.len().div_ceil(2) * 16) as u32;
+    let fpr_save_bytes = if is_entry {
+        (plan.used_d_callee.len().div_ceil(2) * 16) as u32
+    } else {
+        (plan.used_q_callee.len() * 16) as u32
+    };
+    let save_base = (cursor + 15) & !15;
+    let fp_lr_off = save_base + gpr_save_bytes + fpr_save_bytes;
+    let frame_size = (fp_lr_off + 16 + 15) & !15;
+
+    if is_entry {
+        let do_run = asm.label();
+        asm.cmp_imm(false, Reg::X4, 4);
+        asm.b_cond(Cond::Hs, do_run);
+        asm.mov_imm32(Reg::X0, 0);
+        asm.ret();
+        asm.bind(do_run);
+    }
+
+    // Prologue with 4 KiB stack probing when frame > 4096 bytes.
+    if frame_size <= 4096 {
+        asm.add_signed_imm(true, Reg::SP, Reg::SP, -(frame_size as i64), Reg::X16);
+    } else {
+        let pages = frame_size / 4096;
+        let rem = frame_size % 4096;
+        asm.mov_imm32(Reg::X16, pages);
+        let probe = asm.label();
+        asm.bind(probe);
+        asm.sub_imm_lsl12(true, Reg::SP, Reg::SP, 1);
+        asm.str(true, Reg::XZR, Reg::SP, 0);
+        asm.sub_imm(false, Reg::X16, Reg::X16, 1);
+        asm.cbnz(false, Reg::X16, probe);
+        if rem > 0 {
+            asm.add_signed_imm(true, Reg::SP, Reg::SP, -(rem as i64), Reg::X16);
+        }
+    }
+    if fp_lr_off <= 504 {
+        asm.stp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off as i32);
+        asm.add_signed_imm(true, Reg::FP, Reg::SP, i64::from(fp_lr_off), Reg::X16);
+    } else {
+        asm.add_signed_imm(true, Reg::X17, Reg::SP, i64::from(fp_lr_off), Reg::X16);
+        asm.stp_x(Reg::FP, Reg::LR, Reg::X17, 0);
+        asm.mov(true, Reg::FP, Reg::X17);
+    }
+    let mut off = save_base as i32;
+    for pair in saved_gprs.chunks(2) {
+        if off <= 504 && pair.len() == 2 {
+            asm.stp_x(pair[0], pair[1], Reg::SP, off);
+        } else {
+            asm.str(true, pair[0], Reg::SP, off);
+            if pair.len() == 2 {
+                asm.str(true, pair[1], Reg::SP, off + 8);
+            }
+        }
+        off += 16;
+    }
+    if is_entry {
+        for pair in plan.used_d_callee.chunks(2) {
+            if off <= 504 && pair.len() == 2 {
+                asm.stp_d(pair[0], pair[1], Reg::SP, off);
+            } else {
+                asm.str_fp(true, pair[0], Reg::SP, off);
+                if pair.len() == 2 {
+                    asm.str_fp(true, pair[1], Reg::SP, off + 8);
+                }
+            }
+            off += 16;
+        }
+    } else {
+        for &r in &plan.used_q_callee {
+            asm.str_q(r, Reg::SP, off);
+            off += 16;
+        }
+    }
+
+    // Initialize `[0, 1, 2, 3]` ramp and `[0xFFFF_FFFF; 4]` all-ones once per invocation.
+    asm.vdup_4s_w(VReg::V28, Reg::XZR);
+    asm.mov_imm32(Reg::X6, 1);
+    asm.vins_s_w(VReg::V28, 1, Reg::X6);
+    asm.mov_imm32(Reg::X6, 2);
+    asm.vins_s_w(VReg::V28, 2, Reg::X6);
+    asm.mov_imm32(Reg::X6, 3);
+    asm.vins_s_w(VReg::V28, 3, Reg::X6);
+    asm.str_q(VReg::V28, Reg::SP, ramp_vec_off);
+
+    asm.mov_imm32(Reg::X6, 0xFFFF_FFFF);
+    asm.vdup_4s_w(VReg::V28, Reg::X6);
+    asm.str_q(VReg::V28, Reg::SP, all_ones_off);
+
+    let mut arg_lane_offsets = Vec::new();
+    let bail_lbl = asm.label();
+    let loop_hdr = asm.label();
+
+    if is_entry {
+        asm.mov(true, Reg::X19, Reg::X0);
+        asm.ldr(true, Reg::X20, Reg::X19, offsets::VIEWS);
+        asm.ldr(true, Reg::X21, Reg::X19, offsets::PARAMS);
+        asm.mov(true, Reg::X22, Reg::X5);
+        asm.mov(false, Reg::X23, Reg::X1);
+        asm.lsr_imm(false, Reg::X24, Reg::X4, 2);
+        asm.mov(false, Reg::X25, Reg::X24);
+
+        asm.vdup_4s_w(VReg::V28, Reg::X2);
+        asm.str_q(VReg::V28, Reg::SP, y_vec_off);
+        asm.vucvtf_4s(VReg::V28, VReg::V28);
+        asm.str_q(VReg::V28, Reg::SP, coord_y_off);
+
+        asm.vdup_4s_w(VReg::V28, Reg::X3);
+        asm.str_q(VReg::V28, Reg::SP, z_vec_off);
+        asm.vucvtf_4s(VReg::V28, VReg::V28);
+        asm.str_q(VReg::V28, Reg::SP, coord_z_off);
+
+        for (i, slot) in views.iter().enumerate() {
+            let Some(v) = slot else { continue };
+            let v_off = (i as i64) * offsets::VIEW_SIZE;
+            asm.add_signed_imm(true, Reg::X6, Reg::X20, v_off, Reg::X16);
+            asm.ldr(true, Reg::X7, Reg::X6, offsets::VIEW_WORDS);
+            asm.ldr(false, Reg::X8, Reg::X6, offsets::VIEW_BYTES);
+            asm.ldr(false, Reg::X9, Reg::X6, offsets::VIEW_WIDTH);
+            asm.ldr(false, Reg::X10, Reg::X6, offsets::VIEW_HEIGHT);
+            asm.ldr(false, Reg::X11, Reg::X6, offsets::VIEW_DEPTH);
+            asm.ldr(false, Reg::X12, Reg::X6, offsets::VIEW_COUNT);
+
+            asm.str(true, Reg::X7, Reg::SP, v.words_off);
+            asm.str(false, Reg::X8, Reg::SP, v.element_off);
+            asm.str(false, Reg::X9, Reg::SP, v.width_off);
+            asm.str(false, Reg::X10, Reg::SP, v.height_off);
+            asm.str(false, Reg::X12, Reg::SP, v.count_off);
+
+            asm.sub_imm(false, Reg::X13, Reg::X9, 1);
+            asm.sub_imm(false, Reg::X14, Reg::X10, 1);
+            asm.sub_imm(false, Reg::X15, Reg::X11, 1);
+            asm.str(false, Reg::X13, Reg::SP, v.last_x_off);
+            asm.str(false, Reg::X14, Reg::SP, v.last_y_off);
+            asm.str(false, Reg::X15, Reg::SP, v.last_z_off);
+
+            asm.cmp(false, Reg::X3, Reg::X15);
+            asm.csel(false, Reg::X15, Reg::X3, Reg::X15, Cond::Lo);
+            asm.cmp(false, Reg::X2, Reg::X14);
+            asm.csel(false, Reg::X14, Reg::X2, Reg::X14, Cond::Lo);
+            asm.madd(false, Reg::X14, Reg::X15, Reg::X10, Reg::X14);
+            asm.mul(false, Reg::X14, Reg::X14, Reg::X9);
+            asm.str(false, Reg::X14, Reg::SP, v.row_off);
+        }
+
+        // Initial `[x0, x0+1, x0+2, x0+3]`.
+        asm.vdup_4s_w(VReg::V28, Reg::X23);
+        asm.ldr_q(VReg::V29, Reg::SP, ramp_vec_off);
+        asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+        asm.str_q(VReg::V28, Reg::SP, x_vec_off);
+
+        asm.bind(loop_hdr);
+
+        asm.ldr_q(VReg::V28, Reg::SP, x_vec_off);
+        asm.vucvtf_4s(VReg::V28, VReg::V28);
+        asm.str_q(VReg::V28, Reg::SP, coord_x_off);
+
+        if any_trap {
+            asm.vdup_4s_w(VReg::V27, Reg::XZR);
+        }
+        if counts_work {
+            asm.vdup_4s_w(VReg::V28, Reg::XZR);
+            asm.str_q(VReg::V28, Reg::SP, work_vec_off);
+        }
+    } else {
+        // Helper ABI: X0=arg_buf, X1=ret_buf, X2=active_ptr, X3=trap_ptr, X4=work_ptr.
+        asm.mov(true, Reg::X23, Reg::X0);
+        asm.mov(true, Reg::X24, Reg::X1);
+        asm.mov(true, Reg::X25, Reg::X3);
+        asm.mov(true, Reg::X26, Reg::X4);
+
+        asm.ldr_q(VReg::V28, Reg::X2, 0);
+        asm.str_q(VReg::V28, Reg::SP, init_active_off);
+        if any_trap {
+            asm.vdup_4s_w(VReg::V27, Reg::XZR);
+        }
+        if counts_work {
+            asm.ldr_q(VReg::V28, Reg::X26, 0);
+            asm.str_q(VReg::V28, Reg::SP, work_vec_off);
+        }
+
+        let mut cur_arg_off = 0i32;
+        for &arg_ty in &func.args {
+            arg_lane_offsets.push(cur_arg_off);
+            cur_arg_off += (layout::lanes(module, arg_ty).len() as i32) * 16;
+        }
+
+        for (i, slot) in views.iter().enumerate() {
+            let Some(v) = slot else { continue };
+            let v_off = (i as i64) * offsets::VIEW_SIZE;
+            asm.add_signed_imm(true, Reg::X6, Reg::X20, v_off, Reg::X16);
+            asm.ldr(true, Reg::X7, Reg::X6, offsets::VIEW_WORDS);
+            asm.ldr(false, Reg::X8, Reg::X6, offsets::VIEW_BYTES);
+            asm.ldr(false, Reg::X9, Reg::X6, offsets::VIEW_WIDTH);
+            asm.ldr(false, Reg::X10, Reg::X6, offsets::VIEW_HEIGHT);
+            asm.ldr(false, Reg::X11, Reg::X6, offsets::VIEW_DEPTH);
+            asm.ldr(false, Reg::X12, Reg::X6, offsets::VIEW_COUNT);
+
+            asm.str(true, Reg::X7, Reg::SP, v.words_off);
+            asm.str(false, Reg::X8, Reg::SP, v.element_off);
+            asm.str(false, Reg::X9, Reg::SP, v.width_off);
+            asm.str(false, Reg::X10, Reg::SP, v.height_off);
+            asm.str(false, Reg::X12, Reg::SP, v.count_off);
+
+            asm.sub_imm(false, Reg::X13, Reg::X9, 1);
+            asm.sub_imm(false, Reg::X14, Reg::X10, 1);
+            asm.sub_imm(false, Reg::X15, Reg::X11, 1);
+            asm.str(false, Reg::X13, Reg::SP, v.last_x_off);
+            asm.str(false, Reg::X14, Reg::SP, v.last_y_off);
+            asm.str(false, Reg::X15, Reg::SP, v.last_z_off);
+            asm.str(false, Reg::XZR, Reg::SP, v.row_off);
+        }
+    }
+
+    let mut uniform = vec![false; func.slot_count()];
+    collect_uniform_vals(&func.body, !is_entry, &mut uniform);
+    let mut const_table_labels: HashMap<u32, (Label, usize, u32, u32)> = HashMap::new();
+
+    let mut sfx = Sfx {
+        module,
+        safety,
+        asm,
+        types: &meta.types,
+        uniform: &uniform,
+        vlocs: &plan.vlocs,
+        aliased: &plan.aliased,
+        const_tables: &mut meta.const_tables,
+        const_table_labels: &mut const_table_labels,
+        rodata_tables,
+        views: &views,
+        loop_slots: &loop_slots,
+        loops: Vec::new(),
+        vfn_labels,
+        arg_lane_offsets: &arg_lane_offsets,
+        is_entry,
+        predicated: !is_entry,
+        cur_active_off: if is_entry {
+            all_ones_off
+        } else {
+            init_active_off
+        },
+        mask_stack_base,
+        mask_depth: 0,
+        any_trap,
+        counts_work,
+        budget,
+        bail_lbl,
+        math_a_off,
+        math_b_off,
+        ramp_vec_off,
+        all_ones_off,
+        trap_vec_off,
+        work_vec_off,
+        linear_2d_off,
+        linear_tmp_off,
+        linear_save_x_off,
+        linear_save_y_off,
+        linear_save_z_off,
+        call_arg_off,
+        call_ret_off,
+        loop_stage_off,
+        x_vec_off,
+        y_vec_off,
+        z_vec_off,
+        coord_x_off,
+        coord_y_off,
+        coord_z_off,
+    };
+
+    sfx.emit_block(&func.body);
+
+    if is_entry {
+        // 1. Check speculative integer/helper trap register `V27` BEFORE committing `ctx.left` or output!
+        if any_trap {
+            sfx.asm.vumaxv_4s(VReg::V29, VReg::V27);
+            sfx.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+            sfx.asm.cbnz(false, Reg::X0, bail_lbl);
+        }
+
+        // 2. Check final quad work < threshold & accumulate into `ctx.left`.
+        if counts_work {
+            let threshold = entelechy_ir::WORK_BLOCK.min(budget.wrapping_add(1));
+            sfx.asm.ldr_q(VReg::V28, Reg::SP, work_vec_off);
+            sfx.asm.vumaxv_4s(VReg::V29, VReg::V28);
+            sfx.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+            sfx.asm.mov_imm32(Reg::X1, threshold);
+            sfx.asm.cmp(false, Reg::X0, Reg::X1);
+            sfx.asm.b_cond(Cond::Hs, bail_lbl);
+
+            sfx.asm.vumov_w_s(Reg::X0, VReg::V28, 0);
+            sfx.asm.vumov_w_s(Reg::X1, VReg::V28, 1);
+            sfx.asm.add(false, Reg::X0, Reg::X0, Reg::X1);
+            sfx.asm.vumov_w_s(Reg::X1, VReg::V28, 2);
+            sfx.asm.add(false, Reg::X0, Reg::X0, Reg::X1);
+            sfx.asm.vumov_w_s(Reg::X1, VReg::V28, 3);
+            sfx.asm.add(false, Reg::X0, Reg::X0, Reg::X1);
+            sfx.asm.uxtw(Reg::X0, Reg::X0);
+            sfx.asm.ldr(true, Reg::X1, Reg::X19, offsets::LEFT);
+            sfx.asm.add(true, Reg::X1, Reg::X1, Reg::X0);
+            sfx.asm.str(true, Reg::X1, Reg::X19, offsets::LEFT);
+        }
+
+        // 3. Store de-interleaved 4-wide results via hardware `ST1..ST4`.
+        let mut out_locs: Vec<VLoc> = Vec::new();
+        for res in &func.results {
+            out_locs.extend_from_slice(&plan.vlocs[res.0 as usize]);
+        }
+        let out_words = out_locs.len();
+        match out_words {
+            0 => {}
+            1 => {
+                let v0 = sfx.read_v(out_locs[0], VReg::V28);
+                sfx.asm.st1_4s(v0, Reg::X22);
+            }
+            2 => {
+                sfx.load_v(VReg::V28, out_locs[0]);
+                sfx.load_v(VReg::V29, out_locs[1]);
+                sfx.asm.st2_4s(VReg::V28, Reg::X22);
+            }
+            3 => {
+                sfx.load_v(VReg::V28, out_locs[0]);
+                sfx.load_v(VReg::V29, out_locs[1]);
+                sfx.load_v(VReg::V30, out_locs[2]);
+                sfx.asm.st3_4s(VReg::V28, Reg::X22);
+            }
+            4 => {
+                sfx.load_v(VReg::V28, out_locs[0]);
+                sfx.load_v(VReg::V29, out_locs[1]);
+                sfx.load_v(VReg::V30, out_locs[2]);
+                sfx.load_v(VReg::V31, out_locs[3]);
+                sfx.asm.st4_4s(VReg::V28, Reg::X22);
+            }
+            _ => {
+                let elem_stride = (out_words * 4) as i32;
+                for (k, &loc) in out_locs.iter().enumerate() {
+                    let vk = sfx.read_v(loc, VReg::V28);
+                    for lane_i in 0..4u32 {
+                        sfx.asm.vumov_w_s(Reg::X0, vk, lane_i);
+                        sfx.asm.str(
+                            false,
+                            Reg::X0,
+                            Reg::X22,
+                            (lane_i as i32) * elem_stride + (k * 4) as i32,
+                        );
+                    }
+                }
+            }
+        }
+
+        if out_words > 0 {
+            sfx.asm
+                .add_signed_imm(true, Reg::X22, Reg::X22, (out_words * 16) as i64, Reg::X16);
+        }
+        sfx.asm.add_imm(false, Reg::X23, Reg::X23, 4);
+        sfx.asm.ldr_q(VReg::V28, Reg::SP, x_vec_off);
+        sfx.splat_u32(VReg::V29, 4);
+        sfx.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+        sfx.asm.str_q(VReg::V28, Reg::SP, x_vec_off);
+        sfx.asm.sub_imm(false, Reg::X24, Reg::X24, 1);
+        sfx.asm.cbnz(false, Reg::X24, loop_hdr);
+
+        asm.bind(bail_lbl);
+        asm.sub(false, Reg::X0, Reg::X25, Reg::X24);
+        asm.lsl_imm(false, Reg::X0, Reg::X0, 2);
+    } else {
+        // Helper epilogue: store results into `[X24 + k * 16]`, propagate trap & work.
+        let mut out_off = 0i32;
+        for res in &func.results {
+            for &loc in &plan.vlocs[res.0 as usize] {
+                let vr = sfx.read_v(loc, VReg::V28);
+                sfx.asm.str_q(vr, Reg::X24, out_off);
+                out_off += 16;
+            }
+        }
+        if any_trap {
+            sfx.asm.ldr_q(VReg::V29, Reg::X25, 0);
+            sfx.asm.vorr_16b(VReg::V29, VReg::V29, VReg::V27);
+            sfx.asm.str_q(VReg::V29, Reg::X25, 0);
+        }
+        if counts_work {
+            sfx.asm.ldr_q(VReg::V28, Reg::SP, work_vec_off);
+            sfx.asm.str_q(VReg::V28, Reg::X26, 0);
+        }
+    }
+
+    // Shared epilogue.
+    let mut off = save_base as i32;
+    for pair in saved_gprs.chunks(2) {
+        if off <= 504 && pair.len() == 2 {
+            asm.ldp_x(pair[0], pair[1], Reg::SP, off);
+        } else {
+            asm.ldr(true, pair[0], Reg::SP, off);
+            if pair.len() == 2 {
+                asm.ldr(true, pair[1], Reg::SP, off + 8);
+            }
+        }
+        off += 16;
+    }
+    if is_entry {
+        for pair in plan.used_d_callee.chunks(2) {
+            if off <= 504 && pair.len() == 2 {
+                asm.ldp_d(pair[0], pair[1], Reg::SP, off);
+            } else {
+                asm.ldr_fp(true, pair[0], Reg::SP, off);
+                if pair.len() == 2 {
+                    asm.ldr_fp(true, pair[1], Reg::SP, off + 8);
+                }
+            }
+            off += 16;
+        }
+    } else {
+        for &r in &plan.used_q_callee {
+            asm.ldr_q(r, Reg::SP, off);
+            off += 16;
+        }
+    }
+    if fp_lr_off <= 504 {
+        asm.ldp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off as i32);
+    } else {
+        asm.add_signed_imm(true, Reg::X17, Reg::SP, i64::from(fp_lr_off), Reg::X16);
+        asm.ldp_x(Reg::FP, Reg::LR, Reg::X17, 0);
+    }
+    asm.add_signed_imm(true, Reg::SP, Reg::SP, i64::from(frame_size), Reg::X16);
+    asm.ret();
+}
+
+struct Sfx<'a> {
+    module: &'a Module,
+    safety: &'a entelechy_ir::proof::FunctionSafety,
+    asm: &'a mut Asm,
+    types: &'a [Type],
+    uniform: &'a [bool],
+    vlocs: &'a [Vec<VLoc>],
+    aliased: &'a [bool],
+    const_tables: &'a mut HashMap<u32, ConstMatchTable>,
+    const_table_labels: &'a mut HashMap<u32, (Label, usize, u32, u32)>,
+    rodata_tables: &'a mut Vec<(Label, Vec<u32>)>,
+    views: &'a [Option<SimdView>],
+    loop_slots: &'a HashMap<u32, SimdLoopSlots>,
+    loops: Vec<(Vec<VLoc>, i32)>,
+    vfn_labels: &'a [Label],
+    arg_lane_offsets: &'a [i32],
+    is_entry: bool,
+    predicated: bool,
+    cur_active_off: i32,
+    mask_stack_base: i32,
+    mask_depth: usize,
+    any_trap: bool,
+    counts_work: bool,
+    budget: u32,
+    bail_lbl: Label,
+    math_a_off: i32,
+    math_b_off: i32,
+    ramp_vec_off: i32,
+    all_ones_off: i32,
+    trap_vec_off: i32,
+    work_vec_off: i32,
+    linear_2d_off: i32,
+    linear_tmp_off: i32,
+    linear_save_x_off: i32,
+    linear_save_y_off: i32,
+    linear_save_z_off: i32,
+    call_arg_off: i32,
+    call_ret_off: i32,
+    loop_stage_off: i32,
+    x_vec_off: i32,
+    y_vec_off: i32,
+    z_vec_off: i32,
+    coord_x_off: i32,
+    coord_y_off: i32,
+    coord_z_off: i32,
+}
+
+impl Sfx<'_> {
+    #[inline]
+    fn mask_slot(&self, depth: usize, which: usize) -> i32 {
+        self.mask_stack_base + (depth as i32) * 32 + (which as i32) * 16
+    }
+
+    #[inline]
+    fn read_v(&mut self, loc: VLoc, tmp: VReg) -> VReg {
+        match loc {
+            VLoc::Reg(r) => r,
+            VLoc::Stack(off) => {
+                self.asm.ldr_q(tmp, Reg::SP, off);
+                tmp
+            }
+            VLoc::Const32(bits) => {
+                self.splat_u32(tmp, bits);
+                tmp
+            }
+        }
+    }
+
+    #[inline]
+    fn dst_v(loc: VLoc, tmp: VReg) -> VReg {
+        match loc {
+            VLoc::Reg(r) => r,
+            _ => tmp,
+        }
+    }
+
+    #[inline]
+    fn commit_v(&mut self, loc: VLoc, reg: VReg) {
+        match loc {
+            VLoc::Reg(r) if r == reg => {}
+            VLoc::Reg(r) => self.asm.vmov_16b(r, reg),
+            VLoc::Stack(off) => self.asm.str_q(reg, Reg::SP, off),
+            VLoc::Const32(_) => unreachable!("cannot commit to Const32"),
+        }
+    }
+
+    #[inline]
+    fn load_v(&mut self, dst: VReg, loc: VLoc) {
+        match loc {
+            VLoc::Reg(r) => self.asm.vmov_16b(dst, r),
+            VLoc::Stack(off) => self.asm.ldr_q(dst, Reg::SP, off),
+            VLoc::Const32(bits) => self.splat_u32(dst, bits),
+        }
+    }
+
+    fn splat_u32(&mut self, dst: VReg, bits: u32) {
+        if bits == 0 {
+            self.asm.vdup_4s_w(dst, Reg::XZR);
+        } else {
+            self.asm.mov_imm32(Reg::X0, bits);
+            self.asm.vdup_4s_w(dst, Reg::X0);
+        }
+    }
+
+    /// ORs active fault bits from `ovf_reg` (`0xFFFF_FFFF` in faulting lanes)
+    /// into pinned trap register `V27`. Clobbers `V29` and `ovf_reg`.
+    fn record_trap_mask(&mut self, ovf_reg: VReg) {
+        debug_assert!(self.any_trap);
+        if self.predicated {
+            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
+            self.asm.vand_16b(ovf_reg, ovf_reg, VReg::V29);
+        }
+        self.asm.vorr_16b(VReg::V27, VReg::V27, ovf_reg);
+    }
+
+    /// Invokes a C-ABI helper while preserving pinned `V27` when `any_trap`.
+    fn call_ext(&mut self, addr: usize) {
+        if self.any_trap {
+            self.asm.str_q(VReg::V27, Reg::SP, self.trap_vec_off);
+        }
+        self.asm.call_abs(addr);
+        if self.any_trap {
+            self.asm.ldr_q(VReg::V27, Reg::SP, self.trap_vec_off);
+        }
+    }
+
+    /// Cycle-safe parallel copy of vector locations (`dst[k] <- src[k]`).
+    fn copy_vlocs_parallel(&mut self, dst: &[VLoc], src: &[VLoc]) {
+        let mut pending: Vec<(VLoc, VLoc)> = dst
+            .iter()
+            .zip(src)
+            .filter_map(|(&d, &s)| (d != s).then_some((d, s)))
+            .collect();
+        while !pending.is_empty() {
+            if let Some(pos) = pending
+                .iter()
+                .position(|&(d, _)| pending.iter().all(|&(_, s)| s != d))
+            {
+                let (d, s) = pending.swap_remove(pos);
+                let vr = self.read_v(s, VReg::V28);
+                self.commit_v(d, vr);
+            } else {
+                // Break a permutation cycle via `math_a_off`.
+                let (_, s0) = pending[0];
+                let vr = self.read_v(s0, VReg::V28);
+                self.asm.str_q(vr, Reg::SP, self.math_a_off);
+                let temp = VLoc::Stack(self.math_a_off);
+                for pair in &mut pending {
+                    if pair.1 == s0 {
+                        pair.1 = temp;
+                    }
+                }
+            }
+        }
+    }
+
+    fn zip2(
+        &mut self,
+        wa: &[VLoc],
+        wb: &[VLoc],
+        dst: &[VLoc],
+        mut f: impl FnMut(&mut Self, VReg, VReg, VReg),
+    ) {
+        for (k, &d) in dst.iter().enumerate() {
+            let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+            let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+            let va = self.read_v(sa, VReg::V28);
+            let vb = self.read_v(sb, VReg::V29);
+            let vd = Self::dst_v(d, VReg::V28);
+            f(self, vd, va, vb);
+            self.commit_v(d, vd);
+        }
+    }
+
+    fn zip3(
+        &mut self,
+        wa: &[VLoc],
+        wb: &[VLoc],
+        wc: &[VLoc],
+        dst: &[VLoc],
+        mut f: impl FnMut(&mut Self, VReg, VReg, VReg, VReg),
+    ) {
+        for (k, &d) in dst.iter().enumerate() {
+            let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+            let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+            let sc = if wc.len() == 1 { wc[0] } else { wc[k] };
+            let va = self.read_v(sa, VReg::V28);
+            let vb = self.read_v(sb, VReg::V29);
+            let vc = self.read_v(sc, VReg::V30);
+            let vd = Self::dst_v(d, VReg::V28);
+            f(self, vd, va, vb, vc);
+            self.commit_v(d, vd);
+        }
+    }
+
+    fn emit_block(&mut self, body: &[Instruction]) {
+        for inst in body {
+            self.emit_inst(inst);
+        }
+    }
+
+    fn emit_inst(&mut self, inst: &Instruction) {
+        let id = inst.id.0 as usize;
+        if self.aliased[id] {
+            return;
+        }
+        let ty = inst.ty;
+        let dst = self.vlocs[id].clone();
+
+        match &inst.op {
+            Op::Const(value) => {
+                if dst.iter().all(|l| matches!(l, VLoc::Const32(_))) {
+                    return;
+                }
+                for (&loc, word) in dst.iter().zip(value.words()) {
+                    let vd = Self::dst_v(loc, VReg::V28);
+                    self.splat_u32(vd, word);
+                    self.commit_v(loc, vd);
+                }
+            }
+            Op::Param(index) => {
+                let mut byte_off = 0i32;
+                for p in &self.module.manifest.params[..*index as usize] {
+                    byte_off += (entelechy_ir::words(&self.module.structs, p.ty) * 4) as i32;
+                }
+                for (k, &loc) in dst.iter().enumerate() {
+                    self.asm
+                        .ldr(false, Reg::X0, Reg::X21, byte_off + (k as i32) * 4);
+                    let vd = Self::dst_v(loc, VReg::V28);
+                    self.asm.vdup_4s_w(vd, Reg::X0);
+                    self.commit_v(loc, vd);
+                }
+            }
+            Op::Arg(index) => {
+                debug_assert!(!self.is_entry);
+                let base = self.arg_lane_offsets[*index as usize];
+                for (k, &loc) in dst.iter().enumerate() {
+                    let vd = Self::dst_v(loc, VReg::V28);
+                    self.asm.ldr_q(vd, Reg::X23, base + (k as i32) * 16);
+                    self.commit_v(loc, vd);
+                }
+            }
+            Op::Coord => {
+                let d0 = Self::dst_v(dst[0], VReg::V28);
+                self.asm.ldr_q(d0, Reg::SP, self.coord_x_off);
+                self.commit_v(dst[0], d0);
+                let d1 = Self::dst_v(dst[1], VReg::V28);
+                self.asm.ldr_q(d1, Reg::SP, self.coord_y_off);
+                self.commit_v(dst[1], d1);
+                if ty == Type::Vec3 {
+                    let d2 = Self::dst_v(dst[2], VReg::V28);
+                    self.asm.ldr_q(d2, Reg::SP, self.coord_z_off);
+                    self.commit_v(dst[2], d2);
+                }
+            }
+            Op::Element => {
+                self.asm.ldr_q(VReg::V28, Reg::SP, self.z_vec_off);
+                self.asm.ldr(false, Reg::X0, Reg::X19, offsets::HEIGHT);
+                self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+                self.asm.vmul_4s(VReg::V28, VReg::V28, VReg::V29);
+                self.asm.ldr_q(VReg::V29, Reg::SP, self.y_vec_off);
+                self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+                self.asm.ldr(false, Reg::X0, Reg::X19, offsets::WIDTH);
+                self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+                self.asm.vmul_4s(VReg::V28, VReg::V28, VReg::V29);
+                self.asm.ldr_q(VReg::V29, Reg::SP, self.x_vec_off);
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                self.asm.vadd_4s(vd, VReg::V28, VReg::V29);
+                self.commit_v(dst[0], vd);
+            }
+            Op::Domain => {
+                self.asm.ldr(false, Reg::X0, Reg::X19, offsets::WIDTH);
+                let d0 = Self::dst_v(dst[0], VReg::V28);
+                self.asm.vdup_4s_w(d0, Reg::X0);
+                if ty == Type::Int {
+                    self.commit_v(dst[0], d0);
+                } else {
+                    self.asm.vucvtf_4s(d0, d0);
+                    self.commit_v(dst[0], d0);
+                    self.asm.ldr(false, Reg::X0, Reg::X19, offsets::HEIGHT);
+                    let d1 = Self::dst_v(dst[1], VReg::V28);
+                    self.asm.vdup_4s_w(d1, Reg::X0);
+                    self.asm.vucvtf_4s(d1, d1);
+                    self.commit_v(dst[1], d1);
+                    if ty == Type::Vec3 {
+                        self.asm.ldr(false, Reg::X0, Reg::X19, offsets::DEPTH);
+                        let d2 = Self::dst_v(dst[2], VReg::V28);
+                        self.asm.vdup_4s_w(d2, Reg::X0);
+                        self.asm.vucvtf_4s(d2, d2);
+                        self.commit_v(dst[2], d2);
+                    }
+                }
+            }
+            Op::Time => self.splat_ctx_u32(offsets::TIME, dst[0]),
+            Op::Rate => self.splat_ctx_u32(offsets::RATE, dst[0]),
+            Op::Queued => self.splat_ctx_u32(offsets::QUEUED, dst[0]),
+            Op::Pads => self.splat_ctx_u32(offsets::PADS, dst[0]),
+            Op::Scale => self.splat_ctx_u32(offsets::SCALE, dst[0]),
+            Op::Pointer => {
+                self.splat_ctx_u32(offsets::POINTER, dst[0]);
+                self.splat_ctx_u32(offsets::POINTER + 4, dst[1]);
+            }
+            Op::Wheel => {
+                self.splat_ctx_u32(offsets::WHEEL, dst[0]);
+                self.splat_ctx_u32(offsets::WHEEL + 4, dst[1]);
+            }
+            Op::Window => {
+                self.splat_ctx_u32(offsets::WINDOW, dst[0]);
+                self.splat_ctx_u32(offsets::WINDOW + 4, dst[1]);
+            }
+            Op::Count(input) => {
+                let v = self.views[*input as usize].expect("settled view");
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.count_off);
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                self.asm.vdup_4s_w(vd, Reg::X0);
+                self.commit_v(dst[0], vd);
+            }
+            Op::Size(input) => {
+                let v = self.views[*input as usize].expect("settled view");
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.width_off);
+                let d0 = Self::dst_v(dst[0], VReg::V28);
+                self.asm.vdup_4s_w(d0, Reg::X0);
+                if ty == Type::Int {
+                    self.commit_v(dst[0], d0);
+                } else {
+                    self.asm.vucvtf_4s(d0, d0);
+                    self.commit_v(dst[0], d0);
+                    self.asm.ldr(false, Reg::X0, Reg::SP, v.height_off);
+                    let d1 = Self::dst_v(dst[1], VReg::V28);
+                    self.asm.vdup_4s_w(d1, Reg::X0);
+                    self.asm.vucvtf_4s(d1, d1);
+                    self.commit_v(dst[1], d1);
+                    if ty == Type::Vec3 {
+                        self.asm.ldr(false, Reg::X0, Reg::SP, v.last_z_off);
+                        self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+                        let d2 = Self::dst_v(dst[2], VReg::V28);
+                        self.asm.vdup_4s_w(d2, Reg::X0);
+                        self.asm.vucvtf_4s(d2, d2);
+                        self.commit_v(dst[2], d2);
+                    }
+                }
+            }
+            Op::Construct(parts) => {
+                // Only converting float-vector constructors reach here (non-converting are aliased).
+                for (k, part) in parts.iter().enumerate() {
+                    let s = self.vlocs[part.0 as usize][0];
+                    let vr = self.read_v(s, VReg::V28);
+                    if matches!(self.types[part.0 as usize], Type::Int | Type::Bool) {
+                        let vd = Self::dst_v(dst[k], VReg::V28);
+                        self.asm.vscvtf_4s(vd, vr);
+                        self.commit_v(dst[k], vd);
+                    } else {
+                        self.commit_v(dst[k], vr);
+                    }
+                }
+            }
+            Op::Extract(source, component) => {
+                let src = self.vlocs[source.0 as usize].clone();
+                let (start, n) = match self.types[source.0 as usize] {
+                    Type::Struct(si) => (
+                        field_offset(self.module, si, *component as usize),
+                        dst.len(),
+                    ),
+                    other if other.order().is_some() => {
+                        let n = usize::from(other.order().unwrap_or(1));
+                        (*component as usize * n, n)
+                    }
+                    _ => (*component as usize, 1),
+                };
+                self.copy_vlocs_parallel(&dst, &src[start..start + n]);
+            }
+            Op::Unary(op, a) => {
+                let wa = self.vlocs[a.0 as usize].clone();
+                let a_ty = self.types[a.0 as usize];
+                match op {
+                    UnaryOp::Neg if a_ty.is_int_kind() => {
+                        let safe =
+                            !self.predicated && self.safety.no_overflow_int.contains(&inst.id);
+                        for (&d, &s) in dst.iter().zip(&wa) {
+                            let va = self.read_v(s, VReg::V28);
+                            if safe {
+                                let vd = Self::dst_v(d, VReg::V28);
+                                self.asm.vneg_4s(vd, va);
+                                self.commit_v(d, vd);
+                            } else {
+                                self.asm.vneg_4s(VReg::V30, va);
+                                self.splat_u32(VReg::V31, 0x8000_0000);
+                                self.asm.vcmeq_4s(VReg::V31, va, VReg::V31);
+                                self.record_trap_mask(VReg::V31);
+                                self.commit_v(d, VReg::V30);
+                            }
+                        }
+                    }
+                    UnaryOp::Neg => {
+                        for (&d, &s) in dst.iter().zip(&wa) {
+                            let va = self.read_v(s, VReg::V28);
+                            let vd = Self::dst_v(d, VReg::V28);
+                            self.asm.vfneg_4s(vd, va);
+                            self.commit_v(d, vd);
+                        }
+                    }
+                    UnaryOp::Not => {
+                        let va = self.read_v(wa[0], VReg::V28);
+                        self.splat_u32(VReg::V29, 0);
+                        let vd = Self::dst_v(dst[0], VReg::V28);
+                        self.asm.vcmeq_4s(vd, va, VReg::V29);
+                        self.asm.vushr_imm_4s(vd, vd, 31);
+                        self.commit_v(dst[0], vd);
+                    }
+                }
+            }
+            Op::Binary(op, a, b) => self.emit_binary(inst.id, *op, *a, *b, &dst),
+            Op::Intrinsic(intrinsic, args) => self.emit_intrinsic(*intrinsic, args, &dst),
+            Op::Call(callee, args) => self.emit_call(*callee as usize, args, &dst),
+            Op::Sample(input) => self.emit_sample(*input, &dst),
+            Op::At(input, address) => self.emit_at(*input, *address, &dst),
+            Op::Part { input, at, path } => self.emit_part(*input, *at, path, &dst),
+            Op::AtLinear(input, position) => self.emit_at_linear(*input, *position, ty, &dst),
+            Op::Carried => {
+                let carried = self.loops.last().expect("carried in loop").0.clone();
+                self.copy_vlocs_parallel(&dst, &carried);
+            }
+            Op::Index => {
+                let idx_off = self.loops.last().expect("index in loop").1;
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                self.asm.ldr_q(vd, Reg::SP, idx_off);
+                self.commit_v(dst[0], vd);
+            }
+            Op::Spend(loop_id) => {
+                let ls = self.loop_slots[&loop_id.0];
+                self.asm.ldr_q(VReg::V28, Reg::SP, ls.ran_off);
+                if self.counts_work {
+                    if self.predicated {
+                        self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
+                        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+                    }
+                    self.asm.ldr_q(VReg::V29, Reg::SP, self.work_vec_off);
+                    self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V28);
+                    self.asm.str_q(VReg::V29, Reg::SP, self.work_vec_off);
+                }
+                self.commit_v(dst[0], VReg::V28);
+            }
+            Op::Look => {
+                if self.counts_work {
+                    let threshold = entelechy_ir::WORK_BLOCK.min(self.budget.wrapping_add(1));
+                    self.asm.ldr_q(VReg::V28, Reg::SP, self.work_vec_off);
+                    self.asm.vumaxv_4s(VReg::V29, VReg::V28);
+                    self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+                    self.asm.mov_imm32(Reg::X1, threshold);
+                    self.asm.cmp(false, Reg::X0, Reg::X1);
+                    if self.is_entry {
+                        self.asm.b_cond(Cond::Hs, self.bail_lbl);
+                    } else {
+                        let ok = self.asm.label();
+                        self.asm.b_cond(Cond::Lo, ok);
+                        self.asm.ldr_q(VReg::V27, Reg::SP, self.all_ones_off);
+                        self.asm.bind(ok);
+                    }
+                }
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                self.splat_u32(vd, 0);
+                self.commit_v(dst[0], vd);
+            }
+            Op::Loop {
+                count,
+                bound,
+                init,
+                until,
+                body,
+            } => self.emit_loop(id as u32, *count, *bound, *init, until.as_ref(), body, &dst),
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => self.emit_if(*condition, then, otherwise, &dst),
+            Op::Match {
+                scrutinee,
+                arms,
+                otherwise,
+            } => self.emit_match(id as u32, *scrutinee, arms, otherwise, &dst),
+            _ => unreachable!("checked eligible"),
+        }
+    }
+
+    fn splat_ctx_u32(&mut self, offset: i32, dst: VLoc) {
+        self.asm.ldr(false, Reg::X0, Reg::X19, offset);
+        let vd = Self::dst_v(dst, VReg::V28);
+        self.asm.vdup_4s_w(vd, Reg::X0);
+        self.commit_v(dst, vd);
+    }
+
+    fn emit_call(&mut self, callee: usize, args: &[ValueId], dst: &[VLoc]) {
+        let mut arg_off = self.call_arg_off;
+        for a in args {
+            for &loc in &self.vlocs[a.0 as usize].clone() {
+                let vr = self.read_v(loc, VReg::V28);
+                self.asm.str_q(vr, Reg::SP, arg_off);
+                arg_off += 16;
+            }
+        }
+        self.asm.add_signed_imm(
+            true,
+            Reg::X0,
+            Reg::SP,
+            i64::from(self.call_arg_off),
+            Reg::X16,
+        );
+        self.asm.add_signed_imm(
+            true,
+            Reg::X1,
+            Reg::SP,
+            i64::from(self.call_ret_off),
+            Reg::X16,
+        );
+        let act_off = if self.predicated {
+            self.cur_active_off
+        } else {
+            self.all_ones_off
+        };
+        self.asm
+            .add_signed_imm(true, Reg::X2, Reg::SP, i64::from(act_off), Reg::X16);
+        self.asm.add_signed_imm(
+            true,
+            Reg::X3,
+            Reg::SP,
+            i64::from(self.trap_vec_off),
+            Reg::X16,
+        );
+        self.asm.add_signed_imm(
+            true,
+            Reg::X4,
+            Reg::SP,
+            i64::from(self.work_vec_off),
+            Reg::X16,
+        );
+        if self.any_trap {
+            self.asm.str_q(VReg::V27, Reg::SP, self.trap_vec_off);
+        }
+        self.asm.bl(self.vfn_labels[callee]);
+        if self.any_trap {
+            self.asm.ldr_q(VReg::V27, Reg::SP, self.trap_vec_off);
+        }
+
+        for (k, &d) in dst.iter().enumerate() {
+            let vd = Self::dst_v(d, VReg::V28);
+            self.asm
+                .ldr_q(vd, Reg::SP, self.call_ret_off + (k as i32) * 16);
+            self.commit_v(d, vd);
+        }
+    }
+
+    fn emit_if(
+        &mut self,
+        condition: ValueId,
+        then: &entelechy_ir::Block,
+        otherwise: &entelechy_ir::Block,
+        dst: &[VLoc],
+    ) {
+        let c_loc = self.vlocs[condition.0 as usize][0];
+        let depth = self.mask_depth;
+        let then_mask_off = self.mask_slot(depth, 0);
+        let else_mask_off = self.mask_slot(depth, 1);
+
+        // Compute `then_mask = cur_active & (-cond)` and `else_mask = cur_active & !(-cond)`.
+        let vc = self.read_v(c_loc, VReg::V28);
+        self.asm.vneg_4s(VReg::V28, vc); // `0xFFFF_FFFF` where true, `0` where false
+        if self.predicated {
+            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
+            self.asm.vand_16b(VReg::V30, VReg::V29, VReg::V28); // then_mask
+            self.asm.vbic_16b(VReg::V31, VReg::V29, VReg::V28); // else_mask
+        } else {
+            self.asm.vmov_16b(VReg::V30, VReg::V28);
+            self.asm.vmvn_16b(VReg::V31, VReg::V28);
+        }
+
+        // Fast branchless select for empty `if/else` (zero branch mispredicts!).
+        if then.body.is_empty() && otherwise.body.is_empty() {
+            self.asm.vmov_16b(VReg::V31, VReg::V30); // keep `then_mask` in V31
+            let tr = self.vlocs[then.result.0 as usize].clone();
+            let er = self.vlocs[otherwise.result.0 as usize].clone();
+            for k in 0..dst.len() {
+                let vt = self.read_v(tr[k], VReg::V28);
+                let ve = self.read_v(er[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, vt, ve);
+                self.commit_v(dst[k], VReg::V30);
+            }
+            return;
+        }
+
+        self.asm.str_q(VReg::V30, Reg::SP, then_mask_off);
+        self.asm.str_q(VReg::V31, Reg::SP, else_mask_off);
+
+        let saved_pred = self.predicated;
+        let saved_active = self.cur_active_off;
+        self.predicated = true;
+        self.mask_depth = depth + 1;
+
+        // Emit `then` once, skipping via `UMAXV` when no lane is active (unless tiny & pure).
+        let skip_then_check = !then.body.is_empty() && !is_branchless_safe(&then.body);
+        let skip_then_lbl = self.asm.label();
+        if skip_then_check {
+            self.asm.vumaxv_4s(VReg::V28, VReg::V30);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            self.asm.cbz(false, Reg::X0, skip_then_lbl);
+        }
+        self.cur_active_off = then_mask_off;
+        self.emit_block(&then.body);
+        if skip_then_check {
+            self.asm.bind(skip_then_lbl);
+        }
+
+        // Emit `otherwise` once, skipping via `UMAXV` when no lane is active (unless tiny & pure).
+        let skip_else_check = !otherwise.body.is_empty() && !is_branchless_safe(&otherwise.body);
+        let skip_else_lbl = self.asm.label();
+        if skip_else_check {
+            self.asm.ldr_q(VReg::V31, Reg::SP, else_mask_off);
+            self.asm.vumaxv_4s(VReg::V28, VReg::V31);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            self.asm.cbz(false, Reg::X0, skip_else_lbl);
+        }
+        self.cur_active_off = else_mask_off;
+        self.emit_block(&otherwise.body);
+        if skip_else_check {
+            self.asm.bind(skip_else_lbl);
+        }
+
+        self.predicated = saved_pred;
+        self.cur_active_off = saved_active;
+        self.mask_depth = depth;
+
+        // Blend `dst = BSL(then_mask, then.result, otherwise.result)`.
+        let tr = self.vlocs[then.result.0 as usize].clone();
+        let er = self.vlocs[otherwise.result.0 as usize].clone();
+        self.asm.ldr_q(VReg::V31, Reg::SP, then_mask_off);
+        for k in 0..dst.len() {
+            let vt = self.read_v(tr[k], VReg::V28);
+            let ve = self.read_v(er[k], VReg::V29);
+            self.asm.vmov_16b(VReg::V30, VReg::V31);
+            self.asm.vbsl_16b(VReg::V30, vt, ve);
+            self.commit_v(dst[k], VReg::V30);
+        }
+    }
+
+    fn emit_match(
+        &mut self,
+        id: u32,
+        scrutinee: ValueId,
+        arms: &[(Vec<i32>, entelechy_ir::Block)],
+        otherwise: &entelechy_ir::Block,
+        dst: &[VLoc],
+    ) {
+        // Fast path: pure-constant `Op::Match` -> branchless rodata LUT gather!
+        if self.const_table_labels.contains_key(&id) || self.const_tables.contains_key(&id) {
+            let (lut_lbl, nwords, lo, span) =
+                if let Some(&cached) = self.const_table_labels.get(&id) {
+                    cached
+                } else {
+                    let tbl = self.const_tables.remove(&id).expect("const_match_table");
+                    let lbl = self.asm.label();
+                    let meta = (lbl, tbl.nwords, tbl.lo as u32, tbl.span as u32);
+                    self.rodata_tables.push((lbl, tbl.words));
+                    self.const_table_labels.insert(id, meta);
+                    meta
+                };
+
+            let vs = self.read_v(self.vlocs[scrutinee.0 as usize][0], VReg::V28);
+            self.splat_u32(VReg::V29, lo);
+            self.asm.vsub_4s(VReg::V28, vs, VReg::V29);
+            self.splat_u32(VReg::V29, span);
+            self.asm.vumin_4s(VReg::V28, VReg::V28, VReg::V29);
+
+            self.asm.adr(Reg::X3, lut_lbl);
+            let stride = (nwords * 4) as u32;
+            let shift = (stride.is_power_of_two() && stride <= 16).then(|| stride.trailing_zeros());
+            for (k, &d) in dst.iter().enumerate().take(nwords) {
+                for lane_i in 0..4u32 {
+                    self.asm.vumov_w_s(Reg::X0, VReg::V28, lane_i);
+                    self.asm.uxtw(Reg::X0, Reg::X0);
+                    if let Some(s) = shift {
+                        self.asm.add_lsl(true, Reg::X2, Reg::X3, Reg::X0, s);
+                    } else {
+                        self.asm.mov_imm32(Reg::X1, stride);
+                        self.asm.umull(Reg::X0, Reg::X0, Reg::X1);
+                        self.asm.add(true, Reg::X2, Reg::X3, Reg::X0);
+                    }
+                    self.asm.ldr(false, Reg::X1, Reg::X2, (k * 4) as i32);
+                    self.asm.vins_s_w(VReg::V29, lane_i, Reg::X1);
+                }
+                self.commit_v(d, VReg::V29);
+            }
+            return;
+        }
+
+        // General predicated 4-wide NEON `Op::Match` with coherent `UMAXV` arm skipping!
+        let depth = self.mask_depth;
+        let rem_mask_off = self.mask_slot(depth, 0);
+        let arm_mask_off = self.mask_slot(depth, 1);
+
+        if self.predicated {
+            self.asm.ldr_q(VReg::V28, Reg::SP, self.cur_active_off);
+        } else {
+            self.asm.ldr_q(VReg::V28, Reg::SP, self.all_ones_off);
+        }
+        self.asm.str_q(VReg::V28, Reg::SP, rem_mask_off);
+
+        let saved_pred = self.predicated;
+        let saved_active = self.cur_active_off;
+        self.predicated = true;
+        self.mask_depth = depth + 1;
+
+        let scr_loc = self.vlocs[scrutinee.0 as usize][0];
+        for (vals, arm) in arms {
+            let vs = self.read_v(scr_loc, VReg::V28);
+            for (vi, &v) in vals.iter().enumerate() {
+                self.splat_u32(VReg::V29, v as u32);
+                if vi == 0 {
+                    self.asm.vcmeq_4s(VReg::V30, vs, VReg::V29);
+                } else {
+                    self.asm.vcmeq_4s(VReg::V31, vs, VReg::V29);
+                    self.asm.vorr_16b(VReg::V30, VReg::V30, VReg::V31);
+                }
+            }
+            self.asm.ldr_q(VReg::V29, Reg::SP, rem_mask_off);
+            self.asm.vand_16b(VReg::V31, VReg::V29, VReg::V30); // arm_mask
+            self.asm.vbic_16b(VReg::V29, VReg::V29, VReg::V31); // rem_mask &= !arm_mask
+            self.asm.str_q(VReg::V29, Reg::SP, rem_mask_off);
+            self.asm.str_q(VReg::V31, Reg::SP, arm_mask_off);
+
+            let skip_arm = self.asm.label();
+            self.asm.vumaxv_4s(VReg::V28, VReg::V31);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            self.asm.cbz(false, Reg::X0, skip_arm);
+
+            self.cur_active_off = arm_mask_off;
+            self.emit_block(&arm.body);
+            let res = self.vlocs[arm.result.0 as usize].clone();
+            self.asm.ldr_q(VReg::V31, Reg::SP, arm_mask_off);
+            for k in 0..dst.len() {
+                let va = self.read_v(res[k], VReg::V28);
+                let vo = self.read_v(dst[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, va, vo);
+                self.commit_v(dst[k], VReg::V30);
+            }
+            self.asm.bind(skip_arm);
+        }
+
+        // Default `otherwise` arm for remaining active lanes.
+        let skip_other = self.asm.label();
+        self.asm.ldr_q(VReg::V31, Reg::SP, rem_mask_off);
+        self.asm.vumaxv_4s(VReg::V28, VReg::V31);
+        self.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+        self.asm.cbz(false, Reg::X0, skip_other);
+
+        self.cur_active_off = rem_mask_off;
+        self.emit_block(&otherwise.body);
+        let res = self.vlocs[otherwise.result.0 as usize].clone();
+        self.asm.ldr_q(VReg::V31, Reg::SP, rem_mask_off);
+        for k in 0..dst.len() {
+            let va = self.read_v(res[k], VReg::V28);
+            let vo = self.read_v(dst[k], VReg::V29);
+            self.asm.vmov_16b(VReg::V30, VReg::V31);
+            self.asm.vbsl_16b(VReg::V30, va, vo);
+            self.commit_v(dst[k], VReg::V30);
+        }
+        self.asm.bind(skip_other);
+
+        self.predicated = saved_pred;
+        self.cur_active_off = saved_active;
+        self.mask_depth = depth;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_loop(
+        &mut self,
+        id: u32,
+        count: u32,
+        bound: Option<ValueId>,
+        init: ValueId,
+        until: Option<&entelechy_ir::Block>,
+        body: &entelechy_ir::Block,
+        dst: &[VLoc],
+    ) {
+        let ls = self.loop_slots[&id];
+        let init_locs = self.vlocs[init.0 as usize].clone();
+        self.copy_vlocs_parallel(dst, &init_locs);
+
+        // Fast path: fixed-count loop (`bound == None && until == None`) — zero per-iteration mask overhead!
+        if bound.is_none() && until.is_none() {
+            if self.counts_work {
+                self.splat_u32(VReg::V28, count);
+                if self.predicated {
+                    self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
+                    self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+                }
+                self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+            }
+            if count == 0 {
+                return;
+            }
+            self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+            self.splat_u32(VReg::V28, 0);
+            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+
+            let hdr = self.asm.label();
+            self.asm.bind(hdr);
+            self.loops.push((dst.to_vec(), ls.idx_vec_off));
+            self.emit_block(&body.body);
+            let next_locs = self.vlocs[body.result.0 as usize].clone();
+            self.copy_vlocs_parallel(dst, &next_locs);
+            self.loops.pop();
+
+            self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+            self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+            self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+            self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+            self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+            self.asm.mov_imm32(Reg::X1, count);
+            self.asm.cmp(false, Reg::X0, Reg::X1);
+            self.asm.b_cond(Cond::Lo, hdr);
+            return;
+        }
+
+        // General masked 4-wide NEON loop (`bound` and/or `until`).
+        self.asm.str(false, Reg::XZR, Reg::SP, ls.idx_scalar_off);
+        self.splat_u32(VReg::V28, 0);
+        self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+        if self.counts_work {
+            self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+        }
+
+        let exit = self.asm.label();
+        if count == 0 {
+            self.asm.b(exit);
+        }
+        if let Some(b_id) = bound {
+            let vb = self.read_v(self.vlocs[b_id.0 as usize][0], VReg::V28);
+            self.splat_u32(VReg::V29, 0);
+            self.asm.vsmax_4s(VReg::V28, vb, VReg::V29);
+            self.splat_u32(VReg::V30, count);
+            self.asm.vsmin_4s(VReg::V28, VReg::V28, VReg::V30);
+            self.asm.str_q(VReg::V28, Reg::SP, ls.limit_off);
+            self.asm.vcmgt_4s(VReg::V28, VReg::V28, VReg::V29);
+        } else {
+            self.asm.ldr_q(VReg::V28, Reg::SP, self.all_ones_off);
+        }
+        if self.predicated {
+            self.asm.ldr_q(VReg::V29, Reg::SP, self.cur_active_off);
+            self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+        }
+        self.asm.str_q(VReg::V28, Reg::SP, ls.active_off);
+
+        let saved_pred = self.predicated;
+        let saved_active = self.cur_active_off;
+        self.predicated = true;
+        self.cur_active_off = ls.active_off;
+
+        let hdr = self.asm.label();
+        if until.is_some() {
+            // Check initial active mask once before entering loop (`bound == 0` / inactive outer mask).
+            self.asm.vumaxv_4s(VReg::V29, VReg::V28);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+            self.asm.cbz(false, Reg::X0, exit);
+            self.asm.bind(hdr);
+        } else {
+            self.asm.bind(hdr);
+            self.asm.ldr_q(VReg::V28, Reg::SP, ls.active_off);
+            self.asm.vumaxv_4s(VReg::V29, VReg::V28);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+            self.asm.cbz(false, Reg::X0, exit);
+        }
+
+        self.loops.push((dst.to_vec(), ls.idx_vec_off));
+
+        if let Some(u_block) = until {
+            self.emit_block(&u_block.body);
+            let vu = self.read_v(self.vlocs[u_block.result.0 as usize][0], VReg::V28);
+            self.asm.vneg_4s(VReg::V28, vu);
+            self.asm.ldr_q(VReg::V29, Reg::SP, ls.active_off);
+            self.asm.vbic_16b(VReg::V29, VReg::V29, VReg::V28);
+            self.asm.str_q(VReg::V29, Reg::SP, ls.active_off);
+            self.asm.vumaxv_4s(VReg::V30, VReg::V29);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
+            self.asm.cbz(false, Reg::X0, exit);
+        }
+
+        self.emit_block(&body.body);
+        let next_locs = self.vlocs[body.result.0 as usize].clone();
+
+        // Check if any cross-lane carried alias exists (`next_locs[j] == dst[k]` for `j != k`).
+        let has_cross_alias = dst.len() > 1
+            && (0..dst.len()).any(|k| (0..dst.len()).any(|j| j != k && next_locs[j] == dst[k]));
+        self.asm.ldr_q(VReg::V31, Reg::SP, ls.active_off);
+        if has_cross_alias {
+            for k in 0..dst.len() {
+                let vn = self.read_v(next_locs[k], VReg::V28);
+                let vo = self.read_v(dst[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, vn, vo);
+                self.asm
+                    .str_q(VReg::V30, Reg::SP, self.loop_stage_off + (k as i32) * 16);
+            }
+            for (k, &d) in dst.iter().enumerate() {
+                let vd = Self::dst_v(d, VReg::V28);
+                self.asm
+                    .ldr_q(vd, Reg::SP, self.loop_stage_off + (k as i32) * 16);
+                self.commit_v(d, vd);
+            }
+        } else {
+            for k in 0..dst.len() {
+                if next_locs[k] == dst[k] {
+                    continue;
+                }
+                let vn = self.read_v(next_locs[k], VReg::V28);
+                let vo = self.read_v(dst[k], VReg::V29);
+                self.asm.vmov_16b(VReg::V30, VReg::V31);
+                self.asm.vbsl_16b(VReg::V30, vn, vo);
+                self.commit_v(dst[k], VReg::V30);
+            }
+        }
+        if self.counts_work {
+            self.asm.ldr_q(VReg::V28, Reg::SP, ls.ran_off);
+            self.asm.vsub_4s(VReg::V28, VReg::V28, VReg::V31);
+            self.asm.str_q(VReg::V28, Reg::SP, ls.ran_off);
+        }
+        self.loops.pop();
+
+        self.asm.ldr(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+        self.asm.add_imm(false, Reg::X0, Reg::X0, 1);
+        self.asm.str(false, Reg::X0, Reg::SP, ls.idx_scalar_off);
+        self.asm.vdup_4s_w(VReg::V28, Reg::X0);
+        self.asm.str_q(VReg::V28, Reg::SP, ls.idx_vec_off);
+
+        if bound.is_some() {
+            self.asm.ldr_q(VReg::V29, Reg::SP, ls.limit_off);
+            self.asm.vcmgt_4s(VReg::V29, VReg::V29, VReg::V28);
+            self.asm.ldr_q(VReg::V30, Reg::SP, ls.active_off);
+            self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V29);
+            self.asm.str_q(VReg::V30, Reg::SP, ls.active_off);
+            if until.is_some() {
+                self.asm.vumaxv_4s(VReg::V29, VReg::V30);
+                self.asm.fmov_s_to_w(Reg::X1, VReg::V29);
+                self.asm.cbz(false, Reg::X1, exit);
+            }
+        }
+        self.asm.mov_imm32(Reg::X1, count);
+        self.asm.cmp(false, Reg::X0, Reg::X1);
+        self.asm.b_cond(Cond::Lo, hdr);
+        self.asm.bind(exit);
+
+        self.predicated = saved_pred;
+        self.cur_active_off = saved_active;
+    }
+
+    fn emit_binary(&mut self, id: ValueId, op: BinaryOp, a: ValueId, b: ValueId, dst: &[VLoc]) {
+        let ta = self.types[a.0 as usize];
+        let tb = self.types[b.0 as usize];
+        let wa = self.vlocs[a.0 as usize].clone();
+        let wb = self.vlocs[b.0 as usize].clone();
+        let int_like = ta.is_int_kind() || tb.is_int_kind();
+
+        match op {
+            BinaryOp::Add if int_like => {
+                if !self.predicated && self.safety.no_overflow_int.contains(&id) {
+                    self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vadd_4s(d, x, y));
+                } else {
+                    // Checked 4-wide signed add via ARM64 hardware `SQADD.4S` vs `ADD.4S`!
+                    for (k, &d) in dst.iter().enumerate() {
+                        let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+                        let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+                        let va = self.read_v(sa, VReg::V28);
+                        let vb = self.read_v(sb, VReg::V29);
+                        self.asm.vadd_4s(VReg::V30, va, vb);
+                        self.asm.vsqadd_4s(VReg::V31, va, vb);
+                        self.asm.vcmeq_4s(VReg::V31, VReg::V30, VReg::V31);
+                        self.asm.vmvn_16b(VReg::V31, VReg::V31);
+                        self.record_trap_mask(VReg::V31);
+                        self.commit_v(d, VReg::V30);
+                    }
+                }
+            }
+            BinaryOp::Sub if int_like => {
+                if !self.predicated && self.safety.no_overflow_int.contains(&id) {
+                    self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vsub_4s(d, x, y));
+                } else {
+                    // Checked 4-wide signed sub via ARM64 hardware `SQSUB.4S` vs `SUB.4S`!
+                    for (k, &d) in dst.iter().enumerate() {
+                        let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+                        let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+                        let va = self.read_v(sa, VReg::V28);
+                        let vb = self.read_v(sb, VReg::V29);
+                        self.asm.vsub_4s(VReg::V30, va, vb);
+                        self.asm.vsqsub_4s(VReg::V31, va, vb);
+                        self.asm.vcmeq_4s(VReg::V31, VReg::V30, VReg::V31);
+                        self.asm.vmvn_16b(VReg::V31, VReg::V31);
+                        self.record_trap_mask(VReg::V31);
+                        self.commit_v(d, VReg::V30);
+                    }
+                }
+            }
+            BinaryOp::Mul if int_like => {
+                if !self.predicated && self.safety.no_overflow_int.contains(&id) {
+                    self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vmul_4s(d, x, y));
+                } else {
+                    // Checked 4-wide signed mul via `SMULL`/`SMULL2` + `UZP1`/`UZP2` + `SSHR #31`!
+                    for (k, &d) in dst.iter().enumerate() {
+                        let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+                        let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+                        let va = self.read_v(sa, VReg::V28);
+                        let vb = self.read_v(sb, VReg::V29);
+                        self.asm.vsmull_2d(VReg::V30, va, vb);
+                        self.asm.vsmull2_2d(VReg::V31, va, vb);
+                        self.asm.vuzp1_4s(VReg::V28, VReg::V30, VReg::V31); // low 32
+                        self.asm.vuzp2_4s(VReg::V29, VReg::V30, VReg::V31); // high 32
+                        self.asm.vsshr_imm_4s(VReg::V30, VReg::V28, 31); // sign-ext of low 32
+                        self.asm.vcmeq_4s(VReg::V31, VReg::V29, VReg::V30);
+                        self.asm.vmvn_16b(VReg::V31, VReg::V31);
+                        self.record_trap_mask(VReg::V31); // clobbers V29 & V31, preserves V28!
+                        self.commit_v(d, VReg::V28);
+                    }
+                }
+            }
+            BinaryOp::Div | BinaryOp::Rem if int_like => {
+                let safe = !self.predicated && self.safety.safe_div_rem.contains(&id);
+                let both_uniform = self.uniform[a.0 as usize] && self.uniform[b.0 as usize];
+                for (k, &d) in dst.iter().enumerate() {
+                    let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+                    let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+                    let va = self.read_v(sa, VReg::V28);
+                    let vb = self.read_v(sb, VReg::V29);
+                    if both_uniform {
+                        self.asm.vumov_w_s(Reg::X0, va, 0);
+                        self.asm.vumov_w_s(Reg::X1, vb, 0);
+                        if op == BinaryOp::Div {
+                            self.asm.sdiv(false, Reg::X0, Reg::X0, Reg::X1);
+                        } else {
+                            self.asm.sdiv(false, Reg::X2, Reg::X0, Reg::X1);
+                            self.asm.msub(false, Reg::X0, Reg::X2, Reg::X1, Reg::X0);
+                        }
+                        self.asm.vdup_4s_w(VReg::V30, Reg::X0);
+                    } else {
+                        for lane_i in 0..4u32 {
+                            self.asm.vumov_w_s(Reg::X0, va, lane_i);
+                            self.asm.vumov_w_s(Reg::X1, vb, lane_i);
+                            if op == BinaryOp::Div {
+                                self.asm.sdiv(false, Reg::X0, Reg::X0, Reg::X1);
+                            } else {
+                                self.asm.sdiv(false, Reg::X2, Reg::X0, Reg::X1);
+                                self.asm.msub(false, Reg::X0, Reg::X2, Reg::X1, Reg::X0);
+                            }
+                            self.asm.vins_s_w(VReg::V30, lane_i, Reg::X0);
+                        }
+                    }
+                    self.commit_v(d, VReg::V30);
+                    if !safe {
+                        // Record trap if `b == 0 || (a == i32::MIN && b == -1)`.
+                        self.splat_u32(VReg::V30, 0x8000_0000);
+                        self.asm.vcmeq_4s(VReg::V30, va, VReg::V30);
+                        self.splat_u32(VReg::V31, 0xFFFF_FFFF);
+                        self.asm.vcmeq_4s(VReg::V31, vb, VReg::V31);
+                        self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V31);
+                        self.splat_u32(VReg::V31, 0);
+                        self.asm.vcmeq_4s(VReg::V31, vb, VReg::V31);
+                        self.asm.vorr_16b(VReg::V31, VReg::V31, VReg::V30);
+                        self.record_trap_mask(VReg::V31);
+                    }
+                }
+            }
+            BinaryOp::Add => self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vfadd_4s(d, x, y)),
+            BinaryOp::Sub => self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vfsub_4s(d, x, y)),
+            BinaryOp::Mul => self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vfmul_4s(d, x, y)),
+            BinaryOp::Div => self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vfdiv_4s(d, x, y)),
+            BinaryOp::Rem => {
+                for (k, &d) in dst.iter().enumerate() {
+                    let sa = if wa.len() == 1 { wa[0] } else { wa[k] };
+                    let sb = if wb.len() == 1 { wb[0] } else { wb[k] };
+                    let va = self.read_v(sa, VReg::V28);
+                    let vb = self.read_v(sb, VReg::V29);
+                    self.asm.str_q(va, Reg::SP, self.math_a_off);
+                    self.asm.str_q(vb, Reg::SP, self.math_b_off);
+                    self.asm.add_signed_imm(
+                        true,
+                        Reg::X0,
+                        Reg::SP,
+                        i64::from(self.math_a_off),
+                        Reg::X16,
+                    );
+                    self.asm.add_signed_imm(
+                        true,
+                        Reg::X1,
+                        Reg::SP,
+                        i64::from(self.math_b_off),
+                        Reg::X16,
+                    );
+                    self.call_ext(crate::entelechy_jit_fmod4f as *const () as usize);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.ldr_q(vd, Reg::SP, self.math_a_off);
+                    self.commit_v(d, vd);
+                }
+            }
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
+                let va = self.read_v(wa[0], VReg::V28);
+                let vb = self.read_v(wb[0], VReg::V29);
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                if ta.is_int_kind() {
+                    match op {
+                        BinaryOp::Less => self.asm.vcmgt_4s(vd, vb, va),
+                        BinaryOp::LessEqual => self.asm.vcmge_4s(vd, vb, va),
+                        BinaryOp::Greater => self.asm.vcmgt_4s(vd, va, vb),
+                        _ => self.asm.vcmge_4s(vd, va, vb),
+                    }
+                } else {
+                    match op {
+                        BinaryOp::Less => self.asm.vfcmgt_4s(vd, vb, va),
+                        BinaryOp::LessEqual => self.asm.vfcmge_4s(vd, vb, va),
+                        BinaryOp::Greater => self.asm.vfcmgt_4s(vd, va, vb),
+                        _ => self.asm.vfcmge_4s(vd, va, vb),
+                    }
+                }
+                self.asm.vushr_imm_4s(vd, vd, 31);
+                self.commit_v(dst[0], vd);
+            }
+            BinaryOp::Equal | BinaryOp::NotEqual => {
+                let float_cmp = ta.is_float_kind();
+                if wa.len() == 1 {
+                    let va = self.read_v(wa[0], VReg::V28);
+                    let vb = self.read_v(wb[0], VReg::V29);
+                    let vd = Self::dst_v(dst[0], VReg::V28);
+                    if float_cmp {
+                        self.asm.vfcmeq_4s(vd, va, vb);
+                    } else {
+                        self.asm.vcmeq_4s(vd, va, vb);
+                    }
+                    if op == BinaryOp::NotEqual {
+                        self.asm.vmvn_16b(vd, vd);
+                    }
+                    self.asm.vushr_imm_4s(vd, vd, 31);
+                    self.commit_v(dst[0], vd);
+                    return;
+                }
+                self.splat_u32(VReg::V30, 0xFFFF_FFFF);
+                for (&sa, &sb) in wa.iter().zip(&wb) {
+                    let va = self.read_v(sa, VReg::V28);
+                    let vb = self.read_v(sb, VReg::V29);
+                    if float_cmp {
+                        self.asm.vfcmeq_4s(VReg::V28, va, vb);
+                    } else {
+                        self.asm.vcmeq_4s(VReg::V28, va, vb);
+                    }
+                    self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V28);
+                }
+                if op == BinaryOp::NotEqual {
+                    self.asm.vmvn_16b(VReg::V30, VReg::V30);
+                }
+                let vd = Self::dst_v(dst[0], VReg::V30);
+                self.asm.vushr_imm_4s(vd, VReg::V30, 31);
+                self.commit_v(dst[0], vd);
+            }
+            BinaryOp::And | BinaryOp::BitAnd => {
+                self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vand_16b(d, x, y))
+            }
+            BinaryOp::Or | BinaryOp::BitOr => {
+                self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vorr_16b(d, x, y))
+            }
+            BinaryOp::BitXor => self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.veor_16b(d, x, y)),
+            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => {
+                self.zip2(&wa, &wb, dst, |s, d, x, y| {
+                    s.splat_u32(VReg::V30, 31);
+                    s.asm.vand_16b(VReg::V30, y, VReg::V30);
+                    match op {
+                        BinaryOp::Shl => s.asm.vsshl_4s(d, x, VReg::V30),
+                        BinaryOp::Shr => {
+                            s.asm.vneg_4s(VReg::V30, VReg::V30);
+                            s.asm.vsshl_4s(d, x, VReg::V30);
+                        }
+                        _ => {
+                            s.asm.vneg_4s(VReg::V30, VReg::V30);
+                            s.asm.vushl_4s(d, x, VReg::V30);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn emit_intrinsic(&mut self, intrinsic: Intrinsic, args: &[ValueId], dst: &[VLoc]) {
+        let w: Vec<Vec<VLoc>> = args
+            .iter()
+            .map(|a| self.vlocs[a.0 as usize].clone())
+            .collect();
+        let is_int0 = self.types[args[0].0 as usize].is_int_kind();
+
+        match intrinsic {
+            Intrinsic::Floor
+            | Intrinsic::Ceil
+            | Intrinsic::Round
+            | Intrinsic::Trunc
+            | Intrinsic::Sqrt => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    match intrinsic {
+                        Intrinsic::Floor => self.asm.vfrintm_4s(vd, va),
+                        Intrinsic::Ceil => self.asm.vfrintp_4s(vd, va),
+                        Intrinsic::Round => self.asm.vfrintn_4s(vd, va),
+                        Intrinsic::Trunc => self.asm.vfrintz_4s(vd, va),
+                        _ => self.asm.vfsqrt_4s(vd, va),
+                    }
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Fract => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    self.asm.vfrintm_4s(VReg::V29, va);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.vfsub_4s(vd, va, VReg::V29);
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Abs if is_int0 => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.vabs_4s(vd, va);
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Abs => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.vfabs_4s(vd, va);
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Sign if is_int0 => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    self.splat_u32(VReg::V29, 0);
+                    self.asm.vcmgt_4s(VReg::V30, va, VReg::V29);
+                    self.asm.vcmgt_4s(VReg::V31, VReg::V29, va);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.vsub_4s(vd, VReg::V31, VReg::V30);
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Sign => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    self.splat_u32(VReg::V29, 0);
+                    self.asm.vfcmgt_4s(VReg::V30, va, VReg::V29);
+                    self.asm.vfcmgt_4s(VReg::V31, VReg::V29, va);
+                    self.splat_u32(VReg::V28, (-1.0f32).to_bits());
+                    self.asm.vbsl_16b(VReg::V31, VReg::V28, VReg::V29);
+                    self.splat_u32(VReg::V28, 1.0f32.to_bits());
+                    self.asm.vbsl_16b(VReg::V30, VReg::V28, VReg::V31);
+                    self.commit_v(d, VReg::V30);
+                }
+            }
+            Intrinsic::Fma => {
+                self.zip3(&w[0], &w[1], &w[2], dst, |s, d, a, b, c| {
+                    s.asm.vmov_16b(VReg::V31, c);
+                    s.asm.vfmla_4s(VReg::V31, a, b);
+                    s.asm.vmov_16b(d, VReg::V31);
+                });
+            }
+            Intrinsic::AddWrap => self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vadd_4s(d, x, y)),
+            Intrinsic::SubWrap => self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vsub_4s(d, x, y)),
+            Intrinsic::MulWrap => self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vmul_4s(d, x, y)),
+            Intrinsic::Ult => {
+                let va = self.read_v(w[0][0], VReg::V28);
+                let vb = self.read_v(w[1][0], VReg::V29);
+                let vd = Self::dst_v(dst[0], VReg::V28);
+                self.asm.vcmhi_4s(vd, vb, va);
+                self.asm.vushr_imm_4s(vd, vd, 31);
+                self.commit_v(dst[0], vd);
+            }
+            Intrinsic::Min if is_int0 => {
+                self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vsmin_4s(d, x, y))
+            }
+            Intrinsic::Max if is_int0 => {
+                self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vsmax_4s(d, x, y))
+            }
+            Intrinsic::Min => self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vfminnm_4s(d, x, y)),
+            Intrinsic::Max => self.zip2(&w[0], &w[1], dst, |s, d, x, y| s.asm.vfmaxnm_4s(d, x, y)),
+            Intrinsic::Clamp if is_int0 => {
+                self.zip3(&w[0], &w[1], &w[2], dst, |s, d, v, lo, hi| {
+                    s.asm.vsmax_4s(VReg::V31, v, lo);
+                    s.asm.vsmin_4s(d, VReg::V31, hi);
+                });
+            }
+            Intrinsic::Clamp => {
+                self.zip3(&w[0], &w[1], &w[2], dst, |s, d, v, lo, hi| {
+                    s.asm.vfmaxnm_4s(VReg::V31, v, lo);
+                    s.asm.vfminnm_4s(d, VReg::V31, hi);
+                });
+            }
+            Intrinsic::Mix => {
+                self.zip3(&w[0], &w[1], &w[2], dst, |s, d, a, b, t| {
+                    s.asm.vfsub_4s(VReg::V31, b, a);
+                    s.asm.vfmul_4s(VReg::V31, VReg::V31, t);
+                    s.asm.vfadd_4s(d, a, VReg::V31);
+                });
+            }
+            Intrinsic::Step => {
+                self.zip2(&w[0], &w[1], dst, |s, d, edge, x| {
+                    s.asm.vfcmge_4s(VReg::V30, x, edge);
+                    s.splat_u32(VReg::V31, 1.0f32.to_bits());
+                    s.splat_u32(d, 0);
+                    s.asm.vbsl_16b(VReg::V30, VReg::V31, d);
+                    s.asm.vmov_16b(d, VReg::V30);
+                });
+            }
+            Intrinsic::Smoothstep => {
+                self.zip3(&w[0], &w[1], &w[2], dst, |s, d, lo, hi, x| {
+                    s.asm.vfsub_4s(VReg::V31, x, lo);
+                    s.asm.vfsub_4s(VReg::V29, hi, lo);
+                    s.asm.vfdiv_4s(VReg::V28, VReg::V31, VReg::V29);
+                    s.splat_u32(VReg::V29, 0);
+                    s.splat_u32(VReg::V30, 1.0f32.to_bits());
+                    s.asm.vfmaxnm_4s(VReg::V28, VReg::V28, VReg::V29);
+                    s.asm.vfminnm_4s(VReg::V28, VReg::V28, VReg::V30);
+                    s.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V28);
+                    s.splat_u32(VReg::V30, 2.0f32.to_bits());
+                    s.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V28);
+                    s.splat_u32(VReg::V31, 3.0f32.to_bits());
+                    s.asm.vfsub_4s(VReg::V30, VReg::V31, VReg::V30);
+                    s.asm.vfmul_4s(d, VReg::V29, VReg::V30);
+                });
+            }
+            Intrinsic::ToFloat => {
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    if matches!(
+                        self.types[args[0].0 as usize].scalar(),
+                        Some(Type::Int | Type::Bool)
+                    ) {
+                        self.asm.vscvtf_4s(vd, va);
+                    } else {
+                        self.asm.vmov_16b(vd, va);
+                    }
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::ToInt => {
+                let from_float = self.types[args[0].0 as usize].is_float_kind();
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    if from_float {
+                        self.asm.vfcvtzs_4s(vd, va);
+                    } else {
+                        self.asm.vmov_16b(vd, va);
+                    }
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Bits | Intrinsic::FromBits | Intrinsic::StopGrad => {
+                self.copy_vlocs_parallel(dst, &w[0]);
+            }
+            Intrinsic::Sin
+            | Intrinsic::Cos
+            | Intrinsic::Tan
+            | Intrinsic::Asin
+            | Intrinsic::Acos
+            | Intrinsic::Atan
+            | Intrinsic::Exp
+            | Intrinsic::Log
+            | Intrinsic::Exp2
+            | Intrinsic::Log2
+            | Intrinsic::Sinh
+            | Intrinsic::Cosh
+            | Intrinsic::Tanh => {
+                let addr = unary4_addr(intrinsic);
+                for (&d, &s) in dst.iter().zip(&w[0]) {
+                    let va = self.read_v(s, VReg::V28);
+                    self.asm.str_q(va, Reg::SP, self.math_a_off);
+                    self.asm.add_signed_imm(
+                        true,
+                        Reg::X0,
+                        Reg::SP,
+                        i64::from(self.math_a_off),
+                        Reg::X16,
+                    );
+                    self.call_ext(addr);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.ldr_q(vd, Reg::SP, self.math_a_off);
+                    self.commit_v(d, vd);
+                }
+            }
+            Intrinsic::Pow | Intrinsic::Atan2 => {
+                let addr = if intrinsic == Intrinsic::Pow {
+                    crate::entelechy_jit_pow4f as *const () as usize
+                } else {
+                    crate::entelechy_jit_atan2_4f as *const () as usize
+                };
+                for (k, &d) in dst.iter().enumerate() {
+                    let sa = if w[0].len() == 1 { w[0][0] } else { w[0][k] };
+                    let sb = if w[1].len() == 1 { w[1][0] } else { w[1][k] };
+                    let va = self.read_v(sa, VReg::V28);
+                    let vb = self.read_v(sb, VReg::V29);
+                    self.asm.str_q(va, Reg::SP, self.math_a_off);
+                    self.asm.str_q(vb, Reg::SP, self.math_b_off);
+                    self.asm.add_signed_imm(
+                        true,
+                        Reg::X0,
+                        Reg::SP,
+                        i64::from(self.math_a_off),
+                        Reg::X16,
+                    );
+                    self.asm.add_signed_imm(
+                        true,
+                        Reg::X1,
+                        Reg::SP,
+                        i64::from(self.math_b_off),
+                        Reg::X16,
+                    );
+                    self.call_ext(addr);
+                    let vd = Self::dst_v(d, VReg::V28);
+                    self.asm.ldr_q(vd, Reg::SP, self.math_a_off);
+                    self.commit_v(d, vd);
+                }
+            }
+            _ => unreachable!("ineligible intrinsic"),
+        }
+    }
+
+    fn emit_sample(&mut self, input: u32, dst: &[VLoc]) {
+        let v = self.views[input as usize].expect("settled view");
+        let enc = port_encoding(self.module, input);
+        let elem_bytes = (self.module.manifest.inputs[input as usize]
+            .ty
+            .schema
+            .value_words()
+            * enc.bytes()) as u32;
+
+        if enc == Encoding::Word && (1..=4).contains(&dst.len()) {
+            let slow_lbl = self.asm.label();
+            let done_lbl = self.asm.label();
+            self.asm.add_imm(false, Reg::X0, Reg::X23, 3);
+            self.asm.ldr(false, Reg::X1, Reg::SP, v.last_x_off);
+            self.asm.cmp(false, Reg::X0, Reg::X1);
+            self.asm.b_cond(Cond::Hi, slow_lbl);
+
+            self.asm.ldr(false, Reg::X2, Reg::SP, v.row_off);
+            self.asm.add(false, Reg::X2, Reg::X2, Reg::X23);
+            self.asm.ldr(true, Reg::X4, Reg::SP, v.words_off);
+            self.emit_index_ptr(Reg::X4, Reg::X2, v, elem_bytes);
+            self.emit_ld_n(Reg::X4, dst);
+            self.asm.b(done_lbl);
+
+            self.asm.bind(slow_lbl);
+            self.compute_sample_indices(v);
+            self.gather_4_elements(input, v, enc, 0, dst);
+            self.asm.bind(done_lbl);
+            return;
+        }
+
+        self.compute_sample_indices(v);
+        self.gather_4_elements(input, v, enc, 0, dst);
+    }
+
+    /// Computes `base_reg += u64(idx_reg) * elem_bytes` using compile-time shift when power of 2.
+    fn emit_index_ptr(&mut self, base_reg: Reg, idx_reg: Reg, v: SimdView, elem_bytes: u32) {
+        self.asm.uxtw(idx_reg, idx_reg);
+        if elem_bytes.is_power_of_two() && elem_bytes <= 16 {
+            self.asm.add_lsl(
+                true,
+                base_reg,
+                base_reg,
+                idx_reg,
+                elem_bytes.trailing_zeros(),
+            );
+        } else {
+            self.asm.ldr(false, Reg::X3, Reg::SP, v.element_off);
+            self.asm.umull(idx_reg, idx_reg, Reg::X3);
+            self.asm.add(true, base_reg, base_reg, idx_reg);
+        }
+    }
+
+    fn emit_ld_n(&mut self, ptr_reg: Reg, dst: &[VLoc]) {
+        match dst.len() {
+            1 => {
+                let d0 = Self::dst_v(dst[0], VReg::V28);
+                self.asm.ld1_4s(d0, ptr_reg);
+                self.commit_v(dst[0], d0);
+            }
+            2 => {
+                self.asm.ld2_4s(VReg::V28, ptr_reg);
+                self.commit_v(dst[0], VReg::V28);
+                self.commit_v(dst[1], VReg::V29);
+            }
+            3 => {
+                self.asm.ld3_4s(VReg::V28, ptr_reg);
+                self.commit_v(dst[0], VReg::V28);
+                self.commit_v(dst[1], VReg::V29);
+                self.commit_v(dst[2], VReg::V30);
+            }
+            4 => {
+                self.asm.ld4_4s(VReg::V28, ptr_reg);
+                self.commit_v(dst[0], VReg::V28);
+                self.commit_v(dst[1], VReg::V29);
+                self.commit_v(dst[2], VReg::V30);
+                self.commit_v(dst[3], VReg::V31);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn compute_sample_indices(&mut self, v: SimdView) {
+        self.asm.ldr_q(VReg::V28, Reg::SP, self.x_vec_off);
+        self.asm.ldr(false, Reg::X0, Reg::SP, v.last_x_off);
+        self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+        self.asm.vumin_4s(VReg::V28, VReg::V28, VReg::V29);
+        self.asm.ldr(false, Reg::X0, Reg::SP, v.row_off);
+        self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+        self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+    }
+
+    fn compute_at_indices(&mut self, v: SimdView, address: ValueId) {
+        let addr_ty = self.types[address.0 as usize];
+        let addr = self.vlocs[address.0 as usize].clone();
+        match addr_ty {
+            Type::Int => {
+                let va = self.read_v(addr[0], VReg::V28);
+                self.splat_u32(VReg::V29, 0);
+                self.asm.vsmax_4s(VReg::V28, va, VReg::V29);
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.count_off);
+                self.asm.sub_imm(false, Reg::X0, Reg::X0, 1);
+                self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+                self.asm.vumin_4s(VReg::V28, VReg::V28, VReg::V29);
+            }
+            Type::Vec2 | Type::Vec3 => {
+                let vx = self.read_v(addr[0], VReg::V28);
+                self.asm.vfrintm_4s(VReg::V28, vx);
+                self.asm.vfcvtzu_4s(VReg::V28, VReg::V28);
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.last_x_off);
+                self.asm.vdup_4s_w(VReg::V29, Reg::X0);
+                self.asm.vumin_4s(VReg::V28, VReg::V28, VReg::V29);
+
+                let vy = self.read_v(addr[1], VReg::V29);
+                self.asm.vfrintm_4s(VReg::V29, vy);
+                self.asm.vfcvtzu_4s(VReg::V29, VReg::V29);
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.last_y_off);
+                self.asm.vdup_4s_w(VReg::V30, Reg::X0);
+                self.asm.vumin_4s(VReg::V29, VReg::V29, VReg::V30);
+
+                if addr_ty == Type::Vec3 {
+                    let vz = self.read_v(addr[2], VReg::V30);
+                    self.asm.vfrintm_4s(VReg::V30, vz);
+                    self.asm.vfcvtzu_4s(VReg::V30, VReg::V30);
+                    self.asm.ldr(false, Reg::X0, Reg::SP, v.last_z_off);
+                    self.asm.vdup_4s_w(VReg::V31, Reg::X0);
+                    self.asm.vumin_4s(VReg::V30, VReg::V30, VReg::V31);
+                    self.asm.ldr(false, Reg::X0, Reg::SP, v.height_off);
+                    self.asm.vdup_4s_w(VReg::V31, Reg::X0);
+                    self.asm.vmul_4s(VReg::V30, VReg::V30, VReg::V31);
+                    self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V30);
+                }
+                self.asm.ldr(false, Reg::X0, Reg::SP, v.width_off);
+                self.asm.vdup_4s_w(VReg::V30, Reg::X0);
+                self.asm.vmul_4s(VReg::V29, VReg::V29, VReg::V30);
+                self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_at(&mut self, input: u32, address: ValueId, dst: &[VLoc]) {
+        let v = self.views[input as usize].expect("settled view");
+        let enc = port_encoding(self.module, input);
+        // Ultra-fast 7-instruction uniform scalar load + `VDUP.4S` for 1D uniform addresses
+        // (hits every scanline register & OAM sprite-Y read in `nes.ppu_2c02` / `gb.render`!).
+        if self.uniform[address.0 as usize] && self.types[address.0 as usize] == Type::Int {
+            let addr_loc = self.vlocs[address.0 as usize][0];
+            match addr_loc {
+                VLoc::Const32(bits) => {
+                    let idx = (bits as i32).max(0) as u32;
+                    self.asm.mov_imm32(Reg::X0, idx);
+                }
+                _ => {
+                    let va = self.read_v(addr_loc, VReg::V28);
+                    self.asm.vumov_w_s(Reg::X0, va, 0);
+                    self.asm.cmp_imm(false, Reg::X0, 0);
+                    self.asm.csel(false, Reg::X0, Reg::X0, Reg::XZR, Cond::Gt);
+                }
+            }
+            self.asm.ldr(false, Reg::X1, Reg::SP, v.count_off);
+            self.asm.sub_imm(false, Reg::X1, Reg::X1, 1);
+            self.asm.cmp(false, Reg::X0, Reg::X1);
+            self.asm.csel(false, Reg::X0, Reg::X0, Reg::X1, Cond::Lo);
+
+            let port_words = self.module.manifest.inputs[input as usize]
+                .ty
+                .schema
+                .value_words();
+            let elem_bytes = (port_words * enc.bytes()) as u32;
+            self.asm.ldr(true, Reg::X4, Reg::SP, v.words_off);
+            self.emit_index_ptr(Reg::X4, Reg::X0, v, elem_bytes);
+
+            let unit = enc.bytes() as i32;
+            for (k, &d) in dst.iter().enumerate() {
+                let comp_off = (k as i32) * unit;
+                match enc {
+                    Encoding::Word => self.asm.ldr(false, Reg::X2, Reg::X4, comp_off),
+                    Encoding::U8 | Encoding::Unorm8 => self.asm.ldrb(Reg::X2, Reg::X4, comp_off),
+                    Encoding::I8 | Encoding::Snorm8 => self.asm.ldrsb(Reg::X2, Reg::X4, comp_off),
+                    Encoding::U16 | Encoding::Unorm16 => self.asm.ldrh(Reg::X2, Reg::X4, comp_off),
+                    Encoding::I16 => self.asm.ldrsh(Reg::X2, Reg::X4, comp_off),
+                    Encoding::F16 => unreachable!("F16 excluded from SIMD"),
+                }
+                let vd = Self::dst_v(d, VReg::V29);
+                self.asm.vdup_4s_w(vd, Reg::X2);
+                match enc {
+                    Encoding::Unorm8 => {
+                        self.asm.vucvtf_4s(vd, vd);
+                        self.splat_u32(VReg::V30, encoding::UNORM8.to_bits());
+                        self.asm.vfmul_4s(vd, vd, VReg::V30);
+                    }
+                    Encoding::Unorm16 => {
+                        self.asm.vucvtf_4s(vd, vd);
+                        self.splat_u32(VReg::V30, encoding::UNORM16.to_bits());
+                        self.asm.vfmul_4s(vd, vd, VReg::V30);
+                    }
+                    Encoding::Snorm8 => {
+                        self.asm.vscvtf_4s(vd, vd);
+                        self.splat_u32(VReg::V30, encoding::SNORM8.to_bits());
+                        self.asm.vfmul_4s(vd, vd, VReg::V30);
+                        self.splat_u32(VReg::V30, (-1.0f32).to_bits());
+                        self.asm.vfmaxnm_4s(vd, vd, VReg::V30);
+                    }
+                    _ => {}
+                }
+                self.commit_v(d, vd);
+            }
+            return;
+        }
+        self.compute_at_indices(v, address);
+        self.gather_4_elements(input, v, enc, 0, dst);
+    }
+
+    fn emit_part(&mut self, input: u32, at: Option<ValueId>, path: &[Step], dst: &[VLoc]) {
+        let v = self.views[input as usize].expect("settled view");
+        let enc = port_encoding(self.module, input);
+        let elem_ty = self.module.manifest.inputs[input as usize].element();
+        let part = entelechy_ir::part_layout(&self.module.structs, elem_ty, path)
+            .expect("validated part path");
+        debug_assert!(part.steps.is_empty());
+        match at {
+            None => self.compute_sample_indices(v),
+            Some(addr) => self.compute_at_indices(v, addr),
+        }
+        let base_bytes = (part.base * enc.bytes()) as i32;
+        self.gather_4_elements(input, v, enc, base_bytes, dst);
+    }
+
+    /// Computes exact Entelechy `linear_axis` on `val_loc` with `last_off` and stores
+    /// `(lower_i32x4, upper_i32x4, weight_f32x4)` into the 3 consecutive 16B slots at `out_off`.
+    fn emit_linear_axis(&mut self, val_loc: VLoc, last_off: i32, out_off: i32) {
+        let v = self.read_v(val_loc, VReg::V28);
+        // `ord = (v == v)`, `sub = v - 0.5`, `t = bsl(ord, sub, 0.0)`
+        self.asm.vfcmeq_4s(VReg::V30, v, v);
+        self.splat_u32(VReg::V29, 0.5f32.to_bits());
+        self.asm.vfsub_4s(VReg::V29, v, VReg::V29);
+        self.splat_u32(VReg::V31, 0);
+        self.asm.vbsl_16b(VReg::V30, VReg::V29, VReg::V31); // V30 = t
+
+        self.asm.vfrintm_4s(VReg::V28, VReg::V30); // V28 = fl = floor(t)
+        self.asm.vfcvtzu_4s(VReg::V29, VReg::V28); // V29 = fcvtzu(fl)
+        self.asm.ldr(false, Reg::X0, Reg::SP, last_off);
+        self.asm.vdup_4s_w(VReg::V31, Reg::X0); // V31 = last_v4
+        self.asm.vumin_4s(VReg::V29, VReg::V29, VReg::V31); // V29 = lower
+        self.asm.str_q(VReg::V29, Reg::SP, out_off);
+
+        // `below = (last > lower) >> 31`; `upper = lower + below`
+        self.asm.vcmhi_4s(VReg::V31, VReg::V31, VReg::V29);
+        self.asm.vushr_imm_4s(VReg::V31, VReg::V31, 31);
+        self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V31);
+        self.asm.str_q(VReg::V29, Reg::SP, out_off + 16);
+
+        // `diff = t - fl`; clamp to `[0.0, 1.0]` preserving NaN semantics, then `if t < 0 { 0 } else { c1 }`.
+        self.asm.vfsub_4s(VReg::V28, VReg::V30, VReg::V28); // diff
+        self.splat_u32(VReg::V31, 0); // 0.0
+        self.asm.vfcmgt_4s(VReg::V29, VReg::V31, VReg::V28); // lt0 = (0 > diff)
+        self.asm.vbsl_16b(VReg::V29, VReg::V31, VReg::V28); // c0
+        self.splat_u32(VReg::V28, 1.0f32.to_bits()); // 1.0
+        self.asm.vfcmgt_4s(VReg::V31, VReg::V29, VReg::V28); // gt1 = (c0 > 1.0)
+        self.asm.vbsl_16b(VReg::V31, VReg::V28, VReg::V29); // c1
+        self.splat_u32(VReg::V28, 0); // 0.0
+        self.asm.vfcmgt_4s(VReg::V29, VReg::V28, VReg::V30); // neg = (0 > t)
+        self.asm.vbsl_16b(VReg::V29, VReg::V28, VReg::V31); // weight
+        self.asm.str_q(VReg::V29, Reg::SP, out_off + 32);
+    }
+
+    fn emit_at_linear(&mut self, input: u32, position: ValueId, ty: Type, dst: &[VLoc]) {
+        let enc = port_encoding(self.module, input);
+        let pos_ty = self.types[position.0 as usize];
+        let words = self.module.manifest.inputs[input as usize]
+            .ty
+            .schema
+            .value_words();
+
+        // Fast inline 4-wide NEON 2D bilinear sampling with zero-weight corner skipping + `LD1..4`!
+        if can_inline_linear_2d(enc, pos_ty, ty, words) {
+            let v = self.views[input as usize].expect("settled view");
+            let pos = self.vlocs[position.0 as usize].clone();
+            let base = self.linear_2d_off;
+            // Layout at `base`:
+            //   +0: x0, +16: x1, +32: fx
+            //   +48: y0, +64: y1, +80: fy
+            //   +96: corner_w, +112: xw0
+            //   +128..+176: sum[0..4] (up to 4 components; total 12 * 16 = 192 B)
+            self.emit_linear_axis(pos[0], v.last_x_off, base);
+            self.emit_linear_axis(pos[1], v.last_y_off, base + 48);
+
+            // Precompute `r0 = y0 * width` (overwrite `y0` slot), `r1 = y1 * width` (overwrite `y1` slot),
+            // and `xw0 = 1.0 - fx`.
+            self.asm.ldr(false, Reg::X0, Reg::SP, v.width_off);
+            self.asm.vdup_4s_w(VReg::V30, Reg::X0);
+            self.asm.ldr_q(VReg::V28, Reg::SP, base + 48);
+            self.asm.vmul_4s(VReg::V28, VReg::V28, VReg::V30);
+            self.asm.str_q(VReg::V28, Reg::SP, base + 48); // r0
+            self.asm.ldr_q(VReg::V28, Reg::SP, base + 64);
+            self.asm.vmul_4s(VReg::V28, VReg::V28, VReg::V30);
+            self.asm.str_q(VReg::V28, Reg::SP, base + 64); // r1
+
+            self.splat_u32(VReg::V29, 1.0f32.to_bits());
+            self.asm.ldr_q(VReg::V28, Reg::SP, base + 32); // fx
+            self.asm.vfsub_4s(VReg::V28, VReg::V29, VReg::V28);
+            self.asm.str_q(VReg::V28, Reg::SP, base + 112); // xw0
+
+            // Initialize `sum[0..words]` = 0.0.
+            self.splat_u32(VReg::V28, 0);
+            let ncomp = dst.len();
+            for k in 0..ncomp {
+                self.asm
+                    .str_q(VReg::V28, Reg::SP, base + 128 + (k as i32) * 16);
+            }
+
+            // 4 corners: (x0, r0, xw0, 1-fy), (x1, r0, fx, 1-fy), (x0, r1, xw0, fy), (x1, r1, fx, fy).
+            let corners: [(i32, i32, i32, bool); 4] = [
+                (base, base + 48, base + 112, false),
+                (base + 16, base + 48, base + 32, false),
+                (base, base + 64, base + 112, true),
+                (base + 16, base + 64, base + 32, true),
+            ];
+            let tmp_locs: [VLoc; 4] = [
+                VLoc::Stack(self.math_a_off),
+                VLoc::Stack(self.math_b_off),
+                VLoc::Stack(self.linear_save_x_off),
+                VLoc::Stack(self.linear_save_y_off),
+            ];
+            for (x_off, r_off, wx_off, use_fy) in corners {
+                // Compute `w = wx * (use_fy ? fy : 1 - fy)`.
+                self.asm.ldr_q(VReg::V29, Reg::SP, base + 80); // fy
+                if !use_fy {
+                    self.splat_u32(VReg::V30, 1.0f32.to_bits());
+                    self.asm.vfsub_4s(VReg::V29, VReg::V30, VReg::V29);
+                }
+                self.asm.ldr_q(VReg::V28, Reg::SP, wx_off);
+                self.asm.vfmul_4s(VReg::V28, VReg::V28, VReg::V29); // V28 = w
+                self.asm.str_q(VReg::V28, Reg::SP, base + 96);
+
+                // Skip corner completely if all 4 lanes have `w == 0.0` (cuts 1:1 blur reads by 4×!).
+                self.splat_u32(VReg::V29, 0);
+                self.asm.vfcmeq_4s(VReg::V29, VReg::V28, VReg::V29);
+                self.asm.vmvn_16b(VReg::V29, VReg::V29); // active = (w != 0.0)
+                let skip_corner = self.asm.label();
+                self.asm.vumaxv_4s(VReg::V30, VReg::V29);
+                self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
+                self.asm.cbz(false, Reg::X0, skip_corner);
+
+                // Compute `idx = r + x` into `V28` and fetch via `gather_4_elements` (hits `LD1..4`!).
+                self.asm.ldr_q(VReg::V28, Reg::SP, r_off);
+                self.asm.ldr_q(VReg::V29, Reg::SP, x_off);
+                self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+                self.gather_4_elements(input, v, enc, 0, &tmp_locs[..ncomp]);
+
+                // Accumulate `sum[k] = bsl(w != 0.0, sum[k] + val[k] * w, sum[k])`.
+                self.asm.ldr_q(VReg::V31, Reg::SP, base + 96); // w
+                self.splat_u32(VReg::V29, 0);
+                self.asm.vfcmeq_4s(VReg::V29, VReg::V31, VReg::V29);
+                self.asm.vmvn_16b(VReg::V29, VReg::V29); // active
+                for (k, &tmp_loc) in tmp_locs.iter().enumerate().take(ncomp) {
+                    let sum_off = base + 128 + (k as i32) * 16;
+                    let val_v = self.read_v(tmp_loc, VReg::V28);
+                    self.asm.vfmul_4s(VReg::V28, val_v, VReg::V31);
+                    self.asm.ldr_q(VReg::V30, Reg::SP, sum_off);
+                    self.asm.vfadd_4s(VReg::V28, VReg::V30, VReg::V28);
+                    self.asm.vmov_16b(VReg::V31, VReg::V29);
+                    self.asm.vbsl_16b(VReg::V31, VReg::V28, VReg::V30);
+                    self.asm.str_q(VReg::V31, Reg::SP, sum_off);
+                    if k + 1 < ncomp {
+                        self.asm.ldr_q(VReg::V31, Reg::SP, base + 96);
+                    }
+                }
+                self.asm.bind(skip_corner);
+            }
+
+            for (k, &d) in dst.iter().enumerate() {
+                let vd = Self::dst_v(d, VReg::V28);
+                self.asm.ldr_q(vd, Reg::SP, base + 128 + (k as i32) * 16);
+                self.commit_v(d, vd);
+            }
+            return;
+        }
+
+        // Fallback: 1D/3D/F16 `AtLinear` via 4 calls to `entelechy_jit_linear`.
+        let pos = self.vlocs[position.0 as usize].clone();
+        let vx = self.read_v(pos[0], VReg::V28);
+        self.asm.str_q(vx, Reg::SP, self.linear_save_x_off);
+        if pos_ty != Type::Float {
+            let vy = self.read_v(pos[1], VReg::V28);
+            self.asm.str_q(vy, Reg::SP, self.linear_save_y_off);
+        }
+        if pos_ty == Type::Vec3 {
+            let vz = self.read_v(pos[2], VReg::V28);
+            self.asm.str_q(vz, Reg::SP, self.linear_save_z_off);
+        }
+
+        let ncomp = dst.len();
+        for lane_i in 0..4u32 {
+            let lane_off = (lane_i as i32) * 4;
+            self.asm
+                .ldr_fp(false, VReg::V0, Reg::SP, self.linear_save_x_off + lane_off);
+            if pos_ty != Type::Float {
+                self.asm
+                    .ldr_fp(false, VReg::V1, Reg::SP, self.linear_save_y_off + lane_off);
+            } else {
+                self.asm.fmov_imm32(VReg::V1, 0);
+            }
+            if pos_ty == Type::Vec3 {
+                self.asm
+                    .ldr_fp(false, VReg::V2, Reg::SP, self.linear_save_z_off + lane_off);
+            } else {
+                self.asm.fmov_imm32(VReg::V2, 0);
+            }
+            self.asm.mov(true, Reg::X0, Reg::X19);
+            self.asm.mov_imm32(Reg::X1, input);
+            self.asm.add_signed_imm(
+                true,
+                Reg::X2,
+                Reg::SP,
+                i64::from(self.linear_tmp_off),
+                Reg::X16,
+            );
+            self.call_ext(crate::entelechy_jit_linear as *const () as usize);
+
+            for (k, &d) in dst.iter().enumerate().take(ncomp) {
+                self.asm.ldr(
+                    false,
+                    Reg::X0,
+                    Reg::SP,
+                    self.linear_tmp_off + (k as i32) * 4,
+                );
+                match d {
+                    VLoc::Stack(off) => {
+                        self.asm.str(false, Reg::X0, Reg::SP, off + lane_off);
+                    }
+                    VLoc::Reg(r) => {
+                        self.asm.vins_s_w(r, lane_i, Reg::X0);
+                    }
+                    VLoc::Const32(_) => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Gathers 4 elements whose clamped linear indices are in `V28`.
+    ///
+    /// For `Encoding::Word` with `extra_byte_off == 0` and `1..=4` components,
+    /// tests `[i0, i0+1, i0+2, i0+3]` at runtime and uses a single hardware
+    /// `LD1..LD4` de-interleaving load whenever the 4 elements are contiguous!
+    fn gather_4_elements(
+        &mut self,
+        input: u32,
+        v: SimdView,
+        enc: Encoding,
+        extra_byte_off: i32,
+        dst: &[VLoc],
+    ) {
+        let port_words = self.module.manifest.inputs[input as usize]
+            .ty
+            .schema
+            .value_words();
+        let elem_bytes = (port_words * enc.bytes()) as u32;
+        self.asm.ldr(true, Reg::X4, Reg::SP, v.words_off);
+
+        let can_contig = enc == Encoding::Word
+            && extra_byte_off == 0
+            && dst.len() == port_words
+            && (1..=4).contains(&dst.len());
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+        if can_contig {
+            self.asm.vdup_4s_lane(VReg::V29, VReg::V28, 0);
+            self.asm.ldr_q(VReg::V30, Reg::SP, self.ramp_vec_off);
+            self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V30);
+            self.asm.vcmeq_4s(VReg::V29, VReg::V28, VReg::V29);
+            self.asm.vuminv_4s(VReg::V29, VReg::V29);
+            self.asm.fmov_s_to_w(Reg::X0, VReg::V29);
+            self.asm.cbz(false, Reg::X0, slow_lbl);
+
+            // Fast path: 1 base pointer + 1 hardware `LD1..LD4`!
+            self.asm.vumov_w_s(Reg::X0, VReg::V28, 0);
+            self.asm.mov(true, Reg::X1, Reg::X4);
+            self.emit_index_ptr(Reg::X1, Reg::X0, v, elem_bytes);
+            self.emit_ld_n(Reg::X1, dst);
+            self.asm.b(done_lbl);
+            self.asm.bind(slow_lbl);
+        }
+
+        // Slow path: precompute the 4 element base pointers once into `X6..X9`!
+        let ptr_regs = [Reg::X6, Reg::X7, Reg::X8, Reg::X9];
+        let pow2_shift =
+            (elem_bytes.is_power_of_two() && elem_bytes <= 16).then(|| elem_bytes.trailing_zeros());
+        if pow2_shift.is_none() {
+            self.asm.ldr(false, Reg::X5, Reg::SP, v.element_off);
+        }
+        for (lane_i, &pr) in ptr_regs.iter().enumerate() {
+            self.asm.vumov_w_s(Reg::X0, VReg::V28, lane_i as u32);
+            self.asm.uxtw(Reg::X0, Reg::X0);
+            if let Some(s) = pow2_shift {
+                self.asm.add_lsl(true, pr, Reg::X4, Reg::X0, s);
+            } else {
+                self.asm.umull(Reg::X0, Reg::X0, Reg::X5);
+                self.asm.add(true, pr, Reg::X4, Reg::X0);
+            }
+        }
+
+        let unit = enc.bytes() as i32;
+        for (k, &d) in dst.iter().enumerate() {
+            let comp_off = extra_byte_off + (k as i32) * unit;
+            for (lane_i, &pr) in ptr_regs.iter().enumerate() {
+                match enc {
+                    Encoding::Word => self.asm.ldr(false, Reg::X2, pr, comp_off),
+                    Encoding::U8 | Encoding::Unorm8 => self.asm.ldrb(Reg::X2, pr, comp_off),
+                    Encoding::I8 | Encoding::Snorm8 => self.asm.ldrsb(Reg::X2, pr, comp_off),
+                    Encoding::U16 | Encoding::Unorm16 => self.asm.ldrh(Reg::X2, pr, comp_off),
+                    Encoding::I16 => self.asm.ldrsh(Reg::X2, pr, comp_off),
+                    Encoding::F16 => unreachable!("F16 excluded from SIMD"),
+                }
+                self.asm.vins_s_w(VReg::V29, lane_i as u32, Reg::X2);
+            }
+            match enc {
+                Encoding::Unorm8 => {
+                    self.asm.vucvtf_4s(VReg::V29, VReg::V29);
+                    self.splat_u32(VReg::V30, encoding::UNORM8.to_bits());
+                    self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+                }
+                Encoding::Unorm16 => {
+                    self.asm.vucvtf_4s(VReg::V29, VReg::V29);
+                    self.splat_u32(VReg::V30, encoding::UNORM16.to_bits());
+                    self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+                }
+                Encoding::Snorm8 => {
+                    self.asm.vscvtf_4s(VReg::V29, VReg::V29);
+                    self.splat_u32(VReg::V30, encoding::SNORM8.to_bits());
+                    self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+                    self.splat_u32(VReg::V30, (-1.0f32).to_bits());
+                    self.asm.vfmaxnm_4s(VReg::V29, VReg::V29, VReg::V30);
+                }
+                _ => {}
+            }
+            self.commit_v(d, VReg::V29);
+        }
+
+        if can_contig {
+            self.asm.bind(done_lbl);
+        }
+    }
+}
+
+fn unary4_addr(intrinsic: Intrinsic) -> usize {
+    match intrinsic {
+        Intrinsic::Sin => crate::entelechy_jit_sin4f as *const () as usize,
+        Intrinsic::Cos => crate::entelechy_jit_cos4f as *const () as usize,
+        Intrinsic::Tan => crate::entelechy_jit_tan4f as *const () as usize,
+        Intrinsic::Asin => crate::entelechy_jit_asin4f as *const () as usize,
+        Intrinsic::Acos => crate::entelechy_jit_acos4f as *const () as usize,
+        Intrinsic::Atan => crate::entelechy_jit_atan4f as *const () as usize,
+        Intrinsic::Exp => crate::entelechy_jit_exp4f as *const () as usize,
+        Intrinsic::Log => crate::entelechy_jit_log4f as *const () as usize,
+        Intrinsic::Exp2 => crate::entelechy_jit_exp2_4f as *const () as usize,
+        Intrinsic::Log2 => crate::entelechy_jit_log2_4f as *const () as usize,
+        Intrinsic::Sinh => crate::entelechy_jit_sinh4f as *const () as usize,
+        Intrinsic::Cosh => crate::entelechy_jit_cosh4f as *const () as usize,
+        _ => crate::entelechy_jit_tanh4f as *const () as usize,
+    }
+}
+
+fn collect_types(body: &[Instruction], types: &mut [Type]) {
+    for inst in body {
+        types[inst.id.0 as usize] = inst.ty;
+        inst.op.for_each_block(|b| collect_types(&b.body, types));
+    }
+}
+
+fn collect_constants(
+    module: &Module,
+    body: &[Instruction],
+    types: &[Type],
+    out: &mut HashMap<u32, Vec<u32>>,
+) {
+    for inst in body {
+        if !holds_wide(module, inst.ty) {
+            let words = match &inst.op {
+                Op::Const(v) => Some(v.words()),
+                Op::Construct(parts) => {
+                    let float_vec = inst.ty.components().is_some();
+                    let mut acc = Vec::new();
+                    let mut ok = true;
+                    for p in parts {
+                        let Some(pw) = out.get(&p.0) else {
+                            ok = false;
+                            break;
+                        };
+                        if float_vec {
+                            match types[p.0 as usize] {
+                                Type::Float => acc.extend_from_slice(pw),
+                                Type::Int | Type::Bool => {
+                                    acc.push(((pw[0] as i32) as f32).to_bits());
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            acc.extend_from_slice(pw);
+                        }
+                    }
+                    ok.then_some(acc)
+                }
+                _ => None,
+            };
+            if let Some(w) = words {
+                out.insert(inst.id.0, w);
+            }
+        }
+        inst.op
+            .for_each_block(|b| collect_constants(module, &b.body, types, out));
+    }
+}

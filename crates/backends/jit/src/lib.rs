@@ -16,10 +16,12 @@ pub mod aot;
 #[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod codegen;
 mod failure;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 mod frame;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 mod layout;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub mod native;
 mod pool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod simd;
@@ -2941,7 +2943,7 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
 }
 
 /// Byte offsets of the context's fields, for the compiled code's loads.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 pub(crate) mod offsets {
     use super::{Ctx, View};
     pub const VIEWS: i32 = std::mem::offset_of!(Ctx, views) as i32;

@@ -1,0 +1,637 @@
+//! Full conformance matrix, fuzzing, 4-wide NEON SIMD, and inline scan-put
+//! bit-exact parity tests for the first-party zero-Cranelift native AArch64 JIT.
+
+#![cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "native",
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux")
+))]
+
+use entelechy_abi::{Capabilities, Capability, Domain, Host, Invocation, Scope};
+use entelechy_compiler::compile;
+use entelechy_cpu::CpuBackend;
+use entelechy_jit::native::NativeJitBackend;
+use entelechy_rules::Backend;
+
+fn all() -> Capabilities {
+    Capability::ALL.into_iter().collect()
+}
+
+fn differences(cases: &[entelechy_conformance::Case]) -> Vec<String> {
+    let native = NativeJitBackend::new().expect("native jit");
+    let mut failures = Vec::new();
+    for case in cases {
+        let module = match compile(&case.source) {
+            Ok(module) => module,
+            Err(error) => {
+                failures.push(format!("{}: does not compile: {error}", case.name));
+                continue;
+            }
+        };
+        let mut host = Host::new(case.room());
+        let handles: Vec<_> = case
+            .inputs
+            .iter()
+            .map(|(schema, domain, words)| {
+                host.adopt(
+                    entelechy_abi::FieldData::from_values(schema.clone(), *domain, words).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let invocation = Invocation {
+            inputs: handles,
+            params: case.params.clone(),
+            domain: case.domain,
+            context: case.context,
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let cpu = match CpuBackend.execute(&module, &invocation, &mut scope) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                failures.push(format!("{}: cpu fails: {error}", case.name));
+                continue;
+            }
+        };
+        let prepared = match native.prepare(&module) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                failures.push(format!("{}: native refuses: {error}", case.name));
+                continue;
+            }
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = match native.execute(prepared.as_ref(), &module, &invocation, &mut scope) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                failures.push(format!("{}: native fails: {error}", case.name));
+                continue;
+            }
+        };
+        if cpu.len() != out.len() {
+            failures.push(format!(
+                "{}: {} output(s) vs cpu's {}",
+                case.name,
+                out.len(),
+                cpu.len()
+            ));
+            continue;
+        }
+        for (which, (a, b)) in cpu.iter().zip(&out).enumerate() {
+            let reference = host.data(*a).unwrap().values().into_owned();
+            let candidate = host.data(*b).unwrap().values().into_owned();
+            let scalars = host.schema(*a).unwrap().scalars().to_vec();
+            if let Some(mismatch) =
+                entelechy_conformance::compare(&scalars, &reference, &candidate, 0.0, 0.0)
+            {
+                failures.push(format!("{}: output {which}: {mismatch}", case.name));
+            }
+        }
+    }
+    failures
+}
+
+#[test]
+fn native_every_feature_under_every_mode_matches_interpreter() {
+    let cases = entelechy_conformance::cases();
+    let failures = differences(&cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn native_every_64_bit_feature_matches_interpreter() {
+    let cases = entelechy_conformance::wide_cases();
+    let failures = differences(&cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn native_every_long_feature_matches_interpreter() {
+    let cases = entelechy_conformance::long_cases();
+    let failures = differences(&cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn native_every_scatter_shape_matches_interpreter() {
+    let cases = entelechy_conformance::shape_cases();
+    let failures = differences(&cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn native_extents_past_float_precision_match_interpreter() {
+    let cases = entelechy_conformance::large_cases();
+    let failures = differences(&cases);
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn native_integer_sums_are_whole_totals() {
+    let backend = NativeJitBackend::new().expect("native jit");
+    let failures: Vec<String> = entelechy_conformance::sum_cases()
+        .iter()
+        .filter_map(|(case, want)| {
+            let module = compile(&case.source).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            let mut host = Host::new(1 << 22);
+            let inputs = case
+                .inputs
+                .iter()
+                .map(|(schema, domain, words)| {
+                    host.adopt(
+                        entelechy_abi::FieldData::from_values(schema.clone(), *domain, words)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let inv = Invocation {
+                inputs,
+                params: case.params.clone(),
+                domain: case.domain,
+                context: case.context,
+            };
+            let mut scope = Scope::new(&mut host, all());
+            let outcome = backend
+                .prepare(&module)
+                .map_err(entelechy_rules::ExecutionError::Device)
+                .and_then(|prep| backend.execute(prep.as_ref(), &module, &inv, &mut scope))
+                .and_then(|outs| Ok(scope.values(outs[0])?.into_owned()));
+            want.judge(&outcome)
+                .map(|why| format!("{}: {why}", case.name))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn native_random_kernels_match_interpreter() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let cases = entelechy_conformance::random::cases(0x0f1a, 200);
+    let mut failures = Vec::new();
+    let mut failed_alike = 0usize;
+    for case in &cases {
+        let module = match compile(&case.source) {
+            Ok(module) => module,
+            Err(error) => {
+                failures.push(format!("{}: does not compile: {error}", case.name));
+                continue;
+            }
+        };
+        let mut host = Host::new(1 << 22);
+        let handles: Vec<_> = case
+            .inputs
+            .iter()
+            .map(|(schema, domain, words)| {
+                host.adopt(
+                    entelechy_abi::FieldData::from_values(schema.clone(), *domain, words).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let inv = Invocation {
+            inputs: handles,
+            params: case.params.clone(),
+            domain: case.domain,
+            context: case.context,
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let cpu = CpuBackend.execute(&module, &inv, &mut scope);
+        let prepared = match native.prepare(&module) {
+            Ok(p) => p,
+            Err(error) => {
+                failures.push(format!("{}: native refuses: {error}", case.name));
+                continue;
+            }
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = native.execute(prepared.as_ref(), &module, &inv, &mut scope);
+        match (cpu, out) {
+            (Ok(a), Ok(b)) => {
+                for (which, (a, b)) in a.iter().zip(&b).enumerate() {
+                    let reference = host.data(*a).unwrap().values().into_owned();
+                    let candidate = host.data(*b).unwrap().values().into_owned();
+                    let scalars = host.schema(*a).unwrap().scalars().to_vec();
+                    if let Some(mismatch) =
+                        entelechy_conformance::compare(&scalars, &reference, &candidate, 0.0, 0.0)
+                    {
+                        failures.push(format!("{}: output {which}: {mismatch}", case.name));
+                    }
+                }
+            }
+            (Err(a), Err(b)) if a == b => failed_alike += 1,
+            (a, b) => failures.push(format!(
+                "{}: cpu {} vs native {}",
+                case.name,
+                a.map_or_else(|e| format!("fails: {e}"), |_| "runs".into()),
+                b.map_or_else(|e| format!("fails: {e}"), |_| "runs".into()),
+            )),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} random cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+    assert!(
+        failed_alike * 2 < cases.len(),
+        "{failed_alike} of {} failed",
+        cases.len()
+    );
+}
+
+#[test]
+fn native_neon_4wide_lut_and_notes_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let module = compile(
+        "kernel demo.native_neon@1 {
+            requires { field.read; field.write; }
+            input ops: Rows<Int>;
+            output color: Rows<Vec4>;
+            compute {
+                let raw = sample(ops);
+                let cycles = match raw {
+                    -2 => 11,
+                    -1 => 22,
+                    0 => 4,
+                    1 => 7,
+                    2 | 3 => 12,
+                    5 => 16,
+                    _ => 99,
+                };
+                let pal = match raw & 7 {
+                    0 => vec4(0.1, 0.2, 0.3, 1.0),
+                    1 => vec4(0.4, 0.5, 0.6, 1.0),
+                    2 => vec4(0.7, 0.8, 0.9, 1.0),
+                    3 => vec4(1.0, 0.0, 0.5, 1.0),
+                    _ => vec4(0.0, 0.0, 0.0, 1.0),
+                };
+                let lo = raw & 255;
+                let hi = (raw >>> 8) & 255;
+                let packed = (hi << 8) | lo;
+                let prod = packed * 3 - lo + (cycles & 255);
+                return pal + vec4(float(prod), sin(float(lo) * 0.1), cos(float(hi) * 0.1), 0.0);
+            }
+        }",
+    )
+    .expect("valid kernel");
+    let prep = native.prepare(&module).expect("prepare");
+    let inputs_raw: Vec<i32> = vec![
+        i32::MIN,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        1024,
+        i32::MAX,
+        17,
+        42,
+        99,
+        12345,
+    ];
+    let words: Vec<u32> = inputs_raw.iter().map(|&v| v as u32).collect();
+    let run_one = |use_native: bool| -> Vec<u32> {
+        let mut host = Host::new(1 << 20);
+        let h_in = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Rows(words.len() as u32),
+                    words.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_in],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Rows(words.len() as u32),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let outs = if use_native {
+            native
+                .execute(prep.as_ref(), &module, &inv, &mut scope)
+                .expect("native run")
+        } else {
+            CpuBackend
+                .execute(&module, &inv, &mut scope)
+                .expect("cpu run")
+        };
+        host.data(outs[0]).unwrap().storage().to_vec()
+    };
+
+    assert_eq!(run_one(true), run_one(false));
+    let notes = native.compile_notes();
+    let note = notes
+        .iter()
+        .find(|n| n.kernel == "demo.native_neon@1")
+        .expect("native compile note recorded");
+    assert_eq!(
+        note.path, "native.neon_4wide",
+        "expected 4-wide NEON, got {note:?}"
+    );
+    assert!(note.elided_checks >= 3);
+    assert!(note.const_match_tables >= 2);
+}
+
+#[test]
+fn native_inline_scan_put_wide_and_narrow_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let module = compile(
+        "kernel test.native_scan_put@1 {
+            budget 200000;
+            requires { field.read; field.write; }
+            input steps: Rows<Int>;
+            memory ram_u8: Rows<Int as u8>;
+            memory ram_i16: Rows<Int as i16>;
+            memory bus: Rows<Int>;
+            memory vecs: Rows<Vec2>;
+            output result: Rows<Int>;
+            fn read_u8(ram_u8: Rows<Int as u8>, addr: Int) -> Int {
+                return at(ram_u8, addr) & 0xFF;
+            }
+            fn step_hw(
+                ram_u8: Rows<Int as u8>,
+                ram_i16: Rows<Int as i16>,
+                bus: Rows<Int>,
+                vecs: Rows<Vec2>,
+                k: Int
+            ) -> Int {
+                let addr8 = k * 5000;
+                put(ram_u8, addr8, k * 13 + 7);
+                put(ram_u8, -1, 99);
+                put(ram_u8, 40000, 99);
+                put(ram_u8, 1, read_u8(ram_u8, 1));
+                put(ram_i16, k * 2500, -1000 + k * 37);
+                put(bus, k * 4100, k * 101 + 3);
+                put(bus, -5, 777);
+                put(vecs, k * 2100, vec2(float(k), float(k) * 0.5));
+                return read_u8(ram_u8, addr8) + at(bus, k * 4100);
+            }
+            scan over steps with acc = 0 {
+                let s = step_hw(ram_u8, ram_i16, bus, vecs, index());
+                return acc + s;
+            }
+        }",
+    )
+    .expect("valid scan kernel");
+    let prep = native.prepare(&module).expect("prepare");
+    let run_frames = |use_native: bool| -> Vec<Vec<u32>> {
+        let mut host = Host::new(1 << 23);
+        let h_steps = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Rows(6),
+                    vec![0, 1, 2, 3, 4, 5],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let u8_schema = entelechy_abi::Schema::encoded(
+            vec![entelechy_abi::Scalar::Int],
+            vec![entelechy_abi::Encoding::U8],
+        )
+        .unwrap();
+        let i16_schema = entelechy_abi::Schema::encoded(
+            vec![entelechy_abi::Scalar::Int],
+            vec![entelechy_abi::Encoding::I16],
+        )
+        .unwrap();
+        let int_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]);
+        let vec2_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 2]);
+        let mut h_u8 = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    u8_schema.clone(),
+                    Domain::Rows(32000),
+                    vec![0u32; u8_schema.storage_words(32000)],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut h_i16 = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    i16_schema.clone(),
+                    Domain::Rows(16000),
+                    vec![0u32; i16_schema.storage_words(16000)],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut h_bus = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    int_schema,
+                    Domain::Rows(25000),
+                    vec![0u32; 25000],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut h_vecs = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    vec2_schema,
+                    Domain::Rows(12000),
+                    vec![0u32; 24000],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let inv = Invocation {
+                inputs: vec![h_steps, h_u8, h_i16, h_bus, h_vecs],
+                params: vec![],
+                context: entelechy_abi::Context::default(),
+                domain: Domain::Rows(6),
+            };
+            let outs = {
+                let mut scope = Scope::new(&mut host, all());
+                if use_native {
+                    native
+                        .execute(prep.as_ref(), &module, &inv, &mut scope)
+                        .expect("native scan")
+                } else {
+                    CpuBackend
+                        .execute(&module, &inv, &mut scope)
+                        .expect("cpu scan")
+                }
+            };
+            for old in [h_u8, h_i16, h_bus, h_vecs] {
+                host.release(old).unwrap();
+            }
+            h_u8 = outs[1];
+            h_i16 = outs[2];
+            h_bus = outs[3];
+            h_vecs = outs[4];
+            last = outs;
+        }
+        last.into_iter()
+            .map(|h| host.data(h).unwrap().storage().to_vec())
+            .collect()
+    };
+
+    assert_eq!(run_frames(true), run_frames(false));
+}
+
+#[test]
+fn native_neon_4wide_turbo_paths_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    // Exercises ALL Turbo Pass 2-4 4-wide NEON paths together:
+    // - 4-wide helper functions (nested call -> helper -> helper)
+    // - non-constant `match` arms with divergent execution
+    // - `bound`/`until` masked loops with carried struct aliasing & work budget
+    // - inline 2D `at_linear` (exact `.5` centers, fractional, negative, OOB)
+    // - speculative checked-int (`+`, `-`, `*`, `/`, `%`, unary `-`) + exact trap replay!
+    let module = compile(
+        "kernel test.native_turbo_neon@1 {
+            budget 50000;
+            requires { field.read; field.write; }
+            input img: Grid<Vec4>;
+            input keys: Grid<Int>;
+            output out: Grid<Vec4>;
+            fn leaf_mix(a: Vec4, k: Int) -> Vec4 {
+                return match k {
+                    0 => a * 0.5 + vec4(0.1, 0.2, 0.3, 1.0),
+                    1 | 2 => vec4(a.y, a.z, a.x, float(k * 3 - 1)),
+                    _ => a + vec4(float(k / 2), float(k % 3), 0.0, 0.0),
+                };
+            }
+            fn outer_step(img: Grid<Vec4>, p: Vec2, k: Int) -> Vec4 {
+                let s0 = at_linear(img, p + 0.5);
+                let s1 = at_linear(img, p * 0.75 + vec2(0.25, -0.5));
+                let acc = loop k + 2 with v = s0 {
+                    if index() >= 5 && v.x > 2.0 {
+                        break v;
+                    }
+                    leaf_mix(v + s1 * 0.25, k + index())
+                };
+                return acc;
+            }
+            compute {
+                let k = sample(keys);
+                let checked = k + 1;
+                let res = outer_step(img, coord(), checked - 1);
+                return res;
+            }
+        }",
+    )
+    .expect("valid turbo neon kernel");
+    let prep = native.prepare(&module).expect("prepare");
+
+    let run_grid = |keys_vals: Vec<i32>, use_native: bool| {
+        let mut host = Host::new(1 << 21);
+        let w = 8u32;
+        let h = 4u32;
+        let mut img_words = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                img_words.push(((x + 1) as f32 * 0.25).to_bits());
+                img_words.push(((y + 1) as f32 * 0.33).to_bits());
+                img_words.push((((x + y) as f32) * 0.1).to_bits());
+                img_words.push(1.0f32.to_bits());
+            }
+        }
+        let h_img = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]),
+                    Domain::Grid(w, h),
+                    img_words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let h_keys = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Grid(w, h),
+                    keys_vals.into_iter().map(|v| v as u32).collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_img, h_keys],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Grid(w, h),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let res = if use_native {
+            native.execute(prep.as_ref(), &module, &inv, &mut scope)
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope)
+        };
+        res.map(|outs| host.data(outs[0]).unwrap().storage().to_vec())
+    };
+
+    // 1. Clean execution across divergent lanes: exact bit-for-bit parity with CpuBackend!
+    let clean_keys: Vec<i32> = (0..32).map(|i| (i % 7) - 2).collect();
+    let got = run_grid(clean_keys.clone(), true).expect("native clean run");
+    let exp = run_grid(clean_keys, false).expect("cpu clean run");
+    assert_eq!(got, exp);
+
+    let notes = native.compile_notes();
+    let note = notes
+        .iter()
+        .find(|n| n.kernel == "test.native_turbo_neon@1")
+        .expect("compile note");
+    assert_eq!(
+        note.path, "native.neon_4wide",
+        "expected 4-wide NEON for turbo kernel, got {note:?}"
+    );
+
+    // 2. Speculative integer overflow in lane 13 (`i32::MAX + 1`): MUST trap & report
+    // exact same error + failing coordinate as CpuBackend!
+    let mut trap_keys = vec![0i32; 32];
+    trap_keys[13] = i32::MAX;
+    let err_native = run_grid(trap_keys.clone(), true).expect_err("expected overflow trap");
+    let err_cpu = run_grid(trap_keys, false).expect_err("expected cpu overflow trap");
+    assert_eq!(err_native, err_cpu);
+}

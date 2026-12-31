@@ -1,0 +1,1694 @@
+//! AArch64 scalar operation, intrinsic, and field I/O lowering for [`Fx`].
+
+use entelechy_abi::{Encoding, Type, encoding};
+use entelechy_ir::{BinaryOp, Intrinsic, Step, UnaryOp, ValueId};
+
+use super::asm::{Cond, Reg, VReg};
+use super::compile::{Fx, port_encoding};
+use super::regalloc::{
+    Loc, commit_fpr, commit_gpr, dst_fpr, dst_gpr, emit_parallel_moves, load_fpr, load_gpr,
+    read_fpr, read_gpr, store_fpr, store_gpr,
+};
+use crate::failure;
+use crate::layout::{self, Lane, holds_wide};
+use crate::offsets;
+
+/// Emits `Op::Unary` (`Neg`, `Not`).
+pub(crate) fn emit_unary(
+    fx: &mut Fx<'_>,
+    id: ValueId,
+    op: UnaryOp,
+    a: ValueId,
+    dst_locs: &[(Loc, Lane)],
+) {
+    let a_ty = fx.types[a.0 as usize];
+    let a_locs = fx.plan.values[a.0 as usize].clone();
+    match op {
+        UnaryOp::Neg if a_ty.is_int_kind() => {
+            let safe = fx.safety.no_overflow_int.contains(&id);
+            if safe {
+                fx.elided_checks += 1;
+            }
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&a_locs) {
+                let wide = lane.is_wide();
+                load_gpr(fx.asm, Reg::X0, s, lane);
+                if safe {
+                    fx.asm.neg(wide, Reg::X0, Reg::X0);
+                } else {
+                    fx.asm.negs(wide, Reg::X0, Reg::X0);
+                    fx.emit_fail_if_cond(Cond::Vs, failure::OVERFLOW);
+                }
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+        }
+        UnaryOp::Neg => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&a_locs) {
+                load_fpr(fx.asm, VReg::V28, s, lane);
+                fx.asm.fneg(lane.is_wide(), VReg::V28, VReg::V28);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+        }
+        UnaryOp::Not => {
+            let (s, s_lane) = a_locs[0];
+            load_gpr(fx.asm, Reg::X0, s, s_lane);
+            fx.asm.cmp_imm(false, Reg::X0, 0);
+            fx.asm.cset(false, Reg::X0, Cond::Eq);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, Lane::I32);
+        }
+    }
+}
+
+/// Emits `Op::Binary` for scalars, vectors, matrices, and structs.
+pub(crate) fn emit_binary(
+    fx: &mut Fx<'_>,
+    id: ValueId,
+    op: BinaryOp,
+    a: ValueId,
+    b: ValueId,
+    dst_locs: &[(Loc, Lane)],
+) {
+    let ta = fx.types[a.0 as usize];
+    let tb = fx.types[b.0 as usize];
+    let wa = fx.plan.values[a.0 as usize].clone();
+    let wb = fx.plan.values[b.0 as usize].clone();
+    let int_like = ta.is_int_kind() || tb.is_int_kind();
+
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if int_like => {
+            let safe = fx.safety.no_overflow_int.contains(&id);
+            if safe {
+                fx.elided_checks += 1;
+            }
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
+                let wide = la.is_wide();
+                if safe {
+                    // Immediate fast-paths for 32-bit `a + imm12` / `a - imm12`!
+                    if !wide
+                        && matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                        && let Loc::Const32(bits) = sb
+                    {
+                        let imm = bits as i32;
+                        let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                        let rd = dst_gpr(d, Reg::X0);
+                        if (0..4096).contains(&imm) {
+                            if op == BinaryOp::Add {
+                                fx.asm.add_imm(false, rd, ra, imm as u32);
+                            } else {
+                                fx.asm.sub_imm(false, rd, ra, imm as u32);
+                            }
+                            commit_gpr(fx.asm, d, rd, la);
+                            return;
+                        } else if (-4095..0).contains(&imm) {
+                            let abs = (-imm) as u32;
+                            if op == BinaryOp::Add {
+                                fx.asm.sub_imm(false, rd, ra, abs);
+                            } else {
+                                fx.asm.add_imm(false, rd, ra, abs);
+                            }
+                            commit_gpr(fx.asm, d, rd, la);
+                            return;
+                        }
+                    }
+                    let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                    let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                    let rd = dst_gpr(d, Reg::X0);
+                    match op {
+                        BinaryOp::Add => fx.asm.add(wide, rd, ra, rb),
+                        BinaryOp::Sub => fx.asm.sub(wide, rd, ra, rb),
+                        _ => fx.asm.mul(wide, rd, ra, rb),
+                    }
+                    commit_gpr(fx.asm, d, rd, la);
+                } else {
+                    let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                    let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                    let rd = dst_gpr(d, Reg::X0);
+                    match op {
+                        BinaryOp::Add => {
+                            fx.asm.adds(wide, rd, ra, rb);
+                            fx.emit_fail_if_cond(Cond::Vs, failure::OVERFLOW);
+                        }
+                        BinaryOp::Sub => {
+                            fx.asm.subs(wide, rd, ra, rb);
+                            fx.emit_fail_if_cond(Cond::Vs, failure::OVERFLOW);
+                        }
+                        _ if !wide => {
+                            fx.asm.smull(Reg::X2, ra, rb);
+                            fx.asm.cmp_sxtw(Reg::X2, Reg::X2);
+                            fx.emit_fail_if_cond(Cond::Ne, failure::OVERFLOW);
+                            fx.asm.mov(false, rd, Reg::X2);
+                        }
+                        _ => {
+                            fx.asm.mul(true, Reg::X2, ra, rb);
+                            fx.asm.smulh(Reg::X3, ra, rb);
+                            fx.asm.cmp_asr63(Reg::X3, Reg::X2);
+                            fx.emit_fail_if_cond(Cond::Ne, failure::OVERFLOW);
+                            fx.asm.mov(true, rd, Reg::X2);
+                        }
+                    }
+                    commit_gpr(fx.asm, d, rd, la);
+                }
+            });
+        }
+
+        BinaryOp::Div | BinaryOp::Rem if int_like => {
+            let safe = fx.safety.safe_div_rem.contains(&id);
+            if safe {
+                fx.elided_checks += 1;
+            }
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
+                let wide = la.is_wide();
+                load_gpr(fx.asm, Reg::X0, sa, la);
+                load_gpr(fx.asm, Reg::X1, sb, la);
+                if !safe {
+                    // Check `b == 0`.
+                    let nz = fx.asm.label();
+                    fx.asm.cbnz(wide, Reg::X1, nz);
+                    fx.emit_record_failure_inline(failure::DIVISION_BY_ZERO);
+                    fx.asm.mov_imm32(Reg::X1, 1);
+                    fx.asm.bind(nz);
+
+                    // Check `a == MIN && b == -1`.
+                    let not_ovf = fx.asm.label();
+                    fx.asm.cmn_imm(wide, Reg::X1, 1);
+                    fx.asm.b_cond(Cond::Ne, not_ovf);
+                    if wide {
+                        fx.asm.mov_imm64(Reg::X2, i64::MIN as u64);
+                    } else {
+                        fx.asm.mov_imm32(Reg::X2, i32::MIN as u32);
+                    }
+                    fx.asm.cmp(wide, Reg::X0, Reg::X2);
+                    fx.asm.b_cond(Cond::Ne, not_ovf);
+                    fx.emit_record_failure_inline(failure::OVERFLOW);
+                    fx.asm.mov_imm32(Reg::X1, 1);
+                    fx.asm.bind(not_ovf);
+                }
+                if op == BinaryOp::Div {
+                    fx.asm.sdiv(wide, Reg::X0, Reg::X0, Reg::X1);
+                } else {
+                    fx.asm.sdiv(wide, Reg::X2, Reg::X0, Reg::X1);
+                    fx.asm.msub(wide, Reg::X0, Reg::X2, Reg::X1, Reg::X0);
+                }
+                store_gpr(fx.asm, d, Reg::X0, la);
+            });
+        }
+
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
+                let wide = la.is_wide();
+                let va = read_fpr(fx.asm, sa, la, VReg::V28);
+                let vb = read_fpr(fx.asm, sb, la, VReg::V29);
+                let vd = dst_fpr(d, VReg::V28);
+                match op {
+                    BinaryOp::Add => fx.asm.fadd(wide, vd, va, vb),
+                    BinaryOp::Sub => fx.asm.fsub(wide, vd, va, vb),
+                    BinaryOp::Mul => fx.asm.fmul(wide, vd, va, vb),
+                    _ => fx.asm.fdiv(wide, vd, va, vb),
+                }
+                commit_fpr(fx.asm, d, vd, la);
+            });
+        }
+
+        BinaryOp::Rem => {
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
+                load_fpr(fx.asm, VReg::V0, sa, la);
+                load_fpr(fx.asm, VReg::V1, sb, la);
+                let addr = if la.is_wide() {
+                    crate::entelechy_jit_fmod as *const () as usize
+                } else {
+                    crate::entelechy_jit_fmodf as *const () as usize
+                };
+                fx.asm.call_abs(addr);
+                store_fpr(fx.asm, d, VReg::V0, la);
+            });
+        }
+
+        BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
+            let (sa, la) = wa[0];
+            let (sb, _) = wb[0];
+            let rd = dst_gpr(dst_locs[0].0, Reg::X0);
+            if ta.is_int_kind() {
+                let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                if !la.is_wide()
+                    && let Loc::Const32(bits) = sb
+                    && (0..4096).contains(&(bits as i32))
+                {
+                    fx.asm.cmp_imm(false, ra, bits);
+                } else {
+                    let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                    fx.asm.cmp(la.is_wide(), ra, rb);
+                }
+                let cond = match op {
+                    BinaryOp::Less => Cond::Lt,
+                    BinaryOp::LessEqual => Cond::Le,
+                    BinaryOp::Greater => Cond::Gt,
+                    _ => Cond::Ge,
+                };
+                fx.asm.cset(false, rd, cond);
+            } else {
+                let va = read_fpr(fx.asm, sa, la, VReg::V28);
+                if !la.is_wide() && sb == Loc::Const32(0) {
+                    fx.asm.fcmp_zero(false, va);
+                } else {
+                    let vb = read_fpr(fx.asm, sb, la, VReg::V29);
+                    fx.asm.fcmp(la.is_wide(), va, vb);
+                }
+                // NaN-safe float condition codes (`Mi` for `<`, `Ls` for `<=`).
+                let cond = match op {
+                    BinaryOp::Less => Cond::Mi,
+                    BinaryOp::LessEqual => Cond::Ls,
+                    BinaryOp::Greater => Cond::Gt,
+                    _ => Cond::Ge,
+                };
+                fx.asm.cset(false, rd, cond);
+            }
+            commit_gpr(fx.asm, dst_locs[0].0, rd, Lane::I32);
+        }
+
+        BinaryOp::Equal | BinaryOp::NotEqual => {
+            if wa.len() == 1 {
+                let (sa, la) = wa[0];
+                let (sb, _) = wb[0];
+                let rd = dst_gpr(dst_locs[0].0, Reg::X0);
+                if la.is_float() {
+                    let va = read_fpr(fx.asm, sa, la, VReg::V28);
+                    let vb = read_fpr(fx.asm, sb, la, VReg::V29);
+                    fx.asm.fcmp(la.is_wide(), va, vb);
+                } else {
+                    let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                    if !la.is_wide()
+                        && let Loc::Const32(bits) = sb
+                        && (0..4096).contains(&(bits as i32))
+                    {
+                        fx.asm.cmp_imm(false, ra, bits);
+                    } else {
+                        let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                        fx.asm.cmp(la.is_wide(), ra, rb);
+                    }
+                }
+                let cond = if op == BinaryOp::Equal {
+                    Cond::Eq
+                } else {
+                    Cond::Ne
+                };
+                fx.asm.cset(false, rd, cond);
+                commit_gpr(fx.asm, dst_locs[0].0, rd, Lane::I32);
+                return;
+            }
+            fx.asm.mov_imm32(Reg::X2, 1);
+            for (&(sa, la), &(sb, _)) in wa.iter().zip(&wb) {
+                if la.is_float() {
+                    let va = read_fpr(fx.asm, sa, la, VReg::V28);
+                    let vb = read_fpr(fx.asm, sb, la, VReg::V29);
+                    fx.asm.fcmp(la.is_wide(), va, vb);
+                } else {
+                    let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                    let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                    fx.asm.cmp(la.is_wide(), ra, rb);
+                }
+                fx.asm.cset(false, Reg::X0, Cond::Eq);
+                fx.asm.and(false, Reg::X2, Reg::X2, Reg::X0);
+            }
+            if op == BinaryOp::NotEqual {
+                fx.asm.eor_one(false, Reg::X2, Reg::X2);
+            }
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X2, Lane::I32);
+        }
+
+        BinaryOp::And | BinaryOp::Or => {
+            let (sa, la) = wa[0];
+            let (sb, _) = wb[0];
+            let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+            let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+            let rd = dst_gpr(dst_locs[0].0, Reg::X0);
+            if op == BinaryOp::And {
+                fx.asm.and(false, rd, ra, rb);
+            } else {
+                fx.asm.orr(false, rd, ra, rb);
+            }
+            commit_gpr(fx.asm, dst_locs[0].0, rd, Lane::I32);
+        }
+
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
+                let wide = la.is_wide();
+                if !wide
+                    && op == BinaryOp::BitAnd
+                    && let Loc::Const32(mask) = sb
+                    && mask != 0
+                    && mask != u32::MAX
+                    && (mask & (mask + 1)) == 0
+                {
+                    let bits = mask.count_ones();
+                    let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                    let rd = dst_gpr(d, Reg::X0);
+                    fx.asm.and_low_bits(false, rd, ra, bits);
+                    commit_gpr(fx.asm, d, rd, la);
+                    return;
+                }
+                let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                let rb = read_gpr(fx.asm, sb, la, Reg::X1);
+                let rd = dst_gpr(d, Reg::X0);
+                match op {
+                    BinaryOp::BitAnd => fx.asm.and(wide, rd, ra, rb),
+                    BinaryOp::BitOr => fx.asm.orr(wide, rd, ra, rb),
+                    _ => fx.asm.eor(wide, rd, ra, rb),
+                }
+                commit_gpr(fx.asm, d, rd, la);
+            });
+        }
+
+        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => {
+            zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, lb), (d, _)| {
+                let wide = la.is_wide();
+                let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                let rd = dst_gpr(d, Reg::X0);
+                if !wide && let Loc::Const32(bits) = sb {
+                    let sh = bits & 31;
+                    match op {
+                        BinaryOp::Shl => fx.asm.lsl_imm(false, rd, ra, sh),
+                        BinaryOp::Shr => fx.asm.asr_imm(false, rd, ra, sh),
+                        _ => fx.asm.lsr_imm(false, rd, ra, sh),
+                    }
+                    commit_gpr(fx.asm, d, rd, la);
+                    return;
+                }
+                let rb = read_gpr(fx.asm, sb, lb, Reg::X1);
+                // ARM64 LSLV/ASRV/LSRV mask shift count modulo 32 (W) / 64 (X) in hardware.
+                match op {
+                    BinaryOp::Shl => fx.asm.lslv(wide, rd, ra, rb),
+                    BinaryOp::Shr => fx.asm.asrv(wide, rd, ra, rb),
+                    _ => fx.asm.lsrv(wide, rd, ra, rb),
+                }
+                commit_gpr(fx.asm, d, rd, la);
+            });
+        }
+    }
+}
+
+/// Emits `Op::Intrinsic`.
+pub(crate) fn emit_intrinsic(
+    fx: &mut Fx<'_>,
+    intrinsic: Intrinsic,
+    args: &[ValueId],
+    dst_locs: &[(Loc, Lane)],
+) {
+    let w: Vec<Vec<(Loc, Lane)>> = args
+        .iter()
+        .map(|a| fx.plan.values[a.0 as usize].clone())
+        .collect();
+    let is_int0 = fx.types[args[0].0 as usize].is_int_kind();
+
+    match intrinsic {
+        Intrinsic::Floor
+        | Intrinsic::Ceil
+        | Intrinsic::Round
+        | Intrinsic::Trunc
+        | Intrinsic::Sqrt => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                let wide = lane.is_wide();
+                load_fpr(fx.asm, VReg::V28, s, lane);
+                match intrinsic {
+                    Intrinsic::Floor => fx.asm.frintm(wide, VReg::V28, VReg::V28),
+                    Intrinsic::Ceil => fx.asm.frintp(wide, VReg::V28, VReg::V28),
+                    Intrinsic::Round => fx.asm.frintn(wide, VReg::V28, VReg::V28),
+                    Intrinsic::Trunc => fx.asm.frintz(wide, VReg::V28, VReg::V28),
+                    _ => fx.asm.fsqrt(wide, VReg::V28, VReg::V28),
+                }
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+        }
+
+        Intrinsic::Fract => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                let wide = lane.is_wide();
+                load_fpr(fx.asm, VReg::V28, s, lane);
+                fx.asm.frintm(wide, VReg::V29, VReg::V28);
+                fx.asm.fsub(wide, VReg::V28, VReg::V28, VReg::V29);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+        }
+
+        Intrinsic::Abs if is_int0 => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                let wide = lane.is_wide();
+                load_gpr(fx.asm, Reg::X0, s, lane);
+                fx.asm.cmp_imm(wide, Reg::X0, 0);
+                // Wrapping abs (MIN stays MIN): `csneg d, x, x, ge`.
+                fx.asm.csneg(wide, Reg::X0, Reg::X0, Reg::X0, Cond::Ge);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+        }
+
+        Intrinsic::Abs => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                load_fpr(fx.asm, VReg::V28, s, lane);
+                fx.asm.fabs(lane.is_wide(), VReg::V28, VReg::V28);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+        }
+
+        Intrinsic::Sign if is_int0 => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                let wide = lane.is_wide();
+                load_gpr(fx.asm, Reg::X0, s, lane);
+                fx.asm.mov_imm32(Reg::X1, 1);
+                if wide {
+                    fx.asm.mov_imm64(Reg::X2, (-1i64) as u64);
+                } else {
+                    fx.asm.mov_imm32(Reg::X2, (-1i32) as u32);
+                }
+                fx.asm.cmp_imm(wide, Reg::X0, 0);
+                fx.asm.csel(wide, Reg::X3, Reg::X2, Reg::XZR, Cond::Lt);
+                fx.asm.csel(wide, Reg::X0, Reg::X1, Reg::X3, Cond::Gt);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+        }
+
+        Intrinsic::Sign => {
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                let wide = lane.is_wide();
+                load_fpr(fx.asm, VReg::V28, s, lane);
+                if wide {
+                    fx.asm.fmov_imm64(VReg::V29, 0.0f64.to_bits());
+                    fx.asm.fmov_imm64(VReg::V30, (-1.0f64).to_bits());
+                    fx.asm.fmov_imm64(VReg::V31, 1.0f64.to_bits());
+                } else {
+                    fx.asm.fmov_imm32(VReg::V29, 0.0f32.to_bits());
+                    fx.asm.fmov_imm32(VReg::V30, (-1.0f32).to_bits());
+                    fx.asm.fmov_imm32(VReg::V31, 1.0f32.to_bits());
+                }
+                fx.asm.fcmp_zero(wide, VReg::V28);
+                // `Mi` is `< 0.0` (false for NaN), `Gt` is `> 0.0` (false for NaN).
+                fx.asm
+                    .fcsel(wide, VReg::V29, VReg::V30, VReg::V29, Cond::Mi);
+                fx.asm
+                    .fcsel(wide, VReg::V28, VReg::V31, VReg::V29, Cond::Gt);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+        }
+
+        Intrinsic::Fma => {
+            zip3(
+                fx,
+                &w[0],
+                &w[1],
+                &w[2],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (sc, _), (d, _)| {
+                    load_fpr(fx.asm, VReg::V28, sa, la);
+                    load_fpr(fx.asm, VReg::V29, sb, la);
+                    load_fpr(fx.asm, VReg::V30, sc, la);
+                    fx.asm
+                        .fmadd(la.is_wide(), VReg::V28, VReg::V28, VReg::V29, VReg::V30);
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::Popcount => {
+            let (s, la) = w[0][0];
+            load_gpr(fx.asm, Reg::X0, s, la);
+            if !la.is_wide() {
+                fx.asm.uxtw(Reg::X0, Reg::X0);
+            }
+            fx.asm.fmov_x_to_d(VReg::V28, Reg::X0);
+            fx.asm.cnt_8b(VReg::V28, VReg::V28);
+            fx.asm.addv_8b(VReg::V28, VReg::V28);
+            fx.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            if la.is_wide() {
+                fx.asm.uxtw(Reg::X0, Reg::X0);
+            }
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, la);
+        }
+
+        Intrinsic::Clz => {
+            let (s, la) = w[0][0];
+            load_gpr(fx.asm, Reg::X0, s, la);
+            fx.asm.clz(la.is_wide(), Reg::X0, Reg::X0);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, la);
+        }
+
+        Intrinsic::Ctz => {
+            let (s, la) = w[0][0];
+            load_gpr(fx.asm, Reg::X0, s, la);
+            fx.asm.rbit(la.is_wide(), Reg::X0, Reg::X0);
+            fx.asm.clz(la.is_wide(), Reg::X0, Reg::X0);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, la);
+        }
+
+        Intrinsic::Rotl | Intrinsic::Rotr => {
+            let (sv, lv) = w[0][0];
+            let (sc, lc) = w[1][0];
+            load_gpr(fx.asm, Reg::X0, sv, lv);
+            load_gpr(fx.asm, Reg::X1, sc, lc);
+            fx.asm.and_low_bits(false, Reg::X1, Reg::X1, 5); // & 31
+            if lv.is_wide() {
+                fx.asm.uxtw(Reg::X1, Reg::X1);
+            }
+            if intrinsic == Intrinsic::Rotl {
+                fx.asm.neg(lv.is_wide(), Reg::X1, Reg::X1);
+            }
+            fx.asm.rorv(lv.is_wide(), Reg::X0, Reg::X0, Reg::X1);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, lv);
+        }
+
+        Intrinsic::Ult => {
+            let (sa, la) = w[0][0];
+            let (sb, _) = w[1][0];
+            load_gpr(fx.asm, Reg::X0, sa, la);
+            load_gpr(fx.asm, Reg::X1, sb, la);
+            fx.asm.cmp(la.is_wide(), Reg::X0, Reg::X1);
+            fx.asm.cset(false, Reg::X0, Cond::Lo);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, Lane::I32);
+        }
+
+        Intrinsic::Udiv | Intrinsic::Urem => {
+            let (sa, la) = w[0][0];
+            let (sb, _) = w[1][0];
+            let wide = la.is_wide();
+            load_gpr(fx.asm, Reg::X0, sa, la);
+            load_gpr(fx.asm, Reg::X1, sb, la);
+            let nz = fx.asm.label();
+            fx.asm.cbnz(wide, Reg::X1, nz);
+            fx.emit_record_failure_inline(failure::DIVISION_BY_ZERO);
+            fx.asm.mov_imm32(Reg::X1, 1);
+            fx.asm.bind(nz);
+            if intrinsic == Intrinsic::Udiv {
+                fx.asm.udiv(wide, Reg::X0, Reg::X0, Reg::X1);
+            } else {
+                fx.asm.udiv(wide, Reg::X2, Reg::X0, Reg::X1);
+                fx.asm.msub(wide, Reg::X0, Reg::X2, Reg::X1, Reg::X0);
+            }
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, la);
+        }
+
+        Intrinsic::Mulhi | Intrinsic::Umulhi => {
+            let (sa, la) = w[0][0];
+            let (sb, _) = w[1][0];
+            load_gpr(fx.asm, Reg::X0, sa, la);
+            load_gpr(fx.asm, Reg::X1, sb, la);
+            if intrinsic == Intrinsic::Mulhi {
+                fx.asm.smull(Reg::X0, Reg::X0, Reg::X1);
+            } else {
+                fx.asm.umull(Reg::X0, Reg::X0, Reg::X1);
+            }
+            fx.asm.lsr_imm(true, Reg::X0, Reg::X0, 32);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, Lane::I32);
+        }
+
+        Intrinsic::Bits => {
+            let (s, _) = w[0][0];
+            load_fpr(fx.asm, VReg::V28, s, Lane::F32);
+            fx.asm.fmov_s_to_w(Reg::X0, VReg::V28);
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, Lane::I32);
+        }
+
+        Intrinsic::FromBits => {
+            let (s, _) = w[0][0];
+            load_gpr(fx.asm, Reg::X0, s, Lane::I32);
+            fx.asm.fmov_w_to_s(VReg::V28, Reg::X0);
+            store_fpr(fx.asm, dst_locs[0].0, VReg::V28, Lane::F32);
+        }
+
+        Intrinsic::StopGrad => {
+            let moves: Vec<_> = dst_locs
+                .iter()
+                .zip(&w[0])
+                .map(|(&(d, lane), &(s, _))| (d, s, lane))
+                .collect();
+            emit_parallel_moves(fx.asm, &moves);
+        }
+
+        Intrinsic::AddWrap | Intrinsic::SubWrap | Intrinsic::MulWrap => {
+            let (sa, la) = w[0][0];
+            let (sb, _) = w[1][0];
+            let wide = la.is_wide();
+            load_gpr(fx.asm, Reg::X0, sa, la);
+            load_gpr(fx.asm, Reg::X1, sb, la);
+            match intrinsic {
+                Intrinsic::AddWrap => fx.asm.add(wide, Reg::X0, Reg::X0, Reg::X1),
+                Intrinsic::SubWrap => fx.asm.sub(wide, Reg::X0, Reg::X0, Reg::X1),
+                _ => fx.asm.mul(wide, Reg::X0, Reg::X0, Reg::X1),
+            }
+            store_gpr(fx.asm, dst_locs[0].0, Reg::X0, la);
+        }
+
+        Intrinsic::Min if is_int0 => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (d, _)| {
+                    load_gpr(fx.asm, Reg::X0, sa, la);
+                    load_gpr(fx.asm, Reg::X1, sb, la);
+                    fx.asm.cmp(la.is_wide(), Reg::X0, Reg::X1);
+                    fx.asm
+                        .csel(la.is_wide(), Reg::X0, Reg::X0, Reg::X1, Cond::Lt);
+                    store_gpr(fx.asm, d, Reg::X0, la);
+                },
+            );
+        }
+
+        Intrinsic::Max if is_int0 => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (d, _)| {
+                    load_gpr(fx.asm, Reg::X0, sa, la);
+                    load_gpr(fx.asm, Reg::X1, sb, la);
+                    fx.asm.cmp(la.is_wide(), Reg::X0, Reg::X1);
+                    fx.asm
+                        .csel(la.is_wide(), Reg::X0, Reg::X0, Reg::X1, Cond::Gt);
+                    store_gpr(fx.asm, d, Reg::X0, la);
+                },
+            );
+        }
+
+        Intrinsic::Min => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (d, _)| {
+                    load_fpr(fx.asm, VReg::V28, sa, la);
+                    load_fpr(fx.asm, VReg::V29, sb, la);
+                    fx.asm.fminnm(la.is_wide(), VReg::V28, VReg::V28, VReg::V29);
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::Max => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (d, _)| {
+                    load_fpr(fx.asm, VReg::V28, sa, la);
+                    load_fpr(fx.asm, VReg::V29, sb, la);
+                    fx.asm.fmaxnm(la.is_wide(), VReg::V28, VReg::V28, VReg::V29);
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::Clamp if is_int0 => {
+            zip3(
+                fx,
+                &w[0],
+                &w[1],
+                &w[2],
+                dst_locs,
+                |fx, (sv, lv), (slo, _), (shi, _), (d, _)| {
+                    let wide = lv.is_wide();
+                    load_gpr(fx.asm, Reg::X0, sv, lv);
+                    load_gpr(fx.asm, Reg::X1, slo, lv);
+                    load_gpr(fx.asm, Reg::X2, shi, lv);
+                    fx.asm.cmp(wide, Reg::X0, Reg::X1);
+                    fx.asm.csel(wide, Reg::X0, Reg::X0, Reg::X1, Cond::Gt);
+                    fx.asm.cmp(wide, Reg::X0, Reg::X2);
+                    fx.asm.csel(wide, Reg::X0, Reg::X0, Reg::X2, Cond::Lt);
+                    store_gpr(fx.asm, d, Reg::X0, lv);
+                },
+            );
+        }
+
+        Intrinsic::Clamp => {
+            zip3(
+                fx,
+                &w[0],
+                &w[1],
+                &w[2],
+                dst_locs,
+                |fx, (sv, lv), (slo, _), (shi, _), (d, _)| {
+                    let wide = lv.is_wide();
+                    load_fpr(fx.asm, VReg::V28, sv, lv);
+                    load_fpr(fx.asm, VReg::V29, slo, lv);
+                    load_fpr(fx.asm, VReg::V30, shi, lv);
+                    fx.asm.fmaxnm(wide, VReg::V28, VReg::V28, VReg::V29);
+                    fx.asm.fminnm(wide, VReg::V28, VReg::V28, VReg::V30);
+                    store_fpr(fx.asm, d, VReg::V28, lv);
+                },
+            );
+        }
+
+        Intrinsic::Mix => {
+            zip3(
+                fx,
+                &w[0],
+                &w[1],
+                &w[2],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (st, _), (d, _)| {
+                    let wide = la.is_wide();
+                    load_fpr(fx.asm, VReg::V28, sa, la);
+                    load_fpr(fx.asm, VReg::V29, sb, la);
+                    load_fpr(fx.asm, VReg::V30, st, la);
+                    fx.asm.fsub(wide, VReg::V29, VReg::V29, VReg::V28);
+                    fx.asm.fmul(wide, VReg::V29, VReg::V29, VReg::V30);
+                    fx.asm.fadd(wide, VReg::V28, VReg::V28, VReg::V29);
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::Step => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sedge, la), (sx, _), (d, _)| {
+                    let wide = la.is_wide();
+                    load_fpr(fx.asm, VReg::V28, sedge, la);
+                    load_fpr(fx.asm, VReg::V29, sx, la);
+                    if wide {
+                        fx.asm.fmov_imm64(VReg::V30, 1.0f64.to_bits());
+                        fx.asm.fmov_imm64(VReg::V31, 0.0f64.to_bits());
+                    } else {
+                        fx.asm.fmov_imm32(VReg::V30, 1.0f32.to_bits());
+                        fx.asm.fmov_imm32(VReg::V31, 0.0f32.to_bits());
+                    }
+                    fx.asm.fcmp(wide, VReg::V29, VReg::V28);
+                    fx.asm
+                        .fcsel(wide, VReg::V28, VReg::V30, VReg::V31, Cond::Ge);
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::Smoothstep => {
+            zip3(
+                fx,
+                &w[0],
+                &w[1],
+                &w[2],
+                dst_locs,
+                |fx, (slo, la), (shi, _), (sx, _), (d, _)| {
+                    let wide = la.is_wide();
+                    load_fpr(fx.asm, VReg::V28, slo, la);
+                    load_fpr(fx.asm, VReg::V29, shi, la);
+                    load_fpr(fx.asm, VReg::V30, sx, la);
+                    fx.asm.fsub(wide, VReg::V30, VReg::V30, VReg::V28); // x - lo
+                    fx.asm.fsub(wide, VReg::V29, VReg::V29, VReg::V28); // hi - lo
+                    fx.asm.fdiv(wide, VReg::V28, VReg::V30, VReg::V29); // t
+                    if wide {
+                        fx.asm.fmov_imm64(VReg::V29, 0.0f64.to_bits());
+                        fx.asm.fmov_imm64(VReg::V30, 1.0f64.to_bits());
+                    } else {
+                        fx.asm.fmov_imm32(VReg::V29, 0.0f32.to_bits());
+                        fx.asm.fmov_imm32(VReg::V30, 1.0f32.to_bits());
+                    }
+                    fx.asm.fmaxnm(wide, VReg::V28, VReg::V28, VReg::V29);
+                    fx.asm.fminnm(wide, VReg::V28, VReg::V28, VReg::V30); // t clamped
+                    fx.asm.fmul(wide, VReg::V29, VReg::V28, VReg::V28); // t * t
+                    if wide {
+                        fx.asm.fmov_imm64(VReg::V30, 2.0f64.to_bits());
+                        fx.asm.fmov_imm64(VReg::V31, 3.0f64.to_bits());
+                    } else {
+                        fx.asm.fmov_imm32(VReg::V30, 2.0f32.to_bits());
+                        fx.asm.fmov_imm32(VReg::V31, 3.0f32.to_bits());
+                    }
+                    fx.asm.fmul(wide, VReg::V30, VReg::V30, VReg::V28); // 2 * t
+                    fx.asm.fsub(wide, VReg::V31, VReg::V31, VReg::V30); // 3 - 2*t
+                    fx.asm.fmul(wide, VReg::V28, VReg::V29, VReg::V31); // t*t*(3 - 2*t)
+                    store_fpr(fx.asm, d, VReg::V28, la);
+                },
+            );
+        }
+
+        Intrinsic::ToFloat | Intrinsic::ToInt | Intrinsic::ToDouble | Intrinsic::ToLong => {
+            let from_scalar = fx.types[args[0].0 as usize].scalar().unwrap_or(Type::Float);
+            let to_lane = match intrinsic {
+                Intrinsic::ToFloat => Lane::F32,
+                Intrinsic::ToInt => Lane::I32,
+                Intrinsic::ToDouble => Lane::F64,
+                _ => Lane::I64,
+            };
+            for (&(d, _), &(s, s_lane)) in dst_locs.iter().zip(&w[0]) {
+                emit_convert(fx, s, s_lane, from_scalar, d, to_lane);
+            }
+        }
+
+        Intrinsic::Sin
+        | Intrinsic::Cos
+        | Intrinsic::Tan
+        | Intrinsic::Asin
+        | Intrinsic::Acos
+        | Intrinsic::Atan
+        | Intrinsic::Exp
+        | Intrinsic::Log
+        | Intrinsic::Exp2
+        | Intrinsic::Log2
+        | Intrinsic::Sinh
+        | Intrinsic::Cosh
+        | Intrinsic::Tanh => {
+            let wide = fx.types[args[0].0 as usize].is_64bit();
+            let addr = unary_math_addr(intrinsic, wide);
+            for (&(d, lane), &(s, _)) in dst_locs.iter().zip(&w[0]) {
+                load_fpr(fx.asm, VReg::V0, s, lane);
+                fx.asm.call_abs(addr);
+                store_fpr(fx.asm, d, VReg::V0, lane);
+            }
+        }
+
+        Intrinsic::Pow => {
+            zip2(
+                fx,
+                &w[0],
+                &w[1],
+                dst_locs,
+                |fx, (sa, la), (sb, _), (d, _)| {
+                    load_fpr(fx.asm, VReg::V0, sa, la);
+                    load_fpr(fx.asm, VReg::V1, sb, la);
+                    let addr = if la.is_wide() {
+                        crate::entelechy_jit_pow as *const () as usize
+                    } else {
+                        crate::entelechy_jit_powf as *const () as usize
+                    };
+                    fx.asm.call_abs(addr);
+                    store_fpr(fx.asm, d, VReg::V0, la);
+                },
+            );
+        }
+
+        Intrinsic::Atan2 => {
+            let (sa, la) = w[0][0];
+            let (sb, _) = w[1][0];
+            load_fpr(fx.asm, VReg::V0, sa, la);
+            load_fpr(fx.asm, VReg::V1, sb, la);
+            let addr = if la.is_wide() {
+                crate::entelechy_jit_atan2 as *const () as usize
+            } else {
+                crate::entelechy_jit_atan2f as *const () as usize
+            };
+            fx.asm.call_abs(addr);
+            store_fpr(fx.asm, dst_locs[0].0, VReg::V0, la);
+        }
+    }
+}
+
+fn emit_convert(fx: &mut Fx<'_>, s: Loc, s_lane: Lane, from: Type, d: Loc, to: Lane) {
+    if s_lane == to {
+        emit_parallel_moves(fx.asm, &[(d, s, to)]);
+        return;
+    }
+    let from_float = matches!(from, Type::Float | Type::Double);
+    let to_float = to.is_float();
+    match (from_float, to_float) {
+        (true, true) => {
+            load_fpr(fx.asm, VReg::V28, s, s_lane);
+            if to == Lane::F64 {
+                fx.asm.fcvt_s_to_d(VReg::V28, VReg::V28);
+            } else {
+                fx.asm.fcvt_d_to_s(VReg::V28, VReg::V28);
+            }
+            store_fpr(fx.asm, d, VReg::V28, to);
+        }
+        (true, false) => {
+            load_fpr(fx.asm, VReg::V28, s, s_lane);
+            // ARM64 FCVTZS truncates toward zero, saturates, and maps NaN -> 0.
+            fx.asm
+                .fcvtzs(to.is_wide(), s_lane.is_wide(), Reg::X0, VReg::V28);
+            store_gpr(fx.asm, d, Reg::X0, to);
+        }
+        (false, true) => {
+            load_gpr(fx.asm, Reg::X0, s, s_lane);
+            fx.asm
+                .scvtf(s_lane.is_wide(), to.is_wide(), VReg::V28, Reg::X0);
+            store_fpr(fx.asm, d, VReg::V28, to);
+        }
+        (false, false) => {
+            load_gpr(fx.asm, Reg::X0, s, s_lane);
+            if to == Lane::I64 {
+                fx.asm.sxtw(Reg::X0, Reg::X0);
+            }
+            store_gpr(fx.asm, d, Reg::X0, to);
+        }
+    }
+}
+
+fn unary_math_addr(intrinsic: Intrinsic, wide: bool) -> usize {
+    if wide {
+        match intrinsic {
+            Intrinsic::Sin => crate::entelechy_jit_sin as *const () as usize,
+            Intrinsic::Cos => crate::entelechy_jit_cos as *const () as usize,
+            Intrinsic::Tan => crate::entelechy_jit_tan as *const () as usize,
+            Intrinsic::Asin => crate::entelechy_jit_asin as *const () as usize,
+            Intrinsic::Acos => crate::entelechy_jit_acos as *const () as usize,
+            Intrinsic::Atan => crate::entelechy_jit_atan as *const () as usize,
+            Intrinsic::Exp => crate::entelechy_jit_exp as *const () as usize,
+            Intrinsic::Log => crate::entelechy_jit_log as *const () as usize,
+            Intrinsic::Exp2 => crate::entelechy_jit_exp2 as *const () as usize,
+            Intrinsic::Log2 => crate::entelechy_jit_log2 as *const () as usize,
+            Intrinsic::Sinh => crate::entelechy_jit_sinh as *const () as usize,
+            Intrinsic::Cosh => crate::entelechy_jit_cosh as *const () as usize,
+            _ => crate::entelechy_jit_tanh as *const () as usize,
+        }
+    } else {
+        match intrinsic {
+            Intrinsic::Sin => crate::entelechy_jit_sinf as *const () as usize,
+            Intrinsic::Cos => crate::entelechy_jit_cosf as *const () as usize,
+            Intrinsic::Tan => crate::entelechy_jit_tanf as *const () as usize,
+            Intrinsic::Asin => crate::entelechy_jit_asinf as *const () as usize,
+            Intrinsic::Acos => crate::entelechy_jit_acosf as *const () as usize,
+            Intrinsic::Atan => crate::entelechy_jit_atanf as *const () as usize,
+            Intrinsic::Exp => crate::entelechy_jit_expf as *const () as usize,
+            Intrinsic::Log => crate::entelechy_jit_logf as *const () as usize,
+            Intrinsic::Exp2 => crate::entelechy_jit_exp2f as *const () as usize,
+            Intrinsic::Log2 => crate::entelechy_jit_log2f as *const () as usize,
+            Intrinsic::Sinh => crate::entelechy_jit_sinhf as *const () as usize,
+            Intrinsic::Cosh => crate::entelechy_jit_coshf as *const () as usize,
+            _ => crate::entelechy_jit_tanhf as *const () as usize,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Field Reads (`Sample`, `At`, `Part`, `AtLinear`, `AtFiltered`) & Writes (`Put`)
+// -----------------------------------------------------------------------------
+
+/// Loads an element's lanes from base pointer `ptr_reg` according to `input`'s encoding.
+/// Clobbers `X0..X3` and `V28..V30` (and calls `entelechy_jit_half` if `F16` — so `ptr_reg`
+/// is kept in `X9` or saved across `F16` calls!).
+fn emit_field_loads(fx: &mut Fx<'_>, input: u32, ptr_reg: Reg, dst_locs: &[(Loc, Lane)]) {
+    let enc = port_encoding(fx.module, input);
+    if enc == Encoding::Word {
+        let mut off = 0i32;
+        for &(d, lane) in dst_locs {
+            if lane.is_float() {
+                fx.asm.ldr_fp(lane.is_wide(), VReg::V28, ptr_reg, off);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            } else {
+                fx.asm.ldr(lane.is_wide(), Reg::X0, ptr_reg, off);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+            off += lane.bytes() as i32;
+        }
+        return;
+    }
+
+    let unit = enc.bytes() as i32;
+    if enc == Encoding::F16 {
+        // Save base pointer in scratch stack slot across `entelechy_jit_half` calls.
+        let save_off = fx.scratch_off;
+        fx.asm.str(true, ptr_reg, Reg::SP, save_off);
+        for (k, &(d, lane)) in dst_locs.iter().enumerate() {
+            fx.asm.ldr(true, Reg::X1, Reg::SP, save_off);
+            fx.asm.ldrh(Reg::X0, Reg::X1, (k as i32) * unit);
+            fx.asm
+                .call_abs(crate::entelechy_jit_half as *const () as usize);
+            fx.asm.fmov_w_to_s(VReg::V28, Reg::X0);
+            store_fpr(fx.asm, d, VReg::V28, lane);
+        }
+        return;
+    }
+
+    for (k, &(d, lane)) in dst_locs.iter().enumerate() {
+        let off = (k as i32) * unit;
+        match enc {
+            Encoding::U8 => {
+                fx.asm.ldrb(Reg::X0, ptr_reg, off);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+            Encoding::I8 => {
+                fx.asm.ldrsb(Reg::X0, ptr_reg, off);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+            Encoding::U16 => {
+                fx.asm.ldrh(Reg::X0, ptr_reg, off);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+            Encoding::I16 => {
+                fx.asm.ldrsh(Reg::X0, ptr_reg, off);
+                store_gpr(fx.asm, d, Reg::X0, lane);
+            }
+            Encoding::Unorm8 => {
+                fx.asm.ldrb(Reg::X0, ptr_reg, off);
+                fx.asm.ucvtf(false, false, VReg::V28, Reg::X0);
+                fx.asm.fmov_imm32(VReg::V29, encoding::UNORM8.to_bits());
+                fx.asm.fmul(false, VReg::V28, VReg::V28, VReg::V29);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+            Encoding::Unorm16 => {
+                fx.asm.ldrh(Reg::X0, ptr_reg, off);
+                fx.asm.ucvtf(false, false, VReg::V28, Reg::X0);
+                fx.asm.fmov_imm32(VReg::V29, encoding::UNORM16.to_bits());
+                fx.asm.fmul(false, VReg::V28, VReg::V28, VReg::V29);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+            Encoding::Snorm8 => {
+                fx.asm.ldrsb(Reg::X0, ptr_reg, off);
+                fx.asm.scvtf(false, false, VReg::V28, Reg::X0);
+                fx.asm.fmov_imm32(VReg::V29, encoding::SNORM8.to_bits());
+                fx.asm.fmul(false, VReg::V28, VReg::V28, VReg::V29);
+                fx.asm.fmov_imm32(VReg::V29, (-1.0f32).to_bits());
+                fx.asm.fmaxnm(false, VReg::V28, VReg::V28, VReg::V29);
+                store_fpr(fx.asm, d, VReg::V28, lane);
+            }
+            Encoding::F16 | Encoding::Word => unreachable!(),
+        }
+    }
+}
+
+/// Computes `ptr_reg = words + u64(idx_reg) * element_bytes` into `dst_ptr`,
+/// using shift-add when the port's compile-time byte stride is a power of two.
+fn emit_element_ptr(fx: &mut Fx<'_>, input: u32, idx_reg: Reg, dst_ptr: Reg) {
+    let port = &fx.module.manifest.inputs[input as usize];
+    let static_bytes = port
+        .ty
+        .schema
+        .uniform_encoding()
+        .map(|enc| (port.ty.schema.value_words() * enc.bytes()) as u32)
+        .filter(|&b| b.is_power_of_two() && b <= 16);
+
+    if let Some(sv) = fx.settled_views[input as usize] {
+        fx.asm.ldr(true, Reg::X3, Reg::SP, sv.words_off);
+        if let Some(bytes) = static_bytes {
+            fx.asm.uxtw(Reg::X2, idx_reg);
+            if bytes == 1 {
+                fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+            } else {
+                fx.asm
+                    .add_lsl(true, dst_ptr, Reg::X3, Reg::X2, bytes.trailing_zeros());
+            }
+        } else {
+            fx.asm.ldr(false, Reg::X2, Reg::SP, sv.element_off);
+            fx.asm.umull(Reg::X2, idx_reg, Reg::X2);
+            fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+        }
+    } else if let Some(lv) = fx.light_views[input as usize] {
+        fx.asm.ldr(true, Reg::X3, Reg::SP, lv.words_off);
+        if let Some(bytes) = static_bytes {
+            fx.asm.uxtw(Reg::X2, idx_reg);
+            if bytes == 1 {
+                fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+            } else {
+                fx.asm
+                    .add_lsl(true, dst_ptr, Reg::X3, Reg::X2, bytes.trailing_zeros());
+            }
+        } else {
+            fx.asm.ldr(false, Reg::X2, Reg::SP, lv.element_off);
+            fx.asm.umull(Reg::X2, idx_reg, Reg::X2);
+            fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+        }
+    } else {
+        fx.load_view_ptr(Reg::X4, input);
+        fx.asm.ldr(true, Reg::X3, Reg::X4, offsets::VIEW_WORDS);
+        if let Some(bytes) = static_bytes {
+            fx.asm.uxtw(Reg::X2, idx_reg);
+            if bytes == 1 {
+                fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+            } else {
+                fx.asm
+                    .add_lsl(true, dst_ptr, Reg::X3, Reg::X2, bytes.trailing_zeros());
+            }
+        } else {
+            fx.asm.ldr(false, Reg::X2, Reg::X4, offsets::VIEW_BYTES);
+            fx.asm.umull(Reg::X2, idx_reg, Reg::X2);
+            fx.asm.add(true, dst_ptr, Reg::X3, Reg::X2);
+        }
+    }
+}
+
+/// Clamps integer `idx_reg` into `0..count-1` for `Rows` `At` / `Part`.
+fn emit_clamp_rows_index(fx: &mut Fx<'_>, input: u32, idx_reg: Reg) {
+    if let Some(sv) = fx.settled_views[input as usize] {
+        fx.asm.ldr(false, Reg::X2, Reg::SP, sv.count_off);
+    } else if let Some(lv) = fx.light_views[input as usize] {
+        fx.asm.ldr(false, Reg::X2, Reg::SP, lv.count_off);
+    } else {
+        fx.load_view_ptr(Reg::X3, input);
+        fx.asm.ldr(false, Reg::X2, Reg::X3, offsets::VIEW_COUNT);
+    }
+    fx.asm.sub_imm(false, Reg::X2, Reg::X2, 1); // last = count - 1
+    fx.asm.cmp_imm(false, idx_reg, 0);
+    fx.asm.csel(false, idx_reg, idx_reg, Reg::XZR, Cond::Gt);
+    fx.asm.cmp(false, idx_reg, Reg::X2);
+    fx.asm.csel(false, idx_reg, idx_reg, Reg::X2, Cond::Lo);
+}
+
+/// Clamps float coordinates `(V28=x, V29=y, V30=z)` into linear element index `W0`.
+fn emit_float_grid_index(fx: &mut Fx<'_>, input: u32, is_3d: bool) {
+    if let Some(sv) = fx.settled_views[input as usize] {
+        fx.asm.ldr(false, Reg::X4, Reg::SP, sv.width_off);
+        fx.asm.ldr(false, Reg::X5, Reg::SP, sv.height_off);
+        fx.asm.ldr(false, Reg::X1, Reg::SP, sv.last_x_off);
+        fx.asm.ldr(false, Reg::X2, Reg::SP, sv.last_y_off);
+        fx.asm.ldr(false, Reg::X3, Reg::SP, sv.last_z_off);
+    } else {
+        fx.load_view_ptr(Reg::X6, input);
+        fx.asm.ldr(false, Reg::X4, Reg::X6, offsets::VIEW_WIDTH);
+        fx.asm.ldr(false, Reg::X5, Reg::X6, offsets::VIEW_HEIGHT);
+        fx.asm.ldr(false, Reg::X3, Reg::X6, offsets::VIEW_DEPTH);
+        fx.asm.sub_imm(false, Reg::X1, Reg::X4, 1);
+        fx.asm.sub_imm(false, Reg::X2, Reg::X5, 1);
+        fx.asm.sub_imm(false, Reg::X3, Reg::X3, 1);
+    }
+    // cx = umin(fcvtzu(floor(x)), last_x)
+    fx.asm.frintm(false, VReg::V28, VReg::V28);
+    fx.asm.fcvtzu(false, false, Reg::X0, VReg::V28);
+    fx.asm.cmp(false, Reg::X0, Reg::X1);
+    fx.asm.csel(false, Reg::X0, Reg::X0, Reg::X1, Cond::Lo);
+
+    // cy = umin(fcvtzu(floor(y)), last_y)
+    fx.asm.frintm(false, VReg::V29, VReg::V29);
+    fx.asm.fcvtzu(false, false, Reg::X1, VReg::V29);
+    fx.asm.cmp(false, Reg::X1, Reg::X2);
+    fx.asm.csel(false, Reg::X1, Reg::X1, Reg::X2, Cond::Lo);
+
+    if is_3d {
+        // cz = umin(fcvtzu(floor(z)), last_z)
+        fx.asm.frintm(false, VReg::V30, VReg::V30);
+        fx.asm.fcvtzu(false, false, Reg::X2, VReg::V30);
+        fx.asm.cmp(false, Reg::X2, Reg::X3);
+        fx.asm.csel(false, Reg::X2, Reg::X2, Reg::X3, Cond::Lo);
+        // row = cz * height + cy
+        fx.asm.madd(false, Reg::X1, Reg::X2, Reg::X5, Reg::X1);
+    }
+    // index = row * width + cx
+    fx.asm.madd(false, Reg::X0, Reg::X1, Reg::X4, Reg::X0);
+}
+
+/// Computes linear clamped index for `sample(input)` into `W0` (fallback when not settled).
+fn emit_sample_index(fx: &mut Fx<'_>, input: u32) {
+    let c = fx.coords.expect("sample() in entry point");
+    fx.load_view_ptr(Reg::X6, input);
+    fx.asm.ldr(false, Reg::X4, Reg::X6, offsets::VIEW_WIDTH);
+    fx.asm.ldr(false, Reg::X5, Reg::X6, offsets::VIEW_HEIGHT);
+    fx.asm.ldr(false, Reg::X3, Reg::X6, offsets::VIEW_DEPTH);
+    fx.asm.sub_imm(false, Reg::X1, Reg::X4, 1);
+    fx.asm.sub_imm(false, Reg::X2, Reg::X5, 1);
+    fx.asm.sub_imm(false, Reg::X3, Reg::X3, 1);
+
+    fx.asm.ldr(false, Reg::X0, Reg::SP, c.x_off);
+    fx.asm.cmp(false, Reg::X0, Reg::X1);
+    fx.asm.csel(false, Reg::X0, Reg::X0, Reg::X1, Cond::Lo);
+
+    fx.asm.ldr(false, Reg::X1, Reg::SP, c.y_off);
+    fx.asm.cmp(false, Reg::X1, Reg::X2);
+    fx.asm.csel(false, Reg::X1, Reg::X1, Reg::X2, Cond::Lo);
+
+    fx.asm.ldr(false, Reg::X2, Reg::SP, c.z_off);
+    fx.asm.cmp(false, Reg::X2, Reg::X3);
+    fx.asm.csel(false, Reg::X2, Reg::X2, Reg::X3, Cond::Lo);
+
+    fx.asm.madd(false, Reg::X1, Reg::X2, Reg::X5, Reg::X1);
+    fx.asm.madd(false, Reg::X0, Reg::X1, Reg::X4, Reg::X0);
+}
+
+pub(crate) fn emit_sample(fx: &mut Fx<'_>, input: u32, dst_locs: &[(Loc, Lane)]) {
+    if let Some(sv) = fx.settled_views[input as usize] {
+        fx.asm.ldr(true, Reg::X9, Reg::SP, sv.at_off);
+        emit_field_loads(fx, input, Reg::X9, dst_locs);
+        return;
+    }
+    emit_sample_index(fx, input);
+    emit_element_ptr(fx, input, Reg::X0, Reg::X9);
+    emit_field_loads(fx, input, Reg::X9, dst_locs);
+}
+
+pub(crate) fn emit_at(fx: &mut Fx<'_>, input: u32, address: ValueId, dst_locs: &[(Loc, Lane)]) {
+    let addr_ty = fx.types[address.0 as usize];
+    let addr_locs = fx.plan.values[address.0 as usize].clone();
+    match addr_ty {
+        Type::Int => {
+            load_gpr(fx.asm, Reg::X0, addr_locs[0].0, Lane::I32);
+            emit_clamp_rows_index(fx, input, Reg::X0);
+        }
+        Type::Vec2 => {
+            load_fpr(fx.asm, VReg::V28, addr_locs[0].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V29, addr_locs[1].0, Lane::F32);
+            emit_float_grid_index(fx, input, false);
+        }
+        _ => {
+            load_fpr(fx.asm, VReg::V28, addr_locs[0].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V29, addr_locs[1].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V30, addr_locs[2].0, Lane::F32);
+            emit_float_grid_index(fx, input, true);
+        }
+    }
+    emit_element_ptr(fx, input, Reg::X0, Reg::X9);
+    emit_field_loads(fx, input, Reg::X9, dst_locs);
+}
+
+pub(crate) fn emit_part(
+    fx: &mut Fx<'_>,
+    input: u32,
+    at: Option<ValueId>,
+    path: &[Step],
+    dst_locs: &[(Loc, Lane)],
+) {
+    // 1. Resolve element base pointer into `X9`.
+    match at {
+        None => {
+            if let Some(sv) = fx.settled_views[input as usize] {
+                fx.asm.ldr(true, Reg::X9, Reg::SP, sv.at_off);
+            } else {
+                emit_sample_index(fx, input);
+                emit_element_ptr(fx, input, Reg::X0, Reg::X9);
+            }
+        }
+        Some(address) => {
+            let addr_ty = fx.types[address.0 as usize];
+            let addr_locs = fx.plan.values[address.0 as usize].clone();
+            match addr_ty {
+                Type::Int => {
+                    load_gpr(fx.asm, Reg::X0, addr_locs[0].0, Lane::I32);
+                    emit_clamp_rows_index(fx, input, Reg::X0);
+                }
+                Type::Vec2 => {
+                    load_fpr(fx.asm, VReg::V28, addr_locs[0].0, Lane::F32);
+                    load_fpr(fx.asm, VReg::V29, addr_locs[1].0, Lane::F32);
+                    emit_float_grid_index(fx, input, false);
+                }
+                _ => {
+                    load_fpr(fx.asm, VReg::V28, addr_locs[0].0, Lane::F32);
+                    load_fpr(fx.asm, VReg::V29, addr_locs[1].0, Lane::F32);
+                    load_fpr(fx.asm, VReg::V30, addr_locs[2].0, Lane::F32);
+                    emit_float_grid_index(fx, input, true);
+                }
+            }
+            emit_element_ptr(fx, input, Reg::X0, Reg::X9);
+        }
+    }
+
+    // 2. Compute path word offset into `W0`, clamp to `0..=stride-result_words`, scale by unit bytes.
+    let element_ty = fx.module.manifest.inputs[input as usize].element();
+    let part = entelechy_ir::part_layout(&fx.module.structs, element_ty, path)
+        .expect("validated part path");
+    fx.asm.mov_imm32(Reg::X0, part.base as u32);
+    for (idx_id, count, stride) in part.steps {
+        let (loc, lane) = fx.plan.values[idx_id.0 as usize][0];
+        load_gpr(fx.asm, Reg::X1, loc, lane);
+        fx.asm.cmp_imm(false, Reg::X1, 0);
+        fx.asm.csel(false, Reg::X1, Reg::X1, Reg::XZR, Cond::Gt);
+        fx.asm.mov_imm32(Reg::X2, (count as u32).saturating_sub(1));
+        fx.asm.cmp(false, Reg::X1, Reg::X2);
+        fx.asm.csel(false, Reg::X1, Reg::X1, Reg::X2, Cond::Lt);
+        fx.asm.mov_imm32(Reg::X2, stride as u32);
+        fx.asm.madd(false, Reg::X0, Reg::X1, Reg::X2, Reg::X0);
+    }
+    let port_words = fx.module.manifest.inputs[input as usize]
+        .ty
+        .schema
+        .value_words();
+    let res_words =
+        layout::byte_size(&dst_locs.iter().map(|&(_, l)| l).collect::<Vec<_>>()) as usize / 4;
+    let max_word = port_words.saturating_sub(res_words) as u32;
+    fx.asm.cmp_imm(false, Reg::X0, 0);
+    fx.asm.csel(false, Reg::X0, Reg::X0, Reg::XZR, Cond::Gt);
+    fx.asm.mov_imm32(Reg::X2, max_word);
+    fx.asm.cmp(false, Reg::X0, Reg::X2);
+    fx.asm.csel(false, Reg::X0, Reg::X0, Reg::X2, Cond::Lt);
+
+    let unit = port_encoding(fx.module, input).bytes() as u32;
+    fx.asm.uxtw(Reg::X0, Reg::X0);
+    if unit.is_power_of_two() && unit <= 8 {
+        fx.asm
+            .add_lsl(true, Reg::X9, Reg::X9, Reg::X0, unit.trailing_zeros());
+    } else {
+        fx.asm.mov_imm32(Reg::X1, unit);
+        fx.asm.umull(Reg::X0, Reg::X0, Reg::X1);
+        fx.asm.add(true, Reg::X9, Reg::X9, Reg::X0);
+    }
+
+    emit_field_loads(fx, input, Reg::X9, dst_locs);
+}
+
+pub(crate) fn emit_at_linear(
+    fx: &mut Fx<'_>,
+    input: u32,
+    position: ValueId,
+    dst_locs: &[(Loc, Lane)],
+) {
+    let pos_ty = fx.types[position.0 as usize];
+    let pos_locs = fx.plan.values[position.0 as usize].clone();
+    load_fpr(fx.asm, VReg::V0, pos_locs[0].0, Lane::F32);
+    match pos_ty {
+        Type::Float => {
+            fx.asm.fmov_imm32(VReg::V1, 0);
+            fx.asm.fmov_imm32(VReg::V2, 0);
+        }
+        Type::Vec2 => {
+            load_fpr(fx.asm, VReg::V1, pos_locs[1].0, Lane::F32);
+            fx.asm.fmov_imm32(VReg::V2, 0);
+        }
+        _ => {
+            load_fpr(fx.asm, VReg::V1, pos_locs[1].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V2, pos_locs[2].0, Lane::F32);
+        }
+    }
+    fx.asm.mov(true, Reg::X0, Reg::X19);
+    fx.asm.mov_imm32(Reg::X1, input);
+    fx.asm
+        .add_signed_imm(true, Reg::X2, Reg::SP, i64::from(fx.scratch_off), Reg::X16);
+    fx.asm
+        .call_abs(crate::entelechy_jit_linear as *const () as usize);
+
+    let mut off = 0i32;
+    for &(d, lane) in dst_locs {
+        fx.asm
+            .ldr_fp(lane.is_wide(), VReg::V28, Reg::SP, fx.scratch_off + off);
+        store_fpr(fx.asm, d, VReg::V28, lane);
+        off += lane.bytes() as i32;
+    }
+}
+
+pub(crate) fn emit_at_filtered(
+    fx: &mut Fx<'_>,
+    input: u32,
+    at: ValueId,
+    repeat: bool,
+    lod: Option<ValueId>,
+    grad: Option<(ValueId, ValueId)>,
+    dst_locs: &[(Loc, Lane)],
+) {
+    let pos_ty = fx.types[at.0 as usize];
+    let pos_locs = fx.plan.values[at.0 as usize].clone();
+    load_fpr(fx.asm, VReg::V0, pos_locs[0].0, Lane::F32);
+    match pos_ty {
+        Type::Float => {
+            fx.asm.fmov_imm32(VReg::V1, 0);
+            fx.asm.fmov_imm32(VReg::V2, 0);
+        }
+        Type::Vec2 => {
+            load_fpr(fx.asm, VReg::V1, pos_locs[1].0, Lane::F32);
+            fx.asm.fmov_imm32(VReg::V2, 0);
+        }
+        _ => {
+            load_fpr(fx.asm, VReg::V1, pos_locs[1].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V2, pos_locs[2].0, Lane::F32);
+        }
+    }
+    let flags = u32::from(repeat)
+        | if lod.is_some() {
+            1 << 1
+        } else if grad.is_some() {
+            2 << 1
+        } else {
+            0
+        };
+    if let Some(l) = lod {
+        load_fpr(
+            fx.asm,
+            VReg::V3,
+            fx.plan.values[l.0 as usize][0].0,
+            Lane::F32,
+        );
+        fx.asm.fmov_imm32(VReg::V4, 0);
+        fx.asm.fmov_imm32(VReg::V5, 0);
+        fx.asm.fmov_imm32(VReg::V6, 0);
+    } else if let Some((ddx, ddy)) = grad {
+        let dx = fx.plan.values[ddx.0 as usize].clone();
+        let dy = fx.plan.values[ddy.0 as usize].clone();
+        load_fpr(fx.asm, VReg::V3, dx[0].0, Lane::F32);
+        load_fpr(fx.asm, VReg::V4, dx[1].0, Lane::F32);
+        load_fpr(fx.asm, VReg::V5, dy[0].0, Lane::F32);
+        load_fpr(fx.asm, VReg::V6, dy[1].0, Lane::F32);
+    } else {
+        fx.asm.fmov_imm32(VReg::V3, 0);
+        fx.asm.fmov_imm32(VReg::V4, 0);
+        fx.asm.fmov_imm32(VReg::V5, 0);
+        fx.asm.fmov_imm32(VReg::V6, 0);
+    }
+    // Signature: (ctx: X0, input: W1, x: S0, y: S1, z: S2, flags: W2, a0..a3: S3..S6, out: X3)
+    fx.asm.mov(true, Reg::X0, Reg::X19);
+    fx.asm.mov_imm32(Reg::X1, input);
+    fx.asm.mov_imm32(Reg::X2, flags);
+    fx.asm
+        .add_signed_imm(true, Reg::X3, Reg::SP, i64::from(fx.scratch_off), Reg::X16);
+    fx.asm
+        .call_abs(crate::entelechy_jit_filtered as *const () as usize);
+
+    let mut off = 0i32;
+    for &(d, lane) in dst_locs {
+        fx.asm
+            .ldr_fp(lane.is_wide(), VReg::V28, Reg::SP, fx.scratch_off + off);
+        store_fpr(fx.asm, d, VReg::V28, lane);
+        off += lane.bytes() as i32;
+    }
+}
+
+pub(crate) fn emit_put(
+    fx: &mut Fx<'_>,
+    input: u32,
+    address: ValueId,
+    value: ValueId,
+    ty: Type,
+    dst_locs: &[(Loc, Lane)],
+) {
+    let val_locs = fx.plan.values[value.0 as usize].clone();
+    let port = &fx.module.manifest.inputs[input as usize];
+    let is_memory = fx.module.manifest.memories.contains(&port.name);
+    let enc = port_encoding(fx.module, input);
+    let inline_wide = port.ty.schema.is_wide() && !holds_wide(fx.module, ty);
+    let inline_narrow = matches!(
+        enc,
+        Encoding::U8 | Encoding::I8 | Encoding::U16 | Encoding::I16
+    ) && ty.is_int_kind();
+
+    if is_memory && fx.types[address.0 as usize] == Type::Int && (inline_wide || inline_narrow) {
+        let (addr_loc, _) = fx.plan.values[address.0 as usize][0];
+        load_gpr(fx.asm, Reg::X0, addr_loc, Lane::I32); // idx
+        if let Some(lv) = fx.light_views[input as usize] {
+            fx.asm.ldr(true, Reg::X1, Reg::SP, lv.words_off);
+            fx.asm.ldr(false, Reg::X2, Reg::SP, lv.count_off);
+            fx.asm.ldr(false, Reg::X3, Reg::SP, lv.element_off);
+            fx.asm.ldr(true, Reg::X4, Reg::SP, lv.changed_bits_off);
+        } else {
+            fx.load_view_ptr(Reg::X5, input);
+            fx.asm.ldr(true, Reg::X1, Reg::X5, offsets::VIEW_WORDS);
+            fx.asm.ldr(false, Reg::X2, Reg::X5, offsets::VIEW_COUNT);
+            fx.asm.ldr(false, Reg::X3, Reg::X5, offsets::VIEW_BYTES);
+            fx.asm
+                .ldr(true, Reg::X4, Reg::X5, offsets::VIEW_CHANGED_BITS);
+        }
+
+        let done_lbl = fx.asm.label();
+        // Unsigned `idx < count` checks both `>= 0` and `< count`.
+        fx.asm.cmp(false, Reg::X0, Reg::X2);
+        fx.asm.b_cond(Cond::Hs, done_lbl);
+
+        // Compute `byte_off` in `X5` and `dst = words + byte_off` in `X1`.
+        // Use compile-time power-of-2 shift for `U8`/`I8`/`U16`/`I16`/`Word` RAM writes.
+        let elem_bytes_const = (port.ty.schema.value_words() * enc.bytes()) as u32;
+        if elem_bytes_const.is_power_of_two() && elem_bytes_const <= 16 {
+            let shift = elem_bytes_const.trailing_zeros();
+            fx.asm.uxtw(Reg::X5, Reg::X0);
+            if shift > 0 {
+                fx.asm.lsl_imm(true, Reg::X5, Reg::X5, shift);
+            }
+            fx.asm.add(true, Reg::X1, Reg::X1, Reg::X5);
+        } else {
+            fx.asm.umull(Reg::X5, Reg::X0, Reg::X3);
+            fx.asm.add(true, Reg::X1, Reg::X1, Reg::X5);
+        }
+
+        let page_shift = entelechy_abi::PAGE_WORDS.trailing_zeros();
+        let mark_page = |fx: &mut Fx<'_>, word_idx_reg: Reg| {
+            // page = word_idx >> page_shift
+            fx.asm.lsr_imm(true, Reg::X6, word_idx_reg, page_shift);
+            // slot = page >> 6
+            fx.asm.lsr_imm(true, Reg::X7, Reg::X6, 6);
+            // bit = 1 << (page & 63)
+            fx.asm.mov_imm64(Reg::X8, 1);
+            fx.asm.lslv(true, Reg::X8, Reg::X8, Reg::X6);
+            fx.asm.ldr_x_reg_lsl3(Reg::X9, Reg::X4, Reg::X7);
+            fx.asm.orr(true, Reg::X9, Reg::X9, Reg::X8);
+            fx.asm.str_x_reg_lsl3(Reg::X9, Reg::X4, Reg::X7);
+        };
+
+        if inline_narrow {
+            let unit = enc.bytes() as i32;
+            let bits = if unit == 1 { 8 } else { 16 };
+            if val_locs.len() == 1 {
+                let (loc, lane) = val_locs[0];
+                if unit == 1 {
+                    fx.asm.ldrb(Reg::X7, Reg::X1, 0);
+                } else {
+                    fx.asm.ldrh(Reg::X7, Reg::X1, 0);
+                }
+                load_gpr(fx.asm, Reg::X8, loc, lane);
+                fx.asm.and_low_bits(false, Reg::X8, Reg::X8, bits);
+                fx.asm.cmp(false, Reg::X7, Reg::X8);
+                fx.asm.b_cond(Cond::Eq, done_lbl);
+                if unit == 1 {
+                    fx.asm.strb(Reg::X8, Reg::X1, 0);
+                } else {
+                    fx.asm.strh(Reg::X8, Reg::X1, 0);
+                }
+            } else {
+                fx.asm.mov_imm32(Reg::X6, 0); // differs
+                for (k, &(loc, lane)) in val_locs.iter().enumerate() {
+                    let off = (k as i32) * unit;
+                    if unit == 1 {
+                        fx.asm.ldrb(Reg::X7, Reg::X1, off);
+                    } else {
+                        fx.asm.ldrh(Reg::X7, Reg::X1, off);
+                    }
+                    load_gpr(fx.asm, Reg::X8, loc, lane);
+                    fx.asm.and_low_bits(false, Reg::X8, Reg::X8, bits);
+                    fx.asm.cmp(false, Reg::X7, Reg::X8);
+                    fx.asm.cset(false, Reg::X7, Cond::Ne);
+                    fx.asm.orr(false, Reg::X6, Reg::X6, Reg::X7);
+                }
+                fx.asm.cbz(false, Reg::X6, done_lbl);
+                for (k, &(loc, lane)) in val_locs.iter().enumerate() {
+                    let off = (k as i32) * unit;
+                    load_gpr(fx.asm, Reg::X8, loc, lane);
+                    if unit == 1 {
+                        fx.asm.strb(Reg::X8, Reg::X1, off);
+                    } else {
+                        fx.asm.strh(Reg::X8, Reg::X1, off);
+                    }
+                }
+            }
+            fx.asm.cbz(true, Reg::X4, done_lbl);
+            let elem_bytes = (val_locs.len() * enc.bytes()) as u32;
+            fx.asm.lsr_imm(true, Reg::X0, Reg::X5, 2);
+            mark_page(fx, Reg::X0);
+            if elem_bytes > 1 {
+                fx.asm
+                    .add_signed_imm(true, Reg::X5, Reg::X5, i64::from(elem_bytes - 1), Reg::X16);
+                fx.asm.lsr_imm(true, Reg::X0, Reg::X5, 2);
+                mark_page(fx, Reg::X0);
+            }
+        } else {
+            if val_locs.len() == 1 {
+                let (loc, lane) = val_locs[0];
+                fx.asm.ldr(false, Reg::X7, Reg::X1, 0);
+                let rv = read_gpr(fx.asm, loc, lane, Reg::X8);
+                fx.asm.cmp(false, Reg::X7, rv);
+                fx.asm.b_cond(Cond::Eq, done_lbl);
+                fx.asm.str(false, rv, Reg::X1, 0);
+            } else {
+                fx.asm.mov_imm32(Reg::X6, 0); // differs
+                for (k, &(loc, lane)) in val_locs.iter().enumerate() {
+                    let off = (k * 4) as i32;
+                    fx.asm.ldr(false, Reg::X7, Reg::X1, off);
+                    let rv = read_gpr(fx.asm, loc, lane, Reg::X8);
+                    fx.asm.cmp(false, Reg::X7, rv);
+                    fx.asm.cset(false, Reg::X7, Cond::Ne);
+                    fx.asm.orr(false, Reg::X6, Reg::X6, Reg::X7);
+                }
+                fx.asm.cbz(false, Reg::X6, done_lbl);
+                for (k, &(loc, lane)) in val_locs.iter().enumerate() {
+                    let off = (k * 4) as i32;
+                    let rv = read_gpr(fx.asm, loc, lane, Reg::X8);
+                    fx.asm.str(false, rv, Reg::X1, off);
+                }
+            }
+            fx.asm.cbz(true, Reg::X4, done_lbl);
+            let stride = val_locs.len() as u32;
+            fx.asm.uxtw(Reg::X0, Reg::X0);
+            if stride > 1 {
+                fx.asm.mov_imm32(Reg::X2, stride);
+                fx.asm.umull(Reg::X0, Reg::X0, Reg::X2);
+            }
+            mark_page(fx, Reg::X0);
+            if stride > 1 {
+                fx.asm
+                    .add_signed_imm(true, Reg::X0, Reg::X0, i64::from(stride - 1), Reg::X16);
+                mark_page(fx, Reg::X0);
+            }
+        }
+
+        fx.asm.bind(done_lbl);
+        let moves: Vec<_> = dst_locs
+            .iter()
+            .zip(&val_locs)
+            .map(|(&(d, lane), &(s, _))| (d, s, lane))
+            .collect();
+        emit_parallel_moves(fx.asm, &moves);
+        return;
+    }
+
+    // Fallback: store value into scratch slot and invoke C-ABI helper.
+    let mut off = 0i32;
+    for &(loc, lane) in &val_locs {
+        if lane.is_float() {
+            load_fpr(fx.asm, VReg::V28, loc, lane);
+            fx.asm
+                .str_fp(lane.is_wide(), VReg::V28, Reg::SP, fx.scratch_off + off);
+        } else {
+            load_gpr(fx.asm, Reg::X0, loc, lane);
+            fx.asm
+                .str(lane.is_wide(), Reg::X0, Reg::SP, fx.scratch_off + off);
+        }
+        off += lane.bytes() as i32;
+    }
+    let addr_ty = fx.types[address.0 as usize];
+    let addr_locs = fx.plan.values[address.0 as usize].clone();
+    match addr_ty {
+        Type::Int => {
+            load_gpr(fx.asm, Reg::X2, addr_locs[0].0, Lane::I32);
+            fx.asm.mov(true, Reg::X0, Reg::X19);
+            fx.asm.mov_imm32(Reg::X1, input);
+            fx.asm
+                .add_signed_imm(true, Reg::X3, Reg::SP, i64::from(fx.scratch_off), Reg::X16);
+            fx.asm
+                .call_abs(crate::entelechy_jit_put_rows as *const () as usize);
+        }
+        _ => {
+            load_fpr(fx.asm, VReg::V0, addr_locs[0].0, Lane::F32);
+            load_fpr(fx.asm, VReg::V1, addr_locs[1].0, Lane::F32);
+            if addr_ty == Type::Vec3 {
+                load_fpr(fx.asm, VReg::V2, addr_locs[2].0, Lane::F32);
+            } else {
+                fx.asm.fmov_imm32(VReg::V2, 0);
+            }
+            fx.asm.mov(true, Reg::X0, Reg::X19);
+            fx.asm.mov_imm32(Reg::X1, input);
+            fx.asm
+                .add_signed_imm(true, Reg::X2, Reg::SP, i64::from(fx.scratch_off), Reg::X16);
+            fx.asm
+                .call_abs(crate::entelechy_jit_put as *const () as usize);
+        }
+    }
+    let moves: Vec<_> = dst_locs
+        .iter()
+        .zip(&val_locs)
+        .map(|(&(d, lane), &(s, _))| (d, s, lane))
+        .collect();
+    emit_parallel_moves(fx.asm, &moves);
+}
+
+// -----------------------------------------------------------------------------
+// Lane Broadcast Helpers
+// -----------------------------------------------------------------------------
+
+fn zip2(
+    fx: &mut Fx<'_>,
+    a: &[(Loc, Lane)],
+    b: &[(Loc, Lane)],
+    dst: &[(Loc, Lane)],
+    mut f: impl FnMut(&mut Fx<'_>, (Loc, Lane), (Loc, Lane), (Loc, Lane)),
+) {
+    for (k, &d) in dst.iter().enumerate() {
+        let xa = if a.len() == 1 { a[0] } else { a[k] };
+        let xb = if b.len() == 1 { b[0] } else { b[k] };
+        f(fx, xa, xb, d);
+    }
+}
+
+fn zip3(
+    fx: &mut Fx<'_>,
+    a: &[(Loc, Lane)],
+    b: &[(Loc, Lane)],
+    c: &[(Loc, Lane)],
+    dst: &[(Loc, Lane)],
+    mut f: impl FnMut(&mut Fx<'_>, (Loc, Lane), (Loc, Lane), (Loc, Lane), (Loc, Lane)),
+) {
+    for (k, &d) in dst.iter().enumerate() {
+        let xa = if a.len() == 1 { a[0] } else { a[k] };
+        let xb = if b.len() == 1 { b[0] } else { b[k] };
+        let xc = if c.len() == 1 { c[0] } else { c[k] };
+        f(fx, xa, xb, xc, d);
+    }
+}

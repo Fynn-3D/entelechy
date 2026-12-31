@@ -3,6 +3,8 @@
 //! `entelechy_conformance::random` by seed, so a difference reproduces by its
 //! name. `ENTELECHY_FUZZ=<n>` runs more.
 
+#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+
 use entelechy_abi::{Capabilities, Capability, Host, Invocation, Scope};
 use entelechy_compiler::compile;
 use entelechy_cpu::CpuBackend;

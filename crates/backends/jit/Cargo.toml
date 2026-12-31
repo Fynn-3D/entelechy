@@ -16,7 +16,7 @@ categories.workspace = true
 doctest = false
 
 [features]
-default = ["cranelift"]
+default = ["cranelift", "native"]
 # Native Cranelift JIT compiler (maps executable memory at runtime).
 cranelift = [
     "dep:cranelift-codegen",
@@ -25,6 +25,8 @@ cranelift = [
     "dep:cranelift-module",
     "dep:cranelift-native",
 ]
+# First-party zero-dependency native machine-code JIT (AArch64 + 4-wide NEON).
+native = []
 # Ahead-of-time static native object emitter (`.o` via `cranelift-object`).
 aot-compile = ["cranelift", "dep:cranelift-object"]
 # On WebAssembly, the code the JIT makes is WebAssembly, which the host

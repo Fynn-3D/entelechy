@@ -29,9 +29,11 @@ documents = [
     "entelechy-documents/documents",
     "entelechy-graph/specialize",
 ]
-# Native/WebAssembly Cranelift JIT backend. Omit beside `cpu` for a minimal
-# GPU + interpreter (+ zero-Cranelift AOT) standalone runner.
-jit = ["dep:entelechy-jit", "entelechy-jit/cranelift"]
+# Native/WebAssembly JIT backends (Cranelift + first-party native AArch64 JIT).
+# Omit beside `cpu` for a minimal GPU + interpreter (+ zero-Cranelift AOT) standalone runner.
+jit = ["dep:entelechy-jit", "entelechy-jit/cranelift", "entelechy-jit/native"]
+# Zero-Cranelift first-party native JIT only.
+native-jit = ["dep:entelechy-jit", "entelechy-jit/native"]
 # Reference CPU interpreter backend (`entelechy-cpu`) and zero-Cranelift AOT runtime.
 cpu = ["dep:entelechy-cpu", "aot"]
 # Zero-Cranelift AOT native runtime executor (`entelechy-jit` without `cranelift`).

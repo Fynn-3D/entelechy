@@ -1,6 +1,8 @@
 //! The JIT against the CPU interpreter: the same words and the same
 //! integer failures over a map Kernel's whole vocabulary.
 
+#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+
 use entelechy_abi::{Capabilities, Capability, Context, Domain, Host, Invocation, Scope, Value};
 use entelechy_compiler::compile;
 use entelechy_cpu::{ArithmeticError, CpuBackend, ExecutionError};

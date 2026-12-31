@@ -3,6 +3,8 @@
 //! `sqrt(N)` checkpointing), `IVec4` fixed-point `Op::Emit` scatter, and the
 //! real 289-weight `examples/neural-live` Fourier MLP (`neural_live.loss@1`).
 
+#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+
 use entelechy_abi::{
     Capabilities, Capability, Context, Domain, FieldData, Host, Invocation, Scalar, Schema, Scope,
     Value,

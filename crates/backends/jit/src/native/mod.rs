@@ -1,0 +1,545 @@
+//! First-party zero-dependency native machine-code JIT backend (`NativeJitBackend`).
+//!
+//! Compiles Entelechy IR directly to native machine code (AArch64 + 4-wide NEON
+//! in Phase 1) with **zero third-party compiler dependencies** (no Cranelift),
+//! reusing the shared multi-threaded work-stealing executors and C-ABI runtime
+//! helpers in `entelechy-jit`.
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+mod mem;
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use entelechy_abi::{Handle, Invocation, Scope};
+use entelechy_ir::{Mode, Validated};
+use entelechy_rules::{Backend, CompileNote, ExecutionError, NativeOp, Prepared, check_invocation};
+
+use crate::frame;
+use crate::{
+    NoteLog, check_ports, collect_mipmapped_inputs, execute_native_op, run, run_prefix, run_reduce,
+    run_scan, run_scatter,
+};
+
+#[cfg(target_arch = "aarch64")]
+use aarch64::compile::NativeCode;
+
+#[cfg(target_arch = "aarch64")]
+struct CompiledNative {
+    _arena: mem::CodeArena,
+    entry: usize,
+    entry_simd: Option<usize>,
+    init: Option<usize>,
+    merge: Option<usize>,
+    path_suffix: &'static str,
+    loss: Option<String>,
+    pass: String,
+    reason: String,
+    elided_checks: usize,
+    const_match_tables: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe impl Send for CompiledNative {}
+#[cfg(target_arch = "aarch64")]
+unsafe impl Sync for CompiledNative {}
+
+#[cfg(target_arch = "aarch64")]
+type NativeSlot = OnceLock<Result<Arc<CompiledNative>, String>>;
+#[cfg(target_arch = "aarch64")]
+type NativeEntry = (entelechy_ir::Module, Vec<u32>, Weak<NativeSlot>);
+#[cfg(target_arch = "aarch64")]
+type NativeMemo = Mutex<HashMap<u64, Vec<NativeEntry>>>;
+
+/// First-party zero-dependency native machine-code JIT backend.
+pub struct NativeJitBackend {
+    #[cfg(target_arch = "aarch64")]
+    memo: Arc<NativeMemo>,
+    notes: Arc<NoteLog>,
+}
+
+impl std::fmt::Debug for NativeJitBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NativeJitBackend({})", self.target())
+    }
+}
+
+impl NativeJitBackend {
+    /// Opens the first-party native JIT backend for the host architecture.
+    pub fn new() -> Result<Self, String> {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+        {
+            Ok(Self {
+                memo: Arc::default(),
+                notes: Arc::default(),
+            })
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        {
+            Err("the first-party native JIT currently supports aarch64 (macOS/Linux); Phase 2 adds x86_64".into())
+        }
+    }
+
+    /// Target architecture triple/label for diagnostics.
+    pub fn target(&self) -> &'static str {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            "aarch64-apple-darwin (native)"
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            "aarch64-unknown-linux (native)"
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        {
+            "unsupported"
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+struct PreparedNative {
+    kernel_id: String,
+    memo: Arc<NativeMemo>,
+    notes: Arc<NoteLog>,
+    module: Mutex<Option<Validated>>,
+    mipmapped_inputs: Box<[bool]>,
+    compiled: OnceLock<Arc<NativeSlot>>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl PreparedNative {
+    fn is_built(&self) -> bool {
+        self.compiled.get().is_some_and(|slot| slot.get().is_some())
+    }
+
+    fn built(&self) -> Result<Arc<CompiledNative>, ExecutionError> {
+        let slot = self.compiled.get_or_init(|| {
+            let Some(module) = self
+                .module
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                let failed = Arc::new(OnceLock::new());
+                let _ = failed.set(Err("kernel was left unbuilt by a failed build".to_owned()));
+                return failed;
+            };
+            let (hash, key, consts) = structural_key(&module);
+            let slot = {
+                let mut map = self
+                    .memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bucket = map.entry(hash).or_default();
+                bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
+                if let Some(found) = bucket.iter().find_map(|(k, c, weak)| {
+                    (k == &key && c == &consts)
+                        .then(|| weak.upgrade())
+                        .flatten()
+                }) {
+                    found
+                } else {
+                    let fresh = Arc::new(OnceLock::new());
+                    bucket.push((key, consts, Arc::downgrade(&fresh)));
+                    if map.len() > 256 {
+                        map.retain(|_, entries| {
+                            entries.retain(|(_, _, weak)| weak.strong_count() > 0);
+                            !entries.is_empty()
+                        });
+                    }
+                    fresh
+                }
+            };
+            let _ = slot.get_or_init(|| compile_checked(&module).map(Arc::new));
+            if let Some(Ok(compiled)) = slot.get() {
+                record_native_note(&self.notes, &self.kernel_id, compiled);
+            }
+            slot
+        });
+        match slot.get() {
+            Some(Ok(compiled)) => Ok(Arc::clone(compiled)),
+            Some(Err(error)) => Err(ExecutionError::Device(error.clone())),
+            None => Err(ExecutionError::Device(
+                "kernel was left unbuilt by a failed build".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Prepared for PreparedNative {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
+    let cpu_module;
+    let target =
+        if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
+            let opt = entelechy_ir::optimize_for_cpu((**module).clone());
+            match entelechy_ir::validate(opt) {
+                Ok(validated) if frame::bound(&validated) <= frame::MAX_FRAME_BYTES => {
+                    cpu_module = validated;
+                    &cpu_module
+                }
+                _ => module,
+            }
+        } else {
+            module
+        };
+    let NativeCode {
+        arena,
+        entry,
+        entry_simd,
+        init,
+        merge,
+        elided_checks,
+        const_match_tables,
+        simd_outcome,
+    } = aarch64::compile::compile_module(target)?;
+    Ok(CompiledNative {
+        _arena: arena,
+        entry,
+        entry_simd,
+        init,
+        merge,
+        path_suffix: if entry_simd.is_some() {
+            "neon_4wide"
+        } else {
+            "scalar"
+        },
+        loss: simd_outcome.loss.map(str::to_owned),
+        pass: simd_outcome.pass.to_owned(),
+        reason: simd_outcome.reason,
+        elided_checks,
+        const_match_tables,
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+fn record_native_note(notes: &NoteLog, kernel_id: &str, compiled: &CompiledNative) {
+    let mut map = notes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tier = "native";
+    if map.len() >= 512 && !map.contains_key(&(kernel_id.to_owned(), tier.to_owned())) {
+        return;
+    }
+    map.insert(
+        (kernel_id.to_owned(), tier.to_owned()),
+        CompileNote {
+            kernel: kernel_id.to_owned(),
+            path: format!("{tier}.{}", compiled.path_suffix),
+            loss: compiled.loss.clone(),
+            pass: compiled.pass.clone(),
+            reason: compiled.reason.clone(),
+            elided_checks: compiled.elided_checks,
+            const_match_tables: compiled.const_match_tables,
+        },
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Backend for NativeJitBackend {
+    fn name(&self) -> &'static str {
+        "native"
+    }
+
+    fn repeats_exactly(&self) -> bool {
+        true
+    }
+
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        true
+    }
+
+    fn compile_notes(&self) -> Vec<CompileNote> {
+        let mut out: Vec<CompileNote> = self
+            .notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.kernel.cmp(&b.kernel).then_with(|| a.path.cmp(&b.path)));
+        out
+    }
+
+    fn declines(&self, module: &Validated) -> Option<String> {
+        if matches!(module.manifest.mode, Mode::Group { .. }) {
+            let Ok(laned) = entelechy_ir::lanes(module) else {
+                return None;
+            };
+            if frame::bound(&laned) <= frame::MAX_FRAME_BYTES {
+                return None;
+            }
+            return compile_checked(&laned).err();
+        }
+        if frame::bound(module) <= frame::MAX_FRAME_BYTES {
+            return None;
+        }
+        compile_checked(module).err()
+    }
+
+    fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+        let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
+        check_ports(&laned)?;
+        let kernel_id = laned.manifest.id.to_string();
+        let mipmapped_inputs = collect_mipmapped_inputs(&laned);
+        if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
+            let compiled = compile_checked(&laned)?;
+            record_native_note(&self.notes, &kernel_id, &compiled);
+            let slot = Arc::new(OnceLock::new());
+            let _ = slot.set(Ok(Arc::new(compiled)));
+            let cell = OnceLock::new();
+            let _ = cell.set(slot);
+            return Ok(Box::new(PreparedNative {
+                kernel_id,
+                memo: Arc::clone(&self.memo),
+                notes: Arc::clone(&self.notes),
+                module: Mutex::new(None),
+                mipmapped_inputs,
+                compiled: cell,
+            }));
+        }
+        Ok(Box::new(PreparedNative {
+            kernel_id,
+            memo: Arc::clone(&self.memo),
+            notes: Arc::clone(&self.notes),
+            module: Mutex::new(Some(laned)),
+            mipmapped_inputs,
+            compiled: OnceLock::new(),
+        }))
+    }
+
+    fn finish(&self, prepared: &dyn Prepared) {
+        if let Some(p) = prepared.as_any().downcast_ref::<PreparedNative>() {
+            let _ = p.built();
+        }
+    }
+
+    fn finished(&self, prepared: &dyn Prepared) -> bool {
+        prepared
+            .as_any()
+            .downcast_ref::<PreparedNative>()
+            .is_none_or(PreparedNative::is_built)
+    }
+
+    fn execute(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        invocation: &Invocation,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        let Some(p) = prepared.as_any().downcast_ref::<PreparedNative>() else {
+            return Err(ExecutionError::Device(
+                "kernel was prepared by a different backend".into(),
+            ));
+        };
+        let mipmapped = &p.mipmapped_inputs;
+        check_invocation(module, invocation, scope)?;
+        let compiled = p.built()?;
+        match module.manifest.mode {
+            Mode::Map => run(
+                compiled.entry,
+                compiled.entry_simd,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                None,
+            ),
+            Mode::Group { size } => run(
+                compiled.entry,
+                None,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                Some(size),
+            ),
+            Mode::Scan => {
+                let init = compiled.init.expect("a scan compiles its init");
+                run_scan(compiled.entry, init, module, mipmapped, invocation, scope)
+            }
+            Mode::Reduce => {
+                let merge = compiled.merge.expect("a reduction compiles its merge");
+                run_reduce(compiled.entry, merge, module, mipmapped, invocation, scope)
+            }
+            Mode::Prefix { combine } => run_prefix(
+                compiled.entry,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                combine,
+            ),
+            Mode::Scatter { base, combine } => run_scatter(
+                compiled.entry,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                base as usize,
+                combine,
+            ),
+        }
+    }
+
+    fn execute_native(
+        &self,
+        op: NativeOp,
+        invocation: &Invocation,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        execute_native_op(op, invocation, scope)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl Backend for NativeJitBackend {
+    fn name(&self) -> &'static str {
+        "native"
+    }
+
+    fn repeats_exactly(&self) -> bool {
+        true
+    }
+
+    fn prepare(&self, _module: &Validated) -> Result<Box<dyn Prepared>, String> {
+        Err("first-party native JIT is unavailable on this architecture".into())
+    }
+
+    fn execute(
+        &self,
+        _prepared: &dyn Prepared,
+        _module: &Validated,
+        _invocation: &Invocation,
+        _scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        Err(ExecutionError::Device(
+            "first-party native JIT is unavailable on this architecture".into(),
+        ))
+    }
+
+    fn execute_native(
+        &self,
+        op: NativeOp,
+        invocation: &Invocation,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        execute_native_op(op, invocation, scope)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, Vec<u32>) {
+    fn strip_fn(function: &entelechy_ir::Function) -> entelechy_ir::Function {
+        entelechy_ir::Function {
+            name: String::new(),
+            args: function.args.clone(),
+            body: function.body.clone(),
+            results: function.results.clone(),
+            bindings: Vec::new(),
+        }
+    }
+    fn collect_consts(body: &[entelechy_ir::Instruction], out: &mut Vec<u32>) {
+        for inst in body {
+            if let entelechy_ir::Op::Const(value) = &inst.op {
+                value.push_words(out);
+            }
+            for block in inst.op.blocks() {
+                collect_consts(&block.body, out);
+            }
+        }
+    }
+    let key = entelechy_ir::Module {
+        manifest: entelechy_ir::Manifest {
+            id: entelechy_ir::KernelId::new("k.k", 1).expect("canonical id"),
+            mode: module.manifest.mode,
+            requires: entelechy_abi::Capabilities::default(),
+            inputs: module
+                .manifest
+                .inputs
+                .iter()
+                .map(|p| entelechy_ir::Port {
+                    name: String::new(),
+                    ty: p.ty.clone(),
+                })
+                .collect(),
+            params: module
+                .manifest
+                .params
+                .iter()
+                .map(|p| entelechy_ir::Param {
+                    name: String::new(),
+                    ty: p.ty,
+                    default: entelechy_abi::Value::Int(0),
+                })
+                .collect(),
+            outputs: module
+                .manifest
+                .outputs
+                .iter()
+                .map(|p| entelechy_ir::Port {
+                    name: String::new(),
+                    ty: p.ty.clone(),
+                })
+                .collect(),
+            memories: Vec::new(),
+            budget: module.manifest.budget,
+        },
+        structs: module
+            .structs
+            .iter()
+            .map(|def| entelechy_ir::StructDef {
+                name: String::new(),
+                fields: def
+                    .fields
+                    .iter()
+                    .map(|f| entelechy_ir::Field {
+                        name: String::new(),
+                        ty: f.ty,
+                    })
+                    .collect(),
+                element: def.element,
+            })
+            .collect(),
+        functions: module.functions.iter().map(strip_fn).collect(),
+        entry: strip_fn(&module.entry),
+        merge: module.merge.as_ref().map(strip_fn),
+        init: module.init.as_ref().map(strip_fn),
+    };
+    let mut consts = Vec::new();
+    for func in key
+        .functions
+        .iter()
+        .chain(std::iter::once(&key.entry))
+        .chain(key.merge.as_ref())
+        .chain(key.init.as_ref())
+    {
+        collect_consts(&func.body, &mut consts);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&key.manifest.mode).hash(&mut hasher);
+    key.manifest.budget.hash(&mut hasher);
+    key.manifest.inputs.len().hash(&mut hasher);
+    key.manifest.outputs.len().hash(&mut hasher);
+    key.manifest.params.len().hash(&mut hasher);
+    key.structs.len().hash(&mut hasher);
+    key.functions.len().hash(&mut hasher);
+    key.entry.body.len().hash(&mut hasher);
+    for inst in &key.entry.body {
+        std::mem::discriminant(&inst.op).hash(&mut hasher);
+    }
+    consts.hash(&mut hasher);
+    (hasher.finish(), key, consts)
+}
