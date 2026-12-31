@@ -11,6 +11,7 @@ use super::regalloc::{
 };
 use crate::failure;
 use crate::layout::{self, Lane, holds_wide};
+use crate::native::analysis::{SignedDivMagic, signed_div_magic};
 use crate::offsets;
 
 /// Emits `Op::Unary` (`Neg`, `Not`).
@@ -82,7 +83,7 @@ pub(crate) fn emit_binary(
             zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
                 let wide = la.is_wide();
                 if safe {
-                    // Immediate fast-paths for 32-bit `a + imm12` / `a - imm12`!
+                    // Immediate fast-paths for 32-bit `a + imm12` / `a - imm12` and power-of-2 `Mul`!
                     if !wide
                         && matches!(op, BinaryOp::Add | BinaryOp::Sub)
                         && let Loc::Const32(bits) = sb
@@ -104,6 +105,34 @@ pub(crate) fn emit_binary(
                                 fx.asm.sub_imm(false, rd, ra, abs);
                             } else {
                                 fx.asm.add_imm(false, rd, ra, abs);
+                            }
+                            commit_gpr(fx.asm, d, rd, la);
+                            return;
+                        }
+                    }
+                    if !wide && op == BinaryOp::Mul {
+                        let pow2 = match (sa, sb) {
+                            (_, Loc::Const32(b))
+                                if b > 0 && b <= (1 << 30) && b.is_power_of_two() =>
+                            {
+                                Some((sa, b.trailing_zeros()))
+                            }
+                            (Loc::Const32(a), _)
+                                if a > 0 && a <= (1 << 30) && a.is_power_of_two() =>
+                            {
+                                Some((sb, a.trailing_zeros()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((sv, sh)) = pow2 {
+                            let ra = read_gpr(fx.asm, sv, la, Reg::X0);
+                            let rd = dst_gpr(d, Reg::X0);
+                            if sh == 0 {
+                                if rd != ra {
+                                    fx.asm.mov(false, rd, ra);
+                                }
+                            } else {
+                                fx.asm.lsl_imm(false, rd, ra, sh);
                             }
                             commit_gpr(fx.asm, d, rd, la);
                             return;
@@ -157,6 +186,74 @@ pub(crate) fn emit_binary(
             }
             zip2(fx, &wa, &wb, dst_locs, |fx, (sa, la), (sb, _), (d, _)| {
                 let wide = la.is_wide();
+                if !wide && let Loc::Const32(bits) = sb {
+                    let divisor = bits as i32;
+                    if divisor == 1 {
+                        if op == BinaryOp::Div {
+                            let ra = read_gpr(fx.asm, sa, la, Reg::X0);
+                            commit_gpr(fx.asm, d, ra, la);
+                        } else {
+                            let rd = dst_gpr(d, Reg::X0);
+                            fx.asm.mov_imm32(rd, 0);
+                            commit_gpr(fx.asm, d, rd, la);
+                        }
+                        return;
+                    }
+                    if let Some(recipe) = signed_div_magic(divisor) {
+                        load_gpr(fx.asm, Reg::X0, sa, la);
+                        match recipe {
+                            SignedDivMagic::Pow2Pos { shift } => {
+                                fx.asm.asr_imm(false, Reg::X1, Reg::X0, 31);
+                                fx.asm.lsr_imm(false, Reg::X1, Reg::X1, 32 - shift);
+                                fx.asm.add(false, Reg::X1, Reg::X0, Reg::X1);
+                                fx.asm.asr_imm(false, Reg::X1, Reg::X1, shift);
+                                if op == BinaryOp::Rem {
+                                    fx.asm.lsl_imm(false, Reg::X2, Reg::X1, shift);
+                                    fx.asm.sub(false, Reg::X1, Reg::X0, Reg::X2);
+                                }
+                            }
+                            SignedDivMagic::Pow2Neg { shift } => {
+                                fx.asm.asr_imm(false, Reg::X1, Reg::X0, 31);
+                                fx.asm.lsr_imm(false, Reg::X1, Reg::X1, 32 - shift);
+                                fx.asm.add(false, Reg::X1, Reg::X0, Reg::X1);
+                                fx.asm.asr_imm(false, Reg::X1, Reg::X1, shift);
+                                if op == BinaryOp::Div {
+                                    fx.asm.neg(false, Reg::X1, Reg::X1);
+                                } else {
+                                    fx.asm.lsl_imm(false, Reg::X2, Reg::X1, shift);
+                                    fx.asm.sub(false, Reg::X1, Reg::X0, Reg::X2);
+                                }
+                            }
+                            SignedDivMagic::Magic {
+                                multiplier,
+                                shift,
+                                add_dividend,
+                                sub_dividend,
+                            } => {
+                                fx.asm.mov_imm32(Reg::X1, multiplier as u32);
+                                fx.asm.smull(Reg::X1, Reg::X0, Reg::X1);
+                                fx.asm.lsr_imm(true, Reg::X1, Reg::X1, 32);
+                                if add_dividend {
+                                    fx.asm.add(false, Reg::X1, Reg::X1, Reg::X0);
+                                }
+                                if sub_dividend {
+                                    fx.asm.sub(false, Reg::X1, Reg::X1, Reg::X0);
+                                }
+                                if shift > 0 {
+                                    fx.asm.asr_imm(false, Reg::X1, Reg::X1, shift);
+                                }
+                                fx.asm.lsr_imm(false, Reg::X2, Reg::X1, 31);
+                                fx.asm.add(false, Reg::X1, Reg::X1, Reg::X2);
+                                if op == BinaryOp::Rem {
+                                    fx.asm.mov_imm32(Reg::X2, divisor as u32);
+                                    fx.asm.msub(false, Reg::X1, Reg::X1, Reg::X2, Reg::X0);
+                                }
+                            }
+                        }
+                        store_gpr(fx.asm, d, Reg::X1, la);
+                        return;
+                    }
+                }
                 load_gpr(fx.asm, Reg::X0, sa, la);
                 load_gpr(fx.asm, Reg::X1, sb, la);
                 if !safe {

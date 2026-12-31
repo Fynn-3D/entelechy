@@ -1,0 +1,1225 @@
+//! Architecture-independent IR analyses shared across native JIT backends
+//! (`aarch64` and `x86_64`):
+//!
+//! - Signed 32-bit constant division/remainder strength reduction (`SignedDivMagic`
+//!   via Granlund–Montgomery / *Hacker's Delight* magic multipliers and signed
+//!   power-of-two bias shifts);
+//! - Row-invariant LICM analysis (`pure_row_inv_functions`, `collect_row_invariant`)
+//!   for hoisting `y`/`z`-only scanline computations above the horizontal `x` loop;
+//! - Lane-uniform value propagation (`collect_uniform_vals`) across 4-wide SPMD quads;
+//! - Common IR walks (`collect_types`, `collect_constants`, `collect_called_fns`,
+//!   `find_divergent_wide_loop`).
+
+use std::collections::{HashMap, HashSet};
+
+use entelechy_abi::{Encoding, Type};
+use entelechy_ir::{BinaryOp, Block, Function, Instruction, Intrinsic, Module, Op, Step, UnaryOp};
+
+use crate::layout::{self, holds_wide};
+
+// -----------------------------------------------------------------------------
+// Signed 32-Bit Constant Division / Remainder Strength Reduction
+// -----------------------------------------------------------------------------
+
+/// Strength-reduced recipe for truncating signed 32-bit `n / d` and `n % d`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignedDivMagic {
+    /// `d = 2^shift` (`1 <= shift <= 30`):
+    /// `bias = (n >> 31) >>> (32 - shift)`, `q = (n + bias) >> shift`.
+    Pow2Pos { shift: u32 },
+    /// `d = -(2^shift)` (`1 <= shift <= 30`):
+    /// compute `q_pos` for `2^shift`, then `q = -q_pos`.
+    Pow2Neg { shift: u32 },
+    /// General non-power-of-2 constant (`|d| >= 3`):
+    /// - `q = mulhs(n, multiplier)` (`high 32 bits of (n as i64) * (multiplier as i64)`)
+    /// - if `add_dividend`: `q = q.wrapping_add(n)` (for `d > 0` with `m < 0`)
+    /// - if `sub_dividend`: `q = q.wrapping_sub(n)` (for `d < 0` with `m > 0`)
+    /// - `q = q >> shift` (arithmetic right shift)
+    /// - `q = q.wrapping_add((q as u32 >> 31) as i32)`
+    Magic {
+        multiplier: i32,
+        shift: u32,
+        add_dividend: bool,
+        sub_dividend: bool,
+    },
+}
+
+/// Computes the exact Granlund–Montgomery / *Hacker's Delight* (Ch. 10)
+/// strength-reduction recipe for signed 32-bit division by constant `d`.
+///
+/// Returns `None` for `d == 0`, `1`, `-1`, or `i32::MIN` (which are either
+/// trivial or need special overflow handling).
+pub(crate) fn signed_div_magic(d: i32) -> Option<SignedDivMagic> {
+    if matches!(d, 0 | 1 | -1 | i32::MIN) {
+        return None;
+    }
+    let ad = d.unsigned_abs();
+    if ad.is_power_of_two() {
+        let shift = ad.trailing_zeros();
+        return Some(if d > 0 {
+            SignedDivMagic::Pow2Pos { shift }
+        } else {
+            SignedDivMagic::Pow2Neg { shift }
+        });
+    }
+
+    // *Hacker's Delight* 2nd ed., Fig. 10-1 (`magic(int d)`).
+    let two31: u32 = 0x8000_0000;
+    let t = two31.wrapping_add((d as u32) >> 31);
+    let anc = t.wrapping_sub(1).wrapping_sub(t % ad);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / anc;
+    let mut r1 = two31.wrapping_sub(q1.wrapping_mul(anc));
+    let mut q2 = two31 / ad;
+    let mut r2 = two31.wrapping_sub(q2.wrapping_mul(ad));
+
+    loop {
+        p += 1;
+        q1 = q1.wrapping_shl(1);
+        r1 = r1.wrapping_shl(1);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_shl(1);
+        r2 = r2.wrapping_shl(1);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad.wrapping_sub(r2);
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+
+    let mut mag = q2.wrapping_add(1) as i32;
+    if d < 0 {
+        mag = mag.wrapping_neg();
+    }
+    let shift = p - 32;
+    let add_dividend = d > 0 && mag < 0;
+    let sub_dividend = d < 0 && mag > 0;
+    Some(SignedDivMagic::Magic {
+        multiplier: mag,
+        shift,
+        add_dividend,
+        sub_dividend,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Row-Invariant LICM & Uniform Value Analysis
+// -----------------------------------------------------------------------------
+
+/// Row-invariant values safe to evaluate once per scanline before a `Map`
+/// kernel's horizontal `x` loop.
+pub(crate) struct RowInvariantPlan {
+    /// Top-level instruction `ValueId`s hoisted above the `x` loop.
+    pub(crate) hoisted: HashSet<u32>,
+    /// `Op::Extract(coord/icoord, 1 | 2)` ids mapped to `(axis 1|2, is_int)`.
+    pub(crate) coord_yz: HashMap<u32, (u32, bool)>,
+}
+
+/// Returns whether `inst` cannot trap or fail at runtime given `safety` and
+/// path-insensitive global interval proofs.
+fn op_is_fault_free(
+    inst: &Instruction,
+    types: &[Type],
+    safety: &entelechy_ir::proof::FunctionSafety,
+    global_safe_arith: &HashSet<u32>,
+    global_safe_div: &HashSet<u32>,
+) -> bool {
+    match &inst.op {
+        Op::Unary(UnaryOp::Neg, a) => {
+            !types[a.0 as usize].is_int_kind()
+                || safety.no_overflow_int.contains(&inst.id)
+                || global_safe_arith.contains(&inst.id.0)
+        }
+        Op::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, a, b) => {
+            let int_like = types[a.0 as usize].is_int_kind() || types[b.0 as usize].is_int_kind();
+            !int_like
+                || safety.no_overflow_int.contains(&inst.id)
+                || global_safe_arith.contains(&inst.id.0)
+        }
+        Op::Binary(BinaryOp::Div | BinaryOp::Rem, a, b) => {
+            let int_like = types[a.0 as usize].is_int_kind() || types[b.0 as usize].is_int_kind();
+            !int_like
+                || safety.safe_div_rem.contains(&inst.id)
+                || global_safe_div.contains(&inst.id.0)
+        }
+        Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => {
+            safety.safe_div_rem.contains(&inst.id)
+        }
+        _ => true,
+    }
+}
+
+/// Identifies helper functions that are pure, fault-free, and independent of `x`
+/// (safe to hoist above `Map`'s horizontal loop and to propagate `uniform`).
+pub(crate) fn pure_row_inv_functions(
+    module: &Module,
+    safety: &entelechy_ir::proof::SafetyFacts,
+) -> Vec<bool> {
+    fn body_pure(
+        body: &[Instruction],
+        types: &[Type],
+        fn_safety: &entelechy_ir::proof::FunctionSafety,
+        global_safe_arith: &HashSet<u32>,
+        global_safe_div: &HashSet<u32>,
+        pure_fns: &[bool],
+    ) -> bool {
+        for inst in body {
+            if !op_is_fault_free(inst, types, fn_safety, global_safe_arith, global_safe_div) {
+                return false;
+            }
+            match &inst.op {
+                Op::Coord
+                | Op::Element
+                | Op::Sample(_)
+                | Op::Part { at: None, .. }
+                | Op::Lane
+                | Op::Carried
+                | Op::Index
+                | Op::Put(..)
+                | Op::Emit(_)
+                | Op::Spend(_)
+                | Op::Look
+                | Op::Exchange(..)
+                | Op::Loop { .. }
+                | Op::Each { .. }
+                | Op::Lanes { .. } => return false,
+                Op::Call(callee, _) => {
+                    if !pure_fns.get(*callee as usize).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                op => {
+                    if !op.blocks().iter().all(|b| {
+                        body_pure(
+                            &b.body,
+                            types,
+                            fn_safety,
+                            global_safe_arith,
+                            global_safe_div,
+                            pure_fns,
+                        )
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    let mut pure = Vec::with_capacity(module.functions.len());
+    for (idx, func) in module.functions.iter().enumerate() {
+        let mut types = vec![Type::Float; func.slot_count()];
+        collect_types(&func.body, &mut types);
+        let (ga, gd) = collect_global_safe_ints(module, func, &types);
+        let ok = body_pure(&func.body, &types, &safety.functions[idx], &ga, &gd, &pure);
+        pure.push(ok);
+    }
+    pure
+}
+
+/// Computes top-level row-invariant instructions of a `Map` entry function that
+/// are safe to evaluate once per scanline before the horizontal `x` loop.
+pub(crate) fn collect_row_invariant(
+    module: &Module,
+    func: &Function,
+    safety: &entelechy_ir::proof::FunctionSafety,
+    global_safe_arith: &HashSet<u32>,
+    global_safe_div: &HashSet<u32>,
+    pure_fns: &[bool],
+    types: &[Type],
+) -> RowInvariantPlan {
+    // Cap hoisted footprint so scanline hoisting never inflates stack frames.
+    const MAX_INST_WORDS: usize = 16;
+    const MAX_TOTAL_WORDS: usize = 96;
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_ok(
+        block: &Block,
+        known: &HashSet<u32>,
+        types: &[Type],
+        safety: &entelechy_ir::proof::FunctionSafety,
+        global_safe_arith: &HashSet<u32>,
+        global_safe_div: &HashSet<u32>,
+        pure_fns: &[bool],
+    ) -> bool {
+        let mut local = known.clone();
+        for inst in &block.body {
+            if !inst_ok(
+                inst,
+                &local,
+                types,
+                safety,
+                global_safe_arith,
+                global_safe_div,
+                pure_fns,
+            ) {
+                return false;
+            }
+            local.insert(inst.id.0);
+        }
+        local.contains(&block.result.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inst_ok(
+        inst: &Instruction,
+        known: &HashSet<u32>,
+        types: &[Type],
+        safety: &entelechy_ir::proof::FunctionSafety,
+        global_safe_arith: &HashSet<u32>,
+        global_safe_div: &HashSet<u32>,
+        pure_fns: &[bool],
+    ) -> bool {
+        if !op_is_fault_free(inst, types, safety, global_safe_arith, global_safe_div) {
+            return false;
+        }
+        match &inst.op {
+            Op::Coord
+            | Op::Element
+            | Op::Sample(_)
+            | Op::Part { at: None, .. }
+            | Op::Lane
+            | Op::Carried
+            | Op::Index
+            | Op::Put(..)
+            | Op::Emit(_)
+            | Op::Spend(_)
+            | Op::Look
+            | Op::Exchange(..)
+            | Op::Loop { .. }
+            | Op::Each { .. }
+            | Op::Lanes { .. } => false,
+            Op::Call(callee, args) => {
+                pure_fns.get(*callee as usize).copied().unwrap_or(false)
+                    && args.iter().all(|a| known.contains(&a.0))
+            }
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                known.contains(&condition.0)
+                    && block_ok(
+                        then,
+                        known,
+                        types,
+                        safety,
+                        global_safe_arith,
+                        global_safe_div,
+                        pure_fns,
+                    )
+                    && block_ok(
+                        otherwise,
+                        known,
+                        types,
+                        safety,
+                        global_safe_arith,
+                        global_safe_div,
+                        pure_fns,
+                    )
+            }
+            Op::Match {
+                scrutinee,
+                arms,
+                otherwise,
+            } => {
+                known.contains(&scrutinee.0)
+                    && arms.iter().all(|(_, b)| {
+                        block_ok(
+                            b,
+                            known,
+                            types,
+                            safety,
+                            global_safe_arith,
+                            global_safe_div,
+                            pure_fns,
+                        )
+                    })
+                    && block_ok(
+                        otherwise,
+                        known,
+                        types,
+                        safety,
+                        global_safe_arith,
+                        global_safe_div,
+                        pure_fns,
+                    )
+            }
+            op => {
+                let mut all_known = true;
+                op.for_each_operand(|v| {
+                    if !known.contains(&v.0) {
+                        all_known = false;
+                    }
+                });
+                all_known
+            }
+        }
+    }
+
+    let mut coord_ids = HashSet::new();
+    let mut icoord_ids = HashSet::new();
+    let mut hoisted = HashSet::new();
+    let mut coord_yz = HashMap::new();
+    let mut total_words = 0usize;
+
+    for inst in &func.body {
+        let id = inst.id.0;
+        if matches!(inst.op, Op::Coord) {
+            coord_ids.insert(id);
+            continue;
+        }
+        if let Op::Intrinsic(Intrinsic::ToInt, args) = &inst.op
+            && args.len() == 1
+            && coord_ids.contains(&args[0].0)
+        {
+            icoord_ids.insert(id);
+            continue;
+        }
+        if let Op::Extract(src, field @ (1 | 2)) = inst.op
+            && (coord_ids.contains(&src.0) || icoord_ids.contains(&src.0))
+            && total_words < MAX_TOTAL_WORDS
+        {
+            hoisted.insert(id);
+            coord_yz.insert(id, (field, icoord_ids.contains(&src.0)));
+            total_words += 1;
+            continue;
+        }
+        let nwords = layout::lanes(module, inst.ty).len();
+        if nwords > MAX_INST_WORDS || total_words + nwords > MAX_TOTAL_WORDS {
+            continue;
+        }
+        if inst_ok(
+            inst,
+            &hoisted,
+            types,
+            safety,
+            global_safe_arith,
+            global_safe_div,
+            pure_fns,
+        ) {
+            hoisted.insert(id);
+            // Constants cost zero stack/register space (`VLoc::Const32`).
+            if !matches!(inst.op, Op::Const(_)) {
+                total_words += nwords;
+            }
+        }
+    }
+
+    RowInvariantPlan { hoisted, coord_yz }
+}
+
+/// Computes which SSA values are guaranteed lane-invariant (identical across all
+/// 4 horizontal lanes in a quad) so uniform `Op::At` and integer `Div`/`Rem`
+/// execute once in scalar + broadcast instead of 4× per quad.
+pub(crate) fn collect_uniform_vals(
+    body: &[Instruction],
+    is_helper: bool,
+    pure_fns: &[bool],
+    uniform: &mut [bool],
+) {
+    let mut coord_like = vec![false; uniform.len()];
+    fn walk(
+        body: &[Instruction],
+        is_helper: bool,
+        pure_fns: &[bool],
+        uniform: &mut [bool],
+        coord_like: &mut [bool],
+        loop_uniform: &mut Vec<bool>,
+    ) {
+        for inst in body {
+            let id = inst.id.0 as usize;
+            if !is_helper {
+                match &inst.op {
+                    Op::Coord => coord_like[id] = true,
+                    Op::Intrinsic(Intrinsic::ToInt, args)
+                        if args.len() == 1 && coord_like[args[0].0 as usize] =>
+                    {
+                        coord_like[id] = true;
+                    }
+                    _ => {}
+                }
+            }
+            let u = match &inst.op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Domain
+                | Op::Time
+                | Op::Rate
+                | Op::Queued
+                | Op::Pointer
+                | Op::Wheel
+                | Op::Pads
+                | Op::Window
+                | Op::Scale
+                | Op::Count(_)
+                | Op::Size(_)
+                | Op::Index => true,
+                Op::Extract(a, comp) if !is_helper && coord_like[a.0 as usize] && *comp >= 1 => {
+                    true
+                }
+                Op::Unary(_, a) | Op::Extract(a, _) | Op::At(_, a) => uniform[a.0 as usize],
+                Op::Part {
+                    at: Some(a), path, ..
+                } => {
+                    uniform[a.0 as usize]
+                        && path.iter().all(|s| match s {
+                            Step::Field(_) => true,
+                            Step::Index(i) => uniform[i.0 as usize],
+                        })
+                }
+                Op::Binary(_, a, b) => uniform[a.0 as usize] && uniform[b.0 as usize],
+                Op::Construct(parts) | Op::Intrinsic(_, parts) => {
+                    parts.iter().all(|p| uniform[p.0 as usize])
+                }
+                Op::Call(callee, args) => {
+                    pure_fns.get(*callee as usize).copied().unwrap_or(false)
+                        && args.iter().all(|p| uniform[p.0 as usize])
+                }
+                Op::Carried => loop_uniform.last().copied().unwrap_or(false),
+                _ => false,
+            };
+            uniform[id] = u;
+            match &inst.op {
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    walk(
+                        &then.body,
+                        is_helper,
+                        pure_fns,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    walk(
+                        &otherwise.body,
+                        is_helper,
+                        pure_fns,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    uniform[id] = uniform[condition.0 as usize]
+                        && uniform[then.result.0 as usize]
+                        && uniform[otherwise.result.0 as usize];
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    let mut all_u = uniform[scrutinee.0 as usize];
+                    for (_, arm) in arms {
+                        walk(
+                            &arm.body,
+                            is_helper,
+                            pure_fns,
+                            uniform,
+                            coord_like,
+                            loop_uniform,
+                        );
+                        all_u &= uniform[arm.result.0 as usize];
+                    }
+                    walk(
+                        &otherwise.body,
+                        is_helper,
+                        pure_fns,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    all_u &= uniform[otherwise.result.0 as usize];
+                    uniform[id] = all_u;
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    let b_u = bound.is_none_or(|b| uniform[b.0 as usize]);
+                    let i_u = uniform[init.0 as usize];
+                    // Speculate uniform carried if init/bound are uniform, then verify!
+                    loop_uniform.push(b_u && i_u);
+                    if let Some(ub) = until {
+                        walk(
+                            &ub.body,
+                            is_helper,
+                            pure_fns,
+                            uniform,
+                            coord_like,
+                            loop_uniform,
+                        );
+                    }
+                    walk(
+                        &body.body,
+                        is_helper,
+                        pure_fns,
+                        uniform,
+                        coord_like,
+                        loop_uniform,
+                    );
+                    let u_u = until
+                        .as_ref()
+                        .is_none_or(|ub| uniform[ub.result.0 as usize]);
+                    let body_u = uniform[body.result.0 as usize];
+                    loop_uniform.pop();
+                    if !(b_u && i_u && u_u && body_u) {
+                        // Re-walk conservatively with non-uniform carried if body diverged.
+                        loop_uniform.push(false);
+                        if let Some(ub) = until {
+                            walk(
+                                &ub.body,
+                                is_helper,
+                                pure_fns,
+                                uniform,
+                                coord_like,
+                                loop_uniform,
+                            );
+                        }
+                        walk(
+                            &body.body,
+                            is_helper,
+                            pure_fns,
+                            uniform,
+                            coord_like,
+                            loop_uniform,
+                        );
+                        loop_uniform.pop();
+                        uniform[id] = false;
+                    } else {
+                        uniform[id] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut loop_uniform = Vec::new();
+    walk(
+        body,
+        is_helper,
+        pure_fns,
+        uniform,
+        &mut coord_like,
+        &mut loop_uniform,
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Shared IR Queries
+// -----------------------------------------------------------------------------
+
+#[inline]
+pub(crate) fn can_inline_linear_2d(
+    enc: Encoding,
+    pos_ty: Type,
+    result_ty: Type,
+    words: usize,
+) -> bool {
+    enc != Encoding::F16
+        && pos_ty == Type::Vec2
+        && result_ty.is_float_kind()
+        && (1..=4).contains(&words)
+}
+
+#[inline]
+pub(crate) fn port_encoding(module: &Module, input: u32) -> Encoding {
+    module.manifest.inputs[input as usize]
+        .ty
+        .schema
+        .uniform_encoding()
+        .unwrap_or(Encoding::Word)
+}
+
+pub(crate) fn collect_types(body: &[Instruction], types: &mut [Type]) {
+    for inst in body {
+        types[inst.id.0 as usize] = inst.ty;
+        inst.op.for_each_block(|b| collect_types(&b.body, types));
+    }
+}
+
+pub(crate) fn collect_constants(
+    module: &Module,
+    body: &[Instruction],
+    types: &[Type],
+    out: &mut HashMap<u32, Vec<u32>>,
+) {
+    for inst in body {
+        if !holds_wide(module, inst.ty) {
+            let words = match &inst.op {
+                Op::Const(v) => Some(v.words()),
+                Op::Construct(parts) => {
+                    let float_vec = inst.ty.components().is_some();
+                    let mut acc = Vec::new();
+                    let mut ok = true;
+                    for p in parts {
+                        let Some(pw) = out.get(&p.0) else {
+                            ok = false;
+                            break;
+                        };
+                        if float_vec {
+                            match types[p.0 as usize] {
+                                Type::Float => acc.extend_from_slice(pw),
+                                Type::Int | Type::Bool => {
+                                    acc.push(((pw[0] as i32) as f32).to_bits());
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            acc.extend_from_slice(pw);
+                        }
+                    }
+                    ok.then_some(acc)
+                }
+                _ => None,
+            };
+            if let Some(w) = words {
+                out.insert(inst.id.0, w);
+            }
+        }
+        inst.op
+            .for_each_block(|b| collect_constants(module, &b.body, types, out));
+    }
+}
+
+pub(crate) fn collect_called_fns(module: &Module, body: &[Instruction], out: &mut HashSet<usize>) {
+    for inst in body {
+        if let Op::Call(callee, _) = &inst.op {
+            let idx = *callee as usize;
+            if out.insert(idx) {
+                collect_called_fns(module, &module.functions[idx].body, out);
+            }
+        }
+        inst.op
+            .for_each_block(|b| collect_called_fns(module, &b.body, out));
+    }
+}
+
+pub(crate) fn find_divergent_wide_loop(
+    module: &Module,
+    body: &[Instruction],
+) -> Option<(u32, usize)> {
+    for inst in body {
+        if let Op::Loop {
+            count,
+            until: Some(_),
+            ..
+        } = &inst.op
+            && *count >= 64
+        {
+            let words = layout::lanes(module, inst.ty).len();
+            if words >= 8 {
+                return Some((*count, words));
+            }
+        }
+        for block in inst.op.blocks() {
+            if let Some(hit) = find_divergent_wide_loop(module, &block.body) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Path-Insensitive Global Integer Interval Prover (Sound Under Predication)
+// -----------------------------------------------------------------------------
+
+/// Derives `ValueId`s whose 32-bit integer arithmetic (`+`, `-`, `*`, unary `-`,
+/// `/`, `%`) is **globally** incapable of overflowing or dividing by zero for
+/// ALL possible inputs on ALL lanes — even inactive lanes inside predicated
+/// `if` / `match` / `until` loops!
+///
+/// Never uses branch conditions, so every proved `ValueId` is 100% sound under
+/// arbitrary 4-wide SPMD predication.
+pub(crate) fn collect_global_safe_ints(
+    module: &Module,
+    func: &Function,
+    types: &[Type],
+) -> (HashSet<u32>, HashSet<u32>) {
+    // Precompute exact constant return values for zero-arg / constant-returning helpers
+    // (such as `b_oam() -> 0x0800`, `b_scan() -> ...`).
+    let mut fn_const_int: Vec<Option<i64>> = Vec::with_capacity(module.functions.len());
+    for f in &module.functions {
+        let val = if f.results.len() == 1 && f.result_type() == Type::Int {
+            let mut local_c: HashMap<u32, i64> = HashMap::new();
+            for inst in &f.body {
+                if let Op::Const(v) = &inst.op
+                    && inst.ty == Type::Int
+                {
+                    local_c.insert(inst.id.0, i64::from(v.words()[0] as i32));
+                }
+            }
+            local_c.get(&f.results[0].0).copied()
+        } else {
+            None
+        };
+        fn_const_int.push(val);
+    }
+
+    let mut bounds: HashMap<u32, (i64, i64)> = HashMap::new();
+    let mut safe_arith = HashSet::new();
+    let mut safe_div = HashSet::new();
+
+    const I32_LO: i64 = i32::MIN as i64;
+    const I32_HI: i64 = i32::MAX as i64;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        body: &[Instruction],
+        types: &[Type],
+        fn_const_int: &[Option<i64>],
+        loop_counts: &mut Vec<u32>,
+        bounds: &mut HashMap<u32, (i64, i64)>,
+        safe_arith: &mut HashSet<u32>,
+        safe_div: &mut HashSet<u32>,
+    ) {
+        for inst in body {
+            let id = inst.id.0;
+            let ty = inst.ty;
+            match &inst.op {
+                Op::Const(v) if ty == Type::Int => {
+                    let c = i64::from(v.words()[0] as i32);
+                    bounds.insert(id, (c, c));
+                }
+                Op::Const(v) if ty == Type::Bool => {
+                    let c = i64::from(u32::from(v.words()[0] != 0));
+                    bounds.insert(id, (c, c));
+                }
+                Op::Index => {
+                    if let Some(&cnt) = loop_counts.last() {
+                        let hi = i64::from(cnt.saturating_sub(1));
+                        bounds.insert(id, (0, hi));
+                    }
+                }
+                Op::Call(callee, _) => {
+                    if let Some(c) = fn_const_int.get(*callee as usize).copied().flatten() {
+                        bounds.insert(id, (c, c));
+                    }
+                }
+                Op::Unary(UnaryOp::Neg, a) if types[a.0 as usize] == Type::Int => {
+                    if let Some(&(lo, hi)) = bounds.get(&a.0) {
+                        let nlo = -hi;
+                        let nhi = -lo;
+                        if nlo >= I32_LO && nhi <= I32_HI {
+                            safe_arith.insert(id);
+                            bounds.insert(id, (nlo, nhi));
+                        }
+                    }
+                }
+                Op::Binary(op, a, b)
+                    if types[a.0 as usize] == Type::Int && types[b.0 as usize] == Type::Int =>
+                {
+                    let ba = bounds.get(&a.0).copied();
+                    let bb = bounds.get(&b.0).copied();
+                    match op {
+                        BinaryOp::BitAnd => {
+                            let mask_hi = match (ba, bb) {
+                                (Some((0, ha)), Some((0, hb))) => Some(ha.min(hb)),
+                                (Some((0, ha)), _) => Some(ha),
+                                (_, Some((0, hb))) => Some(hb),
+                                (Some((la, ha)), _) if la >= 0 => Some(ha),
+                                (_, Some((lb, hb))) if lb >= 0 => Some(hb),
+                                _ => None,
+                            };
+                            if let Some(hi) = mask_hi {
+                                bounds.insert(id, (0, hi));
+                            }
+                        }
+                        BinaryOp::BitOr | BinaryOp::BitXor => {
+                            if let (Some((la, ha)), Some((lb, hb))) = (ba, bb)
+                                && la >= 0
+                                && lb >= 0
+                            {
+                                let max_v = ha.max(hb) as u64;
+                                let hi = if max_v == 0 {
+                                    0
+                                } else {
+                                    ((1u64 << (64 - max_v.leading_zeros())) - 1) as i64
+                                };
+                                bounds.insert(id, (0, hi.min(I32_HI)));
+                            }
+                        }
+                        BinaryOp::Ushr => {
+                            if let Some((lb, hb)) = bb
+                                && lb == hb
+                                && (1..=31).contains(&lb)
+                            {
+                                let s = lb as u32;
+                                let hi = ((1u64 << (32 - s)) - 1) as i64;
+                                let lo = if let Some((la, ha)) = ba
+                                    && la >= 0
+                                {
+                                    let _ = ha;
+                                    (la as u32 >> s) as i64
+                                } else {
+                                    0
+                                };
+                                let real_hi = if let Some((la, ha)) = ba
+                                    && la >= 0
+                                {
+                                    (ha as u32 >> s) as i64
+                                } else {
+                                    hi
+                                };
+                                bounds.insert(id, (lo, real_hi));
+                            }
+                        }
+                        BinaryOp::Shr => {
+                            if let Some((lb, hb)) = bb
+                                && lb == hb
+                                && (0..=31).contains(&lb)
+                            {
+                                let s = lb as u32;
+                                let (la, ha) = ba.unwrap_or((I32_LO, I32_HI));
+                                bounds.insert(id, (la >> s, ha >> s));
+                            }
+                        }
+                        BinaryOp::Shl => {
+                            if let (Some((la, ha)), Some((lb, hb))) = (ba, bb)
+                                && lb == hb
+                                && (0..=30).contains(&lb)
+                            {
+                                let s = lb as u32;
+                                let nlo = la << s;
+                                let nhi = ha << s;
+                                if nlo >= I32_LO && nhi <= I32_HI {
+                                    bounds.insert(id, (nlo, nhi));
+                                }
+                            }
+                        }
+                        BinaryOp::Add => {
+                            if let (Some((la, ha)), Some((lb, hb))) = (ba, bb) {
+                                let nlo = la + lb;
+                                let nhi = ha + hb;
+                                if nlo >= I32_LO && nhi <= I32_HI {
+                                    safe_arith.insert(id);
+                                    bounds.insert(id, (nlo, nhi));
+                                }
+                            }
+                        }
+                        BinaryOp::Sub => {
+                            if let (Some((la, ha)), Some((lb, hb))) = (ba, bb) {
+                                let nlo = la - hb;
+                                let nhi = ha - lb;
+                                if nlo >= I32_LO && nhi <= I32_HI {
+                                    safe_arith.insert(id);
+                                    bounds.insert(id, (nlo, nhi));
+                                }
+                            }
+                        }
+                        BinaryOp::Mul => {
+                            if let (Some((la, ha)), Some((lb, hb))) = (ba, bb) {
+                                let p1 = la.saturating_mul(lb);
+                                let p2 = la.saturating_mul(hb);
+                                let p3 = ha.saturating_mul(lb);
+                                let p4 = ha.saturating_mul(hb);
+                                let nlo = p1.min(p2).min(p3).min(p4);
+                                let nhi = p1.max(p2).max(p3).max(p4);
+                                if nlo >= I32_LO && nhi <= I32_HI {
+                                    safe_arith.insert(id);
+                                    bounds.insert(id, (nlo, nhi));
+                                }
+                            }
+                        }
+                        BinaryOp::Div | BinaryOp::Rem => {
+                            if let Some((lb, hb)) = bb
+                                && (lb >= 1 || hb <= -2 || (lb == hb && lb != 0 && lb != -1))
+                            {
+                                // Divisor can never be 0 or -1 -> strictly fault-free!
+                                safe_div.insert(id);
+                                if lb == hb && lb > 0 {
+                                    if *op == BinaryOp::Rem {
+                                        let lo = if ba.is_some_and(|(la, _)| la >= 0) {
+                                            0
+                                        } else {
+                                            -(lb - 1)
+                                        };
+                                        bounds.insert(id, (lo, lb - 1));
+                                    } else {
+                                        let (la, ha) = ba.unwrap_or((I32_LO, I32_HI));
+                                        bounds.insert(id, (la / lb, ha / lb));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Op::Intrinsic(Intrinsic::Clamp, args) if ty == Type::Int && args.len() == 3 => {
+                    if let (Some((lo, _)), Some((_, hi))) = (
+                        bounds.get(&args[1].0).copied(),
+                        bounds.get(&args[2].0).copied(),
+                    ) && lo <= hi
+                    {
+                        bounds.insert(id, (lo, hi));
+                    }
+                }
+                Op::Intrinsic(Intrinsic::Min, args) if ty == Type::Int && args.len() == 2 => {
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        bounds.get(&args[0].0).copied(),
+                        bounds.get(&args[1].0).copied(),
+                    ) {
+                        bounds.insert(id, (la.min(lb), ha.min(hb)));
+                    }
+                }
+                Op::Intrinsic(Intrinsic::Max, args) if ty == Type::Int && args.len() == 2 => {
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        bounds.get(&args[0].0).copied(),
+                        bounds.get(&args[1].0).copied(),
+                    ) {
+                        bounds.insert(id, (la.max(lb), ha.max(hb)));
+                    }
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    walk(
+                        &then.body,
+                        types,
+                        fn_const_int,
+                        loop_counts,
+                        bounds,
+                        safe_arith,
+                        safe_div,
+                    );
+                    walk(
+                        &otherwise.body,
+                        types,
+                        fn_const_int,
+                        loop_counts,
+                        bounds,
+                        safe_arith,
+                        safe_div,
+                    );
+                    if ty == Type::Int
+                        && let (Some((l1, h1)), Some((l2, h2))) = (
+                            bounds.get(&then.result.0).copied(),
+                            bounds.get(&otherwise.result.0).copied(),
+                        )
+                    {
+                        bounds.insert(id, (l1.min(l2), h1.max(h2)));
+                    }
+                }
+                Op::Match {
+                    arms, otherwise, ..
+                } => {
+                    for (_, arm) in arms {
+                        walk(
+                            &arm.body,
+                            types,
+                            fn_const_int,
+                            loop_counts,
+                            bounds,
+                            safe_arith,
+                            safe_div,
+                        );
+                    }
+                    walk(
+                        &otherwise.body,
+                        types,
+                        fn_const_int,
+                        loop_counts,
+                        bounds,
+                        safe_arith,
+                        safe_div,
+                    );
+                    if ty == Type::Int
+                        && let Some((mut lo, mut hi)) = bounds.get(&otherwise.result.0).copied()
+                    {
+                        let mut ok = true;
+                        for (_, arm) in arms {
+                            if let Some((la, ha)) = bounds.get(&arm.result.0).copied() {
+                                lo = lo.min(la);
+                                hi = hi.max(ha);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            bounds.insert(id, (lo, hi));
+                        }
+                    }
+                }
+                Op::Loop {
+                    count, until, body, ..
+                } => {
+                    loop_counts.push(*count);
+                    if let Some(u) = until {
+                        walk(
+                            &u.body,
+                            types,
+                            fn_const_int,
+                            loop_counts,
+                            bounds,
+                            safe_arith,
+                            safe_div,
+                        );
+                    }
+                    walk(
+                        &body.body,
+                        types,
+                        fn_const_int,
+                        loop_counts,
+                        bounds,
+                        safe_arith,
+                        safe_div,
+                    );
+                    loop_counts.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut loop_counts = Vec::new();
+    walk(
+        &func.body,
+        types,
+        &fn_const_int,
+        &mut loop_counts,
+        &mut bounds,
+        &mut safe_arith,
+        &mut safe_div,
+    );
+    (safe_arith, safe_div)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_magic(n: i32, recipe: SignedDivMagic) -> i32 {
+        match recipe {
+            SignedDivMagic::Pow2Pos { shift } => {
+                let bias = ((n >> 31) as u32) >> (32 - shift);
+                (n.wrapping_add(bias as i32)) >> shift
+            }
+            SignedDivMagic::Pow2Neg { shift } => {
+                let bias = ((n >> 31) as u32) >> (32 - shift);
+                let q = (n.wrapping_add(bias as i32)) >> shift;
+                q.wrapping_neg()
+            }
+            SignedDivMagic::Magic {
+                multiplier,
+                shift,
+                add_dividend,
+                sub_dividend,
+            } => {
+                let prod = (i64::from(n)) * (i64::from(multiplier));
+                let mut q = (prod >> 32) as i32;
+                if add_dividend {
+                    q = q.wrapping_add(n);
+                }
+                if sub_dividend {
+                    q = q.wrapping_sub(n);
+                }
+                if shift > 0 {
+                    q >>= shift;
+                }
+                q.wrapping_add(((q as u32) >> 31) as i32)
+            }
+        }
+    }
+
+    #[test]
+    fn signed_div_magic_matches_exact_i32_division_and_remainder() {
+        let divisors = [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            12,
+            15,
+            16,
+            24,
+            32,
+            60,
+            100,
+            240,
+            255,
+            256,
+            480,
+            512,
+            1000,
+            65535,
+            65536,
+            1_000_000,
+            i32::MAX,
+            -2,
+            -3,
+            -4,
+            -5,
+            -7,
+            -10,
+            -16,
+            -240,
+            -480,
+            -512,
+            -1000,
+            -i32::MAX,
+        ];
+        let mut dividends = vec![
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN + 2,
+            -1_000_000,
+            -65537,
+            -65536,
+            -481,
+            -480,
+            -479,
+            -241,
+            -240,
+            -239,
+            i32::MAX - 2,
+            i32::MAX - 1,
+            i32::MAX,
+            1_000_000,
+            65535,
+            65536,
+            479,
+            480,
+            481,
+            239,
+            240,
+            241,
+        ];
+        for v in -128..=128 {
+            dividends.push(v);
+        }
+
+        for d in divisors {
+            let recipe = signed_div_magic(d).expect("valid divisor");
+            for &n in &dividends {
+                let q = eval_magic(n, recipe);
+                let exp_q = n / d;
+                assert_eq!(q, exp_q, "n={n} d={d} recipe={recipe:?}");
+                let r = n.wrapping_sub(q.wrapping_mul(d));
+                let exp_r = n % d;
+                assert_eq!(r, exp_r, "rem n={n} d={d} recipe={recipe:?}");
+            }
+        }
+    }
+}

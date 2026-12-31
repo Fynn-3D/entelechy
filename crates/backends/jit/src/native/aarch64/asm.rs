@@ -1690,6 +1690,13 @@ impl Asm {
         self.emit(0x4F00_0400 | (immh_immb << 16) | (vn.idx() << 5) | vd.idx());
     }
 
+    /// `SHL Vd.4S, Vn.4S, #shift` (`0 <= shift <= 31`).
+    #[inline]
+    pub(crate) fn vshl_imm_4s(&mut self, vd: VReg, vn: VReg, shift: u32) {
+        debug_assert!(shift < 32);
+        self.emit(0x4F20_5400 | (shift << 16) | (vn.idx() << 5) | vd.idx());
+    }
+
     /// `UMAXV Sd, Vn.4S` (horizontal unsigned max — nonzero iff any lane nonzero).
     #[inline]
     pub(crate) fn vumaxv_4s(&mut self, vd: VReg, vn: VReg) {
@@ -1806,6 +1813,7 @@ mod tests {
         a.vuzp1_4s(VReg::V0, VReg::V1, VReg::V2);
         a.vuzp2_4s(VReg::V0, VReg::V1, VReg::V2);
         a.vsshr_imm_4s(VReg::V0, VReg::V1, 31);
+        a.vshl_imm_4s(VReg::V0, VReg::V1, 9);
 
         assert_eq!(
             words(a),
@@ -1849,6 +1857,7 @@ mod tests {
                 0x4E82_1820,
                 0x4E82_5820,
                 0x4F21_0420,
+                0x4F29_5420,
             ]
         );
     }
