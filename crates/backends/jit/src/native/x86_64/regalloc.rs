@@ -864,6 +864,37 @@ pub(crate) fn allocate(
         for res in &function.results {
             walk.use_val(*res, 0, 0);
         }
+        // Leading `Op::Arg` instructions may be bound simultaneously in the
+        // helper prologue (`direct_arg_id`). Pin their live intervals to start
+        // at entry (`pos = 0`) and span the entire leading `Op::Arg` prefix so
+        // unused or early-dying argument lanes never alias another argument's
+        // prologue destination register.
+        let mut prefix_end = 0u32;
+        for inst in &function.body {
+            if matches!(inst.op, Op::Arg(_)) {
+                let d = def_pos[inst.id.0 as usize];
+                if d != u32::MAX {
+                    prefix_end = prefix_end.max(d);
+                }
+            } else {
+                break;
+            }
+        }
+        if prefix_end > 0 {
+            for inst in &function.body {
+                if matches!(inst.op, Op::Arg(_)) {
+                    let id = inst.id.0 as usize;
+                    if def_pos[id] != u32::MAX {
+                        def_pos[id] = 0;
+                        for lu in &mut last_use[id] {
+                            *lu = (*lu).max(prefix_end);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     let mut local_bytes = target.outgoing_arg_bytes();
@@ -1361,6 +1392,13 @@ pub(crate) fn store_fpr(asm: &mut Asm, dst: Loc, src: Xmm, lane: Lane) {
 /// never in `HELPER_ARG_GPRS`, and disjoint from `read_gpr`/`load_fpr`'s `R11`
 /// and `read_fpr`'s `XMM14`).
 pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
+    debug_assert!(
+        moves
+            .iter()
+            .enumerate()
+            .all(|(i, (d, _, _))| { moves[i + 1..].iter().all(|(other_d, _, _)| other_d != d) }),
+        "parallel move list contains duplicate destination: {moves:?}"
+    );
     let mut pending: Vec<(Loc, Loc, Lane)> =
         moves.iter().copied().filter(|(d, s, _)| d != s).collect();
 
@@ -1378,7 +1416,11 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
                 store_gpr(asm, d, gr, lane);
             }
         } else {
-            let (_, s0, lane0) = pending[0];
+            let cyc_idx = pending
+                .iter()
+                .position(|(_, s, _)| pending.iter().any(|(d, _, _)| d == s))
+                .expect("cycle in parallel moves must contain a written source");
+            let (_, s0, lane0) = pending[cyc_idx];
             if lane0.is_float() {
                 load_fpr(asm, Xmm::XMM15, s0, lane0);
                 for (_, s, _) in &mut pending {

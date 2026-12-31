@@ -829,6 +829,7 @@ fn compile_function(
                 }
             }
             direct_arg_id = vec![None; function.args.len()];
+            let mut used_direct_locs: Vec<Loc> = Vec::new();
             let mut next_g = 2u8;
             let mut next_f = 0u8;
             for (arg_idx, &arg_ty) in function.args.iter().enumerate() {
@@ -850,7 +851,13 @@ fn compile_function(
                 if all_in_regs
                     && let Some(inst_id) = prefix_arg_id[arg_idx]
                     && !plan.aliased[inst_id as usize]
+                    && plan.values[inst_id as usize].iter().all(|&(loc, _)| {
+                        !matches!(loc, Loc::Const32(_)) && !used_direct_locs.contains(&loc)
+                    })
                 {
+                    for &(loc, _) in &plan.values[inst_id as usize] {
+                        used_direct_locs.push(loc);
+                    }
                     direct_arg_id[arg_idx] = Some(inst_id);
                     direct_args.insert(inst_id);
                     arg_locs.push(Vec::new());

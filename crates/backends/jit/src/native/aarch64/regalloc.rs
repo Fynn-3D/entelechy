@@ -829,6 +829,37 @@ pub(crate) fn allocate(
         for res in &function.results {
             walker.use_val(*res, 0, 0);
         }
+        // Leading `Op::Arg` instructions may be bound simultaneously in the
+        // helper prologue (`direct_arg_id`). Pin their live intervals to start
+        // at entry (`pos = 0`) and span the entire leading `Op::Arg` prefix so
+        // unused or early-dying argument lanes never alias another argument's
+        // prologue destination register.
+        let mut prefix_end = 0u32;
+        for inst in &function.body {
+            if matches!(inst.op, Op::Arg(_)) {
+                let d = def_pos[inst.id.0 as usize];
+                if d != u32::MAX {
+                    prefix_end = prefix_end.max(d);
+                }
+            } else {
+                break;
+            }
+        }
+        if prefix_end > 0 {
+            for inst in &function.body {
+                if matches!(inst.op, Op::Arg(_)) {
+                    let id = inst.id.0 as usize;
+                    if def_pos[id] != u32::MAX {
+                        def_pos[id] = 0;
+                        for lu in &mut last_use[id] {
+                            *lu = (*lu).max(prefix_end);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     let clobbers_in = |start: u32, end: u32| -> ClobberMask {
@@ -1516,6 +1547,13 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
             Loc::Gpr(Reg::X0) | Loc::Gpr(Reg::X1) | Loc::Fpr(VReg::V30) | Loc::Fpr(VReg::V31)
         )
     }));
+    debug_assert!(
+        moves
+            .iter()
+            .enumerate()
+            .all(|(i, (d, _, _))| { moves[i + 1..].iter().all(|(other_d, _, _)| other_d != d) }),
+        "parallel move list contains duplicate destination: {moves:?}"
+    );
     let mut pending: Vec<(Loc, Loc, Lane)> = moves
         .iter()
         .copied()
@@ -1532,8 +1570,14 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
             emit_one_move(asm, dst, src, lane);
             continue;
         }
-        // All remaining moves form one or more cycles: break one cycle via scratch.
-        let (dst, src, lane) = pending.pop().unwrap();
+        // All remaining moves form one or more cycles: pick a move whose `src`
+        // is itself written by a pending move so saving `src` into scratch
+        // strictly frees that destination on the very next iteration.
+        let cyc_idx = pending
+            .iter()
+            .position(|(_, src, _)| pending.iter().any(|(d, _, _)| d == src))
+            .expect("cycle in parallel moves must contain a written source");
+        let (dst, src, lane) = pending.swap_remove(cyc_idx);
         let scratch = if lane.is_float() {
             Loc::Fpr(VReg::V31)
         } else {

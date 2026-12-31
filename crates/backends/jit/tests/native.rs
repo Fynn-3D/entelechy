@@ -1853,3 +1853,103 @@ fn native_avx2_8wide_and_loop_promotion_torture_match_cpu() {
         );
     }
 }
+
+#[test]
+fn native_unused_and_permuted_helper_args_never_alias_or_hang() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let module = compile(
+        "kernel test.unused_helper_args@1 {
+            requires { field.read; field.write; }
+            input seed: Rows<Int>;
+            output out: Rows<Vec4>;
+            // Leading and middle arguments deliberately unused (and partial Vec4 lanes
+            // unused) to lock direct-arg live-interval pinning and cycle-safe prologue
+            // `emit_parallel_moves` across both AArch64 and x86-64.
+            fn helper(
+                dead_f0: Float,
+                f1: Float,
+                dead_f2: Float,
+                v3: Vec4,
+                f7: Float,
+                dead_i0: Int,
+                i1: Int,
+                dead_i2: Int,
+                i3: Int,
+                i4: Int
+            ) -> Vec4 {
+                let acc = loop 6 with s = vec4(f7, v3.z, f1, float(i4)) {
+                    let k = float(index() + i1);
+                    let m = sin(s.x * 0.25 + k * 0.1) + cos(s.y * 0.5);
+                    vec4(
+                        s.y + m * 0.3 + float(i3) * 0.01,
+                        s.z - f1 * 0.125 + v3.x * 0.2,
+                        s.x * 0.9 + f7 * 0.15,
+                        s.w + float(i4 - i1) * 0.05
+                    )
+                };
+                return acc;
+            }
+            scan over seed with cur = vec4(0.0, 0.0, 0.0, 0.0) {
+                let x = at(seed, index());
+                let fx = float(x);
+                let a = helper(
+                    fx * 10.0,
+                    fx * 0.5 + 1.0,
+                    fx * 20.0,
+                    vec4(fx + 0.1, fx + 0.2, fx + 0.3, fx + 0.4),
+                    fx * 0.25 - 0.75,
+                    x * 100,
+                    x + 3,
+                    x * 200,
+                    x * 5 - 1,
+                    x + 11
+                );
+                let b = helper(
+                    a.w,
+                    a.z,
+                    a.y,
+                    vec4(a.x, a.w, a.y, a.z),
+                    a.x - 0.5,
+                    x + 7,
+                    x - 2,
+                    x + 9,
+                    x * 3,
+                    x + 19
+                );
+                return cur + a + b;
+            }
+        }",
+    )
+    .expect("compile unused helper args");
+    let prep = native.prepare(&module).expect("prepare");
+    let mut host = Host::new(1 << 20);
+    let h_seed = host
+        .adopt(
+            entelechy_abi::FieldData::from_storage(
+                entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                Domain::Rows(4),
+                vec![1u32, 3u32, 5u32, 7u32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let inv = Invocation {
+        inputs: vec![h_seed],
+        params: vec![],
+        context: entelechy_abi::Context::default(),
+        domain: Domain::Rows(4),
+    };
+    let nw = {
+        let mut scope = Scope::new(&mut host, all());
+        let o = native
+            .execute(prep.as_ref(), &module, &inv, &mut scope)
+            .unwrap();
+        host.data(o[0]).unwrap().storage().to_vec()
+    };
+    let cw = {
+        let mut scope = Scope::new(&mut host, all());
+        let o = CpuBackend.execute(&module, &inv, &mut scope).unwrap();
+        host.data(o[0]).unwrap().storage().to_vec()
+    };
+    assert_eq!(nw, cw, "unused/permuted helper args mismatch");
+}
