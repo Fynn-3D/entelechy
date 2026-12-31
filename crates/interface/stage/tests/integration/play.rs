@@ -538,3 +538,53 @@ output view <- pic.result;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pausing truly freezes stateful `<~` scenes (stopping ticks and state
+/// mutations), `step(1)` advances by exactly one tick and freezes again, and
+/// `pause(false)` resumes live ticks cleanly.
+#[test]
+fn pause_freezes_stateful_ticks_and_step_advances_one_tick() {
+    let dir = scratch("pause_stateful");
+    let mut session = open(&dir);
+    set_now(1.0);
+    let mut play = Play::new(now);
+
+    // Frame 1 & Frame 2 advance stateful `count` (`<~`).
+    shown(&mut play, &mut session);
+    shown(&mut play, &mut session);
+    assert_eq!(session.eval_frames(), 2);
+
+    // Pause: subsequent frames MUST NOT evaluate or advance `eval_frames`.
+    play.pause(true);
+    set_now(5.0);
+    let f_frozen1 = shown(&mut play, &mut session);
+    let f_frozen2 = shown(&mut play, &mut session);
+    assert_eq!(session.eval_frames(), 2, "paused frames must not tick");
+    assert!(f_frozen1.report.executed.is_empty());
+    assert!(f_frozen2.report.committed.is_empty());
+    assert!(play.resting(), "paused stateful scene rests at 0 Hz");
+
+    // Single-step advances by exactly 1 tick, then freezes again.
+    play.step(1);
+    let f_step = shown(&mut play, &mut session);
+    assert_eq!(
+        session.eval_frames(),
+        3,
+        "step(1) advances exactly one tick"
+    );
+    assert!(!f_step.report.committed.is_empty());
+    let f_after = shown(&mut play, &mut session);
+    assert_eq!(
+        session.eval_frames(),
+        3,
+        "freezes immediately after single step"
+    );
+    assert!(f_after.report.executed.is_empty());
+
+    // Resuming runs live ticks again.
+    play.pause(false);
+    shown(&mut play, &mut session);
+    assert_eq!(session.eval_frames(), 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

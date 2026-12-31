@@ -354,6 +354,25 @@ impl PointerLook {
     }
 }
 
+/// Deterministic fingerprint of current parameter overrides so a paused scene
+/// re-evaluates once whenever a param changes (including on bundled `.entc`
+/// capsules whose document revision stays 0).
+fn params_digest(params: &std::collections::BTreeMap<String, entelechy_graph::Value>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (k, v) in params {
+        for b in k.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let s = v.to_string();
+        for b in s.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 /// The pixel the first row of a hotspot output names, as two numbers
 /// ([`Session::hotspot_of`]).
 fn hotspot_in(data: &entelechy_kernel::FieldData) -> Option<[f32; 2]> {
@@ -461,6 +480,16 @@ pub struct Play {
     visual_seq: u64,
     /// Short cause of the latest [`Self::visual_seq`] increment.
     visual_reason: &'static str,
+    /// Set by [`Self::step`] so a paused scene evaluates exactly one stepped
+    /// frame before freezing again.
+    step_pending: bool,
+    /// Signature `(revision, params_digest, window_bits, scale_bits)` of the
+    /// latest evaluated frame so paused scenes stay truly frozen until stepped,
+    /// mutated, or resized.
+    last_eval_sig: Option<(u64, u64, [u32; 2], u32)>,
+    /// Base scene picture produced by the latest evaluated frame (before any
+    /// `F6` / Studio preview-node override).
+    last_eval_picture: Option<Handle>,
 }
 
 /// How long a pad button's release waits, in seconds: a press within it
@@ -521,6 +550,9 @@ impl Play {
             keep_clocked: false,
             visual_seq: 0,
             visual_reason: "init",
+            step_pending: false,
+            last_eval_sig: None,
+            last_eval_picture: None,
         }
     }
 
@@ -604,10 +636,11 @@ impl Play {
         self.held.is_some()
     }
 
-    /// Holds the scene's time still, or lets it run on from where it was
-    /// held. Frames go on while it is held: what the scene draws from its
-    /// time stands still, and it still takes the person's input; a scene
-    /// that steps every frame without reading its time steps on.
+    /// Holds the scene frozen at its current state and time, or resumes live
+    /// evaluation from where it was held. While paused, stateful `<~` ticks and
+    /// GPU re-evaluations stop until resumed, single-stepped ([`Self::step`]),
+    /// mutated (`param`/`compose`/`reset`), or resized; preview-node overrides
+    /// still switch cached outputs without stepping state.
     pub fn pause(&mut self, paused: bool) {
         self.resting = false;
         let now = (self.clock)();
@@ -615,12 +648,15 @@ impl Play {
             (true, None) => {
                 let at = self.time();
                 self.held = Some(at);
+                self.step_pending = false;
                 self.said.push(format!("paused at {at:.3} s"));
                 self.attention.on_pause(true, now);
             }
             (false, Some(at)) => {
                 self.began = now - at;
                 self.held = None;
+                self.step_pending = false;
+                self.stats.reset_interval();
                 self.said.push(format!("playing on from {at:.3} s"));
                 self.attention.on_pause(false, now);
             }
@@ -629,11 +665,13 @@ impl Play {
     }
 
     /// Moves the held time `frames` steps of [`STEP`] (back when below
-    /// zero, never before the start), pausing first if it was running.
+    /// zero, never before the start), pausing first if it was running, and
+    /// schedules one stepped evaluation.
     pub fn step(&mut self, frames: i32) {
         self.resting = false;
         let at = (self.time() + f64::from(frames) * STEP).max(0.0);
         self.held = Some(at);
+        self.step_pending = true;
         self.said.push(format!("paused at {at:.3} s"));
     }
 
@@ -1392,6 +1430,64 @@ impl Play {
             Replayed::Frame(context) => Some(*context),
             Replayed::Not => None,
         };
+        let eval_sig = (
+            session.position().0,
+            params_digest(session.params()),
+            [view.window[0].to_bits(), view.window[1].to_bits()],
+            view.scale.to_bits(),
+        );
+        if replayed.is_none()
+            && self.paused()
+            && !self.step_pending
+            && self.shown
+            && self.last_eval_sig == Some(eval_sig)
+            && let Some(last_report) = session.last_report().cloned()
+            && let Some(frozen_base) = self.last_eval_picture
+        {
+            self.settle_pad();
+            let context = self.context(view);
+            self.typing.clear();
+            self.input.wheel = [0.0, 0.0];
+            self.pressed.clear();
+            for held in std::mem::take(&mut self.late) {
+                self.set(held, false);
+            }
+            let preview_port = self
+                .preview
+                .as_ref()
+                .map(|node| preview_port(session, node));
+            if let (Some(node), Some(port)) = (&self.preview, &preview_port) {
+                let _ = session.warm(node, port);
+            }
+            let picture = self
+                .preview
+                .as_ref()
+                .zip(preview_port.as_deref())
+                .and_then(|(node, port)| session.cached(node, port))
+                .unwrap_or(frozen_base);
+            let frame_index = session.eval_frames();
+            self.attention
+                .sync_frame(frame_index, view.window, view.scale, self.shown_size);
+            let mark_alive =
+                self.refresh_overlay(session, &last_report, picture, &context, view, begun);
+            self.status = "paused".into();
+            self.resting = !self.hud
+                && !mark_alive
+                && !self.replaying()
+                && self
+                    .stage_card
+                    .as_ref()
+                    .is_none_or(|c| c.progress.is_none());
+            let mut frozen_report = last_report;
+            frozen_report.executed.clear();
+            frozen_report.committed.clear();
+            frozen_report.pending.clear();
+            return Frame::Shown(Box::new(Shown {
+                report: frozen_report,
+                picture,
+                sound: None,
+            }));
+        }
         self.stats.begin(begun);
         self.settle_pad();
         let mut context = replayed.unwrap_or_else(|| self.context(view));
@@ -1434,53 +1530,23 @@ impl Play {
                 if let (Some(node), Some(port)) = (&self.preview, &preview_port) {
                     let _ = session.warm(node, port);
                 }
+                let base_picture = displayed(session, &report);
                 let picture = self
                     .preview
                     .as_ref()
                     .zip(preview_port.as_deref())
                     .and_then(|(node, port)| session.cached(node, port))
-                    .unwrap_or_else(|| displayed(session, &report));
+                    .unwrap_or(base_picture);
                 let sound = sound(session, &report);
                 self.fault_place = None;
+                self.step_pending = false;
+                self.last_eval_sig = Some(eval_sig);
+                self.last_eval_picture = Some(base_picture);
                 let frame_index = session.eval_frames();
                 self.attention
                     .sync_frame(frame_index, view.window, view.scale, self.shown_size);
-                let mark_alive = self.attention.expire_mark(begun);
-                if self.hud {
-                    self.update_hud_panel(session, &report, picture, &context);
-                } else if let Some(card) = &self.stage_card {
-                    self.panel_cache = None;
-                    self.panel = Some(hud::stage_card(card, view.scale.round().max(1.0) as u32));
-                } else if mark_alive
-                    && let Some(active) =
-                        self.attention
-                            .active_mark(&self.placement, self.shown_size, begun)
-                    && let Some(label) = self.attention.mark(begun).and_then(|m| m.label.as_deref())
-                {
-                    let scale = view.scale.round().max(1.0) as u32;
-                    let pill = hud::attention_pill(label, scale, (0, 0));
-                    let win_w = view.window[0].max(1.0) as u32;
-                    let win_h = view.window[1].max(1.0) as u32;
-                    let gap = (active.radius + 8.0 * scale as f32).round() as i32;
-                    let right_x = active.x.round() as i32 + gap;
-                    let px = if right_x + pill.width as i32 <= win_w as i32 {
-                        right_x.max(0) as u32
-                    } else {
-                        (active.x.round() as i32 - gap - pill.width as i32)
-                            .clamp(0, win_w.saturating_sub(pill.width) as i32)
-                            as u32
-                    };
-                    let py = (active.y.round() as i32 - (pill.height as i32) / 2)
-                        .clamp(0, win_h.saturating_sub(pill.height) as i32)
-                        as u32;
-                    let mut pill = pill;
-                    pill.origin = Some((px, py));
-                    self.panel_cache = None;
-                    self.panel = Some(pill);
-                } else {
-                    self.panel_cache = None;
-                    self.panel = None;
-                }
+                let mark_alive =
+                    self.refresh_overlay(session, &report, picture, &context, view, begun);
                 // The frame's own work on the processor: all of it but its
                 // waits for the device, which are the device's time, not
                 // its. The device's own time is its clock's, read for a
@@ -1509,7 +1575,11 @@ impl Play {
                 if self.reported.worked() {
                     self.said.push("evaluating again".into());
                 }
-                self.status = "running".into();
+                self.status = if self.paused() {
+                    "paused".into()
+                } else {
+                    "running".into()
+                };
                 let first_frame = !self.shown;
                 self.shown = true;
                 let input_settled = self.pressed.is_empty()
@@ -1537,14 +1607,15 @@ impl Play {
                         .stage_card
                         .as_ref()
                         .is_none_or(|c| c.progress.is_none())
-                    && sound.is_none()
-                    && self.pointer_behind.is_none()
-                    && input_settled
-                    && clock_settled
-                    && session.is_quiescent()
-                    && report.executed.is_empty()
-                    && report.committed.is_empty()
-                    && report.pending.is_empty();
+                    && (self.paused()
+                        || (sound.is_none()
+                            && self.pointer_behind.is_none()
+                            && input_settled
+                            && clock_settled
+                            && session.is_quiescent()
+                            && report.executed.is_empty()
+                            && report.committed.is_empty()
+                            && report.pending.is_empty()));
                 Frame::Shown(Box::new(Shown {
                     report,
                     picture,
@@ -1569,6 +1640,52 @@ impl Play {
                 Frame::Failed
             }
         }
+    }
+
+    fn refresh_overlay(
+        &mut self,
+        session: &mut Session,
+        report: &entelechy_graph::Report,
+        picture: Handle,
+        context: &Context,
+        view: View,
+        begun: f64,
+    ) -> bool {
+        let mark_alive = self.attention.expire_mark(begun);
+        if self.hud {
+            self.update_hud_panel(session, report, picture, context);
+        } else if let Some(card) = &self.stage_card {
+            self.panel_cache = None;
+            self.panel = Some(hud::stage_card(card, view.scale.round().max(1.0) as u32));
+        } else if mark_alive
+            && let Some(active) =
+                self.attention
+                    .active_mark(&self.placement, self.shown_size, begun)
+            && let Some(label) = self.attention.mark(begun).and_then(|m| m.label.as_deref())
+        {
+            let scale = view.scale.round().max(1.0) as u32;
+            let pill = hud::attention_pill(label, scale, (0, 0));
+            let win_w = view.window[0].max(1.0) as u32;
+            let win_h = view.window[1].max(1.0) as u32;
+            let gap = (active.radius + 8.0 * scale as f32).round() as i32;
+            let right_x = active.x.round() as i32 + gap;
+            let px = if right_x + pill.width as i32 <= win_w as i32 {
+                right_x.max(0) as u32
+            } else {
+                (active.x.round() as i32 - gap - pill.width as i32)
+                    .clamp(0, win_w.saturating_sub(pill.width) as i32) as u32
+            };
+            let py = (active.y.round() as i32 - (pill.height as i32) / 2)
+                .clamp(0, win_h.saturating_sub(pill.height) as i32) as u32;
+            let mut pill = pill;
+            pill.origin = Some((px, py));
+            self.panel_cache = None;
+            self.panel = Some(pill);
+        } else {
+            self.panel_cache = None;
+            self.panel = None;
+        }
+        mark_alive
     }
 
     /// Confirms the frame in flight before something other than the next

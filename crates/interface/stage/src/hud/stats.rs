@@ -119,6 +119,12 @@ impl Stats {
         }
     }
 
+    /// Drops the previous frame-start anchor so resuming after a long pause
+    /// does not fold the paused wall-clock gap into the smoothed FPS interval.
+    pub fn reset_interval(&mut self) {
+        self.last_start = None;
+    }
+
     /// Records a frame's processor time and the device's busy time on the
     /// latest frame it has done.
     pub fn record(&mut self, cpu: Duration, gpu: Option<Duration>) {
