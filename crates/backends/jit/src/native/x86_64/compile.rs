@@ -23,7 +23,10 @@ use crate::frame;
 use crate::layout::{
     self, Lane, byte_offsets, byte_size, const_match_table, field_offset, holds_wide,
 };
-use crate::native::analysis::collect_types;
+use crate::native::analysis::{
+    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, collect_types,
+    pure_row_inv_functions, scalar_if_is_select_safe,
+};
 use crate::native::mem::CodeArena;
 use crate::offsets;
 
@@ -198,6 +201,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.functions.push(stats.frame_bytes);
         elided_checks += stats.elided_checks;
@@ -212,6 +216,25 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
     } else {
         FnKind::Map
     };
+    let entry_row_inv = if module.manifest.mode == Mode::Map {
+        let mut entry_types = vec![Type::Float; module.entry.slot_count()];
+        collect_types(&module.entry.body, &mut entry_types);
+        let (ga, gd) = collect_global_safe_ints(module, &module.entry, &entry_types);
+        let pure_fns = pure_row_inv_functions(module, &safety);
+        let plan = collect_row_invariant(
+            module,
+            &module.entry,
+            &safety.entry,
+            &ga,
+            &gd,
+            &pure_fns,
+            &entry_types,
+            256,
+        );
+        (!plan.hoisted.is_empty()).then_some(plan)
+    } else {
+        None
+    };
     let entry_stats = compile_function(
         module,
         &module.entry,
@@ -222,6 +245,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         &fn_reg_return,
         &fn_uses_work,
         max_stride,
+        entry_row_inv.as_ref(),
     )?;
     measured.entry = entry_stats.frame_bytes;
     elided_checks += entry_stats.elided_checks;
@@ -243,6 +267,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.init = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -268,6 +293,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.merge = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -325,8 +351,9 @@ fn compile_function(
     fn_reg_return: &[bool],
     fn_uses_work: &[bool],
     max_stride: usize,
+    row_inv: Option<&RowInvariantPlan>,
 ) -> Result<FnStats, String> {
-    let mut plan = regalloc::allocate(module, function);
+    let mut plan = regalloc::allocate(module, function, row_inv);
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
@@ -562,7 +589,9 @@ fn compile_function(
     match kind {
         FnKind::Map => {
             let (x0_off, x_off, y_off, z_off, count_off, taken_off) = map_slots.unwrap();
-            fx.emit_map_entry(function, x0_off, x_off, y_off, z_off, count_off, taken_off);
+            fx.emit_map_entry(
+                function, x0_off, x_off, y_off, z_off, count_off, taken_off, row_inv,
+            );
         }
         FnKind::Scan => {
             let (idx_off, zero_off, carried_locs) = scan_slots.unwrap();
@@ -822,6 +851,7 @@ impl Fx<'_> {
         z_off: i32,
         count_off: i32,
         taken_off: i32,
+        row_inv: Option<&RowInvariantPlan>,
     ) {
         if cfg!(target_os = "windows") {
             // RCX=ctx (already in R12), EDX=x0, R8D=y, R9D=z, [RBP+48]=count, [RBP+56]=out0.
@@ -861,6 +891,29 @@ impl Fx<'_> {
             z_off,
         });
 
+        // Row-invariant LICM preamble: evaluate y/z/param/state-only ops ONCE per scanline!
+        if !is_group && let Some(ri) = row_inv {
+            for inst in &function.body {
+                if !ri.hoisted.contains(&inst.id.0) {
+                    continue;
+                }
+                if let Some(&(axis, is_int)) = ri.coord_yz.get(&inst.id.0) {
+                    let (d_loc, d_lane) = self.plan.values[inst.id.0 as usize][0];
+                    let src_off = if axis == 1 { y_off } else { z_off };
+                    self.asm.mov_rm(false, Reg::RAX, Reg::RSP, src_off);
+                    if is_int {
+                        store_gpr(self.asm, d_loc, Reg::RAX, d_lane);
+                    } else {
+                        self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                        self.asm.cvtsi2ss(true, Xmm::XMM14, Reg::RAX);
+                        regalloc::store_fpr(self.asm, d_loc, Xmm::XMM14, d_lane);
+                    }
+                } else {
+                    self.emit_inst(inst);
+                }
+            }
+        }
+
         let loop_hdr = self.asm.label();
         self.asm.bind(loop_hdr);
 
@@ -880,7 +933,15 @@ impl Fx<'_> {
             self.emit_open_lanes(group);
         }
 
-        self.emit_block(&function.body);
+        if !is_group && let Some(ri) = row_inv {
+            for inst in &function.body {
+                if !ri.hoisted.contains(&inst.id.0) {
+                    self.emit_inst(inst);
+                }
+            }
+        } else {
+            self.emit_block(&function.body);
+        }
 
         let out_bytes = self.store_results_to_out(&function.results, Reg::R15);
 
@@ -1388,6 +1449,37 @@ impl Fx<'_> {
                 otherwise,
             } => {
                 let (c_loc, c_lane) = self.plan.values[condition.0 as usize][0];
+                if dst_locs.len() <= 4
+                    && scalar_if_is_select_safe(&then.body, &otherwise.body, &self.types, false)
+                {
+                    self.emit_block(&then.body);
+                    self.emit_block(&otherwise.body);
+                    let tr = self.plan.values[then.result.0 as usize].clone();
+                    let er = self.plan.values[otherwise.result.0 as usize].clone();
+                    load_gpr(self.asm, Reg::RDX, c_loc, c_lane);
+                    let has_float = dst_locs.iter().any(|&(_, l)| l.is_float());
+                    if has_float {
+                        self.asm.mov_rr(false, Reg::RAX, Reg::RDX);
+                        self.asm.neg(false, Reg::RAX);
+                        self.asm.movd_xmm_r(Xmm::XMM0, Reg::RAX);
+                        self.asm.pshufd(Xmm::XMM0, Xmm::XMM0, 0x00);
+                    }
+                    for (k, &(d, lane)) in dst_locs.iter().enumerate() {
+                        if lane.is_float() {
+                            load_fpr(self.asm, Xmm::XMM14, er[k].0, lane);
+                            load_fpr(self.asm, Xmm::XMM15, tr[k].0, lane);
+                            self.asm.blendvps(Xmm::XMM14, Xmm::XMM15);
+                            regalloc::store_fpr(self.asm, d, Xmm::XMM14, lane);
+                        } else {
+                            load_gpr(self.asm, Reg::RAX, er[k].0, lane);
+                            load_gpr(self.asm, Reg::RCX, tr[k].0, lane);
+                            self.asm.test_rr(false, Reg::RDX, Reg::RDX);
+                            self.asm.cmov(lane.is_wide(), Cc::Ne, Reg::RAX, Reg::RCX);
+                            store_gpr(self.asm, d, Reg::RAX, lane);
+                        }
+                    }
+                    return;
+                }
                 let rc = regalloc::read_gpr(self.asm, c_loc, c_lane, Reg::RAX);
                 let else_lbl = self.asm.label();
                 let join_lbl = self.asm.label();

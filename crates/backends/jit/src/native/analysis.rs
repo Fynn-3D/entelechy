@@ -226,6 +226,7 @@ pub(crate) fn pure_row_inv_functions(
 
 /// Computes top-level row-invariant instructions of a `Map` entry function that
 /// are safe to evaluate once per scanline before the horizontal `x` loop.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_row_invariant(
     module: &Module,
     func: &Function,
@@ -234,10 +235,10 @@ pub(crate) fn collect_row_invariant(
     global_safe_div: &HashSet<u32>,
     pure_fns: &[bool],
     types: &[Type],
+    max_total_words: usize,
 ) -> RowInvariantPlan {
     // Cap hoisted footprint so scanline hoisting never inflates stack frames.
-    const MAX_INST_WORDS: usize = 16;
-    const MAX_TOTAL_WORDS: usize = 96;
+    const MAX_INST_WORDS: usize = 48;
 
     #[allow(clippy::too_many_arguments)]
     fn block_ok(
@@ -385,7 +386,7 @@ pub(crate) fn collect_row_invariant(
         }
         if let Op::Extract(src, field @ (1 | 2)) = inst.op
             && (coord_ids.contains(&src.0) || icoord_ids.contains(&src.0))
-            && total_words < MAX_TOTAL_WORDS
+            && total_words < max_total_words
         {
             hoisted.insert(id);
             coord_yz.insert(id, (field, icoord_ids.contains(&src.0)));
@@ -393,7 +394,7 @@ pub(crate) fn collect_row_invariant(
             continue;
         }
         let nwords = layout::lanes(module, inst.ty).len();
-        if nwords > MAX_INST_WORDS || total_words + nwords > MAX_TOTAL_WORDS {
+        if nwords > MAX_INST_WORDS || total_words + nwords > max_total_words {
             continue;
         }
         if inst_ok(
@@ -455,6 +456,7 @@ pub(crate) fn collect_uniform_vals(
                 | Op::Rate
                 | Op::Queued
                 | Op::Pointer
+                | Op::PointerDown
                 | Op::Wheel
                 | Op::Pads
                 | Op::Window
@@ -465,7 +467,13 @@ pub(crate) fn collect_uniform_vals(
                 Op::Extract(a, comp) if !is_helper && coord_like[a.0 as usize] && *comp >= 1 => {
                     true
                 }
-                Op::Unary(_, a) | Op::Extract(a, _) | Op::At(_, a) => uniform[a.0 as usize],
+                Op::Unary(_, a)
+                | Op::Extract(a, _)
+                | Op::At(_, a)
+                | Op::Key(a)
+                | Op::Button(a)
+                | Op::Typed(a)
+                | Op::Stick(a) => uniform[a.0 as usize],
                 Op::Part {
                     at: Some(a), path, ..
                 } => {
@@ -475,7 +483,9 @@ pub(crate) fn collect_uniform_vals(
                             Step::Index(i) => uniform[i.0 as usize],
                         })
                 }
-                Op::Binary(_, a, b) => uniform[a.0 as usize] && uniform[b.0 as usize],
+                Op::Binary(_, a, b) | Op::Subscript(a, b) => {
+                    uniform[a.0 as usize] && uniform[b.0 as usize]
+                }
                 Op::Construct(parts) | Op::Intrinsic(_, parts) => {
                     parts.iter().all(|p| uniform[p.0 as usize])
                 }
@@ -615,6 +625,252 @@ pub(crate) fn collect_uniform_vals(
         &mut coord_like,
         &mut loop_uniform,
     );
+}
+
+/// Identifies 2D affine stencil coordinates of the form `coord() + vec2(dx, dy)`
+/// (or `coord() - vec2(dx, dy)`, or `vec2(coord().x + dx, coord().y + dy)`)
+/// with exact small integer offsets `dx, dy` in `-1024..=1024`.
+///
+/// Lets 4-wide SIMD backends lower stencil `Op::At(input, addr)` directly to
+/// contiguous `LD1/2/4` (`MOVUPS` + transpose) with a single unsigned bounds
+/// check, eliminating per-sample float `floor`, clamping, and index multiplies.
+pub(crate) fn collect_stencil_2d(body: &[Instruction]) -> HashMap<u32, (i32, i32)> {
+    #[inline]
+    fn exact_i32_offset(f: f32) -> Option<i32> {
+        if f.is_finite() && f.fract() == 0.0 && (-1024.0..=1024.0).contains(&f) {
+            Some(f as i32)
+        } else {
+            None
+        }
+    }
+
+    let mut const_f: HashMap<u32, i32> = HashMap::new();
+    let mut const_v2: HashMap<u32, (i32, i32)> = HashMap::new();
+    let mut cx_off: HashMap<u32, i32> = HashMap::new();
+    let mut cy_off: HashMap<u32, i32> = HashMap::new();
+    let mut stencil: HashMap<u32, (i32, i32)> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        body: &[Instruction],
+        const_f: &mut HashMap<u32, i32>,
+        const_v2: &mut HashMap<u32, (i32, i32)>,
+        cx_off: &mut HashMap<u32, i32>,
+        cy_off: &mut HashMap<u32, i32>,
+        stencil: &mut HashMap<u32, (i32, i32)>,
+    ) {
+        for inst in body {
+            let id = inst.id.0;
+            match &inst.op {
+                Op::Coord if inst.ty == Type::Vec2 => {
+                    stencil.insert(id, (0, 0));
+                }
+                Op::Const(entelechy_ir::Value::Float(v)) => {
+                    if let Some(i) = exact_i32_offset(*v) {
+                        const_f.insert(id, i);
+                    }
+                }
+                Op::Const(entelechy_ir::Value::Vec2([dx, dy])) => {
+                    if let (Some(ix), Some(iy)) = (exact_i32_offset(*dx), exact_i32_offset(*dy)) {
+                        const_v2.insert(id, (ix, iy));
+                    }
+                }
+                Op::Extract(src, 0) => {
+                    if let Some(&(dx, _)) = stencil.get(&src.0) {
+                        cx_off.insert(id, dx);
+                    }
+                }
+                Op::Extract(src, 1) => {
+                    if let Some(&(_, dy)) = stencil.get(&src.0) {
+                        cy_off.insert(id, dy);
+                    }
+                }
+                Op::Construct(parts) if inst.ty == Type::Vec2 && parts.len() == 2 => {
+                    if let (Some(&dx), Some(&dy)) =
+                        (cx_off.get(&parts[0].0), cy_off.get(&parts[1].0))
+                    {
+                        stencil.insert(id, (dx, dy));
+                    } else if let (Some(&dx), Some(&dy)) =
+                        (const_f.get(&parts[0].0), const_f.get(&parts[1].0))
+                    {
+                        const_v2.insert(id, (dx, dy));
+                    }
+                }
+                Op::Binary(BinaryOp::Add, a, b) => {
+                    if let (Some(&(x0, y0)), Some(&(dx, dy))) =
+                        (stencil.get(&a.0), const_v2.get(&b.0))
+                    {
+                        if let (Some(nx), Some(ny)) = (x0.checked_add(dx), y0.checked_add(dy))
+                            && (-1024..=1024).contains(&nx)
+                            && (-1024..=1024).contains(&ny)
+                        {
+                            stencil.insert(id, (nx, ny));
+                        }
+                    } else if let (Some(&(dx, dy)), Some(&(x0, y0))) =
+                        (const_v2.get(&a.0), stencil.get(&b.0))
+                    {
+                        if let (Some(nx), Some(ny)) = (x0.checked_add(dx), y0.checked_add(dy))
+                            && (-1024..=1024).contains(&nx)
+                            && (-1024..=1024).contains(&ny)
+                        {
+                            stencil.insert(id, (nx, ny));
+                        }
+                    } else if let (Some(&x0), Some(&dx)) = (cx_off.get(&a.0), const_f.get(&b.0)) {
+                        if let Some(nx) = x0.checked_add(dx)
+                            && (-1024..=1024).contains(&nx)
+                        {
+                            cx_off.insert(id, nx);
+                        }
+                    } else if let (Some(&dx), Some(&x0)) = (const_f.get(&a.0), cx_off.get(&b.0)) {
+                        if let Some(nx) = x0.checked_add(dx)
+                            && (-1024..=1024).contains(&nx)
+                        {
+                            cx_off.insert(id, nx);
+                        }
+                    } else if let (Some(&y0), Some(&dy)) = (cy_off.get(&a.0), const_f.get(&b.0)) {
+                        if let Some(ny) = y0.checked_add(dy)
+                            && (-1024..=1024).contains(&ny)
+                        {
+                            cy_off.insert(id, ny);
+                        }
+                    } else if let (Some(&dy), Some(&y0)) = (const_f.get(&a.0), cy_off.get(&b.0))
+                        && let Some(ny) = y0.checked_add(dy)
+                        && (-1024..=1024).contains(&ny)
+                    {
+                        cy_off.insert(id, ny);
+                    }
+                }
+                Op::Binary(BinaryOp::Sub, a, b) => {
+                    if let (Some(&(x0, y0)), Some(&(dx, dy))) =
+                        (stencil.get(&a.0), const_v2.get(&b.0))
+                    {
+                        if let (Some(nx), Some(ny)) = (x0.checked_sub(dx), y0.checked_sub(dy))
+                            && (-1024..=1024).contains(&nx)
+                            && (-1024..=1024).contains(&ny)
+                        {
+                            stencil.insert(id, (nx, ny));
+                        }
+                    } else if let (Some(&x0), Some(&dx)) = (cx_off.get(&a.0), const_f.get(&b.0)) {
+                        if let Some(nx) = x0.checked_sub(dx)
+                            && (-1024..=1024).contains(&nx)
+                        {
+                            cx_off.insert(id, nx);
+                        }
+                    } else if let (Some(&y0), Some(&dy)) = (cy_off.get(&a.0), const_f.get(&b.0))
+                        && let Some(ny) = y0.checked_sub(dy)
+                        && (-1024..=1024).contains(&ny)
+                    {
+                        cy_off.insert(id, ny);
+                    }
+                }
+                op => {
+                    for blk in op.blocks() {
+                        walk(&blk.body, const_f, const_v2, cx_off, cy_off, stencil);
+                    }
+                }
+            }
+        }
+    }
+
+    walk(
+        body,
+        &mut const_f,
+        &mut const_v2,
+        &mut cx_off,
+        &mut cy_off,
+        &mut stencil,
+    );
+    stencil
+}
+
+/// Returns true when both branches of a scalar `Op::If` are small, pure,
+/// fault-free expressions safe to evaluate speculatively and select branchlessly.
+pub(crate) fn scalar_if_is_select_safe(
+    then_body: &[Instruction],
+    else_body: &[Instruction],
+    types: &[Type],
+    allow_fma: bool,
+) -> bool {
+    if then_body.len() + else_body.len() > 6 {
+        return false;
+    }
+    let ok = |body: &[Instruction]| -> bool {
+        body.iter().all(|inst| match &inst.op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Arg(_)
+            | Op::Construct(_)
+            | Op::Extract(..)
+            | Op::Carried
+            | Op::Index
+            | Op::Coord
+            | Op::Domain
+            | Op::Element
+            | Op::Time
+            | Op::Clock
+            | Op::Rate
+            | Op::Queued
+            | Op::Pointer
+            | Op::Wheel
+            | Op::Pads
+            | Op::Window
+            | Op::Scale
+            | Op::Count(_)
+            | Op::Size(_) => true,
+            Op::Unary(UnaryOp::Not, _) => true,
+            Op::Unary(UnaryOp::Neg, a) => !types[a.0 as usize].is_int_kind(),
+            Op::Binary(op, a, b) => {
+                let int_like =
+                    types[a.0 as usize].is_int_kind() || types[b.0 as usize].is_int_kind();
+                match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem => !int_like && *op != BinaryOp::Rem,
+                    _ => true,
+                }
+            }
+            Op::Intrinsic(intrinsic, _) => {
+                matches!(
+                    intrinsic,
+                    Intrinsic::Abs
+                        | Intrinsic::Sign
+                        | Intrinsic::Floor
+                        | Intrinsic::Ceil
+                        | Intrinsic::Round
+                        | Intrinsic::Trunc
+                        | Intrinsic::Fract
+                        | Intrinsic::Sqrt
+                        | Intrinsic::Min
+                        | Intrinsic::Max
+                        | Intrinsic::Clamp
+                        | Intrinsic::Mix
+                        | Intrinsic::Step
+                        | Intrinsic::AddWrap
+                        | Intrinsic::SubWrap
+                        | Intrinsic::MulWrap
+                        | Intrinsic::Ult
+                        | Intrinsic::ToFloat
+                        | Intrinsic::ToInt
+                        | Intrinsic::ToDouble
+                        | Intrinsic::ToLong
+                        | Intrinsic::Bits
+                        | Intrinsic::FromBits
+                        | Intrinsic::StopGrad
+                        | Intrinsic::Popcount
+                        | Intrinsic::Clz
+                        | Intrinsic::Ctz
+                        | Intrinsic::Rotl
+                        | Intrinsic::Rotr
+                        | Intrinsic::Mulhi
+                        | Intrinsic::Umulhi
+                ) || (allow_fma && *intrinsic == Intrinsic::Fma)
+            }
+            _ => false,
+        })
+    };
+    ok(then_body) && ok(else_body)
 }
 
 // -----------------------------------------------------------------------------

@@ -1697,6 +1697,54 @@ impl Asm {
         self.emit(0x4F20_5400 | (shift << 16) | (vn.idx() << 5) | vd.idx());
     }
 
+    /// `CNT Vd.16B, Vn.16B` (per-byte bit popcount).
+    #[inline]
+    pub(crate) fn vcnt_16b(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x4E20_5800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `UADDLP Vd.8H, Vn.16B` (pairwise unsigned byte -> halfword sum).
+    #[inline]
+    pub(crate) fn vuaddlp_8h(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x6E20_2800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `UADDLP Vd.4S, Vn.8H` (pairwise unsigned halfword -> word sum).
+    #[inline]
+    pub(crate) fn vuaddlp_4s(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x6E60_2800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `CLZ Vd.4S, Vn.4S` (count leading zeros in 4×32-bit lanes).
+    #[inline]
+    pub(crate) fn vclz_4s(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x6EA0_4800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `RBIT Vd.16B, Vn.16B` (reverse bits within each byte).
+    #[inline]
+    pub(crate) fn vrbit_16b(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x6E60_5800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `REV32 Vd.16B, Vn.16B` (reverse bytes within each 32-bit word).
+    #[inline]
+    pub(crate) fn vrev32_16b(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x6E20_0800 | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `UMULL Vd.2D, Vn.2S, Vm.2S` (unsigned 32×32->64 multiply of low 2 lanes).
+    #[inline]
+    pub(crate) fn vumull_2d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(0x2EA0_C000 | (vm.idx() << 16) | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `UMULL2 Vd.2D, Vn.4S, Vm.4S` (unsigned 32×32->64 multiply of high 2 lanes).
+    #[inline]
+    pub(crate) fn vumull2_2d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(0x6EA0_C000 | (vm.idx() << 16) | (vn.idx() << 5) | vd.idx());
+    }
+
     /// `UMAXV Sd, Vn.4S` (horizontal unsigned max — nonzero iff any lane nonzero).
     #[inline]
     pub(crate) fn vumaxv_4s(&mut self, vd: VReg, vn: VReg) {
@@ -1814,6 +1862,14 @@ mod tests {
         a.vuzp2_4s(VReg::V0, VReg::V1, VReg::V2);
         a.vsshr_imm_4s(VReg::V0, VReg::V1, 31);
         a.vshl_imm_4s(VReg::V0, VReg::V1, 9);
+        a.vcnt_16b(VReg::V0, VReg::V1);
+        a.vuaddlp_8h(VReg::V0, VReg::V1);
+        a.vuaddlp_4s(VReg::V0, VReg::V1);
+        a.vclz_4s(VReg::V0, VReg::V1);
+        a.vrbit_16b(VReg::V0, VReg::V1);
+        a.vrev32_16b(VReg::V0, VReg::V1);
+        a.vumull_2d(VReg::V0, VReg::V1, VReg::V2);
+        a.vumull2_2d(VReg::V0, VReg::V1, VReg::V2);
 
         assert_eq!(
             words(a),
@@ -1858,6 +1914,14 @@ mod tests {
                 0x4E82_5820,
                 0x4F21_0420,
                 0x4F29_5420,
+                0x4E20_5820,
+                0x6E20_2820,
+                0x6E60_2820,
+                0x6EA0_4820,
+                0x6E60_5820,
+                0x6E20_0820,
+                0x2EA2_C020,
+                0x6EA2_C020,
             ]
         );
     }

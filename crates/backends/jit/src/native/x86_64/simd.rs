@@ -31,8 +31,9 @@ use super::regalloc::OUTGOING_ARG_BYTES;
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::native::analysis::{
     RowInvariantPlan, SignedDivMagic, can_inline_linear_2d, collect_called_fns, collect_constants,
-    collect_global_safe_ints, collect_row_invariant, collect_types, collect_uniform_vals,
-    find_divergent_wide_loop, port_encoding, pure_row_inv_functions, signed_div_magic,
+    collect_global_safe_ints, collect_row_invariant, collect_stencil_2d, collect_types,
+    collect_uniform_vals, find_divergent_wide_loop, port_encoding, pure_row_inv_functions,
+    signed_div_magic,
 };
 use crate::offsets;
 
@@ -106,6 +107,7 @@ struct SimdView {
     last_z_off: i32,
     count_off: i32,
     row_off: i32,
+    stencil_excl_off: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,8 +121,11 @@ struct FnMeta {
     uniform: Vec<bool>,
     global_safe_arith: HashSet<u32>,
     global_safe_div: HashSet<u32>,
+    stencil_2d: HashMap<u32, (i32, i32)>,
     read_inputs: HashSet<u32>,
     const_tables: HashMap<u32, ConstMatchTable>,
+    const_arrays: HashMap<u32, Vec<u32>>,
+    max_subscript_lanes: usize,
     loop_ids: Vec<u32>,
     max_cf_depth: usize,
     has_inline_linear_2d: bool,
@@ -237,6 +242,7 @@ pub(crate) fn compile_simd_into(
         &entry_meta.global_safe_div,
         &pure_fns,
         &entry_meta.types,
+        96,
     );
 
     let mut helper_plans: Vec<Option<VRegPlan>> =
@@ -371,6 +377,7 @@ fn estimate_frame(
     bytes += (meta.max_call_arg_lanes as u32) * 16;
     bytes += (meta.max_call_ret_lanes as u32) * 16;
     bytes += (meta.max_loop_carried_lanes as u32) * 16;
+    bytes += (meta.max_subscript_lanes as u32) * 16;
     bytes += (meta.loop_ids.len() as u32) * 80;
     bytes += (meta.read_inputs.len() as u32) * 48;
     if kind == SimdFnKind::Entry {
@@ -399,14 +406,22 @@ fn analyze_function(
     let mut constants: HashMap<u32, Vec<u32>> = HashMap::new();
     collect_constants(module, &func.body, &types, &mut constants);
     let (global_safe_arith, global_safe_div) = collect_global_safe_ints(module, func, &types);
+    let stencil_2d = if is_helper {
+        HashMap::new()
+    } else {
+        collect_stencil_2d(&func.body)
+    };
 
     let mut meta = FnMeta {
         types,
         uniform,
         global_safe_arith,
         global_safe_div,
+        stencil_2d,
         read_inputs: HashSet::new(),
         const_tables: HashMap::new(),
+        const_arrays: HashMap::new(),
+        max_subscript_lanes: 0,
         loop_ids: Vec::new(),
         max_cf_depth: 0,
         has_inline_linear_2d: false,
@@ -451,6 +466,11 @@ fn check_eligible(
             | Op::Rate
             | Op::Queued
             | Op::Pointer
+            | Op::PointerDown
+            | Op::Key(_)
+            | Op::Button(_)
+            | Op::Typed(_)
+            | Op::Stick(_)
             | Op::Wheel
             | Op::Pads
             | Op::Window
@@ -461,6 +481,29 @@ fn check_eligible(
             | Op::Index
             | Op::Spend(_)
             | Op::Look => {}
+            Op::Subscript(arr, _) => {
+                let arr_ty = meta.types[arr.0 as usize];
+                if let Some(words) = constants.get(&arr.0) {
+                    if words.len() > 4096 {
+                        return Err((
+                            "simd_large_const_array",
+                            "oversized constant array uses scalar path".into(),
+                        ));
+                    }
+                    meta.const_arrays
+                        .entry(arr.0)
+                        .or_insert_with(|| words.clone());
+                } else {
+                    let total_lanes = layout::lanes(module, arr_ty).len();
+                    if total_lanes > 64 {
+                        return Err((
+                            "simd_large_array",
+                            "large dynamic array subscript uses scalar path".into(),
+                        ));
+                    }
+                    meta.max_subscript_lanes = meta.max_subscript_lanes.max(total_lanes);
+                }
+            }
             Op::Count(i) | Op::Size(i) => {
                 meta.read_inputs.insert(*i);
             }
@@ -560,6 +603,13 @@ fn check_eligible(
                 | Intrinsic::AddWrap
                 | Intrinsic::SubWrap
                 | Intrinsic::MulWrap
+                | Intrinsic::Mulhi
+                | Intrinsic::Umulhi
+                | Intrinsic::Popcount
+                | Intrinsic::Clz
+                | Intrinsic::Ctz
+                | Intrinsic::Rotl
+                | Intrinsic::Rotr
                 | Intrinsic::Ult
                 | Intrinsic::Min
                 | Intrinsic::Max
@@ -587,6 +637,13 @@ fn check_eligible(
                 | Intrinsic::Tanh
                 | Intrinsic::Pow
                 | Intrinsic::Atan2 => {}
+                Intrinsic::Udiv | Intrinsic::Urem => {
+                    if !meta.global_safe_div.contains(&inst.id.0)
+                        && (predicated || !safety.safe_div_rem.contains(&inst.id))
+                    {
+                        meta.has_trap = true;
+                    }
+                }
                 _ => {
                     return Err((
                         "simd_unsupported_intrinsic",
@@ -954,13 +1011,20 @@ fn allocate_vregs(
                 init_lanes(def_pos, last_use, lane_weight, id, nlanes, *pos, base_w);
                 return;
             }
-            Op::Unary(_, a) | Op::Extract(a, _) | Op::At(_, a) | Op::AtLinear(_, a) => {
+            Op::Unary(_, a)
+            | Op::Extract(a, _)
+            | Op::At(_, a)
+            | Op::AtLinear(_, a)
+            | Op::Key(a)
+            | Op::Button(a)
+            | Op::Typed(a)
+            | Op::Stick(a) => {
                 mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
             }
             Op::Part { at: Some(a), .. } => {
                 mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
             }
-            Op::Binary(_, a, b) => {
+            Op::Binary(_, a, b) | Op::Subscript(a, b) => {
                 mark_use(alias_of, last_use, lane_weight, *a, *pos, depth);
                 mark_use(alias_of, last_use, lane_weight, *b, *pos, depth);
             }
@@ -1198,6 +1262,10 @@ fn allocate_vregs(
         let is_ext_call = is_fallback_linear
             || matches!(
                 &inst.op,
+                Op::PointerDown | Op::Key(..) | Op::Button(..) | Op::Typed(..)
+            )
+            || matches!(
+                &inst.op,
                 Op::Intrinsic(
                     Intrinsic::Fma
                         | Intrinsic::Sin
@@ -1232,11 +1300,14 @@ fn allocate_vregs(
             ext_calls.push(*pos);
             *pos += 1;
             let multi_call = is_fallback_linear
-                || matches!(inst.op, Op::Intrinsic(Intrinsic::Fma, _))
+                || matches!(
+                    inst.op,
+                    Op::Intrinsic(Intrinsic::Fma, _) | Op::Key(..) | Op::Button(..) | Op::Typed(..)
+                )
                 || nlanes > 1;
             if multi_call {
                 match &inst.op {
-                    Op::AtLinear(_, a) => {
+                    Op::AtLinear(_, a) | Op::Key(a) | Op::Button(a) | Op::Typed(a) => {
                         mark_use(alias_of, last_use, lane_weight, *a, *pos, depth)
                     }
                     Op::Binary(_, a, b) => {
@@ -1612,6 +1683,11 @@ fn emit_simd_function(
     } else {
         math_a_off
     };
+    let subscript_slot_off = if meta.max_subscript_lanes > 0 {
+        alloc16((meta.max_subscript_lanes as u32) * 16)
+    } else {
+        math_a_off
+    };
 
     let x_vec_off = alloc16(16);
     let y_vec_off = alloc16(16);
@@ -1652,6 +1728,7 @@ fn emit_simd_function(
                 last_z_off: base + 28,
                 count_off: base + 32,
                 row_off: base + 36,
+                stencil_excl_off: base + 40,
             });
         }
     }
@@ -1815,6 +1892,21 @@ fn emit_simd_function(
             asm.sub_ri(false, Reg::RCX, 1);
             asm.mov_mr(false, Reg::RSP, v.last_y_off, Reg::RCX);
 
+            // Stencil fast-path upper bound: `(last_x >= 3 && last_x < 2^23 && last_y < 2^23) ? (last_x - 2) : 0`.
+            // EAX = last_x, ECX = last_y.
+            asm.mov_rr(false, Reg::R9, Reg::RAX);
+            asm.sub_ri(false, Reg::R9, 3);
+            asm.mov_imm32(Reg::RDX, 8_388_605);
+            asm.cmp_rr(false, Reg::R9, Reg::RDX);
+            asm.mov_rr(false, Reg::R9, Reg::RAX);
+            asm.sub_ri(false, Reg::R9, 2);
+            asm.xor_rr(false, Reg::RDX, Reg::RDX);
+            asm.cmov(false, Cc::Ae, Reg::R9, Reg::RDX);
+            asm.mov_imm32(Reg::RAX, 8_388_608);
+            asm.cmp_rr(false, Reg::RCX, Reg::RAX);
+            asm.cmov(false, Cc::Ae, Reg::R9, Reg::RDX);
+            asm.mov_mr(false, Reg::RSP, v.stencil_excl_off, Reg::R9);
+
             asm.mov_rm(false, Reg::RDX, Reg::R8, offsets::VIEW_DEPTH);
             asm.sub_ri(false, Reg::RDX, 1);
             asm.mov_mr(false, Reg::RSP, v.last_z_off, Reg::RDX);
@@ -1893,16 +1985,24 @@ fn emit_simd_function(
             asm.mov_mr(false, Reg::RSP, v.last_z_off, Reg::RAX);
             asm.xor_rr(false, Reg::RAX, Reg::RAX);
             asm.mov_mr(false, Reg::RSP, v.row_off, Reg::RAX);
+            asm.mov_mr(false, Reg::RSP, v.stencil_excl_off, Reg::RAX);
         }
     }
 
     let mut const_table_labels: HashMap<u32, (Label, usize, u32, u32)> = HashMap::new();
+    let mut const_array_labels: HashMap<u32, Label> = HashMap::new();
+    for (&arr_id, words) in &meta.const_arrays {
+        let lbl = asm.label();
+        rodata_tables.push((lbl, words.clone()));
+        const_array_labels.insert(arr_id, lbl);
+    }
 
     let mut sfx = Sfx {
         module,
         safety,
         global_safe_arith: &meta.global_safe_arith,
         global_safe_div: &meta.global_safe_div,
+        stencil_2d: &meta.stencil_2d,
         asm,
         types: &meta.types,
         uniform: &meta.uniform,
@@ -1910,6 +2010,7 @@ fn emit_simd_function(
         aliased: &plan.aliased,
         const_tables: &mut meta.const_tables,
         const_table_labels: &mut const_table_labels,
+        const_array_labels: &const_array_labels,
         rodata_tables,
         views: &views,
         loop_slots: &loop_slots,
@@ -1946,6 +2047,7 @@ fn emit_simd_function(
         call_arg_off,
         call_ret_off,
         loop_stage_off,
+        subscript_slot_off,
         x_vec_off,
         y_vec_off,
         z_vec_off,
@@ -2099,6 +2201,7 @@ struct Sfx<'a> {
     safety: &'a entelechy_ir::proof::FunctionSafety,
     global_safe_arith: &'a HashSet<u32>,
     global_safe_div: &'a HashSet<u32>,
+    stencil_2d: &'a HashMap<u32, (i32, i32)>,
     asm: &'a mut Asm,
     types: &'a [Type],
     uniform: &'a [bool],
@@ -2106,6 +2209,7 @@ struct Sfx<'a> {
     aliased: &'a [bool],
     const_tables: &'a mut HashMap<u32, ConstMatchTable>,
     const_table_labels: &'a mut HashMap<u32, (Label, usize, u32, u32)>,
+    const_array_labels: &'a HashMap<u32, Label>,
     rodata_tables: &'a mut Vec<(Label, Vec<u32>)>,
     views: &'a [Option<SimdView>],
     loop_slots: &'a HashMap<u32, SimdLoopSlots>,
@@ -2138,6 +2242,7 @@ struct Sfx<'a> {
     call_arg_off: i32,
     call_ret_off: i32,
     loop_stage_off: i32,
+    subscript_slot_off: i32,
     x_vec_off: i32,
     y_vec_off: i32,
     z_vec_off: i32,
@@ -2497,6 +2602,120 @@ impl Sfx<'_> {
                 self.splat_ctx_u32(offsets::WINDOW, dst[0]);
                 self.splat_ctx_u32(offsets::WINDOW + 4, dst[1]);
             }
+            Op::PointerDown => {
+                let (a0, a1) = if cfg!(target_os = "windows") {
+                    (Reg::RCX, Reg::RDX)
+                } else {
+                    (Reg::RDI, Reg::RSI)
+                };
+                self.asm.mov_rr(true, a0, Reg::R12);
+                self.asm.xor_rr(false, a1, a1);
+                self.call_ext(crate::entelechy_jit_button as *const () as usize);
+                let vd = Self::dst_v(dst[0], Xmm::XMM14);
+                self.asm.movd_xmm_r(vd, Reg::RAX);
+                self.asm.pshufd(vd, vd, 0x00);
+                self.commit_v(dst[0], vd);
+            }
+            Op::Key(code) | Op::Button(code) | Op::Typed(code) => {
+                let addr = match inst.op {
+                    Op::Key(_) => crate::entelechy_jit_key as *const () as usize,
+                    Op::Button(_) => crate::entelechy_jit_button as *const () as usize,
+                    _ => crate::entelechy_jit_typed as *const () as usize,
+                };
+                let (a0, a1) = if cfg!(target_os = "windows") {
+                    (Reg::RCX, Reg::RDX)
+                } else {
+                    (Reg::RDI, Reg::RSI)
+                };
+                let c_loc = self.vlocs[code.0 as usize][0];
+                if self.uniform[code.0 as usize] {
+                    match c_loc {
+                        VLoc::Const32(bits) => self.asm.mov_imm32(a1, bits),
+                        _ => {
+                            let vc = self.read_v(c_loc, Xmm::XMM14);
+                            self.asm.movd_r_xmm(a1, vc);
+                        }
+                    }
+                    self.asm.mov_rr(true, a0, Reg::R12);
+                    self.call_ext(addr);
+                    let vd = Self::dst_v(dst[0], Xmm::XMM14);
+                    self.asm.movd_xmm_r(vd, Reg::RAX);
+                    self.asm.pshufd(vd, vd, 0x00);
+                    self.commit_v(dst[0], vd);
+                } else {
+                    let vc = self.read_v(c_loc, Xmm::XMM14);
+                    self.asm.movdqu_mr(Reg::RSP, self.math_a_off, vc);
+                    for lane_i in 0..4i32 {
+                        self.asm
+                            .mov_rm(false, a1, Reg::RSP, self.math_a_off + lane_i * 4);
+                        self.asm.mov_rr(true, a0, Reg::R12);
+                        self.call_ext(addr);
+                        self.asm
+                            .mov_mr(false, Reg::RSP, self.math_b_off + lane_i * 4, Reg::RAX);
+                    }
+                    let vd = Self::dst_v(dst[0], Xmm::XMM14);
+                    self.asm.movdqu_rm(vd, Reg::RSP, self.math_b_off);
+                    self.commit_v(dst[0], vd);
+                }
+            }
+            Op::Stick(which) => {
+                let w_loc = self.vlocs[which.0 as usize][0];
+                if self.uniform[which.0 as usize] {
+                    match w_loc {
+                        VLoc::Const32(bits) => self.asm.mov_imm32(Reg::RAX, bits),
+                        _ => {
+                            let vw = self.read_v(w_loc, Xmm::XMM14);
+                            self.asm.movd_r_xmm(Reg::RAX, vw);
+                        }
+                    }
+                    let oob = self.asm.label();
+                    let done = self.asm.label();
+                    self.asm.cmp_ri(false, Reg::RAX, 3);
+                    self.asm.jcc(Cc::Ae, oob);
+                    self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                    self.asm
+                        .lea_sib(Reg::RDX, Reg::R12, Reg::RAX, 3, offsets::STICKS);
+                    self.asm.mov_rm(false, Reg::RCX, Reg::RDX, 0);
+                    self.asm.mov_rm(false, Reg::R8, Reg::RDX, 4);
+                    self.asm.jmp(done);
+                    self.asm.bind(oob);
+                    self.asm.xor_rr(false, Reg::RCX, Reg::RCX);
+                    self.asm.xor_rr(false, Reg::R8, Reg::R8);
+                    self.asm.bind(done);
+                    let d0 = Self::dst_v(dst[0], Xmm::XMM14);
+                    self.asm.movd_xmm_r(d0, Reg::RCX);
+                    self.asm.pshufd(d0, d0, 0x00);
+                    self.commit_v(dst[0], d0);
+                    let d1 = Self::dst_v(dst[1], Xmm::XMM14);
+                    self.asm.movd_xmm_r(d1, Reg::R8);
+                    self.asm.pshufd(d1, d1, 0x00);
+                    self.commit_v(dst[1], d1);
+                } else {
+                    let vw = self.read_v(w_loc, Xmm::XMM0);
+                    if vw != Xmm::XMM0 {
+                        self.asm.movaps_rr(Xmm::XMM0, vw);
+                    }
+                    self.asm.pxor(Xmm::XMM14, Xmm::XMM14);
+                    self.asm.pxor(Xmm::XMM15, Xmm::XMM15);
+                    for lane_i in 0..4u8 {
+                        let skip = self.asm.label();
+                        self.asm.pextrd(Reg::RAX, Xmm::XMM0, lane_i);
+                        self.asm.cmp_ri(false, Reg::RAX, 3);
+                        self.asm.jcc(Cc::Ae, skip);
+                        self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                        self.asm
+                            .lea_sib(Reg::RDX, Reg::R12, Reg::RAX, 3, offsets::STICKS);
+                        self.asm.mov_rm(false, Reg::RCX, Reg::RDX, 0);
+                        self.asm.pinsrd(Xmm::XMM14, Reg::RCX, lane_i);
+                        self.asm.mov_rm(false, Reg::RCX, Reg::RDX, 4);
+                        self.asm.pinsrd(Xmm::XMM15, Reg::RCX, lane_i);
+                        self.asm.bind(skip);
+                    }
+                    self.commit_v(dst[0], Xmm::XMM14);
+                    self.commit_v(dst[1], Xmm::XMM15);
+                }
+            }
+            Op::Subscript(array, index) => self.emit_subscript(*array, *index, &dst),
             Op::Count(input) => {
                 let v = self.views[*input as usize].expect("settled view");
                 self.asm.mov_rm(false, Reg::RAX, Reg::RSP, v.count_off);
@@ -2599,7 +2818,7 @@ impl Sfx<'_> {
                 }
             }
             Op::Binary(op, a, b) => self.emit_binary(inst.id, *op, *a, *b, &dst),
-            Op::Intrinsic(intrinsic, args) => self.emit_intrinsic(*intrinsic, args, &dst),
+            Op::Intrinsic(intrinsic, args) => self.emit_intrinsic(inst.id, *intrinsic, args, &dst),
             Op::Call(callee, args) => self.emit_call(*callee as usize, args, &dst),
             Op::Sample(input) => self.emit_sample(*input, &dst),
             Op::At(input, address) => self.emit_at(*input, *address, &dst),
@@ -3717,7 +3936,13 @@ impl Sfx<'_> {
         }
     }
 
-    fn emit_intrinsic(&mut self, intrinsic: Intrinsic, args: &[ValueId], dst: &[VLoc]) {
+    fn emit_intrinsic(
+        &mut self,
+        id: ValueId,
+        intrinsic: Intrinsic,
+        args: &[ValueId],
+        dst: &[VLoc],
+    ) {
         let w: Vec<Vec<VLoc>> = args
             .iter()
             .map(|a| self.vlocs[a.0 as usize].clone())
@@ -3832,6 +4057,118 @@ impl Sfx<'_> {
             Intrinsic::AddWrap => self.zip2(&w[0], &w[1], dst, |s, d, x| s.asm.paddd(d, x)),
             Intrinsic::SubWrap => self.zip2(&w[0], &w[1], dst, |s, d, x| s.asm.psubd(d, x)),
             Intrinsic::MulWrap => self.zip2(&w[0], &w[1], dst, |s, d, x| s.asm.pmulld(d, x)),
+            Intrinsic::Popcount => {
+                let va = self.read_v(w[0][0], Xmm::XMM15);
+                if va != Xmm::XMM15 {
+                    self.asm.movaps_rr(Xmm::XMM15, va);
+                }
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM15, lane_i);
+                    self.asm.popcnt(false, Reg::RAX, Reg::RAX);
+                    self.asm.pinsrd(Xmm::XMM14, Reg::RAX, lane_i);
+                }
+                self.commit_v(dst[0], Xmm::XMM14);
+            }
+            Intrinsic::Clz => {
+                let va = self.read_v(w[0][0], Xmm::XMM15);
+                if va != Xmm::XMM15 {
+                    self.asm.movaps_rr(Xmm::XMM15, va);
+                }
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM15, lane_i);
+                    self.asm.mov_imm32(Reg::RDX, 32);
+                    self.asm.bsr(false, Reg::RCX, Reg::RAX);
+                    self.asm.xor_ri(false, Reg::RCX, 31);
+                    self.asm.test_rr(false, Reg::RAX, Reg::RAX);
+                    self.asm.cmov(false, Cc::Ne, Reg::RDX, Reg::RCX);
+                    self.asm.pinsrd(Xmm::XMM14, Reg::RDX, lane_i);
+                }
+                self.commit_v(dst[0], Xmm::XMM14);
+            }
+            Intrinsic::Ctz => {
+                let va = self.read_v(w[0][0], Xmm::XMM15);
+                if va != Xmm::XMM15 {
+                    self.asm.movaps_rr(Xmm::XMM15, va);
+                }
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM15, lane_i);
+                    self.asm.mov_imm32(Reg::RDX, 32);
+                    self.asm.bsf(false, Reg::RCX, Reg::RAX);
+                    self.asm.test_rr(false, Reg::RAX, Reg::RAX);
+                    self.asm.cmov(false, Cc::Ne, Reg::RDX, Reg::RCX);
+                    self.asm.pinsrd(Xmm::XMM14, Reg::RDX, lane_i);
+                }
+                self.commit_v(dst[0], Xmm::XMM14);
+            }
+            Intrinsic::Rotl | Intrinsic::Rotr => {
+                self.load_v(Xmm::XMM15, w[0][0]);
+                self.load_v(Xmm::XMM0, w[1][0]);
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM15, lane_i);
+                    self.asm.pextrd(Reg::RCX, Xmm::XMM0, lane_i);
+                    if intrinsic == Intrinsic::Rotl {
+                        self.asm.rol_cl(false, Reg::RAX);
+                    } else {
+                        self.asm.ror_cl(false, Reg::RAX);
+                    }
+                    self.asm.pinsrd(Xmm::XMM14, Reg::RAX, lane_i);
+                }
+                self.commit_v(dst[0], Xmm::XMM14);
+            }
+            Intrinsic::Mulhi => {
+                self.emit_smul_hi_lo_4s(w[0][0], w[1][0]);
+                self.commit_v(dst[0], Xmm::XMM15);
+            }
+            Intrinsic::Umulhi => {
+                self.load_v(Xmm::XMM14, w[0][0]);
+                self.load_v(Xmm::XMM15, w[1][0]);
+                self.asm
+                    .movdqu_mr(Reg::RSP, self.scratch_vec_off, Xmm::XMM14);
+                self.asm.movdqu_mr(Reg::RSP, self.math_c_off, Xmm::XMM15);
+                self.asm.pmuludq(Xmm::XMM14, Xmm::XMM15); // [lo0, hi0, lo2, hi2]
+                self.asm
+                    .movdqu_rm(Xmm::XMM0, Reg::RSP, self.scratch_vec_off);
+                self.asm.pshufd(Xmm::XMM0, Xmm::XMM0, 0xF5);
+                self.asm.movdqu_rm(Xmm::XMM15, Reg::RSP, self.math_c_off);
+                self.asm.pshufd(Xmm::XMM15, Xmm::XMM15, 0xF5);
+                self.asm.pmuludq(Xmm::XMM0, Xmm::XMM15); // [lo1, hi1, lo3, hi3]
+                self.asm.shufps(Xmm::XMM14, Xmm::XMM0, 0xDD); // [hi0, hi2, hi1, hi3]
+                self.asm.pshufd(Xmm::XMM14, Xmm::XMM14, 0xD8); // [hi0, hi1, hi2, hi3]
+                self.commit_v(dst[0], Xmm::XMM14);
+            }
+            Intrinsic::Udiv | Intrinsic::Urem => {
+                let safe = self.global_safe_div.contains(&id.0)
+                    || (!self.predicated && self.safety.safe_div_rem.contains(&id));
+                self.load_v(Xmm::XMM14, w[0][0]);
+                self.load_v(Xmm::XMM15, w[1][0]);
+                // Mask `b == 0` lanes to `1` so x86 `DIV` never raises hardware `#DE`!
+                self.asm.pxor(Xmm::XMM0, Xmm::XMM0);
+                self.asm.pcmpeqd(Xmm::XMM0, Xmm::XMM15); // b == 0
+                if !safe {
+                    self.asm.movaps_rr(Xmm::XMM14, Xmm::XMM0);
+                    self.record_trap_mask(Xmm::XMM14);
+                    self.load_v(Xmm::XMM14, w[0][0]);
+                }
+                self.asm
+                    .movdqu_mr(Reg::RSP, self.scratch_vec_off, Xmm::XMM14);
+                self.splat_u32(Xmm::XMM14, 1);
+                self.asm.blendvps(Xmm::XMM15, Xmm::XMM14); // safe divisor in XMM15
+                self.asm
+                    .movdqu_rm(Xmm::XMM14, Reg::RSP, self.scratch_vec_off);
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM14, lane_i);
+                    self.asm.pextrd(Reg::RCX, Xmm::XMM15, lane_i);
+                    self.asm.xor_rr(false, Reg::RDX, Reg::RDX);
+                    self.asm.div(false, Reg::RCX);
+                    let res = if intrinsic == Intrinsic::Udiv {
+                        Reg::RAX
+                    } else {
+                        Reg::RDX
+                    };
+                    self.asm.pinsrd(Xmm::XMM0, res, lane_i);
+                }
+                self.commit_v(dst[0], Xmm::XMM0);
+            }
             Intrinsic::Ult => {
                 self.splat_u32(Xmm::XMM0, 0x8000_0000);
                 self.load_v(Xmm::XMM14, w[1][0]); // b
@@ -4274,9 +4611,189 @@ impl Sfx<'_> {
         }
     }
 
+    fn emit_subscript(&mut self, array: ValueId, index: ValueId, dst: &[VLoc]) {
+        let count = match self.types[array.0 as usize] {
+            Type::Struct(si) => self.module.structs[si as usize].fields.len(),
+            other => other
+                .order()
+                .or(other.lanes().map(|(n, _)| n))
+                .map_or(1, usize::from),
+        };
+        let elem_lanes = dst.len();
+        if count == 0 || elem_lanes == 0 {
+            return;
+        }
+        let arr_locs = self.vlocs[array.0 as usize].clone();
+        let idx_loc = self.vlocs[index.0 as usize][0];
+
+        // 1. Compile-time constant index: zero memory traffic!
+        if let VLoc::Const32(bits) = idx_loc {
+            let clamped = (bits as i32).clamp(0, (count - 1) as i32) as usize;
+            let start = clamped * elem_lanes;
+            self.copy_vlocs_parallel(dst, &arr_locs[start..start + elem_lanes]);
+            return;
+        }
+
+        // 2. Compile-time constant array: RIP-relative rodata table (0 stack bytes)!
+        if let Some(&lbl) = self.const_array_labels.get(&array.0) {
+            let elem_bytes = (elem_lanes * 4) as i32;
+            self.asm.lea_rip(Reg::R8, lbl);
+            if self.uniform[index.0 as usize] {
+                let vi = self.read_v(idx_loc, Xmm::XMM14);
+                self.asm.movd_r_xmm(Reg::RAX, vi);
+                self.asm.xor_rr(false, Reg::RCX, Reg::RCX);
+                self.asm.test_rr(false, Reg::RAX, Reg::RAX);
+                self.asm.cmov(false, Cc::S, Reg::RAX, Reg::RCX);
+                self.asm.mov_imm32(Reg::RCX, (count - 1) as u32);
+                self.asm.cmp_rr(false, Reg::RAX, Reg::RCX);
+                self.asm.cmov(false, Cc::A, Reg::RAX, Reg::RCX);
+                self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                self.asm.imul_rri(true, Reg::RAX, Reg::RAX, elem_bytes);
+                self.asm.add_rr(true, Reg::R8, Reg::RAX);
+                for (k, &d) in dst.iter().enumerate() {
+                    self.asm.mov_rm(false, Reg::RAX, Reg::R8, (k * 4) as i32);
+                    let vd = Self::dst_v(d, Xmm::XMM14);
+                    self.asm.movd_xmm_r(vd, Reg::RAX);
+                    self.asm.pshufd(vd, vd, 0x00);
+                    self.commit_v(d, vd);
+                }
+            } else {
+                self.load_v(Xmm::XMM14, idx_loc);
+                self.asm.pxor(Xmm::XMM15, Xmm::XMM15);
+                self.asm.pmaxsd(Xmm::XMM14, Xmm::XMM15);
+                self.splat_u32(Xmm::XMM15, (count - 1) as u32);
+                self.asm.pminsd(Xmm::XMM14, Xmm::XMM15);
+                for lane_i in 0..4u8 {
+                    self.asm.pextrd(Reg::RAX, Xmm::XMM14, lane_i);
+                    self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                    self.asm.imul_rri(true, Reg::RAX, Reg::RAX, elem_bytes);
+                    self.asm.lea_sib(Reg::RDX, Reg::R8, Reg::RAX, 0, 0);
+                    for (k, &d) in dst.iter().enumerate() {
+                        self.asm.mov_rm(false, Reg::RCX, Reg::RDX, (k * 4) as i32);
+                        match d {
+                            VLoc::Reg(r) => self.asm.pinsrd(r, Reg::RCX, lane_i),
+                            VLoc::Stack(off) => {
+                                self.asm.mov_mr(
+                                    false,
+                                    Reg::RSP,
+                                    off + (lane_i as i32) * 4,
+                                    Reg::RCX,
+                                );
+                            }
+                            VLoc::Const32(_) => unreachable!(),
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Dynamic array: materialize contiguously into `subscript_slot_off`, then index.
+        let base = self.subscript_slot_off;
+        for (j, &loc) in arr_locs.iter().enumerate() {
+            let vr = self.read_v(loc, Xmm::XMM14);
+            self.asm.movdqu_mr(Reg::RSP, base + (j as i32) * 16, vr);
+        }
+        let elem_stride = (elem_lanes * 16) as i32;
+        self.asm.lea(Reg::R8, Reg::RSP, base);
+        if self.uniform[index.0 as usize] {
+            let vi = self.read_v(idx_loc, Xmm::XMM14);
+            self.asm.movd_r_xmm(Reg::RAX, vi);
+            self.asm.xor_rr(false, Reg::RCX, Reg::RCX);
+            self.asm.test_rr(false, Reg::RAX, Reg::RAX);
+            self.asm.cmov(false, Cc::S, Reg::RAX, Reg::RCX);
+            self.asm.mov_imm32(Reg::RCX, (count - 1) as u32);
+            self.asm.cmp_rr(false, Reg::RAX, Reg::RCX);
+            self.asm.cmov(false, Cc::A, Reg::RAX, Reg::RCX);
+            self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+            self.asm.imul_rri(true, Reg::RAX, Reg::RAX, elem_stride);
+            self.asm.add_rr(true, Reg::R8, Reg::RAX);
+            for (k, &d) in dst.iter().enumerate() {
+                let vd = Self::dst_v(d, Xmm::XMM14);
+                self.asm.movdqu_rm(vd, Reg::R8, (k * 16) as i32);
+                self.commit_v(d, vd);
+            }
+        } else {
+            self.load_v(Xmm::XMM14, idx_loc);
+            self.asm.pxor(Xmm::XMM15, Xmm::XMM15);
+            self.asm.pmaxsd(Xmm::XMM14, Xmm::XMM15);
+            self.splat_u32(Xmm::XMM15, (count - 1) as u32);
+            self.asm.pminsd(Xmm::XMM14, Xmm::XMM15);
+            for lane_i in 0..4u8 {
+                self.asm.pextrd(Reg::RAX, Xmm::XMM14, lane_i);
+                self.asm.mov_rr(false, Reg::RAX, Reg::RAX);
+                self.asm.imul_rri(true, Reg::RAX, Reg::RAX, elem_stride);
+                self.asm.lea_sib(Reg::RDX, Reg::R8, Reg::RAX, 0, 0);
+                let lane_byte = (lane_i as i32) * 4;
+                for (k, &d) in dst.iter().enumerate() {
+                    self.asm
+                        .mov_rm(false, Reg::RCX, Reg::RDX, (k as i32) * 16 + lane_byte);
+                    match d {
+                        VLoc::Reg(r) => self.asm.pinsrd(r, Reg::RCX, lane_i),
+                        VLoc::Stack(off) => {
+                            self.asm.mov_mr(false, Reg::RSP, off + lane_byte, Reg::RCX);
+                        }
+                        VLoc::Const32(_) => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_at(&mut self, input: u32, address: ValueId, dst: &[VLoc]) {
         let v = self.views[input as usize].expect("settled view");
         let enc = port_encoding(self.module, input);
+        let port_words = self.module.manifest.inputs[input as usize]
+            .ty
+            .schema
+            .value_words();
+        // Zero-gather 2D affine stencil fast path (`at(src, coord() + vec2(dx, dy))`):
+        // single unsigned bounds check + direct SSE transpose `LD1/LD2/LD4`!
+        if self.is_entry
+            && enc == Encoding::Word
+            && self.types[address.0 as usize] == Type::Vec2
+            && dst.len() == port_words
+            && matches!(dst.len(), 1 | 2 | 4)
+            && let Some(&(dx, dy)) = self.stencil_2d.get(&address.0)
+        {
+            let slow_lbl = self.asm.label();
+            let done_lbl = self.asm.label();
+            self.asm.mov_rr(false, Reg::RAX, Reg::RBX);
+            if dx != 0 {
+                self.asm.add_ri(false, Reg::RAX, dx);
+            }
+            self.asm
+                .mov_rm(false, Reg::RCX, Reg::RSP, v.stencil_excl_off);
+            self.asm.cmp_rr(false, Reg::RAX, Reg::RCX);
+            self.asm.jcc(Cc::Ae, slow_lbl);
+
+            if dy == 0 {
+                self.asm.mov_rm(false, Reg::RCX, Reg::RSP, v.row_off);
+            } else {
+                self.asm.mov_rm(false, Reg::RCX, Reg::RSP, self.y_vec_off);
+                self.asm.add_ri(false, Reg::RCX, dy);
+                self.asm.xor_rr(false, Reg::RDX, Reg::RDX);
+                self.asm.test_rr(false, Reg::RCX, Reg::RCX);
+                self.asm.cmov(false, Cc::S, Reg::RCX, Reg::RDX);
+                self.asm.mov_rm(false, Reg::RDX, Reg::RSP, v.last_y_off);
+                self.asm.cmp_rr(false, Reg::RCX, Reg::RDX);
+                self.asm.cmov(false, Cc::A, Reg::RCX, Reg::RDX);
+                self.asm.mov_rm(false, Reg::RDX, Reg::RSP, v.width_off);
+                self.asm.imul_rr(false, Reg::RCX, Reg::RDX);
+            }
+            self.asm.add_rr(false, Reg::RAX, Reg::RCX);
+            let elem_bytes = (port_words * 4) as u32;
+            self.asm.mov_rm(true, Reg::RDX, Reg::RSP, v.words_off);
+            self.emit_index_ptr(Reg::RDX, Reg::RAX, v, elem_bytes);
+            self.emit_ld_n(Reg::RDX, dst);
+            self.asm.jmp(done_lbl);
+
+            self.asm.bind(slow_lbl);
+            self.compute_at_indices(v, address);
+            self.gather_4_elements(input, v, enc, 0, dst);
+            self.asm.bind(done_lbl);
+            return;
+        }
         if self.uniform[address.0 as usize] && self.types[address.0 as usize] == Type::Int {
             let addr_loc = self.vlocs[address.0 as usize][0];
             match addr_loc {

@@ -24,6 +24,8 @@ use entelechy_ir::{Mode, Validated};
 use entelechy_rules::{Backend, CompileNote, ExecutionError, NativeOp, Prepared, check_invocation};
 
 use crate::frame;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use crate::tier2;
 use crate::{
     NoteLog, check_ports, collect_mipmapped_inputs, execute_native_op, run, run_prefix, run_reduce,
     run_scan, run_scatter,
@@ -148,6 +150,8 @@ struct PreparedNative {
     memo: Arc<NativeMemo>,
     notes: Arc<NoteLog>,
     module: Mutex<Option<Validated>>,
+    source: Option<Arc<Validated>>,
+    tier2: Arc<tier2::Tier2State<CompiledNative>>,
     mipmapped_inputs: Box<[bool]>,
     compiled: OnceLock<Arc<NativeSlot>>,
 }
@@ -155,7 +159,32 @@ struct PreparedNative {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl PreparedNative {
     fn is_built(&self) -> bool {
-        self.compiled.get().is_some_and(|slot| slot.get().is_some())
+        self.compiled.get().is_some_and(|slot| slot.get().is_some()) || self.tier2.has_published()
+    }
+
+    fn select_for_map(
+        &self,
+        params: &[entelechy_abi::Value],
+        elements: usize,
+    ) -> Result<Arc<CompiledNative>, ExecutionError> {
+        if let Some(source) = &self.source {
+            let memo = Arc::clone(&self.memo);
+            let notes = Arc::clone(&self.notes);
+            let kernel_id = self.kernel_id.clone();
+            if let Some(upgraded) = self.tier2.lookup_or_schedule(
+                source,
+                params,
+                elements,
+                move |current, conservative| {
+                    let compiled = compile_memoized_native(&memo, current, conservative).ok()?;
+                    record_native_note(&notes, &kernel_id, "native_tier2", &compiled);
+                    Some(compiled)
+                },
+            ) {
+                return Ok(upgraded);
+            }
+        }
+        self.built()
     }
 
     fn built(&self) -> Result<Arc<CompiledNative>, ExecutionError> {
@@ -170,35 +199,10 @@ impl PreparedNative {
                 let _ = failed.set(Err("kernel was left unbuilt by a failed build".to_owned()));
                 return failed;
             };
-            let (hash, key, consts) = structural_key(&module);
-            let slot = {
-                let mut map = self
-                    .memo
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let bucket = map.entry(hash).or_default();
-                bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
-                if let Some(found) = bucket.iter().find_map(|(k, c, weak)| {
-                    (k == &key && c == &consts)
-                        .then(|| weak.upgrade())
-                        .flatten()
-                }) {
-                    found
-                } else {
-                    let fresh = Arc::new(OnceLock::new());
-                    bucket.push((key, consts, Arc::downgrade(&fresh)));
-                    if map.len() > 256 {
-                        map.retain(|_, entries| {
-                            entries.retain(|(_, _, weak)| weak.strong_count() > 0);
-                            !entries.is_empty()
-                        });
-                    }
-                    fresh
-                }
-            };
-            let _ = slot.get_or_init(|| compile_checked(&module).map(Arc::new));
+            let slot = memo_slot_for(&self.memo, &module);
+            let _ = slot.get_or_init(|| compile_checked(&module, None).map(Arc::new));
             if let Some(Ok(compiled)) = slot.get() {
-                record_native_note(&self.notes, &self.kernel_id, compiled);
+                record_native_note(&self.notes, &self.kernel_id, "native", compiled);
             }
             slot
         });
@@ -213,6 +217,44 @@ impl PreparedNative {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn memo_slot_for(memo: &Arc<NativeMemo>, module: &Validated) -> Arc<NativeSlot> {
+    let (hash, key, consts) = structural_key(module);
+    let mut map = memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bucket = map.entry(hash).or_default();
+    bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
+    if let Some(found) = bucket.iter().find_map(|(k, c, weak)| {
+        (k == &key && c == &consts)
+            .then(|| weak.upgrade())
+            .flatten()
+    }) {
+        found
+    } else {
+        let fresh = Arc::new(OnceLock::new());
+        bucket.push((key, consts, Arc::downgrade(&fresh)));
+        if map.len() > 256 {
+            map.retain(|_, entries| {
+                entries.retain(|(_, _, weak)| weak.strong_count() > 0);
+                !entries.is_empty()
+            });
+        }
+        fresh
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn compile_memoized_native(
+    memo: &Arc<NativeMemo>,
+    module: &Validated,
+    conservative: Option<&Validated>,
+) -> Result<Arc<CompiledNative>, String> {
+    let slot = memo_slot_for(memo, module);
+    slot.get_or_init(|| compile_checked(module, conservative).map(Arc::new))
+        .clone()
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl Prepared for PreparedNative {
     fn as_any(&self) -> &dyn Any {
         self
@@ -220,7 +262,10 @@ impl Prepared for PreparedNative {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
+fn compile_checked(
+    module: &Validated,
+    conservative: Option<&Validated>,
+) -> Result<CompiledNative, String> {
     let cpu_module;
     let target =
         if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
@@ -235,6 +280,18 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
         } else {
             module
         };
+    let compiled = match compile_module(target) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(fallback) = conservative {
+                compile_module(fallback)?
+            } else if !std::ptr::eq(target, module) {
+                compile_module(module)?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     let NativeCode {
         arena,
         entry,
@@ -244,7 +301,7 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
         elided_checks,
         const_match_tables,
         simd_outcome,
-    } = compile_module(target)?;
+    } = compiled;
     Ok(CompiledNative {
         _arena: arena,
         entry,
@@ -265,11 +322,10 @@ fn compile_checked(module: &Validated) -> Result<CompiledNative, String> {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn record_native_note(notes: &NoteLog, kernel_id: &str, compiled: &CompiledNative) {
+fn record_native_note(notes: &NoteLog, kernel_id: &str, tier: &str, compiled: &CompiledNative) {
     let mut map = notes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tier = "native";
     if map.len() >= 512 && !map.contains_key(&(kernel_id.to_owned(), tier.to_owned())) {
         return;
     }
@@ -321,12 +377,12 @@ impl Backend for NativeJitBackend {
             if frame::bound(&laned) <= frame::MAX_FRAME_BYTES {
                 return None;
             }
-            return compile_checked(&laned).err();
+            return compile_checked(&laned, None).err();
         }
         if frame::bound(module) <= frame::MAX_FRAME_BYTES {
             return None;
         }
-        compile_checked(module).err()
+        compile_checked(module, None).err()
     }
 
     fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
@@ -334,9 +390,11 @@ impl Backend for NativeJitBackend {
         check_ports(&laned)?;
         let kernel_id = laned.manifest.id.to_string();
         let mipmapped_inputs = collect_mipmapped_inputs(&laned);
+        let source = (laned.manifest.mode == Mode::Map).then(|| Arc::new(laned.clone()));
+        let tier2 = Arc::new(tier2::Tier2State::new());
         if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
-            let compiled = compile_checked(&laned)?;
-            record_native_note(&self.notes, &kernel_id, &compiled);
+            let compiled = compile_checked(&laned, None)?;
+            record_native_note(&self.notes, &kernel_id, "native", &compiled);
             let slot = Arc::new(OnceLock::new());
             let _ = slot.set(Ok(Arc::new(compiled)));
             let cell = OnceLock::new();
@@ -346,6 +404,8 @@ impl Backend for NativeJitBackend {
                 memo: Arc::clone(&self.memo),
                 notes: Arc::clone(&self.notes),
                 module: Mutex::new(None),
+                source,
+                tier2,
                 mipmapped_inputs,
                 compiled: cell,
             }));
@@ -355,6 +415,8 @@ impl Backend for NativeJitBackend {
             memo: Arc::clone(&self.memo),
             notes: Arc::clone(&self.notes),
             module: Mutex::new(Some(laned)),
+            source,
+            tier2,
             mipmapped_inputs,
             compiled: OnceLock::new(),
         }))
@@ -387,7 +449,11 @@ impl Backend for NativeJitBackend {
         };
         let mipmapped = &p.mipmapped_inputs;
         check_invocation(module, invocation, scope)?;
-        let compiled = p.built()?;
+        let compiled = if module.manifest.mode == Mode::Map {
+            p.select_for_map(&invocation.params, invocation.domain.count())?
+        } else {
+            p.built()?
+        };
         match module.manifest.mode {
             Mode::Map => run(
                 compiled.entry,

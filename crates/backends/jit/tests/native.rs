@@ -820,3 +820,246 @@ fn native_4wide_simd_edge_cases_match_cpu() {
         run_case(fa_v, fb_v, ia_ovf, ib_ovf, false).unwrap_err(),
     );
 }
+
+#[test]
+fn native_4wide_simd_host_subscript_stencil_and_bitops_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    // Exercises ALL newly vectorized 4-wide SIMD features on both AArch64 NEON and x86-64 SSE4.1:
+    // - host input ops: pointer_down, uniform & non-uniform key/button/stick
+    // - const-array & dynamic-array Op::Subscript (uniform, const, and divergent indices)
+    // - 2D affine stencil `at(img, coord() + vec2(dx, dy))` across interior + borders
+    // - full 32-bit bit/unsigned intrinsics: popcount, clz, ctz, rotl, rotr, mulhi, umulhi, udiv, urem
+    // - udiv-by-zero speculative trap replay (zero hardware #DE/SIGFPE)
+    let module = compile(
+        "kernel test.native_simd_full@1 {
+            requires { field.read; field.write; input.read; }
+            input img: Grid<Vec4>;
+            input ia: Grid<Int>;
+            input ib: Grid<Int>;
+            param scheme: Int = 2;
+            output out: Grid<Vec4>;
+            compute {
+                let c = coord();
+                let x = sample(ia);
+                let y = sample(ib);
+                let left = at(img, c + vec2(-1.0, 0.0));
+                let right = at(img, c + vec2(1.0, 0.0));
+                let up = at(img, c - vec2(0.0, 1.0));
+                let down = at(img, c + vec2(0.0, 1.0));
+                let pal = [vec3(0.1, 0.2, 0.3), vec3(0.4, 0.5, 0.6), vec3(0.7, 0.8, 0.9), vec3(1.0, 0.5, 0.25)];
+                let p_u = pal[scheme];
+                let p_d = pal[x];
+                let dyn_arr = [left.x, right.y, up.z, down.w];
+                let d_u = dyn_arr[scheme];
+                let d_d = dyn_arr[x];
+                let bits = add_wrap(
+                    add_wrap(popcount(x), clz(x)),
+                    add_wrap(add_wrap(ctz(x), rotl(x, y)), rotr(x, y)),
+                );
+                let muls = add_wrap(add_wrap(mulhi(x, y), umulhi(x, y)), add_wrap(udiv(x, y), urem(x, y)));
+                let host = (if pointer_down() { 1.0 } else { 0.0 })
+                    + (if key(65) { 2.0 } else { 0.0 })
+                    + (if button(x & 3) { 4.0 } else { 0.0 })
+                    + stick(0).x + stick(x & 7).y;
+                let rgb = (left.xyz + right.xyz + up.xyz + down.xyz) * 0.25 + p_u * 0.5 + p_d * 0.25;
+                return vec4(rgb + vec3(d_u, d_d, host), float(add_wrap(bits, muls)));
+            }
+        }",
+    )
+    .expect("valid full simd kernel");
+    let prep = native.prepare(&module).expect("prepare");
+
+    let run_case = |ia_v: Vec<i32>, ib_v: Vec<i32>, use_native: bool| {
+        let mut host = Host::new(1 << 21);
+        let w = 12u32;
+        let h = 4u32;
+        let mut img_words = Vec::with_capacity((w * h * 4) as usize);
+        for yy in 0..h {
+            for xx in 0..w {
+                img_words.push(((xx + 1) as f32 * 0.1).to_bits());
+                img_words.push(((yy + 1) as f32 * 0.2).to_bits());
+                img_words.push((((xx ^ yy) + 1) as f32 * 0.05).to_bits());
+                img_words.push(1.0f32.to_bits());
+            }
+        }
+        let h_img = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]),
+                    Domain::Grid(w, h),
+                    img_words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let adopt_i = |host: &mut Host, v: Vec<i32>| {
+            host.adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Grid(w, h),
+                    v.into_iter().map(|n| n as u32).collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let h_ia = adopt_i(&mut host, ia_v);
+        let h_ib = adopt_i(&mut host, ib_v);
+        let mut ctx = entelechy_abi::Context::default();
+        ctx.input.set_button(0, true);
+        ctx.input.set_button(2, true);
+        ctx.input.set_key(65, true);
+        ctx.input.sticks = [[0.25, -0.5], [-0.75, 0.5], [0.1, 0.2]];
+        let inv = Invocation {
+            inputs: vec![h_img, h_ia, h_ib],
+            params: vec![entelechy_abi::Value::Int(2)],
+            context: ctx,
+            domain: Domain::Grid(w, h),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let res = if use_native {
+            native.execute(prep.as_ref(), &module, &inv, &mut scope)
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope)
+        };
+        res.map(|outs| host.data(outs[0]).unwrap().storage().to_vec())
+    };
+
+    let samples: [(i32, i32); 8] = [
+        (0, 1),
+        (-1, 3),
+        (i32::MIN, 7),
+        (i32::MAX, -5),
+        (0x1234_5678, 13),
+        (0x0000_0080, 31),
+        (-42, 32),
+        (1, -1),
+    ];
+    let mut ia_v = vec![0i32; 48];
+    let mut ib_v = vec![1i32; 48];
+    for i in 0..48 {
+        ia_v[i] = samples[i % 8].0;
+        ib_v[i] = samples[i % 8].1;
+    }
+
+    let got = run_case(ia_v.clone(), ib_v.clone(), true).expect("native full simd");
+    let exp = run_case(ia_v.clone(), ib_v.clone(), false).expect("cpu full simd");
+    assert_eq!(got, exp);
+
+    let notes = native.compile_notes();
+    let note = notes
+        .iter()
+        .find(|n| n.kernel == "test.native_simd_full@1" && n.path.starts_with("native."))
+        .expect("compile note");
+    assert_eq!(
+        note.path, EXPECTED_SIMD_PATH,
+        "expected 4-wide SIMD ({EXPECTED_SIMD_PATH}) for full kernel, got {note:?}"
+    );
+
+    // Unsigned div-by-zero in lane 29: must NOT raise SIGFPE; must match CpuBackend!
+    let mut ib_zero = ib_v;
+    ib_zero[29] = 0;
+    assert_eq!(
+        run_case(ia_v.clone(), ib_zero.clone(), true).unwrap_err(),
+        run_case(ia_v, ib_zero, false).unwrap_err(),
+    );
+}
+
+#[test]
+fn native_tier2_live_param_specialization_and_dynamic_retarget_match_cpu() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let module = compile(
+        "kernel test.native_tier2_spec@1 {
+            requires { field.read; field.write; }
+            input src: Grid<Float>;
+            param mode: Int = 0;
+            param gain: Float = 1.5;
+            output out: Grid<Float>;
+            compute {
+                let c = coord();
+                let a = sample(src);
+                let r = at(src, c + vec2(1.0, 0.0));
+                let l = at(src, c - vec2(1.0, 0.0));
+                let u = at(src, c + vec2(0.0, 1.0));
+                let d = at(src, c - vec2(0.0, 1.0));
+                let lap = (r + l + u + d) * 0.25 - a;
+                let base = if mode == 0 {
+                    a + lap * gain
+                } else {
+                    a * gain - lap * 0.5
+                };
+                return base;
+            }
+        }",
+    )
+    .expect("valid tier2 kernel");
+    let prep = native.prepare(&module).expect("prepare");
+
+    let run_both = |mode: i32, gain: f32| {
+        let mut host = Host::new(1 << 22);
+        let w = 64u32;
+        let h = 64u32;
+        let words: Vec<u32> = (0..(w * h))
+            .map(|i| (((i % 97) as f32) * 0.03125 - 1.0).to_bits())
+            .collect();
+        let h_src = host
+            .adopt(
+                entelechy_abi::FieldData::from_storage(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]),
+                    Domain::Grid(w, h),
+                    words,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let inv = Invocation {
+            inputs: vec![h_src],
+            params: vec![
+                entelechy_abi::Value::Int(mode),
+                entelechy_abi::Value::Float(gain),
+            ],
+            context: entelechy_abi::Context::default(),
+            domain: Domain::Grid(w, h),
+        };
+        let nw = {
+            let mut scope = Scope::new(&mut host, all());
+            let outs = native
+                .execute(prep.as_ref(), &module, &inv, &mut scope)
+                .expect("native");
+            host.data(outs[0]).unwrap().storage().to_vec()
+        };
+        let cw = {
+            let mut scope = Scope::new(&mut host, all());
+            let outs = CpuBackend.execute(&module, &inv, &mut scope).expect("cpu");
+            host.data(outs[0]).unwrap().storage().to_vec()
+        };
+        (nw, cw)
+    };
+
+    // Trigger Tier-2 specialization for (0, 1.5), wait briefly for async publish, verify parity.
+    for _ in 0..6 {
+        let (nw, cw) = run_both(0, 1.5);
+        assert_eq!(nw, cw);
+    }
+    for _ in 0..40 {
+        if native
+            .compile_notes()
+            .iter()
+            .any(|n| n.kernel == "test.native_tier2_spec@1" && n.path.starts_with("native_tier2."))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (nw, cw) = run_both(0, 1.5);
+    assert_eq!(nw, cw);
+
+    // Change params mid-flight -> zero-stutter fallback + dynamic re-specialization parity.
+    for _ in 0..6 {
+        let (nw, cw) = run_both(1, 2.25);
+        assert_eq!(nw, cw);
+    }
+    // Switch back -> hits cached Tier-2 variant cleanly.
+    let (nw_back, cw_back) = run_both(0, 1.5);
+    assert_eq!(nw_back, cw_back);
+}

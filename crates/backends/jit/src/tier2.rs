@@ -16,12 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 
-use cranelift_codegen::isa::TargetIsa;
 use entelechy_abi::Value;
 use entelechy_ir::egraph::{RewriteMode, SaturateLimits, optimize_with_egraph};
 use entelechy_ir::{Mode, Validated};
 
-use crate::{CodeMemo, Compiled, NoteLog, compile_memoized, frame, record_compile_note};
+use crate::frame;
 
 /// Maximum distinct specialized parameter snapshots retained per kernel.
 const MAX_SPEC_VARIANTS: usize = 4;
@@ -173,11 +172,11 @@ fn param_fingerprint(params: &[Value]) -> (u64, ParamWords) {
     (h.finish(), words)
 }
 
-struct Variant {
+struct Variant<C> {
     /// `None` for a parameter-independent generic Tier-2 build, or
     /// `Some((sig, words))` for a live parameter-specialized Tier-2 build.
     key: Option<(u64, Box<[u32]>)>,
-    compiled: Arc<Compiled>,
+    compiled: Arc<C>,
 }
 
 struct Tracker {
@@ -188,14 +187,15 @@ struct Tracker {
     submitted: Vec<u64>,
 }
 
-/// Per-`Lazy` Tier-2 adaptive state.
-pub(crate) struct Tier2State {
+/// Per-prepared-kernel Tier-2 adaptive state shared by Cranelift and first-party
+/// native JIT backends.
+pub(crate) struct Tier2State<C> {
     has_any: AtomicBool,
-    variants: RwLock<Vec<Variant>>,
+    variants: RwLock<Vec<Variant<C>>>,
     tracker: Mutex<Tracker>,
 }
 
-impl Tier2State {
+impl<C: Send + Sync + 'static> Tier2State<C> {
     pub(crate) fn new() -> Self {
         Self {
             has_any: AtomicBool::new(false),
@@ -213,20 +213,19 @@ impl Tier2State {
         self.has_any.load(Ordering::Acquire)
     }
 
-    /// Fast lookup of a ready Tier-2 build matching `params`, plus
-    /// lightweight hotness tracking that triggers background Tier-2
-    /// upgrade once a `Map` kernel proves hot and parameter-stable.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn lookup_or_schedule(
+    /// Fast lookup of a ready Tier-2 build matching `params`, plus lightweight
+    /// hotness tracking that triggers background Tier-2 IR optimization +
+    /// backend compilation via `compile_fn`.
+    pub(crate) fn lookup_or_schedule<F>(
         self: &Arc<Self>,
         source: &Arc<Validated>,
-        isa: &Arc<dyn TargetIsa>,
-        memo: &Arc<CodeMemo>,
-        notes: &Arc<NoteLog>,
-        kernel_id: &str,
         params: &[Value],
         elements: usize,
-    ) -> Option<Arc<Compiled>> {
+        compile_fn: F,
+    ) -> Option<Arc<C>>
+    where
+        F: FnOnce(&Validated, Option<&Validated>) -> Option<Arc<C>> + Send + 'static,
+    {
         let mode = tier2_mode();
         if mode == Tier2Mode::Off || source.manifest.mode != Mode::Map {
             return None;
@@ -315,28 +314,32 @@ impl Tier2State {
         let key = has_params.then(|| (sig, words.to_boxed()));
 
         if mode == Tier2Mode::Sync {
-            if let Some(compiled) = build_tier2(source, isa, memo, &fixed) {
-                record_compile_note(notes, kernel_id, "tier2", &compiled.report);
-                self.publish(key, Arc::clone(&compiled));
-                return Some(compiled);
+            if let Some(current) = transform_tier2_ir(source, &fixed) {
+                let conservative =
+                    (current.functions.len() < source.functions.len()).then_some(source.as_ref());
+                if let Some(compiled) = compile_fn(&current, conservative) {
+                    self.publish(key, Arc::clone(&compiled));
+                    return Some(compiled);
+                }
             }
             return None;
         }
 
-        enqueue_tier2(Tier2Job {
-            state: Arc::clone(self),
-            source: Arc::clone(source),
-            isa: Arc::clone(isa),
-            memo: Arc::clone(memo),
-            notes: Arc::clone(notes),
-            kernel_id: kernel_id.to_owned(),
-            fixed,
-            key,
-        });
+        let state = Arc::clone(self);
+        let source = Arc::clone(source);
+        enqueue_tier2(Box::new(move || {
+            if let Some(current) = transform_tier2_ir(&source, &fixed) {
+                let conservative =
+                    (current.functions.len() < source.functions.len()).then_some(source.as_ref());
+                if let Some(compiled) = compile_fn(&current, conservative) {
+                    state.publish(key, compiled);
+                }
+            }
+        }));
         None
     }
 
-    fn publish(&self, key: Option<(u64, Box<[u32]>)>, compiled: Arc<Compiled>) {
+    fn publish(&self, key: Option<(u64, Box<[u32]>)>, compiled: Arc<C>) {
         let mut guard = self
             .variants
             .write()
@@ -349,19 +352,10 @@ impl Tier2State {
     }
 }
 
-struct Tier2Job {
-    state: Arc<Tier2State>,
-    source: Arc<Validated>,
-    isa: Arc<dyn TargetIsa>,
-    memo: Arc<CodeMemo>,
-    notes: Arc<NoteLog>,
-    kernel_id: String,
-    fixed: Vec<(u32, Value)>,
-    key: Option<(u64, Box<[u32]>)>,
-}
+type Tier2Task = Box<dyn FnOnce() + Send + 'static>;
 
 struct CompilerQueue {
-    queue: Mutex<VecDeque<Tier2Job>>,
+    queue: Mutex<VecDeque<Tier2Task>>,
     cv: Condvar,
 }
 
@@ -377,7 +371,7 @@ fn background_queue() -> &'static Arc<CompilerQueue> {
             .name("entelechy-jit-tier2".into())
             .spawn(move || {
                 loop {
-                    let job = {
+                    let task = {
                         let mut guard = worker_q
                             .queue
                             .lock()
@@ -390,12 +384,8 @@ fn background_queue() -> &'static Arc<CompilerQueue> {
                         }
                         guard.pop_front()
                     };
-                    if let Some(job) = job
-                        && let Some(compiled) =
-                            build_tier2(&job.source, &job.isa, &job.memo, &job.fixed)
-                    {
-                        record_compile_note(&job.notes, &job.kernel_id, "tier2", &compiled.report);
-                        job.state.publish(job.key, compiled);
+                    if let Some(task) = task {
+                        task();
                     }
                 }
             });
@@ -403,7 +393,7 @@ fn background_queue() -> &'static Arc<CompilerQueue> {
     })
 }
 
-fn enqueue_tier2(job: Tier2Job) {
+fn enqueue_tier2(task: Tier2Task) {
     let q = background_queue();
     let mut guard = q
         .queue
@@ -412,25 +402,19 @@ fn enqueue_tier2(job: Tier2Job) {
     if guard.len() >= MAX_PENDING_JOBS {
         guard.pop_front();
     }
-    guard.push_back(job);
+    guard.push_back(task);
     q.cv.notify_one();
 }
 
-/// Runs the full bit-exact Tier-2 optimization pipeline:
+/// Runs the architecture-independent bit-exact Tier-2 IR optimization pipeline:
 /// 1. Live hot-parameter constant specialization (`specialize_live_params`)
 /// 2. Aggressive CPU function inlining (`optimize_for_cpu`)
 /// 3. L3 bit-exact E-Graph equality saturation (`RewriteMode::Exact`)
-/// 4. Octagon proof elision + 4-wide SPMD native SIMD via shared `CodeMemo`
 ///
 /// Returns `None` when neither live parameter specialization nor Exact E-Graph
 /// rewriting improved the IR beyond Tier-1, preserving Tier-1's shared L1i
 /// instruction-cache footprint and zero dispatch overhead.
-fn build_tier2(
-    source: &Validated,
-    isa: &Arc<dyn TargetIsa>,
-    memo: &Arc<CodeMemo>,
-    fixed: &[(u32, Value)],
-) -> Option<Arc<Compiled>> {
+pub(crate) fn transform_tier2_ir(source: &Validated, fixed: &[(u32, Value)]) -> Option<Validated> {
     let mut transformed = false;
     // Step 1 & 2: specialize live params + aggressive CPU inline.
     let mut current: Validated = if !fixed.is_empty()
@@ -465,14 +449,5 @@ fn build_tier2(
         transformed = true;
     }
 
-    if !transformed {
-        return None;
-    }
-
-    // Step 4: Octagon proof elision + Cranelift + 4-wide SPMD SIMD codegen,
-    // deduplicated in `CodeMemo` so identical sibling graph nodes share L1i.
-    // Pass `source` as conservative un-inlined fallback when `current` dropped
-    // helper boundaries via aggressive inlining.
-    let conservative = (current.functions.len() < source.functions.len()).then_some(source);
-    compile_memoized(memo, &current, conservative, isa).ok()
+    transformed.then_some(current)
 }

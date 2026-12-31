@@ -22,6 +22,10 @@ use crate::frame;
 use crate::layout::{
     self, Lane, byte_offsets, byte_size, const_match_table, field_offset, holds_wide,
 };
+use crate::native::analysis::{
+    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, pure_row_inv_functions,
+    scalar_if_is_select_safe,
+};
 use crate::native::mem::CodeArena;
 use crate::offsets;
 
@@ -205,6 +209,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.functions.push(stats.frame_bytes);
         elided_checks += stats.elided_checks;
@@ -219,6 +224,25 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
     } else {
         FnKind::Map
     };
+    let entry_row_inv = if module.manifest.mode == Mode::Map {
+        let mut entry_types = vec![Type::Float; module.entry.slot_count()];
+        collect_types(&module.entry.body, &mut entry_types);
+        let (ga, gd) = collect_global_safe_ints(module, &module.entry, &entry_types);
+        let pure_fns = pure_row_inv_functions(module, &safety);
+        let plan = collect_row_invariant(
+            module,
+            &module.entry,
+            &safety.entry,
+            &ga,
+            &gd,
+            &pure_fns,
+            &entry_types,
+            256,
+        );
+        (!plan.hoisted.is_empty()).then_some(plan)
+    } else {
+        None
+    };
     let entry_stats = compile_function(
         module,
         &module.entry,
@@ -229,6 +253,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         &fn_reg_return,
         &fn_uses_work,
         max_stride,
+        entry_row_inv.as_ref(),
     )?;
     measured.entry = entry_stats.frame_bytes;
     elided_checks += entry_stats.elided_checks;
@@ -250,6 +275,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.init = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -275,6 +301,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_reg_return,
             &fn_uses_work,
             max_stride,
+            None,
         )?;
         measured.merge = stats.frame_bytes;
         elided_checks += stats.elided_checks;
@@ -335,8 +362,9 @@ fn compile_function(
     fn_reg_return: &[bool],
     fn_uses_work: &[bool],
     max_stride: usize,
+    row_inv: Option<&RowInvariantPlan>,
 ) -> Result<FnStats, String> {
-    let mut plan = regalloc::allocate(module, function, 0);
+    let mut plan = regalloc::allocate(module, function, 0, row_inv);
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
@@ -596,7 +624,9 @@ fn compile_function(
     match kind {
         FnKind::Map => {
             let (x0_off, x_off, y_off, z_off, count_off, taken_off) = map_slots.unwrap();
-            fx.emit_map_entry(function, x0_off, x_off, y_off, z_off, count_off, taken_off);
+            fx.emit_map_entry(
+                function, x0_off, x_off, y_off, z_off, count_off, taken_off, row_inv,
+            );
         }
         FnKind::Scan => {
             let (idx_off, zero_off, carried_locs) = scan_slots.unwrap();
@@ -931,6 +961,7 @@ impl<'a> Fx<'a> {
         z_off: i32,
         count_off: i32,
         taken_off: i32,
+        row_inv: Option<&RowInvariantPlan>,
     ) {
         // Early return if `count == 0`.
         self.asm.cbz(false, Reg::X4, self.epilogue);
@@ -958,6 +989,28 @@ impl<'a> Fx<'a> {
             z_off,
         });
 
+        // Row-invariant LICM preamble: evaluate y/z/param/state-only ops ONCE per scanline!
+        if !is_group && let Some(ri) = row_inv {
+            for inst in &function.body {
+                if !ri.hoisted.contains(&inst.id.0) {
+                    continue;
+                }
+                if let Some(&(axis, is_int)) = ri.coord_yz.get(&inst.id.0) {
+                    let (d_loc, d_lane) = self.plan.values[inst.id.0 as usize][0];
+                    let src_off = if axis == 1 { y_off } else { z_off };
+                    self.asm.ldr(false, Reg::X0, Reg::SP, src_off);
+                    if is_int {
+                        store_gpr(self.asm, d_loc, Reg::X0, d_lane);
+                    } else {
+                        self.asm.ucvtf(false, false, VReg::V28, Reg::X0);
+                        regalloc::store_fpr(self.asm, d_loc, VReg::V28, d_lane);
+                    }
+                } else {
+                    self.emit_inst(inst);
+                }
+            }
+        }
+
         let loop_hdr = self.asm.label();
         self.asm.bind(loop_hdr);
 
@@ -978,7 +1031,15 @@ impl<'a> Fx<'a> {
             self.emit_open_lanes(group);
         }
 
-        self.emit_block(&function.body);
+        if !is_group && let Some(ri) = row_inv {
+            for inst in &function.body {
+                if !ri.hoisted.contains(&inst.id.0) {
+                    self.emit_inst(inst);
+                }
+            }
+        } else {
+            self.emit_block(&function.body);
+        }
 
         // Store output words into `[X22]` and compute element byte stride.
         let out_bytes = self.store_results_to_out(&function.results, Reg::X22);
@@ -1480,7 +1541,7 @@ impl<'a> Fx<'a> {
                 // Convert tiny pure, fault-free `if`/`else` chains into branchless
                 // `CSEL`/`FCSEL` to eliminate branch mispredictions inside tight loops.
                 if dst_locs.len() <= 4
-                    && scalar_if_is_select_safe(&then.body, &otherwise.body, &self.types)
+                    && scalar_if_is_select_safe(&then.body, &otherwise.body, &self.types, true)
                 {
                     self.emit_block(&then.body);
                     self.emit_block(&otherwise.body);
@@ -2718,94 +2779,4 @@ pub(crate) fn port_encoding(module: &Module, input: u32) -> Encoding {
         .schema
         .uniform_encoding()
         .unwrap_or(Encoding::Word)
-}
-
-/// Returns true when both branches of an `Op::If` are small, pure, fault-free
-/// expressions safe to evaluate speculatively and select with branchless `CSEL`/`FCSEL`.
-fn scalar_if_is_select_safe(
-    then_body: &[Instruction],
-    else_body: &[Instruction],
-    types: &[Type],
-) -> bool {
-    if then_body.len() + else_body.len() > 6 {
-        return false;
-    }
-    let ok = |body: &[Instruction]| -> bool {
-        body.iter().all(|inst| match &inst.op {
-            Op::Const(_)
-            | Op::Param(_)
-            | Op::Arg(_)
-            | Op::Construct(_)
-            | Op::Extract(..)
-            | Op::Carried
-            | Op::Index
-            | Op::Coord
-            | Op::Domain
-            | Op::Element
-            | Op::Time
-            | Op::Clock
-            | Op::Rate
-            | Op::Queued
-            | Op::Pointer
-            | Op::Wheel
-            | Op::Pads
-            | Op::Window
-            | Op::Scale
-            | Op::Count(_)
-            | Op::Size(_) => true,
-            Op::Unary(entelechy_ir::UnaryOp::Not, _) => true,
-            Op::Unary(entelechy_ir::UnaryOp::Neg, a) => !types[a.0 as usize].is_int_kind(),
-            Op::Binary(op, a, b) => {
-                let int_like =
-                    types[a.0 as usize].is_int_kind() || types[b.0 as usize].is_int_kind();
-                match op {
-                    entelechy_ir::BinaryOp::Add
-                    | entelechy_ir::BinaryOp::Sub
-                    | entelechy_ir::BinaryOp::Mul
-                    | entelechy_ir::BinaryOp::Div
-                    | entelechy_ir::BinaryOp::Rem => {
-                        !int_like && *op != entelechy_ir::BinaryOp::Rem
-                    }
-                    _ => true,
-                }
-            }
-            Op::Intrinsic(intrinsic, _) => matches!(
-                intrinsic,
-                entelechy_ir::Intrinsic::Abs
-                    | entelechy_ir::Intrinsic::Sign
-                    | entelechy_ir::Intrinsic::Floor
-                    | entelechy_ir::Intrinsic::Ceil
-                    | entelechy_ir::Intrinsic::Round
-                    | entelechy_ir::Intrinsic::Trunc
-                    | entelechy_ir::Intrinsic::Fract
-                    | entelechy_ir::Intrinsic::Sqrt
-                    | entelechy_ir::Intrinsic::Min
-                    | entelechy_ir::Intrinsic::Max
-                    | entelechy_ir::Intrinsic::Clamp
-                    | entelechy_ir::Intrinsic::Mix
-                    | entelechy_ir::Intrinsic::Step
-                    | entelechy_ir::Intrinsic::Fma
-                    | entelechy_ir::Intrinsic::AddWrap
-                    | entelechy_ir::Intrinsic::SubWrap
-                    | entelechy_ir::Intrinsic::MulWrap
-                    | entelechy_ir::Intrinsic::Ult
-                    | entelechy_ir::Intrinsic::ToFloat
-                    | entelechy_ir::Intrinsic::ToInt
-                    | entelechy_ir::Intrinsic::ToDouble
-                    | entelechy_ir::Intrinsic::ToLong
-                    | entelechy_ir::Intrinsic::Bits
-                    | entelechy_ir::Intrinsic::FromBits
-                    | entelechy_ir::Intrinsic::StopGrad
-                    | entelechy_ir::Intrinsic::Popcount
-                    | entelechy_ir::Intrinsic::Clz
-                    | entelechy_ir::Intrinsic::Ctz
-                    | entelechy_ir::Intrinsic::Rotl
-                    | entelechy_ir::Intrinsic::Rotr
-                    | entelechy_ir::Intrinsic::Mulhi
-                    | entelechy_ir::Intrinsic::Umulhi
-            ),
-            _ => false,
-        })
-    };
-    ok(then_body) && ok(else_body)
 }

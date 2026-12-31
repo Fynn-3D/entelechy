@@ -22,7 +22,7 @@ use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op}
 
 use super::asm::{Asm, Reg, Xmm};
 use crate::layout::{self, Lane, field_offset};
-use crate::native::analysis::collect_types;
+use crate::native::analysis::{RowInvariantPlan, collect_types};
 
 /// Reserved outgoing C-ABI shadow + stack-arg area at `[RSP + 0..OUTGOING_ARG_BYTES]`.
 /// Windows x64 requires 32 B shadow space + up to 7 stack args (`entelechy_jit_filtered`).
@@ -186,7 +186,11 @@ pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type
 }
 
 /// Computes liveness and runs linear-scan allocation over `function`.
-pub(crate) fn allocate(module: &Module, function: &Function) -> RegPlan {
+pub(crate) fn allocate(
+    module: &Module,
+    function: &Function,
+    row_inv: Option<&RowInvariantPlan>,
+) -> RegPlan {
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
@@ -276,12 +280,27 @@ pub(crate) fn allocate(module: &Module, function: &Function) -> RegPlan {
         }
 
         fn walk_body(&mut self, body: &[Instruction], depth: u32) {
+            self.walk_slice(body, depth, None);
+        }
+
+        fn walk_slice(
+            &mut self,
+            body: &[Instruction],
+            depth: u32,
+            coord_yz: Option<&HashMap<u32, (u32, bool)>>,
+        ) {
             let base_w = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
             for inst in body {
                 let id = inst.id;
                 let lanes = layout::lanes(self.module, inst.ty);
                 let idx = id.0 as usize;
                 let sub_target = self.subscript_targets.contains(&id.0);
+
+                if coord_yz.is_some_and(|m| m.contains_key(&id.0)) {
+                    self.pos += 1;
+                    self.def_val(id, lanes, base_w);
+                    continue;
+                }
 
                 // Zero-copy SSA aliasing for `Carried`, `Extract`, and non-converting `Construct`.
                 if !sub_target && !lanes.is_empty() {
@@ -600,10 +619,41 @@ pub(crate) fn allocate(module: &Module, function: &Function) -> RegPlan {
         array_slot_sizes: &mut array_slot_sizes,
         loop_stack: Vec::new(),
     };
-    walk.walk_body(&function.body, 0);
-    walk.pos += 1;
-    for res in &function.results {
-        walk.use_val(*res, 0);
+    if let Some(ri) = row_inv
+        && !ri.hoisted.is_empty()
+    {
+        for inst in &function.body {
+            if ri.hoisted.contains(&inst.id.0) {
+                walk.walk_slice(std::slice::from_ref(inst), 0, Some(&ri.coord_yz));
+            }
+        }
+        walk.pos += 1;
+        let row_loop_start = walk.pos;
+        for inst in &function.body {
+            if !ri.hoisted.contains(&inst.id.0) {
+                walk.walk_slice(std::slice::from_ref(inst), 1, None);
+            }
+        }
+        walk.pos += 1;
+        for res in &function.results {
+            walk.use_val(*res, 1);
+        }
+        let row_loop_end = walk.pos;
+        for slot in 0..walk.def_pos.len() {
+            if walk.def_pos[slot] < row_loop_start {
+                for lu in &mut walk.last_use[slot] {
+                    if *lu >= row_loop_start {
+                        *lu = (*lu).max(row_loop_end);
+                    }
+                }
+            }
+        }
+    } else {
+        walk.walk_body(&function.body, 0);
+        walk.pos += 1;
+        for res in &function.results {
+            walk.use_val(*res, 0);
+        }
     }
 
     let mut local_bytes = OUTGOING_ARG_BYTES;

@@ -22,6 +22,7 @@ use entelechy_ir::{BinaryOp, Function, Instruction, Intrinsic, Mode, Module, Op}
 
 use super::asm::{Asm, Reg, VReg};
 use crate::layout::{self, Lane, field_offset};
+use crate::native::analysis::{RowInvariantPlan, scalar_if_is_select_safe};
 
 /// Where one SSA scalar lane lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +187,7 @@ pub(crate) fn allocate(
     module: &Module,
     function: &Function,
     reserve_callee_gprs: usize,
+    row_inv: Option<&RowInvariantPlan>,
 ) -> RegPlan {
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
@@ -287,6 +289,15 @@ pub(crate) fn allocate(
         }
 
         fn walk_block(&mut self, body: &[Instruction], depth: u32) -> (u32, u32) {
+            self.walk_slice(body, depth, None)
+        }
+
+        fn walk_slice(
+            &mut self,
+            body: &[Instruction],
+            depth: u32,
+            coord_yz: Option<&HashMap<u32, (u32, bool)>>,
+        ) -> (u32, u32) {
             let block_start = self.pos;
             for inst in body {
                 let id = inst.id.0 as usize;
@@ -298,6 +309,12 @@ pub(crate) fn allocate(
                     self.stack_only[id] = true;
                 }
                 let weight = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
+
+                if coord_yz.is_some_and(|m| m.contains_key(&inst.id.0)) {
+                    self.pos += 1;
+                    self.init_lanes(id, self.pos, weight);
+                    continue;
+                }
 
                 // Zero-copy SSA aliases: `Op::Carried` (inside an `Op::Loop`),
                 // `Op::Extract`, and non-converting `Op::Construct` reuse their
@@ -419,8 +436,8 @@ pub(crate) fn allocate(
                         self.walk_block(&otherwise.body, depth);
                         self.use_val(otherwise.result, depth);
                         // Keep `condition` and `then.result` live across `otherwise` for tiny
-                        // pure `if`s lowered to branchless `CSEL`/`FCSEL`.
-                        if then.body.len() + otherwise.body.len() <= 6 {
+                        // pure `if` chains lowered to branchless `CSEL`/`FCSEL`.
+                        if scalar_if_is_select_safe(&then.body, &otherwise.body, self.types, true) {
                             self.use_val(*condition, depth);
                             self.use_val(then.result, depth);
                         }
@@ -610,10 +627,33 @@ pub(crate) fn allocate(
         array_slot_sizes: &mut array_slot_sizes,
         loop_stack: Vec::new(),
     };
-    walker.walk_block(&function.body, 0);
-    walker.pos += 1;
-    for res in &function.results {
-        walker.use_val(*res, 0);
+    if let Some(ri) = row_inv
+        && !ri.hoisted.is_empty()
+    {
+        for inst in &function.body {
+            if ri.hoisted.contains(&inst.id.0) {
+                walker.walk_slice(std::slice::from_ref(inst), 0, Some(&ri.coord_yz));
+            }
+        }
+        walker.pos += 1;
+        let row_loop_start = walker.pos;
+        for inst in &function.body {
+            if !ri.hoisted.contains(&inst.id.0) {
+                walker.walk_slice(std::slice::from_ref(inst), 1, None);
+            }
+        }
+        walker.pos += 1;
+        for res in &function.results {
+            walker.use_val(*res, 1);
+        }
+        let row_loop_end = walker.pos;
+        walker.extend_loop_outer(row_loop_start, row_loop_end);
+    } else {
+        walker.walk_block(&function.body, 0);
+        walker.pos += 1;
+        for res in &function.results {
+            walker.use_val(*res, 0);
+        }
     }
 
     let has_call_in = |start: u32, end: u32| -> bool {

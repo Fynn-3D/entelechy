@@ -25,7 +25,10 @@ pub mod native;
 mod pool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
 mod simd;
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "cranelift", feature = "native")
+))]
 mod tier2;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -641,7 +644,7 @@ struct Lazy {
     #[cfg(not(target_arch = "wasm32"))]
     source: Option<Arc<Validated>>,
     #[cfg(not(target_arch = "wasm32"))]
-    tier2: Arc<tier2::Tier2State>,
+    tier2: Arc<tier2::Tier2State<Compiled>>,
     /// Per-input-port flag indicating whether the module samples that input
     /// with explicit `lod` or `grad`, precomputed once in [`Backend::prepare`]
     /// so `shared()` never rescans the IR per invocation.
@@ -669,18 +672,23 @@ impl Lazy {
         elements: usize,
     ) -> Result<Arc<Compiled>, ExecutionError> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(source) = &self.source
-            && let Some(upgraded) = self.tier2.lookup_or_schedule(
+        if let Some(source) = &self.source {
+            let isa = Arc::clone(&self.isa);
+            let memo = Arc::clone(&self.memo);
+            let notes = Arc::clone(&self.notes);
+            let kernel_id = self.kernel_id.clone();
+            if let Some(upgraded) = self.tier2.lookup_or_schedule(
                 source,
-                &self.isa,
-                &self.memo,
-                &self.notes,
-                &self.kernel_id,
                 params,
                 elements,
-            )
-        {
-            return Ok(upgraded);
+                move |current, conservative| {
+                    let compiled = compile_memoized(&memo, current, conservative, &isa).ok()?;
+                    record_compile_note(&notes, &kernel_id, "tier2", &compiled.report);
+                    Some(compiled)
+                },
+            ) {
+                return Ok(upgraded);
+            }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (params, elements);

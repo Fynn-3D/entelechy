@@ -1084,6 +1084,10 @@ impl Asm {
     pub(crate) fn pmuldq(&mut self, dst: Xmm, src: Xmm) {
         self.sse_38_rr(0x66, 0x28, dst.0, src.0);
     }
+    /// Unsigned 32×32->64 multiply of even lanes (`0` and `2`), SSE2.
+    pub(crate) fn pmuludq(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_rr(Some(0x66), 0xF4, dst.0, src.0);
+    }
     pub(crate) fn pminsd(&mut self, dst: Xmm, src: Xmm) {
         self.sse_38_rr(0x66, 0x39, dst.0, src.0);
     }
@@ -1245,6 +1249,7 @@ mod tests {
         a.roundps(Xmm::XMM14, Xmm::XMM15, round_mode::CEIL);
         a.pmulld(Xmm::XMM8, Xmm::XMM9);
         a.pmuldq(Xmm::XMM10, Xmm::XMM11);
+        a.pmuludq(Xmm::XMM10, Xmm::XMM11);
         a.pminsd(Xmm::XMM2, Xmm::XMM3);
         a.pmaxud(Xmm::XMM4, Xmm::XMM12);
         a.pinsrd(Xmm::XMM13, Reg::R14, 3);
