@@ -15,7 +15,9 @@ use entelechy_ir::{Function, Instruction, Mode, Module, Op, Validated};
 
 use super::asm::{Asm, Cond, Label, Reg, VReg};
 use super::ops;
-use super::regalloc::{self, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr};
+use super::regalloc::{
+    self, ClobberMask, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr,
+};
 use super::simd;
 use crate::failure;
 use crate::frame;
@@ -23,8 +25,8 @@ use crate::layout::{
     self, Lane, byte_offsets, byte_size, const_match_table, field_offset, holds_wide,
 };
 use crate::native::analysis::{
-    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, pure_row_inv_functions,
-    scalar_if_is_select_safe,
+    RowInvariantPlan, collect_global_safe_ints, collect_row_invariant, count_value_uses,
+    pure_row_inv_functions, scalar_if_is_select_safe,
 };
 use crate::native::mem::CodeArena;
 use crate::offsets;
@@ -57,6 +59,7 @@ pub(crate) struct Fx<'a> {
     pub(crate) asm: &'a mut Asm,
     pub(crate) plan: RegPlan,
     pub(crate) types: Vec<Type>,
+    pub(crate) use_counts: Vec<u32>,
     pub(crate) fn_labels: &'a [Label],
     pub(crate) fn_reg_return: &'a [bool],
     pub(crate) fn_uses_work: &'a [bool],
@@ -209,7 +212,8 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
     let mut elided_checks = 0usize;
     let mut const_match_tables = 0usize;
 
-    // 1. Helper functions in dependency order.
+    // 1. Helper functions in dependency order (recording exact IPRA clobber masks).
+    let mut fn_clobbers: Vec<ClobberMask> = Vec::with_capacity(module.functions.len());
     for (idx, func) in module.functions.iter().enumerate() {
         asm.align(16);
         asm.bind(fn_labels[idx]);
@@ -222,9 +226,43 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
+        // Include incoming argument registers written by `emit_call` before `BL`.
+        let mut mask = stats.clobbered;
+        let mut next_g = 2u8;
+        let mut next_f = 0u8;
+        let mut has_ovf = false;
+        for &arg_ty in &func.args {
+            for lane in layout::lanes(module, arg_ty) {
+                if lane.is_float() {
+                    if next_f < 8 {
+                        mask.fprs |= 1u32 << next_f;
+                        next_f += 1;
+                    } else {
+                        has_ovf = true;
+                    }
+                } else if next_g < 8 {
+                    mask.gprs |= 1u32 << next_g;
+                    next_g += 1;
+                } else {
+                    has_ovf = true;
+                }
+            }
+        }
+        if has_ovf {
+            mask.gprs |= 1u32 << Reg::X8.0;
+        }
+        if fn_reg_return[idx] {
+            if layout::lanes(module, func.result_type())[0].is_float() {
+                mask.fprs |= 1u32 << VReg::V0.0;
+            } else {
+                mask.gprs |= 1u32 << Reg::X0.0;
+            }
+        }
+        fn_clobbers.push(mask);
         measured.functions.push(stats.frame_bytes);
         elided_checks += stats.elided_checks;
         const_match_tables += stats.const_match_tables;
@@ -266,6 +304,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         &fn_labels,
         &fn_reg_return,
         &fn_uses_work,
+        &fn_clobbers,
         max_stride,
         entry_row_inv.as_ref(),
     )?;
@@ -288,6 +327,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
@@ -314,6 +354,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
@@ -363,6 +404,7 @@ struct FnStats {
     frame_bytes: usize,
     elided_checks: usize,
     const_match_tables: usize,
+    clobbered: ClobberMask,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,13 +417,26 @@ fn compile_function(
     fn_labels: &[Label],
     fn_reg_return: &[bool],
     fn_uses_work: &[bool],
+    fn_clobbers: &[ClobberMask],
     max_stride: usize,
     row_inv: Option<&RowInvariantPlan>,
 ) -> Result<FnStats, String> {
-    let mut plan = regalloc::allocate(module, function, 0, row_inv);
+    let free_x21 = module.manifest.params.is_empty();
+    let free_x22 = matches!(kind, FnKind::Function(idx) if fn_reg_return[idx]);
+    let mut plan = regalloc::allocate(
+        module,
+        function,
+        0,
+        row_inv,
+        fn_clobbers,
+        free_x21,
+        free_x22,
+    );
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
+    let mut use_counts = vec![0u32; slots];
+    count_value_uses(&function.body, &function.results, &mut use_counts);
 
     let mut local_cursor = plan.local_bytes;
     let mut alloc_slot = |bytes: u32, align: u32| -> i32 {
@@ -637,7 +692,8 @@ fn compile_function(
     // Compute exact callee-saved register area & total 16-byte-aligned frame size.
     // Internal helper functions inherit pinned `X19=ctx`, `X20=views`, `X21=params`
     // directly from callers, only touch `X22` on multi-word returns, and skip
-    // saving `FP/LR` completely when leaf (`!plan.has_calls`).
+    // saving `FP/LR` completely when leaf (`!plan.has_calls`). When `free_x21` is
+    // true (no params in module), `X21` is reclaimed as an ordinary callee-saved GPR.
     let mut saved_gprs: Vec<Reg> = match kind {
         FnKind::Function(fn_idx) => {
             if fn_reg_return[fn_idx] {
@@ -646,9 +702,19 @@ fn compile_function(
                 vec![Reg::X22]
             }
         }
-        _ => vec![Reg::X19, Reg::X20, Reg::X21, Reg::X22],
+        _ => {
+            if free_x21 {
+                vec![Reg::X19, Reg::X20, Reg::X22]
+            } else {
+                vec![Reg::X19, Reg::X20, Reg::X21, Reg::X22]
+            }
+        }
     };
-    saved_gprs.extend(plan.used_callee_gprs.iter().copied());
+    for &r in &plan.used_callee_gprs {
+        if !saved_gprs.contains(&r) {
+            saved_gprs.push(r);
+        }
+    }
     let saved_fprs: Vec<VReg> = plan.used_callee_fprs.clone();
     let save_fp_lr = !matches!(kind, FnKind::Function(_)) || plan.has_calls;
 
@@ -682,7 +748,9 @@ fn compile_function(
     if !matches!(kind, FnKind::Function(_)) {
         asm.mov(true, Reg::X19, Reg::X0);
         asm.ldr(true, Reg::X20, Reg::X19, offsets::VIEWS);
-        asm.ldr(true, Reg::X21, Reg::X19, offsets::PARAMS);
+        if !free_x21 {
+            asm.ldr(true, Reg::X21, Reg::X19, offsets::PARAMS);
+        }
     }
 
     let epilogue = asm.label();
@@ -693,6 +761,7 @@ fn compile_function(
         asm,
         plan,
         types,
+        use_counts,
         fn_labels,
         fn_reg_return,
         fn_uses_work,
@@ -805,6 +874,8 @@ fn compile_function(
             // X1 = out_ptr (when multi-word return),
             // X2..X7 = first 6 int/long arg lanes, V0..V7 = first 8 float/double arg lanes,
             // X8 = pointer to overflow arg lanes (if any).
+            // Read overflow args from `X8` (via `X0`) BEFORE `emit_parallel_moves` can
+            // write `X8` as an allocatable caller-saved destination!
             if !fx.fn_reg_return[fn_idx] {
                 fx.asm.mov(true, Reg::X22, Reg::X1);
             }
@@ -850,12 +921,12 @@ fn compile_function(
                         };
                         if lane.is_wide() {
                             ovf_off = (ovf_off + 7) & !7;
-                            fx.asm.ldr(true, Reg::X9, Reg::X8, ovf_off);
-                            fx.asm.str(true, Reg::X9, Reg::SP, dst_off);
+                            fx.asm.ldr(true, Reg::X0, Reg::X8, ovf_off);
+                            fx.asm.str(true, Reg::X0, Reg::SP, dst_off);
                             ovf_off += 8;
                         } else {
-                            fx.asm.ldr(false, Reg::X9, Reg::X8, ovf_off);
-                            fx.asm.str(false, Reg::X9, Reg::SP, dst_off);
+                            fx.asm.ldr(false, Reg::X0, Reg::X8, ovf_off);
+                            fx.asm.str(false, Reg::X0, Reg::SP, dst_off);
                             ovf_off += 4;
                         }
                     }
@@ -930,10 +1001,12 @@ fn compile_function(
         }
     }
 
+    let clobbered = fx.plan.clobbered;
     Ok(FnStats {
         frame_bytes: frame_size as usize,
         elided_checks: fx.elided_checks,
         const_match_tables: fx.const_match_tables,
+        clobbered,
     })
 }
 
@@ -1485,10 +1558,145 @@ impl<'a> Fx<'a> {
     // -------------------------------------------------------------------------
 
     pub(crate) fn emit_block(&mut self, body: &[Instruction]) {
-        for inst in body {
-            self.record_constant(inst);
-            self.emit_inst(inst);
+        let mut i = 0usize;
+        while i < body.len() {
+            // Pattern A: `ba = x & m; cmp = (ba == 0 | ba != 0); if cmp { ... }`
+            // Fuse all three into `TST` + direct branch (or direct `CSEL` when both bodies empty)!
+            if i + 2 < body.len()
+                && let Op::Binary(entelechy_ir::BinaryOp::BitAnd, bx, bm) = body[i].op
+                && self.use_counts[body[i].id.0 as usize] == 1
+                && self.plan.values[body[i].id.0 as usize].len() == 1
+                && self.use_counts[body[i + 1].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &body[i + 1])
+                && let Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } = &body[i + 2].op
+                && *condition == body[i + 1].id
+            {
+                let if_inst = &body[i + 2];
+                let dst_locs = self.plan.values[if_inst.id.0 as usize].clone();
+                let is_select = dst_locs.len() <= 4
+                    && scalar_if_is_select_safe(
+                        self.module,
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        true,
+                    );
+                if !is_select || (then.body.is_empty() && otherwise.body.is_empty()) {
+                    let prev_ba = Some((body[i].id, bx, bm));
+                    if let Op::Binary(
+                        entelechy_ir::BinaryOp::Equal | entelechy_ir::BinaryOp::NotEqual,
+                        ca,
+                        cb,
+                    ) = body[i + 1].op
+                        && ((ca == body[i].id
+                            && self.plan.values[cb.0 as usize][0].0 == Loc::Const32(0))
+                            || (cb == body[i].id
+                                && self.plan.values[ca.0 as usize][0].0 == Loc::Const32(0)))
+                    {
+                        self.record_constant(if_inst);
+                        let cond = ops::emit_compare_flags(self, &body[i + 1], prev_ba);
+                        self.emit_if_with_flags(cond, is_select, then, otherwise, &dst_locs);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // Pattern B: `cmp = (a < b | a == b | !x | ...); if cmp { ... }`
+            // Skip `CSET` + `CBZ`/`CMP #0` and branch/select directly on NZCV!
+            if i + 1 < body.len()
+                && self.use_counts[body[i].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &body[i])
+                && let Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } = &body[i + 1].op
+                && *condition == body[i].id
+            {
+                let if_inst = &body[i + 1];
+                let dst_locs = self.plan.values[if_inst.id.0 as usize].clone();
+                let is_select = dst_locs.len() <= 4
+                    && scalar_if_is_select_safe(
+                        self.module,
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        true,
+                    );
+                if !is_select || (then.body.is_empty() && otherwise.body.is_empty()) {
+                    self.record_constant(if_inst);
+                    let cond = ops::emit_compare_flags(self, &body[i], None);
+                    self.emit_if_with_flags(cond, is_select, then, otherwise, &dst_locs);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            self.record_constant(&body[i]);
+            self.emit_inst(&body[i]);
+            i += 1;
         }
+    }
+
+    fn emit_if_with_flags(
+        &mut self,
+        true_cond: Cond,
+        is_select: bool,
+        then: &entelechy_ir::Block,
+        otherwise: &entelechy_ir::Block,
+        dst_locs: &[(Loc, Lane)],
+    ) {
+        if is_select {
+            debug_assert!(then.body.is_empty() && otherwise.body.is_empty());
+            let tr = self.plan.values[then.result.0 as usize].clone();
+            let er = self.plan.values[otherwise.result.0 as usize].clone();
+            for (k, &(d, lane)) in dst_locs.iter().enumerate() {
+                if lane.is_float() {
+                    let vt = regalloc::read_fpr(self.asm, tr[k].0, lane, VReg::V28);
+                    let ve = regalloc::read_fpr(self.asm, er[k].0, lane, VReg::V29);
+                    let vd = regalloc::dst_fpr(d, VReg::V30);
+                    self.asm.fcsel(lane.is_wide(), vd, vt, ve, true_cond);
+                    regalloc::commit_fpr(self.asm, d, vd, lane);
+                } else {
+                    let rt = regalloc::read_gpr(self.asm, tr[k].0, lane, Reg::X0);
+                    let re = regalloc::read_gpr(self.asm, er[k].0, lane, Reg::X1);
+                    let rd = regalloc::dst_gpr(d, Reg::X2);
+                    self.asm.csel(lane.is_wide(), rd, rt, re, true_cond);
+                    regalloc::commit_gpr(self.asm, d, rd, lane);
+                }
+            }
+            return;
+        }
+        let else_lbl = self.asm.label();
+        let join_lbl = self.asm.label();
+        self.asm.b_cond(true_cond.invert(), else_lbl);
+
+        self.emit_block(&then.body);
+        let then_res = self.plan.values[then.result.0 as usize].clone();
+        let moves: Vec<_> = dst_locs
+            .iter()
+            .zip(&then_res)
+            .map(|(&(d, lane), &(s, _))| (d, s, lane))
+            .collect();
+        emit_parallel_moves(self.asm, &moves);
+        self.asm.b(join_lbl);
+
+        self.asm.bind(else_lbl);
+        self.emit_block(&otherwise.body);
+        let else_res = self.plan.values[otherwise.result.0 as usize].clone();
+        let moves: Vec<_> = dst_locs
+            .iter()
+            .zip(&else_res)
+            .map(|(&(d, lane), &(s, _))| (d, s, lane))
+            .collect();
+        emit_parallel_moves(self.asm, &moves);
+
+        self.asm.bind(join_lbl);
     }
 
     fn record_constant(&mut self, inst: &Instruction) {
@@ -1691,10 +1899,16 @@ impl<'a> Fx<'a> {
                 otherwise,
             } => {
                 let (c_loc, c_lane) = self.plan.values[condition.0 as usize][0];
-                // Convert tiny pure, fault-free `if`/`else` chains into branchless
-                // `CSEL`/`FCSEL` to eliminate branch mispredictions inside tight loops.
+                // Convert tiny pure, fault-free `if`/`else` chains (including nested
+                // pure float `if`s such as 3-way voxel DDA) into branchless `CSEL`/`FCSEL`.
                 if dst_locs.len() <= 4
-                    && scalar_if_is_select_safe(&then.body, &otherwise.body, &self.types, true)
+                    && scalar_if_is_select_safe(
+                        self.module,
+                        &then.body,
+                        &otherwise.body,
+                        &self.types,
+                        true,
+                    )
                 {
                     self.emit_block(&then.body);
                     self.emit_block(&otherwise.body);
@@ -2235,10 +2449,10 @@ impl<'a> Fx<'a> {
                     if lane.is_wide() {
                         ovf_off = (ovf_off + 7) & !7;
                     }
-                    load_gpr(self.asm, Reg::X9, loc, lane);
+                    load_gpr(self.asm, Reg::X0, loc, lane);
                     self.asm.str(
                         lane.is_wide(),
-                        Reg::X9,
+                        Reg::X0,
                         Reg::SP,
                         self.call_arg_off + ovf_off,
                     );
@@ -2489,10 +2703,45 @@ impl<'a> Fx<'a> {
         self.loops.push((dst_locs.to_vec(), idx_loc));
 
         if let Some(u_block) = until {
-            self.emit_block(&u_block.body);
-            let (u_loc, u_lane) = self.plan.values[u_block.result.0 as usize][0];
-            let ru = regalloc::read_gpr(self.asm, u_loc, u_lane, Reg::X0);
-            self.asm.cbnz(false, ru, exit_lbl);
+            let ulen = u_block.body.len();
+            if ulen >= 2
+                && let Op::Binary(entelechy_ir::BinaryOp::BitAnd, bx, bm) =
+                    u_block.body[ulen - 2].op
+                && self.use_counts[u_block.body[ulen - 2].id.0 as usize] == 1
+                && self.plan.values[u_block.body[ulen - 2].id.0 as usize].len() == 1
+                && u_block.body[ulen - 1].id == u_block.result
+                && self.use_counts[u_block.body[ulen - 1].id.0 as usize] == 1
+                && let Op::Binary(
+                    entelechy_ir::BinaryOp::Equal | entelechy_ir::BinaryOp::NotEqual,
+                    ca,
+                    cb,
+                ) = u_block.body[ulen - 1].op
+                && ((ca == u_block.body[ulen - 2].id
+                    && self.plan.values[cb.0 as usize][0].0 == Loc::Const32(0))
+                    || (cb == u_block.body[ulen - 2].id
+                        && self.plan.values[ca.0 as usize][0].0 == Loc::Const32(0)))
+            {
+                self.emit_block(&u_block.body[..ulen - 2]);
+                let cond = ops::emit_compare_flags(
+                    self,
+                    &u_block.body[ulen - 1],
+                    Some((u_block.body[ulen - 2].id, bx, bm)),
+                );
+                self.asm.b_cond(cond, exit_lbl);
+            } else if ulen >= 1
+                && u_block.body[ulen - 1].id == u_block.result
+                && self.use_counts[u_block.body[ulen - 1].id.0 as usize] == 1
+                && ops::is_fusable_cond(self, &u_block.body[ulen - 1])
+            {
+                self.emit_block(&u_block.body[..ulen - 1]);
+                let cond = ops::emit_compare_flags(self, &u_block.body[ulen - 1], None);
+                self.asm.b_cond(cond, exit_lbl);
+            } else {
+                self.emit_block(&u_block.body);
+                let (u_loc, u_lane) = self.plan.values[u_block.result.0 as usize][0];
+                let ru = regalloc::read_gpr(self.asm, u_loc, u_lane, Reg::X0);
+                self.asm.cbnz(false, ru, exit_lbl);
+            }
         }
 
         self.emit_block(&body.body);
@@ -2623,17 +2872,17 @@ impl<'a> Fx<'a> {
         self.asm.lsr_imm(false, Reg::X5, Reg::X5, shift);
         self.asm.sub(false, Reg::X4, Reg::X4, Reg::X5); // filled
 
-        // Atomic fetch-add on `*ctx.run_blocks`.
-        self.asm.ldr(true, Reg::X6, Reg::X19, offsets::RUN_BLOCKS);
+        // Atomic fetch-add on `*ctx.run_blocks` (uses only non-allocatable `X0..X5`).
+        self.asm.ldr(true, Reg::X2, Reg::X19, offsets::RUN_BLOCKS);
         let atomic_retry = self.asm.label();
         self.asm.bind(atomic_retry);
-        self.asm.ldaxr_w(Reg::X7, Reg::X6);
-        self.asm.add(false, Reg::X8, Reg::X7, Reg::X4); // total
-        self.asm.stlxr_w(Reg::X9, Reg::X8, Reg::X6);
-        self.asm.cbnz(false, Reg::X9, atomic_retry);
+        self.asm.ldaxr_w(Reg::X3, Reg::X2);
+        self.asm.add(false, Reg::X5, Reg::X3, Reg::X4); // total
+        self.asm.stlxr_w(Reg::X3, Reg::X5, Reg::X2);
+        self.asm.cbnz(false, Reg::X3, atomic_retry);
 
-        self.asm.ldr(false, Reg::X7, Reg::X19, offsets::RUN_LIMIT);
-        self.asm.cmp(false, Reg::X8, Reg::X7);
+        self.asm.ldr(false, Reg::X3, Reg::X19, offsets::RUN_LIMIT);
+        self.asm.cmp(false, Reg::X5, Reg::X3);
         self.asm.b_cond(Cond::Hi, overrun_lbl);
 
         // Still under run limit: advance `seen` & `next`.
@@ -2697,11 +2946,11 @@ impl<'a> Fx<'a> {
         self.asm.ldr(false, Reg::X3, Reg::X19, offsets::HEIGHT);
         self.asm.udiv(false, Reg::X4, Reg::X1, Reg::X2); // row = element / width
         self.asm.msub(false, Reg::X5, Reg::X4, Reg::X2, Reg::X1); // x = element % width
-        self.asm.udiv(false, Reg::X6, Reg::X4, Reg::X3); // z = row / height
-        self.asm.msub(false, Reg::X7, Reg::X6, Reg::X3, Reg::X4); // y = row % height
         self.asm.str(false, Reg::X5, Reg::SP, g.lane_x_off);
-        self.asm.str(false, Reg::X7, Reg::SP, g.lane_y_off);
-        self.asm.str(false, Reg::X6, Reg::SP, g.lane_z_off);
+        self.asm.udiv(false, Reg::X2, Reg::X4, Reg::X3); // z = row / height
+        self.asm.msub(false, Reg::X5, Reg::X2, Reg::X3, Reg::X4); // y = row % height
+        self.asm.str(false, Reg::X5, Reg::SP, g.lane_y_off);
+        self.asm.str(false, Reg::X2, Reg::SP, g.lane_z_off);
         self.coords = Some(CoordSlots {
             x_off: g.lane_x_off,
             y_off: g.lane_y_off,

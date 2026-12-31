@@ -703,6 +703,75 @@ impl Asm {
         self.emit(sf(wide) | 0x4A00_0000 | (rm.idx() << 16) | (rn.idx() << 5) | rd.idx());
     }
 
+    /// Encodes a 32-bit ARMv8 logical bitmask immediate (`val != 0 && val != u32::MAX`)
+    /// into `(immr, imms)` for 32-bit `AND`/`ORR`/`EOR`/`TST` (`sf=0, N=0`).
+    pub(crate) fn encode_bitmask_imm32(val: u32) -> Option<(u32, u32)> {
+        if val == 0 || val == u32::MAX {
+            return None;
+        }
+        // Find smallest repeating element size in {2, 4, 8, 16, 32}.
+        let mut size = 32u32;
+        while size > 2 {
+            let half = size >> 1;
+            if val == val.rotate_right(half) {
+                size = half;
+            } else {
+                break;
+            }
+        }
+        let mask = (1u64 << size) - 1;
+        let pat = u64::from(val) & mask;
+        let ones = pat.count_ones();
+        if ones == 0 || ones == size {
+            return None;
+        }
+        let target = (1u64 << ones) - 1;
+        // Find right-rotation `rot` in `0..size` that turns `pat` into `target`.
+        for rot in 0..size {
+            let rotated = if rot == 0 {
+                pat
+            } else {
+                ((pat >> rot) | (pat << (size - rot))) & mask
+            };
+            if rotated == target {
+                let immr = (size - rot) % size;
+                let imms = ((!(size * 2 - 1)) & 0x3F) | (ones - 1);
+                return Some((immr, imms));
+            }
+        }
+        None
+    }
+
+    /// `AND Wd, Wn, #imm` (`encode_bitmask_imm32` encoded).
+    #[inline]
+    pub(crate) fn and_imm32(&mut self, rd: Reg, rn: Reg, immr: u32, imms: u32) {
+        self.emit(0x1200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `ORR Wd, Wn, #imm` (`encode_bitmask_imm32` encoded).
+    #[inline]
+    pub(crate) fn orr_imm32(&mut self, rd: Reg, rn: Reg, immr: u32, imms: u32) {
+        self.emit(0x3200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `EOR Wd, Wn, #imm` (`encode_bitmask_imm32` encoded).
+    #[inline]
+    pub(crate) fn eor_imm32(&mut self, rd: Reg, rn: Reg, immr: u32, imms: u32) {
+        self.emit(0x5200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | rd.idx());
+    }
+
+    /// `TST Wn, #imm` (`ANDS WZR, Wn, #imm`, `encode_bitmask_imm32` encoded).
+    #[inline]
+    pub(crate) fn tst_imm32(&mut self, rn: Reg, immr: u32, imms: u32) {
+        self.emit(0x7200_0000 | (immr << 16) | (imms << 10) | (rn.idx() << 5) | 31);
+    }
+
+    /// `TST Rn, Rm` (`ANDS XZR/WZR, Rn, Rm`).
+    #[inline]
+    pub(crate) fn tst(&mut self, wide: bool, rn: Reg, rm: Reg) {
+        self.emit(sf(wide) | 0x6A00_0000 | (rm.idx() << 16) | (rn.idx() << 5) | 31);
+    }
+
     /// `AND rd, rn, #((1 << bits) - 1)` for `1 <= bits < width` (e.g. `bits = 8` for `0xFF`).
     #[inline]
     pub(crate) fn and_low_bits(&mut self, wide: bool, rd: Reg, rn: Reg, bits: u32) {
@@ -1697,6 +1766,18 @@ impl Asm {
     #[inline]
     pub(crate) fn vbsl_16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
         self.emit(0x6E60_1C00 | (vm.idx() << 16) | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `BIT Vd.16B, Vn.16B, Vm.16B` (`Vd = (Vm & Vn) | (!Vm & Vd)`).
+    #[inline]
+    pub(crate) fn vbit_16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(0x6EA0_1C00 | (vm.idx() << 16) | (vn.idx() << 5) | vd.idx());
+    }
+
+    /// `BIF Vd.16B, Vn.16B, Vm.16B` (`Vd = (!Vm & Vn) | (Vm & Vd)`).
+    #[inline]
+    pub(crate) fn vbif_16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(0x6EE0_1C00 | (vm.idx() << 16) | (vn.idx() << 5) | vd.idx());
     }
 
     #[inline]

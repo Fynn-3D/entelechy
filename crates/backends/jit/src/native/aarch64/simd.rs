@@ -27,9 +27,9 @@ use super::asm::{Asm, Cond, Label, Reg, VReg};
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::native::analysis::{
     RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns,
-    collect_const_fn_words, collect_constants, collect_global_safe_ints, collect_row_invariant,
-    collect_stencil_2d, collect_types, collect_uniform_vals, find_divergent_wide_loop,
-    port_encoding, pure_row_inv_functions, signed_div_magic,
+    collect_const_fn_words, collect_constants, collect_global_safe_ints, collect_mask_bools,
+    collect_row_invariant, collect_stencil_2d, collect_types, collect_uniform_vals,
+    find_divergent_wide_loop, port_encoding, pure_row_inv_functions, signed_div_magic,
 };
 use crate::offsets;
 
@@ -122,6 +122,7 @@ enum SimdFnKind {
 struct FnMeta {
     types: Vec<Type>,
     uniform: Vec<bool>,
+    mask_bools: Vec<bool>,
     global_safe_arith: HashSet<u32>,
     global_safe_div: HashSet<u32>,
     stencil_2d: HashMap<u32, (i32, i32)>,
@@ -423,6 +424,7 @@ fn analyze_function(
 
     let mut uniform = vec![false; slots];
     collect_uniform_vals(&func.body, is_helper, pure_fns, &mut uniform);
+    let mask_bools = collect_mask_bools(func, &types);
 
     let mut constants: HashMap<u32, Vec<u32>> = HashMap::new();
     collect_constants(module, &func.body, &types, &mut constants);
@@ -436,6 +438,7 @@ fn analyze_function(
     let mut meta = FnMeta {
         types,
         uniform,
+        mask_bools,
         global_safe_arith,
         global_safe_div,
         stencil_2d,
@@ -1850,6 +1853,8 @@ fn allocate_vregs(
     let mut free_caller: Vec<VReg> = caller_slice.iter().rev().copied().collect();
     let mut free_callee: Vec<VReg> = CALLEE_VREGS_16.iter().rev().copied().collect();
     let mut active: Vec<(VInterval, VReg, bool)> = Vec::new(); // (iv, reg, is_callee_q)
+    let mut active_spills: Vec<(u32, i32)> = Vec::new(); // (end, stack_off)
+    let mut free_spills: Vec<(u32, i32)> = Vec::new(); // (last_end, stack_off)
     let mut stack_bytes = 0u32;
     let mut used_callee_all: Vec<VReg> = Vec::new();
 
@@ -1865,6 +1870,15 @@ fn allocate_vregs(
                 }
             } else {
                 i += 1;
+            }
+        }
+        let mut si = 0;
+        while si < active_spills.len() {
+            if active_spills[si].0 < iv.start {
+                let (end, off) = active_spills.swap_remove(si);
+                free_spills.push((end, off));
+            } else {
+                si += 1;
             }
         }
 
@@ -1908,8 +1922,16 @@ fn allocate_vregs(
 
             if let Some(vidx) = victim {
                 let (v_iv, reg, is_callee) = active.swap_remove(vidx);
-                let off = stack_bytes as i32;
-                stack_bytes += 16;
+                let off = free_spills
+                    .iter()
+                    .position(|&(last_end, _)| last_end < v_iv.start)
+                    .map(|idx| free_spills.swap_remove(idx).1)
+                    .unwrap_or_else(|| {
+                        let o = stack_bytes as i32;
+                        stack_bytes += 16;
+                        o
+                    });
+                active_spills.push((v_iv.end, off));
                 set_loc(
                     v_iv.target,
                     VLoc::Stack(off),
@@ -1930,8 +1952,16 @@ fn allocate_vregs(
                     &mut loop_ran,
                 );
             } else {
-                let off = stack_bytes as i32;
-                stack_bytes += 16;
+                let off = free_spills
+                    .iter()
+                    .position(|&(last_end, _)| last_end < iv.start)
+                    .map(|idx| free_spills.swap_remove(idx).1)
+                    .unwrap_or_else(|| {
+                        let o = stack_bytes as i32;
+                        stack_bytes += 16;
+                        o
+                    });
+                active_spills.push((iv.end, off));
                 set_loc(
                     iv.target,
                     VLoc::Stack(off),
@@ -2446,6 +2476,7 @@ fn emit_simd_function(
         q_lits: &mut q_lits,
         types: &meta.types,
         uniform: &meta.uniform,
+        mask_bools: &meta.mask_bools,
         vlocs: &plan.vlocs,
         aliased: &plan.aliased,
         ext_live_regs: &plan.ext_live_regs,
@@ -2725,6 +2756,7 @@ struct Sfx<'a> {
     q_lits: &'a mut Vec<(Label, u32)>,
     types: &'a [Type],
     uniform: &'a [bool],
+    mask_bools: &'a [bool],
     vlocs: &'a [Vec<VLoc>],
     aliased: &'a [bool],
     ext_live_regs: &'a HashMap<u32, Vec<VReg>>,
@@ -3358,10 +3390,14 @@ impl Sfx<'_> {
                     }
                     UnaryOp::Not => {
                         let va = self.read_v(wa[0], VReg::V28);
-                        self.splat_u32(VReg::V29, 0);
                         let vd = Self::dst_v(dst[0], VReg::V28);
-                        self.asm.vcmeq_4s(vd, va, VReg::V29);
-                        self.asm.vushr_imm_4s(vd, vd, 31);
+                        if self.mask_bools[id] {
+                            self.asm.vmvn_16b(vd, va);
+                        } else {
+                            self.splat_u32(VReg::V29, 0);
+                            self.asm.vcmeq_4s(vd, va, VReg::V29);
+                            self.asm.vushr_imm_4s(vd, vd, 31);
+                        }
                         self.commit_v(dst[0], vd);
                     }
                 }
@@ -3546,11 +3582,34 @@ impl Sfx<'_> {
                 if true_locs[k] == dst[k] && false_locs[k] == dst[k] {
                     continue;
                 }
-                let vt = self.read_v(true_locs[k], VReg::V28);
-                let vf = self.read_v(false_locs[k], VReg::V29);
-                self.asm.vmov_16b(VReg::V30, VReg::V31);
-                self.asm.vbsl_16b(VReg::V30, vt, vf);
-                self.commit_v(dst[k], VReg::V30);
+                if false_locs[k] == dst[k]
+                    && let VLoc::Reg(vd) = dst[k]
+                {
+                    // In-place 1-instruction `BIT Vd, Vt, V31`: Vd = (V31 & Vt) | (!V31 & Vd).
+                    let vt = self.read_v(true_locs[k], VReg::V28);
+                    self.asm.vbit_16b(vd, vt, VReg::V31);
+                } else if true_locs[k] == dst[k]
+                    && let VLoc::Reg(vd) = dst[k]
+                {
+                    // In-place 1-instruction `BIF Vd, Vf, V31`: Vd = (!V31 & Vf) | (V31 & Vd).
+                    let vf = self.read_v(false_locs[k], VReg::V29);
+                    self.asm.vbif_16b(vd, vf, VReg::V31);
+                } else if let VLoc::Reg(vd) = dst[k]
+                    && true_locs[k] != dst[k]
+                    && false_locs[k] != dst[k]
+                {
+                    // Direct 2-instruction `VMOV + BSL` into `vd` (no final copy!).
+                    let vt = self.read_v(true_locs[k], VReg::V28);
+                    let vf = self.read_v(false_locs[k], VReg::V29);
+                    self.asm.vmov_16b(vd, VReg::V31);
+                    self.asm.vbsl_16b(vd, vt, vf);
+                } else {
+                    let vt = self.read_v(true_locs[k], VReg::V28);
+                    let vf = self.read_v(false_locs[k], VReg::V29);
+                    self.asm.vmov_16b(VReg::V30, VReg::V31);
+                    self.asm.vbsl_16b(VReg::V30, vt, vf);
+                    self.commit_v(dst[k], VReg::V30);
+                }
             }
         }
     }
@@ -3575,8 +3634,12 @@ impl Sfx<'_> {
         {
             self.emit_block(&then.body);
             self.emit_block(&otherwise.body);
-            let vc = self.read_v(c_loc, VReg::V28);
-            self.asm.vneg_4s(VReg::V31, vc);
+            if self.mask_bools[condition.0 as usize] {
+                self.load_v(VReg::V31, c_loc);
+            } else {
+                let vc = self.read_v(c_loc, VReg::V28);
+                self.asm.vneg_4s(VReg::V31, vc);
+            }
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
             match coalesce {
@@ -3663,21 +3726,26 @@ impl Sfx<'_> {
         let then_mask_off = self.mask_slot(depth, 0);
         let else_mask_off = self.mask_slot(depth, 1);
 
-        // Compute `then_mask = cur_active & (-cond)` and (when needed) `else_mask = cur_active & !(-cond)`.
+        // Compute `then_mask = cur_active & cond_mask` and (when needed) `else_mask = cur_active & !cond_mask`.
         let fast_skip_to_else =
             !then.body.is_empty() && otherwise.body.is_empty() && !is_branchless_safe(&then.body);
-        let vc = self.read_v(c_loc, VReg::V28);
-        self.asm.vneg_4s(VReg::V28, vc); // `0xFFFF_FFFF` where true, `0` where false
+        let cond_mask_reg = if self.mask_bools[condition.0 as usize] {
+            self.read_v(c_loc, VReg::V28)
+        } else {
+            let vc = self.read_v(c_loc, VReg::V28);
+            self.asm.vneg_4s(VReg::V28, vc); // `0xFFFF_FFFF` where true, `0` where false
+            VReg::V28
+        };
         if self.predicated {
             let va = self.read_v(self.cur_active, VReg::V29);
-            self.asm.vand_16b(VReg::V30, va, VReg::V28); // then_mask
+            self.asm.vand_16b(VReg::V30, va, cond_mask_reg); // then_mask
             if !fast_skip_to_else {
-                self.asm.vbic_16b(VReg::V31, va, VReg::V28); // else_mask
+                self.asm.vbic_16b(VReg::V31, va, cond_mask_reg); // else_mask
             }
         } else {
-            self.asm.vmov_16b(VReg::V30, VReg::V28);
+            self.asm.vmov_16b(VReg::V30, cond_mask_reg);
             if !fast_skip_to_else {
-                self.asm.vmvn_16b(VReg::V31, VReg::V28);
+                self.asm.vmvn_16b(VReg::V31, cond_mask_reg);
             }
         }
 
@@ -4326,11 +4394,17 @@ impl Sfx<'_> {
 
         if let Some(u_block) = until {
             self.emit_block(&u_block.body);
-            let vu = self.read_v(self.vlocs[u_block.result.0 as usize][0], VReg::V28);
-            self.asm.vneg_4s(VReg::V28, vu);
+            let u_res = u_block.result.0 as usize;
+            let stop_mask = if self.mask_bools[u_res] {
+                self.read_v(self.vlocs[u_res][0], VReg::V28)
+            } else {
+                let vu = self.read_v(self.vlocs[u_res][0], VReg::V28);
+                self.asm.vneg_4s(VReg::V28, vu);
+                VReg::V28
+            };
             let va = self.read_v(active_loc, VReg::V29);
             let vd_act = Self::dst_v(active_loc, VReg::V29);
-            self.asm.vbic_16b(vd_act, va, VReg::V28);
+            self.asm.vbic_16b(vd_act, va, stop_mask);
             self.commit_v(active_loc, vd_act);
             self.asm.vumaxv_4s(VReg::V30, vd_act);
             self.asm.fmov_s_to_w(Reg::X0, VReg::V30);
@@ -4342,36 +4416,8 @@ impl Sfx<'_> {
 
         let any_diff = next_locs.iter().zip(dst).any(|(n, d)| n != d);
         if any_diff {
-            let has_cross_alias = dst.len() > 1
-                && (0..dst.len()).any(|k| (0..dst.len()).any(|j| j != k && next_locs[j] == dst[k]));
             self.load_v(VReg::V31, active_loc);
-            if has_cross_alias {
-                for k in 0..dst.len() {
-                    let vn = self.read_v(next_locs[k], VReg::V28);
-                    let vo = self.read_v(dst[k], VReg::V29);
-                    self.asm.vmov_16b(VReg::V30, VReg::V31);
-                    self.asm.vbsl_16b(VReg::V30, vn, vo);
-                    self.asm
-                        .str_q(VReg::V30, Reg::SP, self.loop_stage_off + (k as i32) * 16);
-                }
-                for (k, &d) in dst.iter().enumerate() {
-                    let vd = Self::dst_v(d, VReg::V28);
-                    self.asm
-                        .ldr_q(vd, Reg::SP, self.loop_stage_off + (k as i32) * 16);
-                    self.commit_v(d, vd);
-                }
-            } else {
-                for k in 0..dst.len() {
-                    if next_locs[k] == dst[k] {
-                        continue;
-                    }
-                    let vn = self.read_v(next_locs[k], VReg::V28);
-                    let vo = self.read_v(dst[k], VReg::V29);
-                    self.asm.vmov_16b(VReg::V30, VReg::V31);
-                    self.asm.vbsl_16b(VReg::V30, vn, vo);
-                    self.commit_v(dst[k], VReg::V30);
-                }
-            }
+            self.emit_blend_dst(&next_locs, dst, dst);
         }
         if self.counts_work {
             let ran_loc = self.loop_ran[&id];
@@ -4724,7 +4770,9 @@ impl Sfx<'_> {
                         _ => self.asm.vfcmge_4s(vd, va, vb),
                     }
                 }
-                self.asm.vushr_imm_4s(vd, vd, 31);
+                if !self.mask_bools[id.0 as usize] {
+                    self.asm.vushr_imm_4s(vd, vd, 31);
+                }
                 self.commit_v(dst[0], vd);
             }
             BinaryOp::Equal | BinaryOp::NotEqual => {
@@ -4741,7 +4789,9 @@ impl Sfx<'_> {
                     if op == BinaryOp::NotEqual {
                         self.asm.vmvn_16b(vd, vd);
                     }
-                    self.asm.vushr_imm_4s(vd, vd, 31);
+                    if !self.mask_bools[id.0 as usize] {
+                        self.asm.vushr_imm_4s(vd, vd, 31);
+                    }
                     self.commit_v(dst[0], vd);
                     return;
                 }
@@ -4760,8 +4810,12 @@ impl Sfx<'_> {
                     self.asm.vmvn_16b(VReg::V30, VReg::V30);
                 }
                 let vd = Self::dst_v(dst[0], VReg::V30);
-                self.asm.vushr_imm_4s(vd, VReg::V30, 31);
-                self.commit_v(dst[0], vd);
+                if self.mask_bools[id.0 as usize] {
+                    self.commit_v(dst[0], VReg::V30);
+                } else {
+                    self.asm.vushr_imm_4s(vd, VReg::V30, 31);
+                    self.commit_v(dst[0], vd);
+                }
             }
             BinaryOp::And | BinaryOp::BitAnd => {
                 self.zip2(&wa, &wb, dst, |s, d, x, y| s.asm.vand_16b(d, x, y))
@@ -4990,7 +5044,9 @@ impl Sfx<'_> {
                 let vb = self.read_v(w[1][0], VReg::V29);
                 let vd = Self::dst_v(dst[0], VReg::V28);
                 self.asm.vcmhi_4s(vd, vb, va);
-                self.asm.vushr_imm_4s(vd, vd, 31);
+                if !self.mask_bools[id.0 as usize] {
+                    self.asm.vushr_imm_4s(vd, vd, 31);
+                }
                 self.commit_v(dst[0], vd);
             }
             Intrinsic::Min if is_int0 => {

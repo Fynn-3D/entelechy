@@ -897,8 +897,10 @@ pub(crate) fn collect_stencil_2d(body: &[Instruction]) -> HashMap<u32, (i32, i32
 }
 
 /// Returns true when both branches of a scalar `Op::If` are small, pure,
-/// fault-free expressions safe to evaluate speculatively and select branchlessly.
+/// unconditionally fault-free expressions safe to evaluate speculatively and
+/// select branchlessly via `CSEL`/`FCSEL` (`CMOV`/`BLEND`).
 pub(crate) fn scalar_if_is_select_safe(
+    _module: &Module,
     then_body: &[Instruction],
     else_body: &[Instruction],
     types: &[Type],
@@ -1019,6 +1021,384 @@ pub(crate) fn collect_types(body: &[Instruction], types: &mut [Type]) {
         types[inst.id.0 as usize] = inst.ty;
         inst.op.for_each_block(|b| collect_types(&b.body, types));
     }
+}
+
+/// Counts total IR operand and block-result references to every `ValueId` in a function.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn count_value_uses(
+    body: &[Instruction],
+    results: &[entelechy_ir::ValueId],
+    counts: &mut [u32],
+) {
+    fn bump(id: entelechy_ir::ValueId, counts: &mut [u32]) {
+        if let Some(c) = counts.get_mut(id.0 as usize) {
+            *c = c.saturating_add(1);
+        }
+    }
+    fn walk(body: &[Instruction], counts: &mut [u32]) {
+        for inst in body {
+            match &inst.op {
+                Op::Unary(_, a)
+                | Op::Extract(a, _)
+                | Op::At(_, a)
+                | Op::AtLinear(_, a)
+                | Op::Emit(a)
+                | Op::Spend(a)
+                | Op::Key(a)
+                | Op::Button(a)
+                | Op::Typed(a)
+                | Op::Stick(a) => bump(*a, counts),
+                Op::Binary(_, a, b) | Op::Subscript(a, b) | Op::Exchange(a, b) => {
+                    bump(*a, counts);
+                    bump(*b, counts);
+                }
+                Op::Construct(ps) | Op::Call(_, ps) | Op::Intrinsic(_, ps) => {
+                    for p in ps {
+                        bump(*p, counts);
+                    }
+                }
+                Op::Put(_, a, v) => {
+                    bump(*a, counts);
+                    bump(*v, counts);
+                }
+                Op::Part { at, path, .. } => {
+                    if let Some(a) = at {
+                        bump(*a, counts);
+                    }
+                    for s in path {
+                        if let entelechy_ir::Step::Index(i) = s {
+                            bump(*i, counts);
+                        }
+                    }
+                }
+                Op::AtFiltered { at, lod, grad, .. } => {
+                    bump(*at, counts);
+                    if let Some(l) = lod {
+                        bump(*l, counts);
+                    }
+                    if let Some((gx, gy)) = grad {
+                        bump(*gx, counts);
+                        bump(*gy, counts);
+                    }
+                }
+                Op::Meet(Some(v)) => bump(*v, counts),
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    bump(*condition, counts);
+                    walk(&then.body, counts);
+                    bump(then.result, counts);
+                    walk(&otherwise.body, counts);
+                    bump(otherwise.result, counts);
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    bump(*scrutinee, counts);
+                    for (_, arm) in arms {
+                        walk(&arm.body, counts);
+                        bump(arm.result, counts);
+                    }
+                    walk(&otherwise.body, counts);
+                    bump(otherwise.result, counts);
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    if let Some(b) = bound {
+                        bump(*b, counts);
+                    }
+                    bump(*init, counts);
+                    if let Some(u) = until {
+                        walk(&u.body, counts);
+                        bump(u.result, counts);
+                    }
+                    walk(&body.body, counts);
+                    bump(body.result, counts);
+                }
+                Op::Each { body, .. } | Op::Lanes { body } => {
+                    walk(&body.body, counts);
+                    bump(body.result, counts);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(body, counts);
+    for r in results {
+        bump(*r, counts);
+    }
+}
+
+/// Identifies `Type::Bool` SSA values in a SIMD function that can stay in raw
+/// all-bits vector mask representation (`0xFFFF_FFFF` for true, `0x0000_0000`
+/// for false) instead of normalizing to `0`/`1` and negating back at every
+/// `Op::If` or `Op::Loop::until`.
+///
+/// A `ValueId` is marked `true` iff it is produced by a vector comparison
+/// (`<, <=, >, >=, ==, !=, Ult`) or logical op (`Not`, `And`, `Or`) on masks,
+/// and EVERY reference to it across the entire function consumes a raw mask
+/// (`Op::If.condition`, `Op::Loop.until.result`, or another mask `Not`/`And`/`Or`).
+pub(crate) fn collect_mask_bools(func: &Function, types: &[Type]) -> Vec<bool> {
+    let slots = func.slot_count();
+    let mut is_mask = vec![false; slots];
+    // Candidate ops: (id, kind): 0 = leaf cmp, 1 = Not(a), 2 = And/Or(a, b)
+    let mut producers: Vec<(u32, u8, u32, u32)> = Vec::new();
+    // Non-mask-consuming references clear `is_mask[v]` immediately.
+    let mut non_mask_uses = vec![false; slots];
+    // Mask-op dependencies: if `consumer` loses `is_mask`, its operand `op_val` also loses `is_mask`.
+    let mut mask_deps: Vec<(u32, u32)> = Vec::new();
+
+    #[inline]
+    fn mark_plain(non_mask_uses: &mut [bool], id: entelechy_ir::ValueId) {
+        if let Some(slot) = non_mask_uses.get_mut(id.0 as usize) {
+            *slot = true;
+        }
+    }
+
+    fn scan(
+        body: &[Instruction],
+        types: &[Type],
+        is_mask: &mut [bool],
+        producers: &mut Vec<(u32, u8, u32, u32)>,
+        non_mask_uses: &mut [bool],
+        mask_deps: &mut Vec<(u32, u32)>,
+    ) {
+        for inst in body {
+            let id = inst.id.0;
+            let is_bool = types.get(id as usize) == Some(&Type::Bool);
+            match &inst.op {
+                Op::Binary(
+                    BinaryOp::Less
+                    | BinaryOp::LessEqual
+                    | BinaryOp::Greater
+                    | BinaryOp::GreaterEqual
+                    | BinaryOp::Equal
+                    | BinaryOp::NotEqual,
+                    a,
+                    b,
+                ) => {
+                    mark_plain(non_mask_uses, *a);
+                    mark_plain(non_mask_uses, *b);
+                    if is_bool {
+                        is_mask[id as usize] = true;
+                        producers.push((id, 0, 0, 0));
+                    }
+                }
+                Op::Intrinsic(Intrinsic::Ult, ps) => {
+                    for p in ps {
+                        mark_plain(non_mask_uses, *p);
+                    }
+                    if is_bool {
+                        is_mask[id as usize] = true;
+                        producers.push((id, 0, 0, 0));
+                    }
+                }
+                Op::Unary(UnaryOp::Not, a) if is_bool => {
+                    is_mask[id as usize] = true;
+                    producers.push((id, 1, a.0, 0));
+                    mask_deps.push((id, a.0));
+                }
+                Op::Binary(BinaryOp::And | BinaryOp::Or, a, b) if is_bool => {
+                    is_mask[id as usize] = true;
+                    producers.push((id, 2, a.0, b.0));
+                    mask_deps.push((id, a.0));
+                    mask_deps.push((id, b.0));
+                }
+                Op::If {
+                    condition: _,
+                    then,
+                    otherwise,
+                } => {
+                    // `condition` is a valid mask consumer! Branch results are plain values.
+                    scan(
+                        &then.body,
+                        types,
+                        is_mask,
+                        producers,
+                        non_mask_uses,
+                        mask_deps,
+                    );
+                    mark_plain(non_mask_uses, then.result);
+                    scan(
+                        &otherwise.body,
+                        types,
+                        is_mask,
+                        producers,
+                        non_mask_uses,
+                        mask_deps,
+                    );
+                    mark_plain(non_mask_uses, otherwise.result);
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    mark_plain(non_mask_uses, *scrutinee);
+                    for (_, arm) in arms {
+                        scan(
+                            &arm.body,
+                            types,
+                            is_mask,
+                            producers,
+                            non_mask_uses,
+                            mask_deps,
+                        );
+                        mark_plain(non_mask_uses, arm.result);
+                    }
+                    scan(
+                        &otherwise.body,
+                        types,
+                        is_mask,
+                        producers,
+                        non_mask_uses,
+                        mask_deps,
+                    );
+                    mark_plain(non_mask_uses, otherwise.result);
+                }
+                Op::Loop {
+                    bound,
+                    init,
+                    until,
+                    body,
+                    ..
+                } => {
+                    if let Some(b) = bound {
+                        mark_plain(non_mask_uses, *b);
+                    }
+                    mark_plain(non_mask_uses, *init);
+                    if let Some(u) = until {
+                        // `u.result` is a valid mask consumer!
+                        scan(&u.body, types, is_mask, producers, non_mask_uses, mask_deps);
+                    }
+                    scan(
+                        &body.body,
+                        types,
+                        is_mask,
+                        producers,
+                        non_mask_uses,
+                        mask_deps,
+                    );
+                    mark_plain(non_mask_uses, body.result);
+                }
+                Op::Each { body, .. } | Op::Lanes { body } => {
+                    scan(
+                        &body.body,
+                        types,
+                        is_mask,
+                        producers,
+                        non_mask_uses,
+                        mask_deps,
+                    );
+                    mark_plain(non_mask_uses, body.result);
+                }
+                Op::Unary(_, a)
+                | Op::Extract(a, _)
+                | Op::At(_, a)
+                | Op::AtLinear(_, a)
+                | Op::Emit(a)
+                | Op::Spend(a)
+                | Op::Key(a)
+                | Op::Button(a)
+                | Op::Typed(a)
+                | Op::Stick(a) => mark_plain(non_mask_uses, *a),
+                Op::Binary(_, a, b) | Op::Subscript(a, b) | Op::Exchange(a, b) => {
+                    mark_plain(non_mask_uses, *a);
+                    mark_plain(non_mask_uses, *b);
+                }
+                Op::Construct(ps) | Op::Call(_, ps) | Op::Intrinsic(_, ps) => {
+                    for p in ps {
+                        mark_plain(non_mask_uses, *p);
+                    }
+                }
+                Op::Put(_, a, v) => {
+                    mark_plain(non_mask_uses, *a);
+                    mark_plain(non_mask_uses, *v);
+                }
+                Op::Part { at, path, .. } => {
+                    if let Some(a) = at {
+                        mark_plain(non_mask_uses, *a);
+                    }
+                    for s in path {
+                        if let entelechy_ir::Step::Index(i) = s {
+                            mark_plain(non_mask_uses, *i);
+                        }
+                    }
+                }
+                Op::AtFiltered { at, lod, grad, .. } => {
+                    mark_plain(non_mask_uses, *at);
+                    if let Some(l) = lod {
+                        mark_plain(non_mask_uses, *l);
+                    }
+                    if let Some((gx, gy)) = grad {
+                        mark_plain(non_mask_uses, *gx);
+                        mark_plain(non_mask_uses, *gy);
+                    }
+                }
+                Op::Meet(Some(v)) => mark_plain(non_mask_uses, *v),
+                _ => {}
+            }
+        }
+    }
+
+    scan(
+        &func.body,
+        types,
+        &mut is_mask,
+        &mut producers,
+        &mut non_mask_uses,
+        &mut mask_deps,
+    );
+    for r in &func.results {
+        if let Some(slot) = non_mask_uses.get_mut(r.0 as usize) {
+            *slot = true;
+        }
+    }
+    for i in 0..slots {
+        if non_mask_uses[i] {
+            is_mask[i] = false;
+        }
+    }
+
+    // Fixed-point propagation: clear any mask producer whose operands aren't masks,
+    // and clear any operand of a non-mask `Not`/`And`/`Or`.
+    loop {
+        let mut changed = false;
+        for &(id, kind, a, b) in &producers {
+            if !is_mask[id as usize] {
+                continue;
+            }
+            let ok = match kind {
+                0 => true,
+                1 => is_mask[a as usize],
+                _ => is_mask[a as usize] && is_mask[b as usize],
+            };
+            if !ok {
+                is_mask[id as usize] = false;
+                changed = true;
+            }
+        }
+        for &(consumer, operand) in &mask_deps {
+            if !is_mask[consumer as usize] && is_mask[operand as usize] {
+                is_mask[operand as usize] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    is_mask
 }
 
 pub(crate) fn collect_constants(

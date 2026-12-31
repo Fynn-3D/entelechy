@@ -43,6 +43,37 @@ pub(crate) enum Loc {
     Const32(u32),
 }
 
+/// Caller-saved register clobber bitmasks for interprocedural register allocation (IPRA).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClobberMask {
+    pub(crate) gprs: u32,
+    pub(crate) fprs: u32,
+}
+
+impl ClobberMask {
+    /// Conservative host C-ABI clobber mask (all caller-saved GPRs & XMMs).
+    pub(crate) const ALL_CALLER: Self = Self {
+        gprs: if cfg!(target_os = "windows") {
+            0x0F0F // RAX, RCX, RDX, R8..R11
+        } else {
+            0x0FCF // RAX, RCX, RDX, RSI, RDI, R8..R11
+        },
+        fprs: if cfg!(target_os = "windows") {
+            0xC03F // XMM0..XMM5, XMM14..XMM15
+        } else {
+            0xFFFF // XMM0..XMM15
+        },
+    };
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            gprs: self.gprs | other.gprs,
+            fprs: self.fprs | other.fprs,
+        }
+    }
+}
+
 /// Complete allocation plan for one compiled x86-64 scalar function.
 pub(crate) struct RegPlan {
     pub(crate) values: Vec<Vec<(Loc, Lane)>>,
@@ -52,6 +83,7 @@ pub(crate) struct RegPlan {
     pub(crate) array_slots: HashMap<u32, i32>,
     pub(crate) used_callee_gprs: Vec<Reg>,
     pub(crate) used_callee_fprs: Vec<Xmm>,
+    pub(crate) clobbered: ClobberMask,
     pub(crate) local_bytes: u32,
     pub(crate) has_calls: bool,
 }
@@ -124,7 +156,7 @@ struct Interval {
     lane: Lane,
     start: u32,
     end: u32,
-    crosses_call: bool,
+    clobbered: u32,
     weight: u32,
 }
 
@@ -193,11 +225,14 @@ pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type
     }
 }
 
-/// Computes liveness and runs linear-scan allocation over `function`.
+/// Computes liveness and runs IPRA-aware linear-scan allocation over `function`.
 pub(crate) fn allocate(
     module: &Module,
     function: &Function,
     row_inv: Option<&RowInvariantPlan>,
+    callee_clobbers: &[ClobberMask],
+    free_r14: bool,
+    free_r15: bool,
 ) -> RegPlan {
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
@@ -211,7 +246,7 @@ pub(crate) fn allocate(
     let mut last_use: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut lane_weight: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut alias_of: Vec<Option<Vec<(u32, usize)>>> = vec![None; slots];
-    let mut call_positions: Vec<u32> = Vec::new();
+    let mut call_sites: Vec<(u32, ClobberMask)> = Vec::new();
     let mut loop_meta: Vec<(u32, u32, u32, bool, u32)> = Vec::new();
     let mut each_meta: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut stack_only: Vec<bool> = vec![false; slots];
@@ -223,13 +258,14 @@ pub(crate) fn allocate(
         types: &'a [Type],
         subscript_targets: &'a HashSet<u32>,
         const_fn_words: &'a [Option<Vec<u32>>],
+        callee_clobbers: &'a [ClobberMask],
         pos: u32,
         value_lanes: &'a mut [Vec<Lane>],
         def_pos: &'a mut [u32],
         last_use: &'a mut [Vec<u32>],
         lane_weight: &'a mut [Vec<u32>],
         alias_of: &'a mut [Option<Vec<(u32, usize)>>],
-        call_positions: &'a mut Vec<u32>,
+        call_sites: &'a mut Vec<(u32, ClobberMask)>,
         loop_meta: &'a mut Vec<(u32, u32, u32, bool, u32)>,
         each_meta: &'a mut Vec<(u32, u32, u32, u32)>,
         stack_only: &'a mut [bool],
@@ -313,6 +349,7 @@ pub(crate) fn allocate(
                     let nlanes = layout::lanes(self.module, inst.ty).len();
                     !(nlanes <= 4
                         && scalar_if_is_select_safe(
+                            self.module,
                             &then.body,
                             &otherwise.body,
                             self.types,
@@ -508,6 +545,7 @@ pub(crate) fn allocate(
                         self.use_val(*condition, depth, cond_depth);
                         let is_select = nlanes <= 4
                             && scalar_if_is_select_safe(
+                                self.module,
                                 &then.body,
                                 &otherwise.body,
                                 self.types,
@@ -677,8 +715,16 @@ pub(crate) fn allocate(
                 }
 
                 if op_may_call(self.module, inst, self.types) {
+                    let call_mask = match &inst.op {
+                        Op::Call(callee, _) => self
+                            .callee_clobbers
+                            .get(*callee as usize)
+                            .copied()
+                            .unwrap_or(ClobberMask::ALL_CALLER),
+                        _ => ClobberMask::ALL_CALLER,
+                    };
                     self.pos += 1;
-                    self.call_positions.push(self.pos);
+                    self.call_sites.push((self.pos, call_mask));
                     self.pos += 1;
                     let is_fma_call = matches!(&inst.op, Op::Intrinsic(Intrinsic::Fma, _))
                         && !CpuFeatures::host().fma;
@@ -723,7 +769,7 @@ pub(crate) fn allocate(
                         }
                         self.def_val(id, lanes, base_w);
                         self.pos += 1;
-                        self.call_positions.push(self.pos);
+                        self.call_sites.push((self.pos, call_mask));
                         self.pos += 1;
                         for lu in &mut self.last_use[idx] {
                             *lu = (*lu).max(self.pos);
@@ -744,13 +790,14 @@ pub(crate) fn allocate(
         types: &types,
         subscript_targets: &subscript_targets,
         const_fn_words: &const_fn_words,
+        callee_clobbers,
         pos: 0,
         value_lanes: &mut value_lanes,
         def_pos: &mut def_pos,
         last_use: &mut last_use,
         lane_weight: &mut lane_weight,
         alias_of: &mut alias_of,
-        call_positions: &mut call_positions,
+        call_sites: &mut call_sites,
         loop_meta: &mut loop_meta,
         each_meta: &mut each_meta,
         stack_only: &mut stack_only,
@@ -810,12 +857,23 @@ pub(crate) fn allocate(
         array_slots.insert(*id, off);
     }
 
-    let crosses_call = |start: u32, end: u32| -> bool {
-        if start >= end || call_positions.is_empty() {
-            return false;
+    let clobbers_in = |start: u32, end: u32| -> ClobberMask {
+        if start >= end || call_sites.is_empty() {
+            return ClobberMask::default();
         }
-        let idx = call_positions.partition_point(|&c| c <= start);
-        call_positions.get(idx).is_some_and(|&c| c < end)
+        let mut idx = call_sites.partition_point(|&(c, _)| c <= start);
+        let mut mask = ClobberMask::default();
+        while let Some(&(c, cm)) = call_sites.get(idx) {
+            if c >= end {
+                break;
+            }
+            mask = mask.union(cm);
+            if mask == ClobberMask::ALL_CALLER {
+                break;
+            }
+            idx += 1;
+        }
+        mask
     };
 
     let mut values: Vec<Vec<(Loc, Lane)>> = vec![Vec::new(); slots];
@@ -862,6 +920,7 @@ pub(crate) fn allocate(
                 .copied()
                 .unwrap_or(start)
                 .max(start);
+            let cm = clobbers_in(start, end);
             let weight = lane_weight[id].get(lane_idx).copied().unwrap_or(1);
             let iv = Interval {
                 target: VRegTarget::Value {
@@ -871,7 +930,7 @@ pub(crate) fn allocate(
                 lane,
                 start,
                 end,
-                crosses_call: crosses_call(start, end),
+                clobbered: if lane.is_float() { cm.fprs } else { cm.gprs },
                 weight,
             };
             if lane.is_float() {
@@ -884,12 +943,13 @@ pub(crate) fn allocate(
 
     for &(id, start, end, has_bound, depth) in &loop_meta {
         let w = 16u32.checked_shl(depth.min(4)).unwrap_or(256);
+        let cm = clobbers_in(start, end);
         gpr_intervals.push(Interval {
             target: VRegTarget::LoopIdx { id },
             lane: Lane::I32,
             start,
             end,
-            crosses_call: crosses_call(start, end),
+            clobbered: cm.gprs,
             weight: w,
         });
         if has_bound {
@@ -898,19 +958,20 @@ pub(crate) fn allocate(
                 lane: Lane::I32,
                 start,
                 end,
-                crosses_call: crosses_call(start, end),
+                clobbered: cm.gprs,
                 weight: w / 2,
             });
         }
     }
     for &(id, start, end, depth) in &each_meta {
         let w = 16u32.checked_shl(depth.min(4)).unwrap_or(256);
+        let cm = clobbers_in(start, end);
         gpr_intervals.push(Interval {
             target: VRegTarget::LoopIdx { id },
             lane: Lane::I32,
             start,
             end,
-            crosses_call: crosses_call(start, end),
+            clobbered: cm.gprs,
             weight: w,
         });
     }
@@ -927,18 +988,31 @@ pub(crate) fn allocate(
         }
     };
 
-    let used_callee_gprs = linear_scan(
+    let has_calls = !call_sites.is_empty();
+    let mut callee_gprs = CALLEE_GPRS.to_vec();
+    if free_r14 {
+        callee_gprs.push(Reg::R14);
+    }
+    if free_r15 {
+        callee_gprs.push(Reg::R15);
+    }
+
+    let (used_callee_gprs, used_caller_gprs) = linear_scan(
         gpr_intervals,
-        &CALLEE_GPRS,
+        &callee_gprs,
         &CALLER_GPRS,
+        has_calls,
+        |r| r.0,
         Loc::Gpr,
         &mut alloc_stack,
         &mut assign,
     );
-    let used_callee_fprs = linear_scan(
+    let (used_callee_fprs, used_caller_fprs) = linear_scan(
         fpr_intervals,
         &CALLEE_FPRS,
         &CALLER_FPRS,
+        has_calls,
+        |v| v.0,
         Loc::Fpr,
         &mut alloc_stack,
         &mut assign,
@@ -955,6 +1029,15 @@ pub(crate) fn allocate(
         }
     }
 
+    // Scratch GPRs (RAX=0, RCX=1, RDX=2, R11=11) and XMMs (XMM0, XMM14, XMM15).
+    let mut clobbered = ClobberMask {
+        gprs: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 11) | used_caller_gprs,
+        fprs: (1 << 0) | (1 << 14) | (1 << 15) | used_caller_fprs,
+    };
+    for &(_, cm) in &call_sites {
+        clobbered = clobbered.union(cm);
+    }
+
     let _ = Mode::Map;
     RegPlan {
         values,
@@ -964,24 +1047,36 @@ pub(crate) fn allocate(
         array_slots,
         used_callee_gprs,
         used_callee_fprs,
+        clobbered,
         local_bytes,
-        has_calls: !call_positions.is_empty(),
+        has_calls,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn linear_scan<R: Copy + Eq>(
     mut intervals: Vec<Interval>,
     callee_pool: &[R],
     caller_pool: &[R],
+    has_calls: bool,
+    reg_id: fn(R) -> u8,
     wrap: fn(R) -> Loc,
     alloc_stack: &mut impl FnMut(u32, u32) -> i32,
     assign: &mut impl FnMut(VRegTarget, Loc),
-) -> Vec<R> {
+) -> (Vec<R>, u32) {
     intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.weight)));
     let mut free_callee: Vec<R> = callee_pool.iter().rev().copied().collect();
-    let mut free_caller: Vec<R> = caller_pool.iter().rev().copied().collect();
+    let mut free_caller: Vec<R> = if has_calls {
+        caller_pool.to_vec()
+    } else {
+        caller_pool.iter().rev().copied().collect()
+    };
     let mut active: Vec<(Interval, R, bool)> = Vec::new();
+    let mut active_spills: Vec<(u32, i32, u32)> = Vec::new();
+    let mut free_4: Vec<(u32, i32)> = Vec::new();
+    let mut free_8: Vec<(u32, i32)> = Vec::new();
     let mut used_callee: Vec<R> = Vec::new();
+    let mut used_caller_mask = 0u32;
 
     for iv in intervals {
         let mut i = 0;
@@ -997,19 +1092,48 @@ fn linear_scan<R: Copy + Eq>(
                 i += 1;
             }
         }
+        let mut si = 0;
+        while si < active_spills.len() {
+            if active_spills[si].0 < iv.start {
+                let (end, off, sz) = active_spills.swap_remove(si);
+                if sz == 8 {
+                    free_8.push((end, off));
+                } else {
+                    free_4.push((end, off));
+                }
+            } else {
+                si += 1;
+            }
+        }
 
-        let picked = if iv.crosses_call {
-            free_callee.pop().map(|r| (r, true))
+        let caller_pos = if has_calls {
+            free_caller
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << reg_id(**r))) == 0)
+                .max_by_key(|(_, r)| reg_id(**r))
+                .map(|(idx, _)| idx)
         } else {
             free_caller
-                .pop()
-                .map(|r| (r, false))
-                .or_else(|| free_callee.pop().map(|r| (r, true)))
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << reg_id(**r))) == 0)
+                .min_by_key(|(_, r)| reg_id(**r))
+                .map(|(idx, _)| idx)
+        };
+        let picked = if let Some(idx) = caller_pos {
+            Some((free_caller.swap_remove(idx), false))
+        } else {
+            free_callee.pop().map(|r| (r, true))
         };
 
         if let Some((reg, is_callee)) = picked {
-            if is_callee && !used_callee.contains(&reg) {
-                used_callee.push(reg);
+            if is_callee {
+                if !used_callee.contains(&reg) {
+                    used_callee.push(reg);
+                }
+            } else {
+                used_caller_mask |= 1u32 << reg_id(reg);
             }
             active.push((iv, reg, is_callee));
             assign(iv.target, wrap(reg));
@@ -1017,8 +1141,9 @@ fn linear_scan<R: Copy + Eq>(
             let victim = active
                 .iter()
                 .enumerate()
-                .filter(|(_, (act, _, is_callee))| {
-                    (!iv.crosses_call || *is_callee) && act.weight < iv.weight
+                .filter(|(_, (act, reg, is_callee))| {
+                    (*is_callee || (iv.clobbered & (1u32 << reg_id(*reg))) == 0)
+                        && act.weight < iv.weight
                 })
                 .min_by_key(|(_, (act, _, _))| (act.weight, std::cmp::Reverse(act.end)))
                 .map(|(idx, _)| idx);
@@ -1026,18 +1151,30 @@ fn linear_scan<R: Copy + Eq>(
             if let Some(vidx) = victim {
                 let (v_iv, reg, is_callee) = active.swap_remove(vidx);
                 let sz = v_iv.lane.bytes();
-                let off = alloc_stack(sz, sz);
+                let pool = if sz == 8 { &mut free_8 } else { &mut free_4 };
+                let off = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < v_iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(sz, sz));
+                active_spills.push((v_iv.end, off, sz));
                 assign(v_iv.target, Loc::Stack(off));
                 active.push((iv, reg, is_callee));
                 assign(iv.target, wrap(reg));
             } else {
                 let sz = iv.lane.bytes();
-                let off = alloc_stack(sz, sz);
+                let pool = if sz == 8 { &mut free_8 } else { &mut free_4 };
+                let off = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(sz, sz));
+                active_spills.push((iv.end, off, sz));
                 assign(iv.target, Loc::Stack(off));
             }
         }
     }
-    used_callee
+    (used_callee, used_caller_mask)
 }
 
 fn collect_subscript_targets(body: &[Instruction], targets: &mut HashSet<u32>) {

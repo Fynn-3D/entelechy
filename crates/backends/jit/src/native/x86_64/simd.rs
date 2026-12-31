@@ -37,9 +37,9 @@ use super::regalloc::OUTGOING_ARG_BYTES;
 use crate::layout::{self, ConstMatchTable, const_match_table, field_offset, holds_wide};
 use crate::native::analysis::{
     RowInvariantPlan, SignedDivMagic, can_inline_linear, collect_called_fns,
-    collect_const_fn_words, collect_constants, collect_global_safe_ints, collect_row_invariant,
-    collect_stencil_2d, collect_types, collect_uniform_vals, find_divergent_wide_loop,
-    port_encoding, pure_row_inv_functions, signed_div_magic,
+    collect_const_fn_words, collect_constants, collect_global_safe_ints, collect_mask_bools,
+    collect_row_invariant, collect_stencil_2d, collect_types, collect_uniform_vals,
+    find_divergent_wide_loop, port_encoding, pure_row_inv_functions, signed_div_magic,
 };
 use crate::offsets;
 
@@ -142,6 +142,7 @@ enum SimdFnKind {
 struct FnMeta {
     types: Vec<Type>,
     uniform: Vec<bool>,
+    mask_bools: Vec<bool>,
     global_safe_arith: HashSet<u32>,
     global_safe_div: HashSet<u32>,
     stencil_2d: HashMap<u32, (i32, i32)>,
@@ -477,6 +478,7 @@ fn analyze_function(
 
     let mut uniform = vec![false; slots];
     collect_uniform_vals(&func.body, is_helper, pure_fns, &mut uniform);
+    let mask_bools = collect_mask_bools(func, &types);
 
     let mut constants: HashMap<u32, Vec<u32>> = HashMap::new();
     collect_constants(module, &func.body, &types, &mut constants);
@@ -490,6 +492,7 @@ fn analyze_function(
     let mut meta = FnMeta {
         types,
         uniform,
+        mask_bools,
         global_safe_arith,
         global_safe_div,
         stencil_2d,
@@ -1873,6 +1876,8 @@ fn allocate_vregs(
     let mut free_caller: Vec<Xmm> = CALLER_XMMS_5.iter().rev().copied().collect();
     let mut free_callee: Vec<Xmm> = callee_slice.iter().rev().copied().collect();
     let mut active: Vec<(VInterval, Xmm, bool)> = Vec::new();
+    let mut active_spills: Vec<(u32, i32)> = Vec::new();
+    let mut free_spills: Vec<(u32, i32)> = Vec::new();
     let mut stack_cursor = (OUTGOING_ARG_BYTES + 15) & !15;
     let mut used_callee_xmms: Vec<Xmm> = Vec::new();
 
@@ -1888,6 +1893,15 @@ fn allocate_vregs(
                 }
             } else {
                 i += 1;
+            }
+        }
+        let mut si = 0;
+        while si < active_spills.len() {
+            if active_spills[si].0 < iv.start {
+                let (end, off) = active_spills.swap_remove(si);
+                free_spills.push((end, off));
+            } else {
+                si += 1;
             }
         }
 
@@ -1931,8 +1945,16 @@ fn allocate_vregs(
 
             if let Some(vidx) = victim {
                 let (v_iv, reg, is_callee) = active.swap_remove(vidx);
-                let off = stack_cursor as i32;
-                stack_cursor += vec_bytes;
+                let off = free_spills
+                    .iter()
+                    .position(|&(last_end, _)| last_end < v_iv.start)
+                    .map(|idx| free_spills.swap_remove(idx).1)
+                    .unwrap_or_else(|| {
+                        let o = stack_cursor as i32;
+                        stack_cursor += vec_bytes;
+                        o
+                    });
+                active_spills.push((v_iv.end, off));
                 set_loc(
                     v_iv.target,
                     VLoc::Stack(off),
@@ -1953,8 +1975,16 @@ fn allocate_vregs(
                     &mut loop_ran,
                 );
             } else {
-                let off = stack_cursor as i32;
-                stack_cursor += vec_bytes;
+                let off = free_spills
+                    .iter()
+                    .position(|&(last_end, _)| last_end < iv.start)
+                    .map(|idx| free_spills.swap_remove(idx).1)
+                    .unwrap_or_else(|| {
+                        let o = stack_cursor as i32;
+                        stack_cursor += vec_bytes;
+                        o
+                    });
+                active_spills.push((iv.end, off));
                 set_loc(
                     iv.target,
                     VLoc::Stack(off),
@@ -2543,6 +2573,7 @@ fn emit_simd_function(
         xmm_lits: &mut xmm_lits,
         types: &meta.types,
         uniform: &meta.uniform,
+        mask_bools: &meta.mask_bools,
         vlocs: &plan.vlocs,
         aliased: &plan.aliased,
         ext_live_xmms: &plan.ext_live_xmms,
@@ -2794,6 +2825,7 @@ struct Sfx<'a> {
     xmm_lits: &'a mut Vec<(Label, u32)>,
     types: &'a [Type],
     uniform: &'a [bool],
+    mask_bools: &'a [bool],
     vlocs: &'a [Vec<VLoc>],
     aliased: &'a [bool],
     ext_live_xmms: &'a HashMap<u32, Vec<Xmm>>,
@@ -3885,9 +3917,14 @@ impl Sfx<'_> {
                     }
                     UnaryOp::Not => {
                         self.load_v(Xmm::XMM14, wa[0]);
-                        self.v_zero(Xmm::XMM15);
-                        self.v_cmpeq_i(Xmm::XMM14, Xmm::XMM15);
-                        self.v_ushr_i(Xmm::XMM14, 31);
+                        if self.mask_bools[id] {
+                            self.v_all_ones(Xmm::XMM15);
+                            self.v_xor(Xmm::XMM14, Xmm::XMM15);
+                        } else {
+                            self.v_zero(Xmm::XMM15);
+                            self.v_cmpeq_i(Xmm::XMM14, Xmm::XMM15);
+                            self.v_ushr_i(Xmm::XMM14, 31);
+                        }
                         self.commit_v(dst[0], Xmm::XMM14);
                     }
                 }
@@ -4070,8 +4107,16 @@ impl Sfx<'_> {
                 if true_locs[k] == dst[k] && false_locs[k] == dst[k] {
                     continue;
                 }
-                self.emit_blend_into_xmm14(true_locs[k], false_locs[k]);
-                self.commit_v(dst[k], Xmm::XMM14);
+                if self.avx2
+                    && let VLoc::Reg(vd) = dst[k]
+                {
+                    let vf = self.read_v(false_locs[k], Xmm::XMM14);
+                    let vt = self.read_v(true_locs[k], Xmm::XMM15);
+                    self.asm.vblendvps(vd, vf, vt, Xmm::XMM0);
+                } else {
+                    self.emit_blend_into_xmm14(true_locs[k], false_locs[k]);
+                    self.commit_v(dst[k], Xmm::XMM14);
+                }
             }
         }
     }
@@ -4093,9 +4138,13 @@ impl Sfx<'_> {
         {
             self.emit_block(&then.body);
             self.emit_block(&otherwise.body);
-            let vc = self.read_v(c_loc, Xmm::XMM14);
-            self.v_zero(Xmm::XMM0);
-            self.v_sub_i(Xmm::XMM0, vc); // 0xFFFF_FFFF where true, 0 where false
+            if self.mask_bools[condition.0 as usize] {
+                self.load_v(Xmm::XMM0, c_loc);
+            } else {
+                let vc = self.read_v(c_loc, Xmm::XMM14);
+                self.v_zero(Xmm::XMM0);
+                self.v_sub_i(Xmm::XMM0, vc); // 0xFFFF_FFFF where true, 0 where false
+            }
             let tr = self.vlocs[then.result.0 as usize].clone();
             let er = self.vlocs[otherwise.result.0 as usize].clone();
             match coalesce {
@@ -4183,12 +4232,16 @@ impl Sfx<'_> {
         let then_mask_off = self.mask_slot(depth, 0);
         let else_mask_off = self.mask_slot(depth, 1);
 
-        // Compute `then_mask = cur_active & (-cond)` and (when needed) `else_mask = cur_active & !(-cond)`.
+        // Compute `then_mask = cur_active & cond_mask` and (when needed) `else_mask = cur_active & !cond_mask`.
         let fast_skip_to_else =
             !then.body.is_empty() && otherwise.body.is_empty() && !is_branchless_safe(&then.body);
-        let vc = self.read_v(c_loc, Xmm::XMM15);
-        self.v_zero(Xmm::XMM14);
-        self.v_sub_i(Xmm::XMM14, vc); // cond_mask
+        if self.mask_bools[condition.0 as usize] {
+            self.load_v(Xmm::XMM14, c_loc);
+        } else {
+            let vc = self.read_v(c_loc, Xmm::XMM15);
+            self.v_zero(Xmm::XMM14);
+            self.v_sub_i(Xmm::XMM14, vc); // cond_mask
+        }
         if self.predicated {
             let va = self.read_v(self.cur_active, Xmm::XMM15);
             self.v_mov(Xmm::XMM0, Xmm::XMM14);
@@ -4825,9 +4878,14 @@ impl Sfx<'_> {
 
         if let Some(u_block) = until {
             self.emit_block(&u_block.body);
-            let vu = self.read_v(self.vlocs[u_block.result.0 as usize][0], Xmm::XMM0);
-            self.v_zero(Xmm::XMM14);
-            self.v_sub_i(Xmm::XMM14, vu); // stop_mask
+            let u_res = u_block.result.0 as usize;
+            if self.mask_bools[u_res] {
+                self.load_v(Xmm::XMM14, self.vlocs[u_res][0]);
+            } else {
+                let vu = self.read_v(self.vlocs[u_res][0], Xmm::XMM0);
+                self.v_zero(Xmm::XMM14);
+                self.v_sub_i(Xmm::XMM14, vu); // stop_mask
+            }
             let va = self.read_v(active_loc, Xmm::XMM15);
             self.v_andn(Xmm::XMM14, va); // (~stop_mask) & active
             self.commit_v(active_loc, Xmm::XMM14);
@@ -5293,7 +5351,9 @@ impl Sfx<'_> {
                         }
                     }
                 }
-                self.v_ushr_i(Xmm::XMM14, 31);
+                if !self.mask_bools[id.0 as usize] {
+                    self.v_ushr_i(Xmm::XMM14, 31);
+                }
                 self.commit_v(dst[0], Xmm::XMM14);
             }
             BinaryOp::Equal | BinaryOp::NotEqual => {
@@ -5315,7 +5375,9 @@ impl Sfx<'_> {
                             self.v_xor(Xmm::XMM14, Xmm::XMM15);
                         }
                     }
-                    self.v_ushr_i(Xmm::XMM14, 31);
+                    if !self.mask_bools[id.0 as usize] {
+                        self.v_ushr_i(Xmm::XMM14, 31);
+                    }
                     self.commit_v(dst[0], Xmm::XMM14);
                     return;
                 }
@@ -5334,7 +5396,9 @@ impl Sfx<'_> {
                     self.v_all_ones(Xmm::XMM15);
                     self.v_xor(Xmm::XMM0, Xmm::XMM15);
                 }
-                self.v_ushr_i(Xmm::XMM0, 31);
+                if !self.mask_bools[id.0 as usize] {
+                    self.v_ushr_i(Xmm::XMM0, 31);
+                }
                 self.commit_v(dst[0], Xmm::XMM0);
             }
             BinaryOp::And | BinaryOp::BitAnd => self.zip2(&wa, &wb, dst, |s, d, x| s.v_and(d, x)),
@@ -5787,7 +5851,9 @@ impl Sfx<'_> {
                 self.v_xor(Xmm::XMM14, Xmm::XMM0);
                 self.v_xor(Xmm::XMM15, Xmm::XMM0);
                 self.v_cmpgt_i(Xmm::XMM14, Xmm::XMM15); // b >_u a
-                self.v_ushr_i(Xmm::XMM14, 31);
+                if !self.mask_bools[id.0 as usize] {
+                    self.v_ushr_i(Xmm::XMM14, 31);
+                }
                 self.commit_v(dst[0], Xmm::XMM14);
             }
             Intrinsic::Min if is_int0 => self.zip2(&w[0], &w[1], dst, |s, d, x| s.v_min_si(d, x)),

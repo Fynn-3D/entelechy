@@ -16,7 +16,9 @@ use entelechy_ir::{Function, Instruction, Mode, Module, Op, Validated};
 
 use super::asm::{Asm, Cc, CpuFeatures, Label, Reg, Xmm};
 use super::ops;
-use super::regalloc::{self, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr};
+use super::regalloc::{
+    self, ClobberMask, Loc, RegPlan, emit_parallel_moves, load_fpr, load_gpr, store_gpr,
+};
 use super::simd;
 use crate::failure;
 use crate::frame;
@@ -198,7 +200,8 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
     let mut elided_checks = 0usize;
     let mut const_match_tables = 0usize;
 
-    // 1. Helper functions in dependency order.
+    // 1. Helper functions in dependency order (recording exact IPRA clobber masks).
+    let mut fn_clobbers: Vec<ClobberMask> = Vec::with_capacity(module.functions.len());
     for (idx, func) in module.functions.iter().enumerate() {
         asm.align(16);
         asm.bind(fn_labels[idx]);
@@ -211,9 +214,43 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
+        // Include incoming argument registers written by `emit_call` before `CALL`.
+        let mut mask = stats.clobbered;
+        let mut next_g = 0usize;
+        let mut next_f = 0usize;
+        let mut has_ovf = false;
+        for &arg_ty in &func.args {
+            for lane in layout::lanes(module, arg_ty) {
+                if lane.is_float() {
+                    if next_f < HELPER_ARG_XMMS.len() {
+                        mask.fprs |= 1u32 << HELPER_ARG_XMMS[next_f].0;
+                        next_f += 1;
+                    } else {
+                        has_ovf = true;
+                    }
+                } else if next_g < HELPER_ARG_GPRS.len() {
+                    mask.gprs |= 1u32 << HELPER_ARG_GPRS[next_g].0;
+                    next_g += 1;
+                } else {
+                    has_ovf = true;
+                }
+            }
+        }
+        if has_ovf {
+            mask.gprs |= 1u32 << Reg::R10.0;
+        }
+        if !fn_reg_return[idx] {
+            mask.gprs |= 1u32 << Reg::R11.0;
+        } else if layout::lanes(module, func.result_type())[0].is_float() {
+            mask.fprs |= 1u32 << Xmm::XMM0.0;
+        } else {
+            mask.gprs |= 1u32 << Reg::RAX.0;
+        }
+        fn_clobbers.push(mask);
         measured.functions.push(stats.frame_bytes);
         elided_checks += stats.elided_checks;
         const_match_tables += stats.const_match_tables;
@@ -255,6 +292,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
         &fn_labels,
         &fn_reg_return,
         &fn_uses_work,
+        &fn_clobbers,
         max_stride,
         entry_row_inv.as_ref(),
     )?;
@@ -277,6 +315,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
@@ -303,6 +342,7 @@ pub(crate) fn compile_module(module: &Validated) -> Result<NativeCode, String> {
             &fn_labels,
             &fn_reg_return,
             &fn_uses_work,
+            &fn_clobbers,
             max_stride,
             None,
         )?;
@@ -349,6 +389,7 @@ struct FnStats {
     frame_bytes: usize,
     elided_checks: usize,
     const_match_tables: usize,
+    clobbered: ClobberMask,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,10 +402,13 @@ fn compile_function(
     fn_labels: &[Label],
     fn_reg_return: &[bool],
     fn_uses_work: &[bool],
+    fn_clobbers: &[ClobberMask],
     max_stride: usize,
     row_inv: Option<&RowInvariantPlan>,
 ) -> Result<FnStats, String> {
-    let mut plan = regalloc::allocate(module, function, row_inv);
+    let free_r14 = module.manifest.params.is_empty();
+    let free_r15 = matches!(kind, FnKind::Function(idx) if fn_reg_return[idx]);
+    let mut plan = regalloc::allocate(module, function, row_inv, fn_clobbers, free_r14, free_r15);
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
     collect_types(&function.body, &mut types);
@@ -601,8 +645,8 @@ fn compile_function(
         _ => {}
     }
 
-    // Callee-saved GPRs: C-ABI entries save R12..R15; private helpers inherit
-    // R12..R14 untouched and only save R15 on multi-word returns.
+    // Callee-saved GPRs: C-ABI entries save R12..R15 (reclaiming R14 when no params);
+    // private helpers inherit R12..R14 untouched and only save R15 on multi-word returns.
     let mut saved_gprs: Vec<Reg> = match kind {
         FnKind::Function(fn_idx) => {
             if fn_reg_return[fn_idx] {
@@ -611,9 +655,19 @@ fn compile_function(
                 vec![Reg::R15]
             }
         }
-        _ => vec![Reg::R12, Reg::R13, Reg::R14, Reg::R15],
+        _ => {
+            if free_r14 {
+                vec![Reg::R12, Reg::R13, Reg::R15]
+            } else {
+                vec![Reg::R12, Reg::R13, Reg::R14, Reg::R15]
+            }
+        }
     };
-    saved_gprs.extend(plan.used_callee_gprs.iter().copied());
+    for &r in &plan.used_callee_gprs {
+        if !saved_gprs.contains(&r) {
+            saved_gprs.push(r);
+        }
+    }
 
     // Callee-saved XMMs: on Win64 preserve scratch XMM14/XMM15 + allocated XMM6..XMM13.
     let mut saved_fprs: Vec<Xmm> = Vec::new();
@@ -668,7 +722,9 @@ fn compile_function(
         };
         asm.mov_rr(true, Reg::R12, arg0);
         asm.mov_rm(true, Reg::R13, Reg::R12, offsets::VIEWS);
-        asm.mov_rm(true, Reg::R14, Reg::R12, offsets::PARAMS);
+        if !free_r14 {
+            asm.mov_rm(true, Reg::R14, Reg::R12, offsets::PARAMS);
+        }
     }
 
     let epilogue = asm.label();
@@ -902,10 +958,12 @@ fn compile_function(
         }
     }
 
+    let clobbered = fx.plan.clobbered;
     Ok(FnStats {
         frame_bytes: total_frame,
         elided_checks: fx.elided_checks,
         const_match_tables: fx.const_match_tables,
+        clobbered,
     })
 }
 
@@ -1604,6 +1662,7 @@ impl Fx<'_> {
                 let (c_loc, c_lane) = self.plan.values[condition.0 as usize][0];
                 if dst_locs.len() <= 4
                     && scalar_if_is_select_safe(
+                        self.module,
                         &then.body,
                         &otherwise.body,
                         &self.types,

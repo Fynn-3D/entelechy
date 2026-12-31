@@ -5,14 +5,17 @@
 //! stack slot.
 //!
 //! Register partition:
-//! - Pinned invariants (saved in prologue, never allocated):
-//!   `X19 = ctx`, `X20 = views`, `X21 = params`, `X22 = out_ptr`
+//! - Pinned invariants (saved in prologue, never allocated unless reclaimed):
+//!   `X19 = ctx`, `X20 = views`, `X21 = params` (reclaimed when no params),
+//!   `X22 = out_ptr` (reclaimed in single-lane register-return helpers)
 //! - Callee-saved allocatable pool (survive all calls and loops):
-//!   GPR `X23..X28` (6), FPR `V8..V15` (8, lower 64-bit `D8..D15`)
-//! - Caller-saved allocatable pool (zero prologue save cost, for call-free ranges):
-//!   GPR `X10..X15` (6), FPR `V0..V7, V16..V27` (20 -> 28 total scalar FPRs!)
+//!   GPR `X23..X28` (6, up to 8 with reclaimed `X21`/`X22`),
+//!   FPR `V8..V15` (8, lower 64-bit `D8..D15`)
+//! - Caller-saved allocatable pool (zero prologue save cost, IPRA-preserved across
+//!   leaf internal calls that do not clobber them!):
+//!   GPR `X6..X15` (10), FPR `V0..V7, V16..V27` (20 -> 28 total scalar FPRs!)
 //! - Reserved scratch & ABI registers (never allocated):
-//!   GPR `X0..X9, X16, X17`, FPR `V28..V31`, plus `X18` (Darwin reserved),
+//!   GPR `X0..X5, X16, X17`, FPR `V28..V31`, plus `X18` (Darwin reserved),
 //!   `FP`, `LR`, `SP`.
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +42,30 @@ pub(crate) enum Loc {
     Const32(u32),
 }
 
+/// Caller-saved register clobber bitmasks for interprocedural register allocation (IPRA).
+/// Bits correspond to hardware register numbers (`0..31`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClobberMask {
+    pub(crate) gprs: u32,
+    pub(crate) fprs: u32,
+}
+
+impl ClobberMask {
+    /// Conservative AAPCS64 C-ABI clobber mask (all caller-saved GPRs & FPRs).
+    pub(crate) const ALL_CALLER: Self = Self {
+        gprs: 0x0003_FFFF, // X0..X17
+        fprs: 0xFFFF_00FF, // V0..V7, V16..V31
+    };
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            gprs: self.gprs | other.gprs,
+            fprs: self.fprs | other.fprs,
+        }
+    }
+}
+
 /// Complete allocation plan for one compiled function.
 pub(crate) struct RegPlan {
     /// Physical location of each lane of each IR `ValueId`.
@@ -54,10 +81,12 @@ pub(crate) struct RegPlan {
     /// Stack base offsets (relative to `SP`) for arrays built by `Op::Each`
     /// or `Op::Lanes`, keyed by `ValueId`.
     pub(crate) array_slots: HashMap<u32, i32>,
-    /// Callee-saved GPRs used beyond pinned `X19..X22` (subset of `X23..X28`).
+    /// Callee-saved GPRs used beyond pinned registers (`X23..X28`, plus optional `X21`/`X22`).
     pub(crate) used_callee_gprs: Vec<Reg>,
     /// Callee-saved FPRs (`D8..D15`) used (subset of `V8..V15`).
     pub(crate) used_callee_fprs: Vec<VReg>,
+    /// Exact caller-saved registers clobbered by executing this function (for IPRA).
+    pub(crate) clobbered: ClobberMask,
     /// Next free byte offset in the local stack region `[SP, 0..local_bytes)`.
     pub(crate) local_bytes: u32,
     /// True when the function executes at least one call (`BL`/`BLR`).
@@ -65,7 +94,18 @@ pub(crate) struct RegPlan {
 }
 
 const CALLEE_GPRS: [Reg; 6] = [Reg::X23, Reg::X24, Reg::X25, Reg::X26, Reg::X27, Reg::X28];
-const CALLER_GPRS: [Reg; 6] = [Reg::X10, Reg::X11, Reg::X12, Reg::X13, Reg::X14, Reg::X15];
+const CALLER_GPRS: [Reg; 10] = [
+    Reg::X6,
+    Reg::X7,
+    Reg::X8,
+    Reg::X9,
+    Reg::X10,
+    Reg::X11,
+    Reg::X12,
+    Reg::X13,
+    Reg::X14,
+    Reg::X15,
+];
 const CALLEE_FPRS: [VReg; 8] = [
     VReg::V8,
     VReg::V9,
@@ -112,7 +152,8 @@ struct Interval {
     lane: Lane,
     start: u32,
     end: u32,
-    crosses_call: bool,
+    /// Bitmask of caller-saved registers clobbered by any call strictly inside `(start, end)`.
+    clobbered: u32,
     /// Higher weight = hotter (inner loops / loop-carried values) -> preferred for registers.
     weight: u32,
 }
@@ -188,16 +229,21 @@ pub(crate) fn op_may_call(module: &Module, inst: &Instruction, arg_types: &[Type
     }
 }
 
-/// Computes liveness and runs linear-scan allocation over `function`.
+/// Computes liveness and runs IPRA-aware linear-scan allocation over `function`.
 ///
-/// `reserve_callee_gprs` lets the caller reserve up to `k` callee-saved GPRs
-/// from the end of `CALLEE_GPRS` (e.g., for map-loop coordinates/counters or
-/// settled views) before the allocator uses the remaining callee-saved regs.
+/// - `callee_clobbers`: exact caller-saved clobber masks for previously compiled
+///   internal IR functions `0..module.functions.len()`.
+/// - `free_x21`: reclaim `X21` (`params` ptr) as a callee-saved GPR when module has no params.
+/// - `free_x22`: reclaim `X22` (`out_ptr`) as a callee-saved GPR in single-lane reg-return helpers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate(
     module: &Module,
     function: &Function,
     reserve_callee_gprs: usize,
     row_inv: Option<&RowInvariantPlan>,
+    callee_clobbers: &[ClobberMask],
+    free_x21: bool,
+    free_x22: bool,
 ) -> RegPlan {
     let slots = function.slot_count();
     let mut types = vec![Type::Float; slots];
@@ -211,7 +257,7 @@ pub(crate) fn allocate(
     let mut last_use: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut lane_weight: Vec<Vec<u32>> = vec![Vec::new(); slots];
     let mut alias_of: Vec<Option<Vec<(u32, usize)>>> = vec![None; slots];
-    let mut call_positions: Vec<u32> = Vec::new();
+    let mut call_sites: Vec<(u32, ClobberMask)> = Vec::new();
     let mut loop_meta: Vec<(u32, u32, u32, bool, u32)> = Vec::new(); // (id, start, end, has_bound, depth)
     let mut each_meta: Vec<(u32, u32, u32, u32)> = Vec::new(); // (id, start, end, depth)
     let mut stack_only: Vec<bool> = vec![false; slots];
@@ -224,13 +270,14 @@ pub(crate) fn allocate(
         types: &'a [Type],
         subscript_targets: &'a HashSet<u32>,
         const_fn_words: &'a [Option<Vec<u32>>],
+        callee_clobbers: &'a [ClobberMask],
         pos: u32,
         value_lanes: &'a mut [Vec<Lane>],
         def_pos: &'a mut [u32],
         last_use: &'a mut [Vec<u32>],
         lane_weight: &'a mut [Vec<u32>],
         alias_of: &'a mut [Option<Vec<(u32, usize)>>],
-        call_positions: &'a mut Vec<u32>,
+        call_sites: &'a mut Vec<(u32, ClobberMask)>,
         loop_meta: &'a mut Vec<(u32, u32, u32, bool, u32)>,
         each_meta: &'a mut Vec<(u32, u32, u32, u32)>,
         stack_only: &'a mut [bool],
@@ -251,12 +298,8 @@ pub(crate) fn allocate(
 
         #[inline]
         fn weight_for(depth: u32, cond_depth: u32) -> u32 {
-            let base = 1u32.checked_shl(depth.min(6)).unwrap_or(64);
-            if cond_depth > 0 {
-                (base >> 1).max(1)
-            } else {
-                base
-            }
+            let base = 1u32.checked_shl(depth.min(4) * 3).unwrap_or(4096);
+            (base >> cond_depth.min(3)).max(1)
         }
 
         fn use_val(&mut self, id: entelechy_ir::ValueId, depth: u32, cond_depth: u32) {
@@ -323,7 +366,13 @@ pub(crate) fn allocate(
                     }
                     let nlanes = layout::lanes(self.module, inst.ty).len();
                     !(nlanes <= 4
-                        && scalar_if_is_select_safe(&then.body, &otherwise.body, self.types, true))
+                        && scalar_if_is_select_safe(
+                            self.module,
+                            &then.body,
+                            &otherwise.body,
+                            self.types,
+                            true,
+                        ))
                 }
                 Op::Match { .. } => true,
                 _ => false,
@@ -511,6 +560,7 @@ pub(crate) fn allocate(
                         self.use_val(*condition, depth, cond_depth);
                         let is_select = nlanes <= 4
                             && scalar_if_is_select_safe(
+                                self.module,
                                 &then.body,
                                 &otherwise.body,
                                 self.types,
@@ -694,8 +744,16 @@ pub(crate) fn allocate(
                 // `fmod(vec3)`, multi-lane `F16` loads) invoke the helper once per
                 // lane, so both their operands and their result lanes cross calls!
                 if op_may_call(self.module, inst, self.types) {
+                    let call_mask = match &inst.op {
+                        Op::Call(callee, _) => self
+                            .callee_clobbers
+                            .get(*callee as usize)
+                            .copied()
+                            .unwrap_or(ClobberMask::ALL_CALLER),
+                        _ => ClobberMask::ALL_CALLER,
+                    };
                     self.pos += 1;
-                    self.call_positions.push(self.pos);
+                    self.call_sites.push((self.pos, call_mask));
                     self.pos += 1;
                     let multi_call = nlanes > 1
                         && matches!(
@@ -721,7 +779,7 @@ pub(crate) fn allocate(
                         }
                         self.init_lanes(id, self.pos, weight);
                         self.pos += 1;
-                        self.call_positions.push(self.pos);
+                        self.call_sites.push((self.pos, call_mask));
                         self.pos += 1;
                         for lu in &mut self.last_use[id] {
                             *lu = (*lu).max(self.pos);
@@ -740,13 +798,14 @@ pub(crate) fn allocate(
         types: &types,
         subscript_targets: &subscript_targets,
         const_fn_words: &const_fn_words,
+        callee_clobbers,
         pos: 1,
         value_lanes: &mut value_lanes,
         def_pos: &mut def_pos,
         last_use: &mut last_use,
         lane_weight: &mut lane_weight,
         alias_of: &mut alias_of,
-        call_positions: &mut call_positions,
+        call_sites: &mut call_sites,
         loop_meta: &mut loop_meta,
         each_meta: &mut each_meta,
         stack_only: &mut stack_only,
@@ -783,12 +842,23 @@ pub(crate) fn allocate(
         }
     }
 
-    let has_call_in = |start: u32, end: u32| -> bool {
-        if start >= end || call_positions.is_empty() {
-            return false;
+    let clobbers_in = |start: u32, end: u32| -> ClobberMask {
+        if start >= end || call_sites.is_empty() {
+            return ClobberMask::default();
         }
-        let idx = call_positions.partition_point(|&c| c <= start);
-        call_positions.get(idx).is_some_and(|&c| c < end)
+        let mut idx = call_sites.partition_point(|&(c, _)| c <= start);
+        let mut mask = ClobberMask::default();
+        while let Some(&(c, cm)) = call_sites.get(idx) {
+            if c >= end {
+                break;
+            }
+            mask = mask.union(cm);
+            if mask == ClobberMask::ALL_CALLER {
+                break;
+            }
+            idx += 1;
+        }
+        mask
     };
 
     // Note: Op::Loop `Spend` may read loop_idx after loop_end! Find any Op::Spend use.
@@ -860,7 +930,7 @@ pub(crate) fn allocate(
                 .copied()
                 .unwrap_or(start)
                 .max(start);
-            let crosses = has_call_in(start, end);
+            let cm = clobbers_in(start, end);
             let weight = lane_weight[id].get(lane_idx).copied().unwrap_or(1);
             let iv = Interval {
                 target: VRegTarget::Value {
@@ -870,7 +940,7 @@ pub(crate) fn allocate(
                 lane,
                 start,
                 end,
-                crosses_call: crosses,
+                clobbered: if lane.is_float() { cm.fprs } else { cm.gprs },
                 weight,
             };
             if lane.is_float() {
@@ -886,43 +956,58 @@ pub(crate) fn allocate(
     let mut loop_limit: HashMap<u32, Loc> = HashMap::new();
     for (id, start, end, has_bound, depth) in loop_meta {
         let idx_end = spend_end.get(&id).copied().unwrap_or(end).max(end);
-        let idx_crosses = has_call_in(start, idx_end);
+        let idx_cm = clobbers_in(start, idx_end);
         gpr_intervals.push(Interval {
             target: VRegTarget::LoopIdx { id },
             lane: Lane::I32,
             start,
             end: idx_end,
-            crosses_call: idx_crosses,
+            clobbered: idx_cm.gprs,
             weight: 32u32.saturating_mul(depth),
         });
         if has_bound {
-            let lim_crosses = has_call_in(start, end);
+            let lim_cm = clobbers_in(start, end);
             gpr_intervals.push(Interval {
                 target: VRegTarget::LoopLimit { id },
                 lane: Lane::I32,
                 start,
                 end,
-                crosses_call: lim_crosses,
+                clobbered: lim_cm.gprs,
                 weight: 24u32.saturating_mul(depth),
             });
         }
     }
     for (id, start, end, depth) in each_meta {
-        let crosses = has_call_in(start, end);
+        let cm = clobbers_in(start, end);
         gpr_intervals.push(Interval {
             target: VRegTarget::LoopIdx { id },
             lane: Lane::I32,
             start,
             end,
-            crosses_call: crosses,
+            clobbered: cm.gprs,
             weight: 32u32.saturating_mul(depth),
         });
     }
 
     // Available physical pools.
-    let usable_callee_gprs = &CALLEE_GPRS[..CALLEE_GPRS.len().saturating_sub(reserve_callee_gprs)];
+    let mut usable_callee_gprs: Vec<Reg> =
+        CALLEE_GPRS[..CALLEE_GPRS.len().saturating_sub(reserve_callee_gprs)].to_vec();
+    if free_x21 {
+        usable_callee_gprs.push(Reg::X21);
+    }
+    if free_x22 {
+        usable_callee_gprs.push(Reg::X22);
+    }
     let mut used_callee_gprs: Vec<Reg> = Vec::new();
     let mut used_callee_fprs: Vec<VReg> = Vec::new();
+    let mut used_caller_gprs_mask: u32 = 0;
+    let mut used_caller_fprs_mask: u32 = 0;
+
+    // Disjoint caller-register partitioning for IPRA:
+    // - Leaf functions (`call_sites.is_empty()`) allocate from the LOW end (`X6..X15`, `V0..V27`)
+    // - Callers allocate from the HIGH end (`X15..X6`, `V27..V0`) so callers naturally
+    //   survive calls to leaf helpers with zero spills and zero prologue save overhead!
+    let has_calls = !call_sites.is_empty();
 
     // Linear-scan allocator helper.
     let assign_target = |target: VRegTarget,
@@ -943,10 +1028,17 @@ pub(crate) fn allocate(
         }
     };
 
-    // --- Allocate GPR intervals ---
+    // --- Allocate GPR intervals (with sound dead spill-slot reuse: `last_end < iv.start`) ---
     gpr_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.weight)));
     let mut active_gpr: Vec<(Interval, Reg, bool)> = Vec::new(); // (iv, reg, is_callee)
-    let mut free_caller_gpr: Vec<Reg> = CALLER_GPRS.iter().rev().copied().collect();
+    let mut active_gpr_spills: Vec<(u32, i32, u32)> = Vec::new(); // (end, off, bytes)
+    let mut free_gpr_4: Vec<(u32, i32)> = Vec::new(); // (last_end, off)
+    let mut free_gpr_8: Vec<(u32, i32)> = Vec::new(); // (last_end, off)
+    let mut free_caller_gpr: Vec<Reg> = if has_calls {
+        CALLER_GPRS.to_vec() // .pop() gives X15, X14, ..., X6
+    } else {
+        CALLER_GPRS.iter().rev().copied().collect() // .pop() gives X6, X7, ..., X15
+    };
     let mut free_callee_gpr: Vec<Reg> = usable_callee_gprs.iter().rev().copied().collect();
 
     for iv in gpr_intervals {
@@ -965,19 +1057,48 @@ pub(crate) fn allocate(
                 i += 1;
             }
         }
-        // Try assigning a register: non-call-crossing prefers caller-saved first
-        // (zero save overhead), then falls back to callee-saved.
-        let picked = if iv.crosses_call {
-            free_callee_gpr.pop().map(|r| (r, true))
+        let mut si = 0;
+        while si < active_gpr_spills.len() {
+            if active_gpr_spills[si].0 < iv.start {
+                let (end, off, sz) = active_gpr_spills.swap_remove(si);
+                if sz == 8 {
+                    free_gpr_8.push((end, off));
+                } else {
+                    free_gpr_4.push((end, off));
+                }
+            } else {
+                si += 1;
+            }
+        }
+        // Pick any free caller-saved GPR not clobbered during `iv` first (zero save cost),
+        // then fall back to callee-saved GPRs!
+        let caller_pos = if has_calls {
+            free_caller_gpr
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << r.0)) == 0)
+                .max_by_key(|(_, r)| r.0)
+                .map(|(idx, _)| idx)
         } else {
             free_caller_gpr
-                .pop()
-                .map(|r| (r, false))
-                .or_else(|| free_callee_gpr.pop().map(|r| (r, true)))
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << r.0)) == 0)
+                .min_by_key(|(_, r)| r.0)
+                .map(|(idx, _)| idx)
+        };
+        let picked = if let Some(idx) = caller_pos {
+            Some((free_caller_gpr.swap_remove(idx), false))
+        } else {
+            free_callee_gpr.pop().map(|r| (r, true))
         };
         if let Some((reg, is_callee)) = picked {
-            if is_callee && !used_callee_gprs.contains(&reg) {
-                used_callee_gprs.push(reg);
+            if is_callee {
+                if !used_callee_gprs.contains(&reg) {
+                    used_callee_gprs.push(reg);
+                }
+            } else {
+                used_caller_gprs_mask |= 1u32 << reg.0;
             }
             active_gpr.push((iv, reg, is_callee));
             assign_target(
@@ -988,13 +1109,12 @@ pub(crate) fn allocate(
                 &mut loop_limit,
             );
         } else {
-            // Try spilling the lowest-weight active interval whose register fits our class
-            // (and ends later than `iv` or has much lower weight).
+            // Try spilling the lowest-weight active interval whose register survives `iv`'s calls.
             let spill_cand = active_gpr
                 .iter()
                 .enumerate()
-                .filter(|(_, (act, _, is_callee))| {
-                    (!iv.crosses_call || *is_callee) && act.weight < iv.weight
+                .filter(|(_, (act, reg, is_callee))| {
+                    (*is_callee || (iv.clobbered & (1u32 << reg.0)) == 0) && act.weight < iv.weight
                 })
                 .min_by_key(|(_, (act, _, _))| (act.weight, std::cmp::Reverse(act.end)))
                 .map(|(idx, _)| idx);
@@ -1002,7 +1122,17 @@ pub(crate) fn allocate(
             if let Some(victim_idx) = spill_cand {
                 let (victim_iv, reg, is_callee) = active_gpr.swap_remove(victim_idx);
                 let align = victim_iv.lane.bytes();
-                let slot = alloc_stack(align, align);
+                let pool = if align == 8 {
+                    &mut free_gpr_8
+                } else {
+                    &mut free_gpr_4
+                };
+                let slot = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < victim_iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(align, align));
+                active_gpr_spills.push((victim_iv.end, slot, align));
                 assign_target(
                     victim_iv.target,
                     Loc::Stack(slot),
@@ -1020,7 +1150,17 @@ pub(crate) fn allocate(
                 );
             } else {
                 let align = iv.lane.bytes();
-                let slot = alloc_stack(align, align);
+                let pool = if align == 8 {
+                    &mut free_gpr_8
+                } else {
+                    &mut free_gpr_4
+                };
+                let slot = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(align, align));
+                active_gpr_spills.push((iv.end, slot, align));
                 assign_target(
                     iv.target,
                     Loc::Stack(slot),
@@ -1032,10 +1172,17 @@ pub(crate) fn allocate(
         }
     }
 
-    // --- Allocate FPR intervals ---
+    // --- Allocate FPR intervals (with sound dead spill-slot reuse: `last_end < iv.start`) ---
     fpr_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.weight)));
     let mut active_fpr: Vec<(Interval, VReg, bool)> = Vec::new();
-    let mut free_caller_fpr: Vec<VReg> = CALLER_FPRS.iter().rev().copied().collect();
+    let mut active_fpr_spills: Vec<(u32, i32, u32)> = Vec::new();
+    let mut free_fpr_4: Vec<(u32, i32)> = Vec::new();
+    let mut free_fpr_8: Vec<(u32, i32)> = Vec::new();
+    let mut free_caller_fpr: Vec<VReg> = if has_calls {
+        CALLER_FPRS.to_vec()
+    } else {
+        CALLER_FPRS.iter().rev().copied().collect()
+    };
     let mut free_callee_fpr: Vec<VReg> = CALLEE_FPRS.iter().rev().copied().collect();
 
     for iv in fpr_intervals {
@@ -1052,17 +1199,46 @@ pub(crate) fn allocate(
                 i += 1;
             }
         }
-        let picked = if iv.crosses_call {
-            free_callee_fpr.pop().map(|r| (r, true))
+        let mut si = 0;
+        while si < active_fpr_spills.len() {
+            if active_fpr_spills[si].0 < iv.start {
+                let (end, off, sz) = active_fpr_spills.swap_remove(si);
+                if sz == 8 {
+                    free_fpr_8.push((end, off));
+                } else {
+                    free_fpr_4.push((end, off));
+                }
+            } else {
+                si += 1;
+            }
+        }
+        let caller_pos = if has_calls {
+            free_caller_fpr
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << r.0)) == 0)
+                .max_by_key(|(_, r)| r.0)
+                .map(|(idx, _)| idx)
         } else {
             free_caller_fpr
-                .pop()
-                .map(|r| (r, false))
-                .or_else(|| free_callee_fpr.pop().map(|r| (r, true)))
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (iv.clobbered & (1u32 << r.0)) == 0)
+                .min_by_key(|(_, r)| r.0)
+                .map(|(idx, _)| idx)
+        };
+        let picked = if let Some(idx) = caller_pos {
+            Some((free_caller_fpr.swap_remove(idx), false))
+        } else {
+            free_callee_fpr.pop().map(|r| (r, true))
         };
         if let Some((reg, is_callee)) = picked {
-            if is_callee && !used_callee_fprs.contains(&reg) {
-                used_callee_fprs.push(reg);
+            if is_callee {
+                if !used_callee_fprs.contains(&reg) {
+                    used_callee_fprs.push(reg);
+                }
+            } else {
+                used_caller_fprs_mask |= 1u32 << reg.0;
             }
             active_fpr.push((iv, reg, is_callee));
             assign_target(
@@ -1076,8 +1252,8 @@ pub(crate) fn allocate(
             let spill_cand = active_fpr
                 .iter()
                 .enumerate()
-                .filter(|(_, (act, _, is_callee))| {
-                    (!iv.crosses_call || *is_callee) && act.weight < iv.weight
+                .filter(|(_, (act, reg, is_callee))| {
+                    (*is_callee || (iv.clobbered & (1u32 << reg.0)) == 0) && act.weight < iv.weight
                 })
                 .min_by_key(|(_, (act, _, _))| (act.weight, std::cmp::Reverse(act.end)))
                 .map(|(idx, _)| idx);
@@ -1085,7 +1261,17 @@ pub(crate) fn allocate(
             if let Some(victim_idx) = spill_cand {
                 let (victim_iv, reg, is_callee) = active_fpr.swap_remove(victim_idx);
                 let align = victim_iv.lane.bytes();
-                let slot = alloc_stack(align, align);
+                let pool = if align == 8 {
+                    &mut free_fpr_8
+                } else {
+                    &mut free_fpr_4
+                };
+                let slot = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < victim_iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(align, align));
+                active_fpr_spills.push((victim_iv.end, slot, align));
                 assign_target(
                     victim_iv.target,
                     Loc::Stack(slot),
@@ -1103,7 +1289,17 @@ pub(crate) fn allocate(
                 );
             } else {
                 let align = iv.lane.bytes();
-                let slot = alloc_stack(align, align);
+                let pool = if align == 8 {
+                    &mut free_fpr_8
+                } else {
+                    &mut free_fpr_4
+                };
+                let slot = pool
+                    .iter()
+                    .position(|&(last_end, _)| last_end < iv.start)
+                    .map(|idx| pool.swap_remove(idx).1)
+                    .unwrap_or_else(|| alloc_stack(align, align));
+                active_fpr_spills.push((iv.end, slot, align));
                 assign_target(
                     iv.target,
                     Loc::Stack(slot),
@@ -1131,6 +1327,16 @@ pub(crate) fn allocate(
     used_callee_gprs.sort_by_key(|r| r.0);
     used_callee_fprs.sort_by_key(|r| r.0);
 
+    // Exact caller-saved clobber summary for IPRA:
+    // scratch X0..X5, X16..X17, V28..V31 + any allocated caller regs + transitive callees.
+    let mut clobbered = ClobberMask {
+        gprs: 0x0003_003F | used_caller_gprs_mask,
+        fprs: 0xF000_0000 | used_caller_fprs_mask,
+    };
+    for &(_, cm) in &call_sites {
+        clobbered = clobbered.union(cm);
+    }
+
     // Note: Mode::Group lanes run inside a synthetic loop; callers reserve extra
     // group stack space separately on top of `local_bytes`.
     let _ = Mode::Map;
@@ -1143,8 +1349,9 @@ pub(crate) fn allocate(
         array_slots,
         used_callee_gprs,
         used_callee_fprs,
+        clobbered,
         local_bytes,
-        has_calls: !call_positions.is_empty(),
+        has_calls,
     }
 }
 
@@ -1307,10 +1514,19 @@ pub(crate) fn store_fpr(asm: &mut Asm, loc: Loc, src: VReg, lane: Lane) {
 }
 
 /// Emits a set of parallel moves `(dst, src, lane)` safely, breaking cycles
-/// with dedicated scratch registers `X8` / `V31` (never allocated, never in
+/// with dedicated scratch registers `X0` / `V31` (never allocated, never in
 /// `emit_call`'s `X2..X7` move list, and disjoint from `emit_one_move`'s
-/// `X9`/`V30` and `asm`'s `X16`/`X17` addressing/immediate scratch).
+/// `X1`/`V30` and `asm`'s `X16`/`X17` addressing/immediate scratch).
 pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
+    debug_assert!(moves.iter().all(|&(d, s, _)| {
+        !matches!(
+            d,
+            Loc::Gpr(Reg::X0) | Loc::Gpr(Reg::X1) | Loc::Fpr(VReg::V30) | Loc::Fpr(VReg::V31)
+        ) && !matches!(
+            s,
+            Loc::Gpr(Reg::X0) | Loc::Gpr(Reg::X1) | Loc::Fpr(VReg::V30) | Loc::Fpr(VReg::V31)
+        )
+    }));
     let mut pending: Vec<(Loc, Loc, Lane)> = moves
         .iter()
         .copied()
@@ -1332,7 +1548,7 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
         let scratch = if lane.is_float() {
             Loc::Fpr(VReg::V31)
         } else {
-            Loc::Gpr(Reg::X8)
+            Loc::Gpr(Reg::X0)
         };
         emit_one_move(asm, scratch, src, lane);
         // Redirect any pending reads of `src` to `scratch`.
@@ -1361,8 +1577,8 @@ fn emit_one_move(asm: &mut Asm, dst: Loc, src: Loc, lane: Lane) {
             if bits == 0 {
                 asm.str(false, Reg::XZR, Reg::SP, d_off);
             } else {
-                asm.mov_imm32(Reg::X9, bits);
-                asm.str(false, Reg::X9, Reg::SP, d_off);
+                asm.mov_imm32(Reg::X1, bits);
+                asm.str(false, Reg::X1, Reg::SP, d_off);
             }
         }
         (Loc::Stack(d_off), Loc::Stack(s_off)) => {
@@ -1370,9 +1586,9 @@ fn emit_one_move(asm: &mut Asm, dst: Loc, src: Loc, lane: Lane) {
                 asm.ldr_fp(lane.is_wide(), VReg::V30, Reg::SP, s_off);
                 asm.str_fp(lane.is_wide(), VReg::V30, Reg::SP, d_off);
             } else {
-                // Use X9 (never X16/X17, which `asm.ldr`/`asm.str` use for large unaligned offsets).
-                asm.ldr(lane.is_wide(), Reg::X9, Reg::SP, s_off);
-                asm.str(lane.is_wide(), Reg::X9, Reg::SP, d_off);
+                // Use X1 (never X16/X17, which `asm.ldr`/`asm.str` use for large unaligned offsets).
+                asm.ldr(lane.is_wide(), Reg::X1, Reg::SP, s_off);
+                asm.str(lane.is_wide(), Reg::X1, Reg::SP, d_off);
             }
         }
         (Loc::Const32(_), _) => unreachable!("cannot move into Const32"),
