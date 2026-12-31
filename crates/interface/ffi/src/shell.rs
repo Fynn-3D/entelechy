@@ -354,6 +354,66 @@ pub unsafe extern "C" fn entelechy_shell_attach(
     })
 }
 
+/// Mounts a signed Post-Quantum `.entc` World Capsule (`data[..len]`) as a
+/// self-hosted Shell cartridge over `session`, verifying its cryptographic
+/// signature and enforcing the zero-trust sandbox policy while sharing the
+/// session's [`entelechy_session::Warm`] backend for zero-copy `= stage` handoff.
+///
+/// Returns 0 on success, or -1 with `entelechy_error()` set on failure.
+///
+/// # Safety
+/// `session` is a live session; `data` points to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_shell_attach_capsule(
+    session: *mut EntelechySession,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return -1;
+    };
+    let bytes = if data.is_null() || len == 0 {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(data, len) })
+    };
+    let turns = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+    guarded(&mut s, |s| {
+        s.clear();
+        let Some(bytes) = bytes else {
+            return s.fail("entelechy_shell_attach_capsule needs non-empty capsule bytes");
+        };
+        if !entelechy_session::capsule::is_capsule_bytes(bytes) {
+            return s.fail("entelechy_shell_attach_capsule needs a signed .entc capsule");
+        }
+        let Some(warm) = s.warm.as_ref() else {
+            return s.fail("this session has no shared Warm backend for mounting a Shell");
+        };
+        let bridge = match ShellBridge::open_capsule_on_warm_with_turns(
+            warm,
+            bytes,
+            &entelechy_session::capsule::SandboxPolicy::default(),
+            turns,
+        ) {
+            Ok(bridge) => bridge,
+            Err(why) => return s.fail(why),
+        };
+        let mut play = Play::new(clock);
+        play.wake();
+        s.shell = Some(ShellHost {
+            bridge,
+            play,
+            shown: None,
+            pointer_owner: None,
+            buttons_down: 0,
+            cursor_kind: 0,
+        });
+        s.blank_stage_sig = None;
+        s.play.wake();
+        0
+    })
+}
+
 /// Detaches any mounted Shell from `session`, returning full viewport and input
 /// ownership to the target world. Returns 0, or -1 for a NULL session.
 ///

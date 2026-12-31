@@ -147,12 +147,59 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     };
 
                     let shell = if let Some(shell_path) = options.shell {
-                        let shell_packages =
-                            discover_packages(&stage.base_options.packages, Some(&shell_path));
-                        let shell_store = Arc::new(Disk::with_packages(shell_packages));
-                        match ShellBridge::open_on_warm(&stage.warm, shell_store, &shell_path, None)
-                        {
-                            Ok(bridge) => {
+                        let opened = match std::fs::read(&shell_path) {
+                            Ok(bytes) if entelechy_session::capsule::is_capsule_bytes(&bytes) => {
+                                ShellBridge::open_capsule_on_warm(
+                                    &stage.warm,
+                                    &bytes,
+                                    &entelechy_session::capsule::SandboxPolicy::default(),
+                                )
+                                .map(|bridge| {
+                                    let badge = bridge
+                                        .session()
+                                        .capsule_trust()
+                                        .map(|t| {
+                                            format!(
+                                                "{} · ent://{}",
+                                                t.badge_label(),
+                                                t.world_hash_short()
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "capsule".to_owned());
+                                    (
+                                        bridge,
+                                        format!(
+                                            "shell capsule mounted: {} ({badge}, F12 to toggle)",
+                                            shell_path.display()
+                                        ),
+                                    )
+                                })
+                            }
+                            _ => {
+                                let shell_packages = discover_packages(
+                                    &stage.base_options.packages,
+                                    Some(&shell_path),
+                                );
+                                let shell_store = Arc::new(Disk::with_packages(shell_packages));
+                                ShellBridge::open_on_warm(
+                                    &stage.warm,
+                                    shell_store,
+                                    &shell_path,
+                                    None,
+                                )
+                                .map(|bridge| {
+                                    (
+                                        bridge,
+                                        format!(
+                                            "shell mounted: {} (F12 to toggle)",
+                                            shell_path.display()
+                                        ),
+                                    )
+                                })
+                            }
+                        };
+                        match opened {
+                            Ok((bridge, banner)) => {
                                 let mut shell_play = Play::new(clock);
                                 shell_play.set_standalone(true);
                                 shell_play.landed(
@@ -164,10 +211,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                                     }),
                                     (size.0.max(1), size.1.max(1)),
                                 );
-                                eprintln!(
-                                    "shell mounted: {} (F12 to toggle)",
-                                    shell_path.display()
-                                );
+                                eprintln!("{banner}");
                                 Some(ShellHost {
                                     bridge,
                                     play: shell_play,
@@ -239,6 +283,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     folder: booted.folder,
                     folder_allow: booted.folder_allow,
                     shell: booted.shell,
+                    shell_swapped: false,
                 };
                 Ok(Some(ReadyWindow {
                     session: booted.session,

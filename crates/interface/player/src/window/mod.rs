@@ -145,6 +145,12 @@ pub trait WindowHooks: Sized {
         false
     }
 
+    /// Whether the most recent `drop_path` or `open_shortcut` hot-swapped a
+    /// Shell `.entc` cartridge in-place without switching the target world.
+    fn take_shell_swapped(&mut self) -> bool {
+        false
+    }
+
     /// Whether a mounted self-hosted Shell scene is currently active.
     fn shell_active(&self) -> bool {
         false
@@ -441,6 +447,20 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.pointer_look = Some(play::PointerLook::System);
         self.shell_cursor = 0;
         self.hooks.shell_on_scene_switch();
+        self.say();
+        self.update_title();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Resets transient pointer/cursor routing and refreshes the window title
+    /// after hot-swapping a Shell `.entc` cartridge in-place without touching
+    /// the running target world or its audio stream.
+    pub fn after_shell_swap(&mut self) {
+        self.pointer_owner = None;
+        self.buttons_down = 0;
+        self.shell_cursor = 0;
         self.say();
         self.update_title();
         if let Some(window) = &self.window {

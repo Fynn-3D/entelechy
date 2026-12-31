@@ -3862,4 +3862,163 @@ output result <- view.result;
             0
         );
     }
+
+    #[test]
+    #[cfg(feature = "full")]
+    fn shell_attach_capsule_mounts_entc_cartridge_over_entc_world() {
+        let cpu = CString::new("cpu").unwrap();
+        let suite = CString::new("ml-dsa-65").unwrap();
+        let seed = [0x42u8; 32];
+
+        // 1. Pack a target `.entc` world capsule (red background, 1 scene param).
+        let world_files = entelechy_files();
+        let world_path = CString::new("/w/scene.esn").unwrap();
+        let world_scene = r#"
+kernel target.fill@1 {
+    requires { field.write; }
+    param gain: Float = 0.6;
+    output result: Image;
+    compute { return vec4(gain, 0.0, 0.0, 1.0); }
+}
+param gain: Float = 0.6;
+node fill: target.fill@1 { gain = gain; domain = vec2(8, 8); }
+output result <- fill.result;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    world_files,
+                    world_path.as_ptr(),
+                    world_scene.as_ptr(),
+                    world_scene.len(),
+                ),
+                0
+            );
+        }
+        let w_auth =
+            unsafe { entelechy_open_files(world_files, world_path.as_ptr(), cpu.as_ptr()) };
+        assert!(!w_auth.is_null());
+        let w_title = CString::new("red-world").unwrap();
+        let mut w_len: usize = 0;
+        let w_ptr = unsafe {
+            entelechy_pack_capsule(
+                w_auth,
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                w_title.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut w_len,
+            )
+        };
+        assert!(!w_ptr.is_null() && w_len > 0);
+        let world_bytes = unsafe { std::slice::from_raw_parts(w_ptr, w_len) }.to_vec();
+        unsafe {
+            entelechy_close(w_auth);
+            entelechy_files_free(world_files);
+        }
+
+        // 2. Pack a Shell `.entc` cartridge (reads `= stage` + `__world__/status.json`).
+        let shell_files = entelechy_files();
+        let shell_path = CString::new("/sh/scene.esn").unwrap();
+        let status_path = CString::new("/sh/__world__/status.json").unwrap();
+        let status_seed = br#"[{"loaded":false,"param_count":0}]"#;
+        let shell_scene = r#"
+struct StatusRow { loaded: Bool; param_count: Int; }
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+node view: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    input status: Rows<StatusRow> <- status;
+    output result: Image;
+    domain = vec2(8, 8);
+    compute {
+        let c = sample(world);
+        let st = at(status, 0);
+        return vec4(c.r, if st.loaded && st.param_count == 1 { 0.8 } else { 0.0 }, 0.2, 1.0);
+    }
+}
+output result <- view.result;
+"#;
+        unsafe {
+            assert_eq!(
+                entelechy_files_put(
+                    shell_files,
+                    status_path.as_ptr(),
+                    status_seed.as_ptr(),
+                    status_seed.len(),
+                ),
+                0
+            );
+            assert_eq!(
+                entelechy_files_put(
+                    shell_files,
+                    shell_path.as_ptr(),
+                    shell_scene.as_ptr(),
+                    shell_scene.len(),
+                ),
+                0
+            );
+        }
+        let s_auth =
+            unsafe { entelechy_open_files(shell_files, shell_path.as_ptr(), cpu.as_ptr()) };
+        assert!(!s_auth.is_null());
+        let s_title = CString::new("shell-cartridge").unwrap();
+        let mut s_len: usize = 0;
+        let s_ptr = unsafe {
+            entelechy_pack_capsule(
+                s_auth,
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                s_title.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut s_len,
+            )
+        };
+        assert!(!s_ptr.is_null() && s_len > 0);
+        let shell_bytes = unsafe { std::slice::from_raw_parts(s_ptr, s_len) }.to_vec();
+        unsafe {
+            entelechy_close(s_auth);
+            entelechy_files_free(shell_files);
+        }
+
+        // 3. Open the `.entc` world, reject bad capsule bytes, then mount the `.entc` Shell cartridge!
+        let sess = unsafe {
+            entelechy_open_capsule(world_bytes.as_ptr(), world_bytes.len(), cpu.as_ptr())
+        };
+        assert!(!sess.is_null());
+        unsafe {
+            assert_eq!(
+                entelechy_shell_attach_capsule(sess, std::ptr::null(), 0),
+                -1
+            );
+            assert_eq!(
+                entelechy_shell_attach_capsule(sess, b"not a capsule".as_ptr(), 13),
+                -1
+            );
+            assert_eq!(
+                entelechy_shell_attach_capsule(sess, shell_bytes.as_ptr(), shell_bytes.len()),
+                0,
+                "attach shell capsule failed: {:?}",
+                CStr::from_ptr(entelechy_error(sess))
+            );
+            assert_eq!(entelechy_shell_active(sess), 1);
+            assert_eq!(entelechy_play_frame(sess, 8.0, 8.0, 1.0, 0.0), 0);
+            let px = entelechy_play_pixels(sess, 8, 8);
+            assert!(!px.is_null());
+            let p = std::slice::from_raw_parts(px, 64)[0];
+            let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+            assert!((r as i32 - 153).abs() <= 4, "expected red ~153, got {r}");
+            assert!(
+                (g as i32 - 204).abs() <= 4,
+                "expected green ~204 from live __world__/status.json, got {g}"
+            );
+            assert!((b as i32 - 51).abs() <= 4, "expected blue ~51, got {b}");
+            entelechy_close(sess);
+        }
+    }
 }

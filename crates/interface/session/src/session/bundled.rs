@@ -995,11 +995,21 @@ impl Session {
             .iter()
             .map(|p| (p.output.clone(), p.device.clone()))
             .collect();
-        let feeds = files
+        let mut feeds: Vec<(String, String)> = files
             .feeds
             .iter()
             .map(|f| (f.input.clone(), f.device.clone()))
             .collect();
+        for asset in &files.assets {
+            if asset
+                .path
+                .components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
+                && let Some(file_name) = asset.path.file_name().and_then(|n| n.to_str())
+            {
+                feeds.push((asset.name.clone(), format!("__world__/{file_name}")));
+            }
+        }
         let params = self.world.backing.docs().scene.params().clone();
 
         Ok(Bundle {

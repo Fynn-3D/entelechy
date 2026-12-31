@@ -287,6 +287,11 @@ impl Warm {
         self.runtime_through(self.limits, &|backend| backend)
     }
 
+    /// Host memory and work limits configured on this shared [`Warm`] backend.
+    pub fn limits(&self) -> crate::Limits {
+        self.limits
+    }
+
     /// [`Warm::runtime`] with explicit Host memory and work limits (used when
     /// enforcing a zero-trust sandbox on an untrusted capsule over a shared
     /// window device).

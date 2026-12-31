@@ -394,6 +394,11 @@ const char *entelechy_request(EntelechySession *session, const char *line);
  * the session's Warm backend for zero-copy `= stage` frame handoff.
  * Returns 0 on success, or -1 with entelechy_error() set on failure. */
 int entelechy_shell_attach(EntelechySession *session, EntelechyFiles *files, const char *scene);
+/* Mounts a signed Post-Quantum `.entc` World Capsule (`data[..len]`) as a
+ * self-hosted Shell cartridge over `session`, verifying its signature and
+ * enforcing the zero-trust sandbox policy while sharing the session's Warm
+ * backend for zero-copy `= stage` frame handoff. Returns 0, or -1 on error. */
+int entelechy_shell_attach_capsule(EntelechySession *session, const uint8_t *data, size_t len);
 /* Detaches any mounted Shell from `session`, returning full viewport and input
  * ownership to the target world. Returns 0, or -1 for a NULL session. */
 int entelechy_shell_detach(EntelechySession *session);

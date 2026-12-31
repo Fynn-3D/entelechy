@@ -23,7 +23,7 @@ usage:
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
               [--replay <file.replay>] [--show-while-building]
-              [--window <w>x<h>] [--fullscreen] [--shell <scene.esn|dir>]
+              [--window <w>x<h>] [--fullscreen] [--shell <scene.esn|shell.entc|dir>]
               [--backend gpu|cpu|jit|best] [--memory <MB>] [--work <M>]
               [--allow file.read|file.write|file.delete=<dir>]...
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
@@ -101,12 +101,13 @@ usage:
       --allow-origin <origin> names (`null` for a page opened from a file).
       --fullscreen launches the window directly in borderless fullscreen
       (toggle anytime with F11 or Alt+Enter).
-      --shell <scene.esn|dir> mounts a self-hosted Entelechy Shell scene over
-      the running world on the same warm GPU device (toggle live with F12).
-      The target world's picture flows zero-copy into `= stage`, live world
-      metadata projects into `__world__/*.json`, `to stage` arbitrates
-      pointer/keyboard/viewport routing, and `to protocol` sends Creation
-      Protocol commands; any Shell fault falls back atomically to the world.
+      --shell <scene.esn|shell.entc|dir> mounts a self-hosted Entelechy Shell
+      scene or signed `.entc` World Capsule cartridge over the running world on
+      the same warm GPU device (toggle live with F12). Target world pictures
+      flow zero-copy into `= stage`, live world metadata projects directly into
+      `__world__/*`, `to stage` arbitrates pointer/keyboard/viewport routing,
+      and `to protocol` sends Creation Protocol commands; any Shell fault falls
+      back atomically to the world.
       --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
       connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`).
       Terminated cleanly on exit.";

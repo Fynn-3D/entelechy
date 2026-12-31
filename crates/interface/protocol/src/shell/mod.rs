@@ -25,6 +25,7 @@ use entelechy_kernel::{
     Context, Handle,
     clock::{self, Moment},
 };
+use entelechy_session::capsule::{Capsule, SandboxPolicy, VerifiedCapsule, enforce_limits};
 use entelechy_session::{
     Change, Kept, Origin, ProtocolOutput, Session, ShellRoute, Store, TableElement, Warm,
 };
@@ -148,8 +149,8 @@ pub enum ShellStepOutcome {
 /// shared [`Warm`] backend.
 pub struct ShellBridge {
     session: Session,
-    overlay: Arc<Kept>,
-    virtual_dir: PathBuf,
+    overlay: Option<Arc<Kept>>,
+    virtual_dir: Option<PathBuf>,
     active: bool,
     route: ShellRoute,
     last_cmd: Option<String>,
@@ -184,6 +185,71 @@ pub struct ShellBridge {
 }
 
 impl ShellBridge {
+    /// True when a verified `.entc` capsule declares `device.read.stage`
+    /// (`input ... = stage;`), identifying it as a self-hosted Shell cartridge
+    /// that mounts over a live world rather than replacing it.
+    pub fn is_shell_capsule(verified: &VerifiedCapsule) -> bool {
+        verified
+            .trust
+            .capabilities
+            .iter()
+            .any(|cap| cap == "device.read.stage")
+    }
+
+    /// Opens a signed Post-Quantum World Capsule (`.entc`) as a zero-dependency
+    /// Shell over `warm`, verifying its cryptographic signature and IR proofs
+    /// and enforcing `policy` before mounting.
+    pub fn open_capsule_on_warm(
+        warm: &Warm,
+        bytes: &[u8],
+        policy: &SandboxPolicy,
+    ) -> Result<Self, String> {
+        Self::open_capsule_on_warm_with_turns(warm, bytes, policy, false)
+    }
+
+    /// Opens an already-verified `.entc` capsule as a Shell over `warm`,
+    /// enforcing `policy` before mounting (avoids re-verifying when the caller
+    /// already inspected [`Self::is_shell_capsule`]).
+    pub fn open_verified_capsule_on_warm(
+        warm: &Warm,
+        verified: VerifiedCapsule,
+        policy: &SandboxPolicy,
+    ) -> Result<Self, String> {
+        Self::open_verified_capsule_on_warm_with_turns(warm, verified, policy, false)
+    }
+
+    /// Opens a signed `.entc` World Capsule as a Shell over `warm`. When
+    /// `turns` is true (browser pages on `wasm32-unknown-unknown`), Kernels
+    /// prepare incrementally across [`Self::sync_turn`] calls.
+    pub fn open_capsule_on_warm_with_turns(
+        warm: &Warm,
+        bytes: &[u8],
+        policy: &SandboxPolicy,
+        turns: bool,
+    ) -> Result<Self, String> {
+        let verified = Capsule::verify(bytes)?;
+        Self::open_verified_capsule_on_warm_with_turns(warm, verified, policy, turns)
+    }
+
+    /// Opens an already-verified `.entc` capsule as a Shell over `warm`,
+    /// optionally preparing Kernels incrementally across [`Self::sync_turn`].
+    pub fn open_verified_capsule_on_warm_with_turns(
+        warm: &Warm,
+        mut verified: VerifiedCapsule,
+        policy: &SandboxPolicy,
+        turns: bool,
+    ) -> Result<Self, String> {
+        let clamped = enforce_limits(policy, &mut verified, warm.limits())?;
+        let runtime = warm.runtime_with_limits(clamped);
+        let (session, _said) = Session::open_capsule_on(runtime, verified, turns)?;
+        let mut bridge = Self::from_session(session, None, None);
+        if !turns && bridge.session.graph().is_none() {
+            bridge.last_error = Some("shell capsule did not load a graph".to_owned());
+        }
+        bridge.last_sync = clock::now();
+        Ok(bridge)
+    }
+
     /// Opens a source-backed Shell scene on `warm` over `base_store`, layering
     /// an in-memory [`Kept`] overlay for virtual `__world__/*.json` tables while
     /// preserving live disk hot-reload for the Shell's own `.esn` and `.ent` files.
@@ -223,7 +289,38 @@ impl ShellBridge {
             session.set_background(true);
         }
 
-        let mut bridge = Self {
+        let mut bridge = Self::from_session(session, Some(overlay), Some(virtual_dir));
+        bridge.seed_initial_virtual_tables();
+        let events = if turns {
+            bridge.session.sync_a_turn()
+        } else {
+            bridge.session.sync()
+        };
+        if bridge.session.graph().is_none() {
+            let reason: Vec<String> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    entelechy_session::Event::Rejected { path, error } => {
+                        Some(format!("{}: {error}", path.display()))
+                    }
+                    entelechy_session::Event::SceneRejected(error) => Some(error.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !reason.is_empty() {
+                bridge.last_error = Some(reason.join("; "));
+            }
+        }
+        bridge.last_sync = clock::now();
+        Ok(bridge)
+    }
+
+    fn from_session(
+        session: Session,
+        overlay: Option<Arc<Kept>>,
+        virtual_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
             session,
             overlay,
             virtual_dir,
@@ -258,30 +355,7 @@ impl ShellBridge {
             last_status_tick: None,
             last_sync: clock::now(),
             last_error: None,
-        };
-        bridge.seed_initial_virtual_tables();
-        let events = if turns {
-            bridge.session.sync_a_turn()
-        } else {
-            bridge.session.sync()
-        };
-        if bridge.session.graph().is_none() {
-            let reason: Vec<String> = events
-                .iter()
-                .filter_map(|ev| match ev {
-                    entelechy_session::Event::Rejected { path, error } => {
-                        Some(format!("{}: {error}", path.display()))
-                    }
-                    entelechy_session::Event::SceneRejected(error) => Some(error.to_string()),
-                    _ => None,
-                })
-                .collect();
-            if !reason.is_empty() {
-                bridge.last_error = Some(reason.join("; "));
-            }
         }
-        bridge.last_sync = clock::now();
-        Ok(bridge)
     }
 
     /// Number of Shell Kernels still waiting to prepare in turn-based hosts.
@@ -520,13 +594,16 @@ impl ShellBridge {
             target.set_clocked(true);
         }
 
-        // 1. Poll disk for Shell `.ent`/`.esn` hot-reloads first (never triggered
-        //    by live world data updates since `W -> S` feeds native Typed Fields!).
-        let now = clock::now();
-        let disk_due = elapsed_since(self.last_sync, now) >= SHELL_DISK_SYNC_INTERVAL;
-        if disk_due {
-            let _ = self.session.sync_on_frame();
-            self.last_sync = now;
+        // 1. Poll disk for source-backed Shell `.ent`/`.esn` hot-reloads first
+        //    (skipped for sealed `.entc` capsule Shells; never triggered by live
+        //    world data updates since `W -> S` feeds native Typed Fields!).
+        if self.overlay.is_some() {
+            let now = clock::now();
+            let disk_due = elapsed_since(self.last_sync, now) >= SHELL_DISK_SYNC_INTERVAL;
+            if disk_due {
+                let _ = self.session.sync_on_frame();
+                self.last_sync = now;
+            }
         }
 
         // 2. Project target world metadata & optional live node thumbnail atlas
@@ -729,15 +806,18 @@ impl ShellBridge {
     /// Live frame updates bypass `Kept` and JSON completely, injecting native
     /// `FieldData` / `Image` handles directly via [`Session::feed_input_field`].
     fn seed_initial_virtual_tables(&mut self) {
+        let (Some(overlay), Some(virtual_dir)) = (&self.overlay, &self.virtual_dir) else {
+            return;
+        };
         for table in WorldTable::TABLES {
-            let path = self.virtual_dir.join(table.file_name());
+            let path = virtual_dir.join(table.file_name());
             let payload = json!([table.sentinel_row().to_json()]);
             if let Ok(bytes) = serde_json::to_vec(&payload) {
-                let _ = self.overlay.write(&path, &bytes);
+                let _ = overlay.write(&path, &bytes);
             }
         }
-        let thumbs_path = self.virtual_dir.join(WorldTable::Thumbs.file_name());
-        let _ = self.overlay.write(&thumbs_path, SEED_PNG_1X1);
+        let thumbs_path = virtual_dir.join(WorldTable::Thumbs.file_name());
+        let _ = overlay.write(&thumbs_path, SEED_PNG_1X1);
     }
 
     fn refresh_bound_inputs(&mut self) {

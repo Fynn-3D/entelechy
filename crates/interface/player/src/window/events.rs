@@ -207,6 +207,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     .drop_path(path, &mut self.session, &mut self.play, view)
                 {
                     self.after_scene_switch();
+                } else if self.hooks.take_shell_swapped() {
+                    self.after_shell_swap();
                 } else {
                     self.say();
                 }
@@ -358,6 +360,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                 .open_shortcut(&mut self.session, &mut self.play, view)
                             {
                                 self.after_scene_switch();
+                            } else if self.hooks.take_shell_swapped() {
+                                self.after_shell_swap();
                             } else {
                                 self.say();
                             }

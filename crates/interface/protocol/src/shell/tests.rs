@@ -1068,13 +1068,12 @@ output probe_out <- probe.result;
             .expect("open thumb shell");
     // Snapshot the startup overlay store — live steps must NEVER rewrite `Kept` JSON/PNG files!
     let snapshot_overlay = |bridge: &ShellBridge| -> Vec<(&'static str, Vec<u8>)> {
+        let overlay = bridge.overlay.as_ref().expect("source-backed overlay");
+        let virtual_dir = bridge.virtual_dir.as_ref().expect("virtual_dir");
         ["status.json", "nodes.json", "params.json", "thumbs.png"]
             .into_iter()
             .map(|name| {
-                let bytes = bridge
-                    .overlay
-                    .read(&bridge.virtual_dir.join(name))
-                    .unwrap_or_default();
+                let bytes = overlay.read(&virtual_dir.join(name)).unwrap_or_default();
                 (name, bytes)
             })
             .collect()
@@ -2245,4 +2244,225 @@ output proto_cmd <- cmd.result to protocol;
     assert_eq!(last_c.op, "compose");
     assert!(last_c.ok, "typed compose should succeed: {}", last_c.rep);
     assert!(target.is_dirty());
+}
+
+#[test]
+fn shell_bridge_mounts_signed_and_stripped_entc_capsule_cartridge() {
+    use entelechy_kernel::Value;
+    use entelechy_session::capsule::{CapsulePackOptions, SandboxPolicy};
+    use entelechy_session::pq::{PqKeyPair, SuiteId};
+
+    const TARGET_WORLD: &str = r#"
+kernel target.fill@1 {
+    requires { field.write; }
+    param gain: Float = 0.25;
+    output result: Image;
+    compute { return vec4(gain, 0.2, 0.8, 1.0); }
+}
+param gain: Float = 0.25;
+node fill: target.fill@1 { gain = gain; domain = vec2(4, 4); }
+output result <- fill.result;
+"#;
+
+    const CARTRIDGE_SHELL: &str = r#"
+struct StatusRow { loaded: Bool; param_count: Int; }
+struct ParamRow { index: Int; valid: Bool; name: [Int; 24]; value: Float; }
+struct ProtoCmd {
+    id: Int;
+    op: [Int; 16];
+    name: [Int; 24];
+    value_kind: Int;
+    value: Float;
+}
+kernel cart.cmd@1 {
+    requires { field.read; field.write; }
+    input params: Rows<ParamRow>;
+    param fire: Int = 0;
+    output result: Rows<ProtoCmd>;
+    compute {
+        let p = at(params, 0);
+        return ProtoCmd {
+            id: fire,
+            op: if fire > 0 { [112, 97, 114, 97, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } else { [0; 16] },
+            name: p.name,
+            value_kind: 0,
+            value: 0.9
+        };
+    }
+}
+input world: Image = stage;
+input status: Rows<StatusRow> = "__world__/status.json";
+input params: Rows<ParamRow> = "__world__/params.json";
+param fire: Int = 0;
+
+node view: kernel {
+    requires { field.read; field.write; }
+    input world: Image <- world;
+    input status: Rows<StatusRow> <- status;
+    input params: Rows<ParamRow> <- params;
+    output result: Image;
+    domain = vec2(4, 4);
+    compute {
+        let bg = sample(world);
+        let st = at(status, 0);
+        let p = at(params, 0);
+        return vec4(bg.r, p.value, if st.loaded && st.param_count == 1 { 1.0 } else { 0.0 }, 1.0);
+    }
+}
+node route: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 7;
+    compute {
+        return match element() {
+            0 => 1.0,
+            1 => 0.0,
+            2 => 0.0,
+            3 => 0.0,
+            4 => 4.0,
+            5 => 4.0,
+            _ => 1.0
+        };
+    }
+}
+node cmd: cart.cmd@1 { params <- params; fire = fire; domain = 1; }
+output result <- view.result;
+output stage_route <- route.result to stage;
+output proto_cmd <- cmd.result to protocol;
+"#;
+
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let target_store = make_memory_scene("/cap_target/scene.esn", TARGET_WORLD);
+    let mut target = Session::open_in(
+        target_store,
+        Path::new("/cap_target/scene.esn"),
+        None,
+        warm.runtime(),
+    );
+    let _ = target.sync();
+
+    // Author the Shell in a separate session (including `__world__/*.json` seeds) and pack it
+    // into a zero-source, symbol-stripped, post-quantum signed `.entc` cartridge!
+    let shell_store = make_memory_scene("/cartridge/scene.esn", CARTRIDGE_SHELL);
+    let seed_bridge =
+        ShellBridge::open_on_warm(&warm, shell_store, Path::new("/cartridge/scene.esn"), None)
+            .expect("open authoring cartridge");
+    let mut authoring = seed_bridge.session;
+    let kp = PqKeyPair::generate(SuiteId::MlDsa65).expect("keygen");
+    let capsule = authoring
+        .pack_capsule_with_options(
+            Some("params-cartridge"),
+            None,
+            CapsulePackOptions {
+                include_sources: false,
+                include_proofs: true,
+                strip_symbols: true,
+            },
+            Vec::new(),
+            &kp,
+        )
+        .expect("pack stripped shell capsule");
+    let wire = capsule.encode();
+
+    // Mount the single-file `.entc` cartridge directly over the shared `Warm` device with ZERO
+    // source documents or disk store!
+    let mut bridge = ShellBridge::open_capsule_on_warm(&warm, &wire, &SandboxPolicy::default())
+        .expect("mount shell capsule");
+    assert!(bridge.overlay.is_none());
+    let trust = bridge.session().capsule_trust().expect("capsule trust");
+    assert!(
+        trust
+            .capabilities
+            .iter()
+            .any(|c| c == "device.read.__world__/status.json"),
+        "signed capabilities must declare __world__/status.json: {:?}",
+        trust.capabilities
+    );
+    assert!(
+        trust
+            .capabilities
+            .iter()
+            .any(|c| c == "device.read.__world__/params.json"),
+        "signed capabilities must declare __world__/params.json: {:?}",
+        trust.capabilities
+    );
+
+    let ctx = Context {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        ..Context::default()
+    };
+    let view = View {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+
+    // Frame 0: target `gain = 0.25` projects into `__world__/params.json` + `= stage` zero-copy!
+    let tr0 = target.evaluate(&ctx).expect("eval target 0");
+    let tp0 = target.picture_of(&tr0).expect("pic 0");
+    let ShellStepOutcome::Rendered {
+        picture, mutated, ..
+    } = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(tp0),
+        &ctx,
+        TargetMeta::default(),
+    )
+    else {
+        panic!("expected capsule shell to render frame 0");
+    };
+    assert!(!mutated);
+    let px0 = bridge
+        .session_mut()
+        .field(picture)
+        .expect("shell pic 0")
+        .values();
+    let r0 = f32::from_bits(px0[0]);
+    let g0 = f32::from_bits(px0[1]);
+    let b0 = f32::from_bits(px0[2]);
+    assert!(
+        (r0 - 0.25).abs() < 1e-4,
+        "stage red should be 0.25, got {r0}"
+    );
+    assert!(
+        (g0 - 0.25).abs() < 1e-4,
+        "projected __world__/params.json gain should be 0.25, got {g0}"
+    );
+    assert!(
+        (b0 - 1.0).abs() < 1e-4,
+        "projected __world__/status.json loaded & param_count == 1 should be 1.0, got {b0}"
+    );
+    assert!(bridge.route().capture_pointer);
+    assert_eq!(bridge.route().cursor, 1);
+
+    // Frame 1: trigger typed `to protocol` param write from the stripped `.entc` cartridge -> `gain = 0.9`!
+    bridge
+        .session
+        .set_param("fire", Value::Int(1))
+        .expect("set fire=1");
+    let ShellStepOutcome::Rendered { mutated, .. } = bridge.step(
+        &mut target,
+        None,
+        view,
+        Some(tp0),
+        &ctx,
+        TargetMeta::default(),
+    ) else {
+        panic!("expected capsule shell to render frame 1");
+    };
+    assert!(mutated);
+    assert_eq!(target.params().get("gain"), Some(&Value::Float(0.9)));
+
+    // Tampered capsule bytes must be refused before opening.
+    let mut bad = wire.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xff;
+    assert!(
+        ShellBridge::open_capsule_on_warm(&warm, &bad, &SandboxPolicy::default()).is_err(),
+        "tampered shell capsule must fail verification"
+    );
 }
