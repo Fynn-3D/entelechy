@@ -1,54 +1,56 @@
 #![cfg(all(not(target_arch = "wasm32"), feature = "aot-compile"))]
 
+#[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_int, c_void};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 use entelechy_abi::{
     Capabilities, Capability, Context, Domain, FieldData, Host, Invocation, Scope,
 };
+#[cfg(target_os = "macos")]
 use entelechy_cpu::CpuBackend;
 use entelechy_ir::Validated;
+use entelechy_jit::aot::compile_object;
+#[cfg(target_os = "macos")]
 use entelechy_jit::aot::{
-    AOT_REGISTRY_SYMBOL, AotBackend, AotTable, compile_object, register_aot_table,
-    registered_aot_count,
+    AOT_REGISTRY_SYMBOL, AotBackend, AotTable, register_aot_table, registered_aot_count,
 };
+#[cfg(target_os = "macos")]
 use entelechy_rules::Backend;
 
 fn compile(src: &str) -> Validated {
     entelechy_compiler::compile(src).unwrap_or_else(|e| panic!("compile failed: {e}"))
 }
 
+#[cfg(target_os = "macos")]
 fn all_caps() -> Capabilities {
     Capability::ALL.into_iter().collect()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn link_and_load_aot_table(obj_bytes: &[u8], tag: &str) -> *const AotTable {
     let dir =
         std::env::temp_dir().join(format!("entelechy_aot_test_{}_{}", std::process::id(), tag));
     let _ = std::fs::create_dir_all(&dir);
     let obj_path = dir.join("kernels.o");
-    let lib_ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let lib_path = dir.join(format!("libkernels.{lib_ext}"));
+    let lib_path = dir.join("libkernels.dylib");
     std::fs::write(&obj_path, obj_bytes).expect("write .o");
 
     let mut cc = Command::new("cc");
-    cc.arg("-shared");
-    if cfg!(target_os = "macos") {
-        cc.args(["-undefined", "dynamic_lookup"]);
-    }
-    cc.arg(&obj_path).arg("-o").arg(&lib_path);
+    cc.arg("-shared")
+        .args(["-undefined", "dynamic_lookup"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&lib_path);
     let out = cc.output().expect("invoke system C linker `cc`");
     assert!(
         out.status.success(),
@@ -58,7 +60,7 @@ fn link_and_load_aot_table(obj_bytes: &[u8], tag: &str) -> *const AotTable {
     );
 
     let c_path = CString::new(lib_path.to_str().expect("utf8 path")).expect("cstr");
-    // RTLD_NOW = 2 on macOS & Linux.
+    // RTLD_NOW = 2 on macOS.
     let handle = unsafe { dlopen(c_path.as_ptr(), 2) };
     assert!(!handle.is_null(), "dlopen failed: {}", unsafe {
         let e = dlerror();
@@ -75,6 +77,7 @@ fn link_and_load_aot_table(obj_bytes: &[u8], tag: &str) -> *const AotTable {
     ptr as *const AotTable
 }
 
+#[cfg(target_os = "macos")]
 fn run_both(
     aot: &AotBackend,
     module: &Validated,
@@ -246,103 +249,102 @@ fn aot_object_links_and_matches_cpu_across_all_modes_and_simd() {
     // Live dynamic-link execution requires the host test binary to export its
     // `#[no_mangle]` helper symbols (`ld64` does this by default on macOS).
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (&dynamic_fallback, &obj);
-        return;
-    }
+    let _ = (&dynamic_fallback, &obj);
 
-    // Link real `.o` into a native shared library and register `entelechy_aot_registry`.
     #[cfg(target_os = "macos")]
-    let table_ptr = link_and_load_aot_table(&obj.bytes, "all_modes");
-    let registered = unsafe { register_aot_table(table_ptr) }.expect("register AOT table");
-    assert_eq!(registered, 6);
-    assert!(registered_aot_count() >= 6);
+    {
+        // Link real `.o` into a native shared library and register `entelechy_aot_registry`.
+        let table_ptr = link_and_load_aot_table(&obj.bytes, "all_modes");
+        let registered = unsafe { register_aot_table(table_ptr) }.expect("register AOT table");
+        assert_eq!(registered, 6);
+        assert!(registered_aot_count() >= 6);
 
-    let aot = AotBackend::new(Some(Box::new(CpuBackend)));
+        let aot = AotBackend::new(Some(Box::new(CpuBackend)));
 
-    // Execute all 6 AOT kernels + 1 dynamic fallback kernel and assert 100% bit parity.
-    let f_schema = simd_map.manifest.inputs[0].ty.schema.clone();
-    let f_words: Vec<u32> = (0..64)
-        .map(|i| ((i as f32) * 0.125 - 3.0).to_bits())
-        .collect();
-    let f_field = FieldData::from_storage(f_schema, Domain::Rows(64), f_words).unwrap();
-    let (a, c) = run_both(
-        &aot,
-        &simd_map,
-        std::slice::from_ref(&f_field),
-        Domain::Rows(64),
-    );
-    assert_eq!(a, c, "AOT 4-wide SIMD map must be bit-identical to CPU");
+        // Execute all 6 AOT kernels + 1 dynamic fallback kernel and assert 100% bit parity.
+        let f_schema = simd_map.manifest.inputs[0].ty.schema.clone();
+        let f_words: Vec<u32> = (0..64)
+            .map(|i| ((i as f32) * 0.125 - 3.0).to_bits())
+            .collect();
+        let f_field = FieldData::from_storage(f_schema, Domain::Rows(64), f_words).unwrap();
+        let (a, c) = run_both(
+            &aot,
+            &simd_map,
+            std::slice::from_ref(&f_field),
+            Domain::Rows(64),
+        );
+        assert_eq!(a, c, "AOT 4-wide SIMD map must be bit-identical to CPU");
 
-    let i_schema = match_lut.manifest.inputs[0].ty.schema.clone();
-    let i_words: Vec<u32> = (0..64).map(|i| (i * 13 + 5) as u32).collect();
-    let i_field = FieldData::from_storage(i_schema.clone(), Domain::Rows(64), i_words).unwrap();
-    let (a, c) = run_both(
-        &aot,
-        &match_lut,
-        std::slice::from_ref(&i_field),
-        Domain::Rows(64),
-    );
-    assert_eq!(a, c, "AOT match LUT kernel must be bit-identical to CPU");
+        let i_schema = match_lut.manifest.inputs[0].ty.schema.clone();
+        let i_words: Vec<u32> = (0..64).map(|i| (i * 13 + 5) as u32).collect();
+        let i_field = FieldData::from_storage(i_schema.clone(), Domain::Rows(64), i_words).unwrap();
+        let (a, c) = run_both(
+            &aot,
+            &match_lut,
+            std::slice::from_ref(&i_field),
+            Domain::Rows(64),
+        );
+        assert_eq!(a, c, "AOT match LUT kernel must be bit-identical to CPU");
 
-    let ram_field = FieldData::from_storage(
-        i_schema.clone(),
-        Domain::Rows(8),
-        vec![1, 2, 3, 4, 5, 6, 7, 8],
-    )
-    .unwrap();
-    let (a, c) = run_both(
-        &aot,
-        &scan_mem,
-        &[i_field.clone(), ram_field],
-        Domain::Rows(64),
-    );
-    assert_eq!(a, c, "AOT scan + put memory must be bit-identical to CPU");
+        let ram_field = FieldData::from_storage(
+            i_schema.clone(),
+            Domain::Rows(8),
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        )
+        .unwrap();
+        let (a, c) = run_both(
+            &aot,
+            &scan_mem,
+            &[i_field.clone(), ram_field],
+            Domain::Rows(64),
+        );
+        assert_eq!(a, c, "AOT scan + put memory must be bit-identical to CPU");
 
-    let (a, c) = run_both(&aot, &reduce_sum, &[f_field], Domain::Rows(1));
-    assert_eq!(a, c, "AOT reduce + merge must be bit-identical to CPU");
+        let (a, c) = run_both(&aot, &reduce_sum, &[f_field], Domain::Rows(1));
+        assert_eq!(a, c, "AOT reduce + merge must be bit-identical to CPU");
 
-    let slots = FieldData::from_storage(i_schema, Domain::Rows(4), vec![0; 4]).unwrap();
-    let (a, c) = run_both(
-        &aot,
-        &scatter_emit,
-        &[i_field.clone(), slots],
-        Domain::Rows(64),
-    );
-    assert_eq!(a, c, "AOT scatter + emit must be bit-identical to CPU");
+        let slots = FieldData::from_storage(i_schema, Domain::Rows(4), vec![0; 4]).unwrap();
+        let (a, c) = run_both(
+            &aot,
+            &scatter_emit,
+            &[i_field.clone(), slots],
+            Domain::Rows(64),
+        );
+        assert_eq!(a, c, "AOT scatter + emit must be bit-identical to CPU");
 
-    let (a, c) = run_both(
-        &aot,
-        &group_ex,
-        std::slice::from_ref(&i_field),
-        Domain::Rows(64),
-    );
-    assert_eq!(a, c, "AOT group exchange must be bit-identical to CPU");
+        let (a, c) = run_both(
+            &aot,
+            &group_ex,
+            std::slice::from_ref(&i_field),
+            Domain::Rows(64),
+        );
+        assert_eq!(a, c, "AOT group exchange must be bit-identical to CPU");
 
-    // Verify dynamic fallback kernel transparently executes via CpuBackend.
-    let (a, c) = run_both(&aot, &dynamic_fallback, &[i_field], Domain::Rows(64));
-    assert_eq!(a, c, "AOT fallback kernel must match CPU");
+        // Verify dynamic fallback kernel transparently executes via CpuBackend.
+        let (a, c) = run_both(&aot, &dynamic_fallback, &[i_field], Domain::Rows(64));
+        assert_eq!(a, c, "AOT fallback kernel must match CPU");
 
-    // Verify compile notes accurately report SIMD, scalar, and fallback paths.
-    let notes = aot.compile_notes();
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.kernel == "test.aot_simd_map@1" && n.path == "aot.simd_4wide"),
-        "expected aot.simd_4wide note: {notes:?}"
-    );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.kernel == "test.aot_scan_mem@1" && n.path == "aot.scalar"),
-        "expected aot.scalar note: {notes:?}"
-    );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.kernel == "test.aot_dynamic_only@1" && n.path == "aot.fallback"),
-        "expected aot.fallback note: {notes:?}"
-    );
+        // Verify compile notes accurately report SIMD, scalar, and fallback paths.
+        let notes = aot.compile_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.kernel == "test.aot_simd_map@1" && n.path == "aot.simd_4wide"),
+            "expected aot.simd_4wide note: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.kernel == "test.aot_scan_mem@1" && n.path == "aot.scalar"),
+            "expected aot.scalar note: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.kernel == "test.aot_dynamic_only@1" && n.path == "aot.fallback"),
+            "expected aot.fallback note: {notes:?}"
+        );
+    }
 }
 
 #[test]

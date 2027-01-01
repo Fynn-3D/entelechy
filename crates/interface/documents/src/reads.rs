@@ -66,6 +66,16 @@ impl Reads {
         }
     }
 
+    /// Whether reads are currently restricted (`restrict_reads` was enabled).
+    pub fn is_restricted(&self) -> bool {
+        self.restricted
+    }
+
+    /// Resolved directories explicitly allowed via [`Reads::allow`].
+    pub fn allowed_dirs(&self) -> &[PathBuf] {
+        &self.allowed
+    }
+
     /// Whether a sync is to hand [`Reads::settle`] the scene's
     /// directories: where reads are held, until they are fixed. Where they
     /// are not, no read is checked against them, so they are not worked

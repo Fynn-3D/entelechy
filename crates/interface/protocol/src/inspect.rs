@@ -747,8 +747,57 @@ pub(crate) fn help(request: &Request) -> Result<Json, Json> {
 /// Package archive, or `.entattest` Execution Attestation (local path,
 /// `ent://<hash>`, `entpkg://<hash>`, or `http(s)://...`), optionally caching
 /// a verified capsule or package into the local CAS and mounted shelf.
-pub(crate) fn verify(request: &Request) -> Result<Json, Json> {
-    verify_target(request.json())
+///
+/// Enforces the active [`Session`]'s read/write authority: local paths must
+/// satisfy [`Session::allowed_read`], and restricted sessions (`serve`,
+/// `--serve`, MCP, capsules) refuse remote `http(s)://` fetches and ungranted
+/// `cache: true` disk writes.
+pub(crate) fn verify(session: &Session, request: &Request) -> Result<Json, Json> {
+    use entelechy_session::capsule::transport::{PackageUri, WorldUri};
+
+    let args = request.json();
+    let target = args
+        .get("target")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| failure("`verify` needs a non-empty string `target`"))?;
+    let store_in_cache = args.get("cache").and_then(Json::as_bool).unwrap_or(false);
+
+    if PackageUri::is_package_target(target) {
+        match PackageUri::parse(target).map_err(failure)? {
+            PackageUri::Local(path) => {
+                session.allowed_read(&path).map_err(failure)?;
+            }
+            PackageUri::Http(_) if session.reads_restricted() => {
+                return Err(failure(
+                    "`verify` may not fetch remote HTTP(S) URLs on a restricted session",
+                ));
+            }
+            PackageUri::EntPkg { .. } | PackageUri::Http(_) => {}
+        }
+    } else {
+        match WorldUri::parse(target).map_err(failure)? {
+            WorldUri::Local(path) => {
+                session.allowed_read(&path).map_err(failure)?;
+            }
+            WorldUri::Http(_) if session.reads_restricted() => {
+                return Err(failure(
+                    "`verify` may not fetch remote HTTP(S) URLs on a restricted session",
+                ));
+            }
+            WorldUri::Ent { .. } | WorldUri::Http(_) => {}
+        }
+    }
+    if store_in_cache && session.reads_restricted() {
+        let probe = entelechy_session::capsule::transport::cache_dir().join("verify.probe");
+        session.allowed_write(&probe).map_err(|_| {
+            failure(
+                "`verify` with `cache: true` is refused without `--allow file.write` for the cache directory",
+            )
+        })?;
+    }
+    verify_target(args)
 }
 
 /// Standalone verification handler shared by the Creation Protocol's `verify`

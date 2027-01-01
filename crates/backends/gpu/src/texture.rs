@@ -1174,8 +1174,8 @@ impl WgpuBackend {
                 return Ok(None);
             }
             let (part_fmt, part_mips) = if let Some(dev) = scope.resident(*handle)? {
-                let Some(ct) = dev
-                    .downcast_ref::<DeviceImage>()
+                let Some(ct) = self
+                    .resident_image(dev)
                     .and_then(|img| img.compressed.as_ref())
                 else {
                     return Ok(None);
@@ -1211,12 +1211,12 @@ impl WgpuBackend {
             let _ = self.upload_compressed(scope, *handle)?;
             let texture = scope
                 .resident(*handle)?
-                .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+                .and_then(|dev| self.resident_image(dev))
                 .and_then(|img| img.compressed.as_ref())
                 .map(|ct| ct.texture.clone())
                 .ok_or_else(|| {
                     ExecutionError::Device(
-                        "compressed layer failed to become resident on GPU".to_owned(),
+                        "compressed layer failed to become resident on this GPU device".to_owned(),
                     )
                 })?;
             let src_layer = (range.start / layer_elems) as u32;
@@ -1316,7 +1316,11 @@ impl WgpuBackend {
             schema.clone(),
             domain,
             total_bytes,
-            Box::new(DeviceImage::compressed(ct, Some(self.spare.clone()))),
+            Box::new(DeviceImage::compressed(
+                self.device_id,
+                ct,
+                Some(self.spare.clone()),
+            )),
         )?;
         Ok(Some(handle))
     }

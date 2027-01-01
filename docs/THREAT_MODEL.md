@@ -41,6 +41,14 @@ Before JIT, WebAssembly, or GPU lowering, `derive_safety_facts` runs in **strict
 * **`.entpkg` Capability Package**: `"clean": true` requires both content-hash integrity and a valid post-quantum author signature. Unsigned packages report `"verified": true, "clean": false` with an explicit trust note.
 * **`.entattest` Execution Attestation**: `"clean": true` requires both signature verification and deterministic `--replay` re-execution confirming bit-identical output state hash.
 
+### D. Self-Hosted Shell Cartridge Containment (`--shell` / `ShellBridge`)
+
+A mounted Shell scene or signed `.entc` Shell cartridge (`= stage` / `to stage` / `to protocol`) executes in a separate sandboxed session over the target world:
+
+1. **No ambient host or multiverse escape**: a Shell's `to protocol` output is rejected for privileged host operations (`open`, `organ`, `capsule` pack/unfold/keygen, and `universe` spawn/switch/merge/adopt/remove/stage); it may only inspect and edit the currently mounted target world through explicit, validated protocol operations.
+2. **Scoped world mutations & per-world isolation**: `write { override: true, values }` is restricted to declared node outputs and stored per-world/per-universe so overrides never bleed across scene reloads or multiverse branches; in-memory `snapshot { slot }` / `restore { slot }` slots are bounded to the active session.
+3. **Fail-safe atomic fallback**: any compilation, validation, or runtime fault inside a Shell cartridge isolates to the Shell and leaves the underlying target world and audio stream alive.
+
 ---
 
 ## 3. Trusted Computing Base (TCB)
@@ -49,7 +57,7 @@ The following components are **trusted**, not formally verified:
 
 1. **Entelechy Rust Host, IR Validator, Prover, and Runtime**: `entelechy-abi`, `entelechy-ir` (including `validate`, `proof`, `egraph`, `binary`), `entelechy-rules`, `entelechy-kernel`, `entelechy-graph`, `entelechy-capsule`, and `entelechy-pq`.
 2. **Code Generators & Hardware Drivers**:
-   * Cranelift (`cranelift-codegen`, `cranelift-jit`) and the host CPU ISA (verified empirically against the `cpu` reference interpreter via parity, matrix, adjoint, and fuzz suites).
+   * Entelechy's first-party zero-dependency Native JIT & AOT emitter (`aarch64` NEON and `x86_64` AVX2/SSE4.1), the WebAssembly JIT emitter (`wasm32`), optional Cranelift (`--features cranelift`: `cranelift-codegen`, `cranelift-jit`), and the host CPU ISA (all verified empirically against the `cpu` reference interpreter via parity, matrix, native, adjoint, and fuzz suites).
    * `wgpu` / Naga / WebGPU / WebGL2 / Metal / Vulkan / DX12 shader compilers and GPU kernel drivers.
    * Rust standard library and `rustc` / LLVM toolchain.
 3. **Post-Quantum Cryptography Primitives**: the `ML-DSA-65` and `SLH-DSA-128s/f` implementations and FIPS 180-4 SHA-256.
@@ -60,6 +68,7 @@ The following components are **trusted**, not formally verified:
 ## 4. Cache & Serialization Hygiene
 
 * **Content-Addressed Persistent IR Cache** (`ENTELECHY_IR_CACHE`): entries are keyed by SHA-256 over cache salt, crate version, `IR_VERSION`, `ABI_VERSION`, `LANGUAGE_VERSION`, canonical `KernelId`, kernel source, and declarations. Before any entry is committed to disk, the serialized bytes are decoded back through `entelechy_ir::binary::decode_module` and verified to reproduce the exact `semantic_hash()`, then written atomically via temporary file + rename. On read, any corrupt or version-mismatched file is discarded and falls back cleanly to fresh compilation.
+* **Integrity-Verified GPU Pipeline Cache** (`ENTELECHY_PIPELINE_CACHE`): native disk pipeline caches are wrapped in an `ENTPCAC1` envelope (magic, payload length, and FIPS 180-4 SHA-256 digest over key + payload) and written atomically via temporary file + rename. On load, any truncated, tampered, or mismatched file is discarded before reaching `wgpu::Device::create_pipeline_cache`, falling back cleanly to fresh shader compilation.
 * **Capsule & Package CAS**: downloaded `.entc` and `.entpkg` artifacts are verified cryptographically before entering the local cache shelf.
 
 ---

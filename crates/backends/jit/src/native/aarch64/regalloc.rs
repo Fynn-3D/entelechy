@@ -28,7 +28,7 @@ use crate::layout::{self, Lane, field_offset};
 use crate::native::analysis::{RowInvariantPlan, collect_const_fn_words, scalar_if_is_select_safe};
 
 /// Where one SSA scalar lane lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Loc {
     /// Physical general-purpose register (`W` for `I32`, `X` for `I64`).
     Gpr(Reg),
@@ -917,7 +917,7 @@ pub(crate) fn allocate(
                 .collect();
             continue;
         }
-        if stack_only[id] {
+        if stack_only[id] || lanes.len() > 16 {
             // Contiguous stack layout (8-byte aligned base, packed by lane width matching layout::byte_offsets).
             let total = layout::byte_size(lanes);
             let base = if let Some(&existing) = array_slots.get(&(id as u32)) {
@@ -1548,10 +1548,10 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
         )
     }));
     debug_assert!(
-        moves
-            .iter()
-            .enumerate()
-            .all(|(i, (d, _, _))| { moves[i + 1..].iter().all(|(other_d, _, _)| other_d != d) }),
+        {
+            let mut seen = HashSet::with_capacity(moves.len());
+            moves.iter().all(|(d, _, _)| seen.insert(*d))
+        },
         "parallel move list contains duplicate destination: {moves:?}"
     );
     let mut pending: Vec<(Loc, Loc, Lane)> = moves
@@ -1559,6 +1559,16 @@ pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
         .copied()
         .filter(|(dst, src, _)| dst != src)
         .collect();
+
+    if pending.len() > 32 {
+        let dsts: HashSet<Loc> = pending.iter().map(|(dst, _, _)| *dst).collect();
+        if pending.iter().all(|(_, src, _)| !dsts.contains(src)) {
+            for (dst, src, lane) in pending {
+                emit_one_move(asm, dst, src, lane);
+            }
+            return;
+        }
+    }
 
     while !pending.is_empty() {
         // Find a move whose destination is not read by any other pending move.

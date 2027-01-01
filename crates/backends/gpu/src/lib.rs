@@ -137,6 +137,9 @@ pub(crate) struct WgpuBackend {
     wait: Wait,
     /// The time callers have spent blocked on the device's work.
     spent: Spent,
+    /// Monotonic identity for this `wgpu::Device`, matched against [`DeviceImage::device_id`]
+    /// so resident buffers never cross distinct GPU devices.
+    pub(crate) device_id: u64,
     /// Looks at the device for as long as this lives ([`Waiter`]).
     _waiter: Option<Waiter>,
     /// Coordinates [`Waiter`] polling with active command encoding and submissions.
@@ -410,6 +413,16 @@ impl WgpuBackend {
         self
     }
 
+    /// Returns the resident [`DeviceImage`] only when it belongs to this GPU device.
+    pub(crate) fn resident_image<'a>(
+        &self,
+        device: &'a (dyn Any + Send + Sync),
+    ) -> Option<&'a DeviceImage> {
+        device
+            .downcast_ref::<DeviceImage>()
+            .filter(|image| image.device_id == self.device_id)
+    }
+
     /// Downloads `byte_len` bytes from a resident [`DeviceImage`] while the
     /// caller already holds `self.lock`.
     pub(crate) fn download_unlocked(
@@ -423,8 +436,8 @@ impl WgpuBackend {
                 "the GPU device was lost".to_owned(),
             )));
         }
-        let image = device.downcast_ref::<DeviceImage>().ok_or_else(|| {
-            ExecutionError::Device("image is resident on a different backend".into())
+        let image = self.resident_image(device).ok_or_else(|| {
+            ExecutionError::Device("image is resident on a different backend or GPU device".into())
         })?;
         let src_buffer = self.buffer_of(image)?;
         self.batch.flush()?;
@@ -809,7 +822,10 @@ impl WgpuBackend {
             make_sampler("entelechy aniso clamp", wgpu::AddressMode::ClampToEdge, 16);
         let sampler_aniso_repeat =
             make_sampler("entelechy aniso repeat", wgpu::AddressMode::Repeat, 16);
+        static NEXT_DEVICE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
+            device_id: NEXT_DEVICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             wait,
             spent,
             _waiter: Waiter::start_with(&device, waiter_control.clone()),
@@ -1338,7 +1354,12 @@ impl Backend for WgpuBackend {
         } else {
             self.submit(encoder.finish());
         }
-        let device = Box::new(DeviceImage::new(buffer, Some(self.spare.clone()), None));
+        let device = Box::new(DeviceImage::new(
+            self.device_id,
+            buffer,
+            Some(self.spare.clone()),
+            None,
+        ));
         Ok(Some(scope.adopt_resident(
             schema.clone(),
             domain,
@@ -1690,14 +1711,13 @@ impl Backend for WgpuBackend {
             };
             (Some(submission), scoped)
         };
-        let outputs = adopt_outputs(
+        let outputs = self.adopt_outputs(
             scope,
             module,
             output_domain,
             final_buffer,
             further_outputs,
             memory_outputs,
-            Some(self.spare.clone()),
         )?;
         let check = failure.map(|staged_failure| match staged_failure {
             StagedFailure::Batched { binding, shared } => Box::new(BatchedFailureCheck {
@@ -1857,9 +1877,9 @@ impl Backend for WgpuBackend {
         if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(told(&self.heard, "the GPU device was lost".to_owned()));
         }
-        let image = device
-            .downcast_ref::<DeviceImage>()
-            .ok_or_else(|| "image is resident on a different backend".to_string())?;
+        let image = self
+            .resident_image(device)
+            .ok_or_else(|| "image is resident on a different backend or GPU device".to_string())?;
         let _guard = self
             .lock
             .lock()
@@ -1910,11 +1930,8 @@ impl Backend for WgpuBackend {
         b: &(dyn Any + Send + Sync),
         byte_len: usize,
     ) -> Result<bool, String> {
-        let (Some(a), Some(b)) = (
-            a.downcast_ref::<DeviceImage>(),
-            b.downcast_ref::<DeviceImage>(),
-        ) else {
-            return Err("image is resident on a different backend".into());
+        let (Some(a), Some(b)) = (self.resident_image(a), self.resident_image(b)) else {
+            return Err("image is resident on a different backend or GPU device".into());
         };
         let buf_a = self.buffer_of(a).map_err(|error| error.to_string())?;
         let buf_b = self.buffer_of(b).map_err(|error| error.to_string())?;
@@ -2493,7 +2510,7 @@ mod page_pacing_tests {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let image = DeviceImage::new(buf, None, None);
+        let image = DeviceImage::new(backend.device_id, buf, None, None);
         backend
             .heard
             .lock()
@@ -2530,7 +2547,7 @@ mod page_pacing_tests {
             mapped_at_creation: false,
         });
         dead.destroy();
-        let dead_image = DeviceImage::new(dead, None, None);
+        let dead_image = DeviceImage::new(backend.device_id, dead, None, None);
 
         assert!(
             backend.download_unlocked(&dead_image, 16).is_err(),
@@ -2555,10 +2572,32 @@ mod page_pacing_tests {
             *dst = word.to_le_bytes();
         }
         backend.queue.write_buffer(&live, 0, &bytes);
-        let live_image = DeviceImage::new(live, None, None);
+        let live_image = DeviceImage::new(backend.device_id, live, None, None);
         let got = backend
             .download_unlocked(&live_image, 16)
             .expect("spare staging pool must stay healthy after guarded download failure");
         assert_eq!(got, expected);
+
+        let foreign_buf = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("foreign device tag test"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let foreign_image = DeviceImage::new(backend.device_id + 999, foreign_buf, None, None);
+        assert!(
+            backend.download_unlocked(&foreign_image, 16).is_err(),
+            "resident image tagged with another device_id must be rejected"
+        );
+        assert!(
+            backend.download_later(&foreign_image, 16).is_err(),
+            "download_later must reject foreign device_id"
+        );
+        assert!(
+            backend
+                .same_resident(&live_image, &foreign_image, 16)
+                .is_err(),
+            "same_resident must reject foreign device_id"
+        );
     }
 }

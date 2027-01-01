@@ -85,6 +85,34 @@ fn elapsed_since(earlier: Option<Moment>, now: Option<Moment>) -> Duration {
     }
 }
 
+/// Checks whether a Creation Protocol request emitted by a sandboxed `.entc`
+/// Shell cartridge attempts to escape the in-memory session boundary into host
+/// storage, scene source files, or outbound network fetches.
+fn capsule_shell_op_denial(req: &Json) -> Option<String> {
+    let op = req.get("op").and_then(Json::as_str)?;
+    match op {
+        "save" | "document" | "verify" | "open" => Some(format!(
+            "sandboxed `.entc` Shell cartridge is not permitted to invoke `{op}`"
+        )),
+        "snapshot" if req.get("to").is_some() => Some(
+            "sandboxed `.entc` Shell cartridge may use in-memory `snapshot` `slot`s, not file `to`"
+                .to_owned(),
+        ),
+        "restore" if req.get("from").is_some() => Some(
+            "sandboxed `.entc` Shell cartridge may use in-memory `restore` `slot`s, not file `from`"
+                .to_owned(),
+        ),
+        "universe" => match req.get("action").and_then(Json::as_str) {
+            Some("spawn") | Some("save") => Some(format!(
+                "sandboxed `.entc` Shell cartridge is not permitted to invoke `universe` action `{}`",
+                req.get("action").and_then(Json::as_str).unwrap_or("")
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// One raw protocol or disk hot-reload event recorded by the Host bridge.
 #[derive(Clone, Debug)]
 struct ProtoLogEntry {
@@ -184,6 +212,14 @@ pub struct ShellBridge {
     last_status_tick: Option<Moment>,
     last_sync: Option<Moment>,
     last_error: Option<String>,
+    /// True when mounted from a sealed `.entc` capsule cartridge rather than a
+    /// local trusted source Shell. Sandboxed cartridges are denied host-disk
+    /// and source-exfiltration protocol ops unless explicitly opted in.
+    capsule_sandboxed: bool,
+    /// Explicit host opt-in allowing a mounted `.entc` Shell cartridge to
+    /// issue disk-persisting or source-reading protocol ops (`save`,
+    /// `document`, etc.). Defaults to `false`.
+    allow_capsule_disk_access: bool,
 }
 
 impl ShellBridge {
@@ -235,21 +271,41 @@ impl ShellBridge {
 
     /// Opens an already-verified `.entc` capsule as a Shell over `warm`,
     /// optionally preparing Kernels incrementally across [`Self::sync_turn`].
+    ///
+    /// Refuses non-Shell capsules (missing `device.read.stage`), enforces
+    /// `policy` with explicit protocol device access for the Shell boundary,
+    /// and confines the mounted cartridge's `to protocol` output to safe
+    /// interactive operations unless [`Self::set_capsule_disk_access`] is enabled.
     pub fn open_verified_capsule_on_warm_with_turns(
         warm: &Warm,
         mut verified: VerifiedCapsule,
         policy: &SandboxPolicy,
         turns: bool,
     ) -> Result<Self, String> {
-        let clamped = enforce_limits(policy, &mut verified, warm.limits())?;
+        if !Self::is_shell_capsule(&verified) {
+            return Err(format!(
+                "capsule `{}` is not a Shell cartridge (missing `device.read.stage` capability)",
+                verified.trust.title
+            ));
+        }
+        let shell_policy = policy.clone().with_protocol(true);
+        let clamped = enforce_limits(&shell_policy, &mut verified, warm.limits())?;
         let runtime = warm.runtime_with_limits(clamped);
         let (session, _said) = Session::open_capsule_on(runtime, verified, turns)?;
         let mut bridge = Self::from_session(session, None, None);
+        bridge.capsule_sandboxed = true;
         if !turns && bridge.session.graph().is_none() {
             bridge.last_error = Some("shell capsule did not load a graph".to_owned());
         }
         bridge.last_sync = clock::now();
         Ok(bridge)
+    }
+
+    /// Grants or revokes host-disk and source-read protocol operations (`save`,
+    /// `document`, file-backed `snapshot`/`restore`, `universe save`/`spawn`,
+    /// `verify`, `open`) for a mounted `.entc` Shell cartridge.
+    pub fn set_capsule_disk_access(&mut self, allow: bool) {
+        self.allow_capsule_disk_access = allow;
     }
 
     /// Opens a source-backed Shell scene on `warm` over `base_store`, layering
@@ -357,6 +413,8 @@ impl ShellBridge {
             last_status_tick: None,
             last_sync: clock::now(),
             last_error: None,
+            capsule_sandboxed: false,
+            allow_capsule_disk_access: false,
         }
     }
 
@@ -701,21 +759,36 @@ impl ShellBridge {
                             fast_param_only = false;
                         }
                         let t0 = clock::now();
-                        let reply = execute_protocol_line_with_state(
-                            target,
-                            target_play.as_deref_mut(),
-                            target_view,
-                            target_picture,
-                            line,
-                            &mut self.undo_stack,
-                            &mut self.redo_stack,
-                            &mut self.thumbs_enabled,
-                            Some(&mut self.last_compose_drag),
-                        );
+                        let denied = if self.capsule_sandboxed && !self.allow_capsule_disk_access {
+                            parsed_req
+                                .as_ref()
+                                .and_then(|(_, req)| capsule_shell_op_denial(req))
+                        } else {
+                            None
+                        };
+                        let reply = if let Some(ref reason) = denied {
+                            let id = parsed_req
+                                .as_ref()
+                                .map(|(id, _)| id.clone())
+                                .unwrap_or(Json::Null);
+                            crate::envelope(&id, Err(crate::wire::failure(reason.clone())))
+                        } else {
+                            execute_protocol_line_with_state(
+                                target,
+                                target_play.as_deref_mut(),
+                                target_view,
+                                target_picture,
+                                line,
+                                &mut self.undo_stack,
+                                &mut self.redo_stack,
+                                &mut self.thumbs_enabled,
+                                Some(&mut self.last_compose_drag),
+                            )
+                        };
                         let ms = clock::since(t0).as_secs_f32() * 1000.0;
                         self.record_protocol_event(0, "shell", &op_name, line, &reply, ms);
                         last_reply = reply;
-                        if !is_read_only {
+                        if !is_read_only && denied.is_none() {
                             mutated = true;
                         }
                     }

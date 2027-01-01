@@ -278,32 +278,53 @@ impl Scopes {
 
     /// Pops the scopes now and answers what they caught later, with the
     /// run's other checks: where the device answers by a round trip (a
-    /// page), a frame then waits for none. The answers cannot leave the
-    /// thread, so they wait on it ([`POPPED`]), by the check's number.
+    /// page), a frame then waits for none.
     pub(crate) fn pop_later(self, wait: Wait, spent: Spent) -> ScopeCheck {
-        let popped: Popped = [
-            Box::pin(self.validation.pop()),
-            Box::pin(self.memory.pop()),
-            Box::pin(self.internal.pop()),
-        ];
-        let number = POPPED.with(|all| {
-            let mut all = all.borrow_mut();
-            let number = all.0;
-            all.0 += 1;
-            all.1.insert(number, popped);
-            number
-        });
-        ScopeCheck {
-            number,
-            wait,
-            spent,
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let popped: Popped = [
+                Box::pin(self.validation.pop()),
+                Box::pin(self.memory.pop()),
+                Box::pin(self.internal.pop()),
+            ];
+            ScopeCheck {
+                popped: Some(popped),
+                wait,
+                spent,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let popped: Popped = [
+                Box::pin(self.validation.pop()),
+                Box::pin(self.memory.pop()),
+                Box::pin(self.internal.pop()),
+            ];
+            let number = POPPED.with(|all| {
+                let mut all = all.borrow_mut();
+                let number = all.0;
+                all.0 += 1;
+                all.1.insert(number, popped);
+                number
+            });
+            ScopeCheck {
+                number,
+                origin: std::thread::current().id(),
+                wait,
+                spent,
+            }
         }
     }
 }
 
 /// The answers of a run's scopes, in the order they were popped.
+#[cfg(not(target_arch = "wasm32"))]
+type Popped = [std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>> + Send>>; 3];
+
+#[cfg(target_arch = "wasm32")]
 type Popped = [std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>; 3];
 
+#[cfg(target_arch = "wasm32")]
 thread_local! {
     /// The scopes popped and not yet answered, by number, and the next number.
     static POPPED: std::cell::RefCell<(u64, std::collections::BTreeMap<u64, Popped>)> =
@@ -313,18 +334,38 @@ thread_local! {
 /// What a run's scopes caught, answered when the run is checked
 /// ([`Scopes::pop_later`]).
 pub(crate) struct ScopeCheck {
+    #[cfg(not(target_arch = "wasm32"))]
+    popped: Option<Popped>,
+    #[cfg(target_arch = "wasm32")]
     number: u64,
+    #[cfg(target_arch = "wasm32")]
+    origin: std::thread::ThreadId,
     wait: Wait,
     /// The time its answers are waited for is counted in.
     spent: Spent,
 }
 
 impl Check for ScopeCheck {
-    fn wait(self: Box<Self>) -> Result<(), ExecutionError> {
-        let Some([ours, short, theirs]) =
-            POPPED.with(|all| all.borrow_mut().1.remove(&self.number))
-        else {
-            return Ok(());
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    fn wait(mut self: Box<Self>) -> Result<(), ExecutionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let [ours, short, theirs] = self.popped.take().ok_or_else(|| {
+            ExecutionError::Device("GPU error scope check was already consumed".to_owned())
+        })?;
+        #[cfg(target_arch = "wasm32")]
+        let [ours, short, theirs] = {
+            if std::thread::current().id() != self.origin {
+                return Err(ExecutionError::Device(
+                    "GPU error scope check ran off its origin thread".to_owned(),
+                ));
+            }
+            POPPED
+                .with(|all| all.borrow_mut().1.remove(&self.number))
+                .ok_or_else(|| {
+                    ExecutionError::Device(
+                        "GPU error scope check was missing from its thread-local table".to_owned(),
+                    )
+                })?
         };
         let wait = self.wait;
         self.spent
@@ -340,9 +381,12 @@ impl Check for ScopeCheck {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 impl Drop for ScopeCheck {
     fn drop(&mut self) {
-        POPPED.with(|all| all.borrow_mut().1.remove(&self.number));
+        if std::thread::current().id() == self.origin {
+            POPPED.with(|all| all.borrow_mut().1.remove(&self.number));
+        }
     }
 }
 

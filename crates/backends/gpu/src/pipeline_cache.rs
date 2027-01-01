@@ -210,18 +210,44 @@ mod native {
         }
     }
 
+    const CACHE_MAGIC: &[u8; 8] = b"ENTPCAC1";
+    const CACHE_HEADER_LEN: usize = 8 + 32;
+
+    fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+        let mut h = entelechy_ir::Sha256::new();
+        h.update(bytes);
+        h.finalize()
+    }
+
     fn read_existing(path: &Path) -> Option<Vec<u8>> {
         let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CACHE_BYTES {
+        if !meta.is_file()
+            || meta.len() <= CACHE_HEADER_LEN as u64
+            || meta.len() > MAX_CACHE_BYTES + CACHE_HEADER_LEN as u64
+        {
             return None;
         }
-        std::fs::read(path).ok()
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() <= CACHE_HEADER_LEN || &raw[..8] != CACHE_MAGIC {
+            return None;
+        }
+        let payload = &raw[CACHE_HEADER_LEN..];
+        let digest = sha256_bytes(payload);
+        if &raw[8..CACHE_HEADER_LEN] != digest.as_slice() {
+            return None;
+        }
+        Some(payload.to_vec())
     }
 
     fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let digest = sha256_bytes(data);
+        let mut envelope = Vec::with_capacity(CACHE_HEADER_LEN + data.len());
+        envelope.extend_from_slice(CACHE_MAGIC);
+        envelope.extend_from_slice(&digest);
+        envelope.extend_from_slice(data);
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let file_name = path
@@ -229,7 +255,7 @@ mod native {
             .and_then(|n| n.to_str())
             .unwrap_or("pipeline_cache");
         let tmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
-        if let Err(err) = std::fs::write(&tmp, data) {
+        if let Err(err) = std::fs::write(&tmp, &envelope) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
@@ -270,6 +296,15 @@ mod native {
                 read_existing(&path).as_deref(),
                 Some(&b"updated-payload"[..])
             );
+            // Tampering with even one byte or feeding an unenveloped raw blob
+            // must be rejected before bytes ever reach the driver.
+            let mut tampered = std::fs::read(&path).expect("read envelope");
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            std::fs::write(&path, &tampered).expect("write tampered");
+            assert_eq!(read_existing(&path), None);
+            std::fs::write(&path, b"raw-unauthenticated-vulkan-blob").expect("write raw");
+            assert_eq!(read_existing(&path), None);
             let _ = std::fs::remove_dir_all(&dir);
         }
 

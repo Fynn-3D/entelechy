@@ -63,3 +63,6 @@ entelechy-graph = { path = "../../core/graph" }
 # on those two calls.
 [lints.rust]
 unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"

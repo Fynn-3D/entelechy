@@ -1078,7 +1078,7 @@ fn promote_candidate(
                     .scene_text()
                     .map(|t| document_version(&t))
                     .unwrap_or_default();
-                answer["written"] = json!(true);
+                crate::create::mark_write_persistence(session, answer);
                 answer["version"] = json!(scene_ver);
                 answer["events"] = json!(events_json(&events));
                 answer["documents"] = json!(

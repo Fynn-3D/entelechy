@@ -605,11 +605,29 @@ impl AbsScalar {
         }
         if !other.iv.may_be_nan && other.min_abs > 0.0 {
             let r_bound = 1.0 / other.min_abs;
+            let recip = if other.iv.lo >= 0.0 {
+                Interval::range(0.0, r_bound)
+            } else if other.iv.hi <= 0.0 {
+                Interval::range(-r_bound, 0.0)
+            } else {
+                Interval::range(-r_bound, r_bound)
+            };
             if !r_bound.is_finite() || r_bound > f32::MAX as f64 {
+                let (lo, hi) = if !self.iv.may_be_nan && self.iv.lo >= 0.0 && other.iv.lo >= 0.0
+                    || !self.iv.may_be_nan && self.iv.hi <= 0.0 && other.iv.hi <= 0.0
+                {
+                    (0.0, f64::INFINITY)
+                } else if !self.iv.may_be_nan && self.iv.lo >= 0.0 && other.iv.hi <= 0.0
+                    || !self.iv.may_be_nan && self.iv.hi <= 0.0 && other.iv.lo >= 0.0
+                {
+                    (f64::NEG_INFINITY, 0.0)
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                };
                 return (
                     Self::from_interval(Interval {
-                        lo: f64::NEG_INFINITY,
-                        hi: f64::INFINITY,
+                        lo,
+                        hi,
                         may_be_nan: self.iv.may_be_nan
                             || (self.iv.may_be_inf && other.iv.may_be_inf),
                         may_be_inf: true,
@@ -617,14 +635,24 @@ impl AbsScalar {
                     true,
                 );
             }
-            let recip = Interval::range(-r_bound, r_bound);
             return (Self::from_interval(self.iv.mul(recip)), true);
         }
         if !other.iv.may_be_nan && other.nonzero {
+            let (lo, hi) = if !self.iv.may_be_nan && self.iv.lo >= 0.0 && other.iv.lo >= 0.0
+                || !self.iv.may_be_nan && self.iv.hi <= 0.0 && other.iv.hi <= 0.0
+            {
+                (0.0, f64::INFINITY)
+            } else if !self.iv.may_be_nan && self.iv.lo >= 0.0 && other.iv.hi <= 0.0
+                || !self.iv.may_be_nan && self.iv.hi <= 0.0 && other.iv.lo >= 0.0
+            {
+                (f64::NEG_INFINITY, 0.0)
+            } else {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            };
             return (
                 Self::from_interval(Interval {
-                    lo: f64::NEG_INFINITY,
-                    hi: f64::INFINITY,
+                    lo,
+                    hi,
                     may_be_nan: self.iv.may_be_nan || (self.iv.may_be_inf && other.iv.may_be_inf),
                     may_be_inf: true,
                 }),

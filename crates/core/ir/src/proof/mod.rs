@@ -149,7 +149,7 @@ fn derive_safety_facts_inner(module: &Module, verified_specs: &[FnContractSpec])
         let args: Vec<_> = merge
             .args
             .iter()
-            .map(|&ty| interp.abstract_of_type(ty, Interval::any_finite()))
+            .map(|&ty| interp.unconstrained_for_type(ty))
             .collect();
         let _ = interp.eval_function_in(FnScope::Merge, merge, &args, &CallRelContext::default());
     }
@@ -248,7 +248,8 @@ pub fn prove_module(
     let semantic_hash = module.semantic_hash();
     let opt = crate::optimize((**module).clone());
 
-    // 1. Path-sensitive interval + Octagon abstract interpretation over `entry`.
+    // 1. Path-sensitive interval + Octagon abstract interpretation over `entry`,
+    //    `init` (`Mode::Scan`), and `merge` (`Mode::Reduce`).
     let mut interp = IntervalInterp::new(&opt, assumptions);
     let results = interp.eval_function(&opt.entry, &[]);
 
@@ -284,6 +285,52 @@ pub fn prove_module(
             scalars,
             finite: port_finite,
         });
+    }
+
+    if let Some(init) = &opt.init {
+        let init_results =
+            interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
+        for (r_idx, abs) in init_results.iter().enumerate() {
+            for (c_idx, iv) in abs.flatten_intervals().into_iter().enumerate() {
+                if !iv.is_finite() {
+                    all_finite = false;
+                    non_finite_reasons.push(format!(
+                        "`init` result {r_idx}.{c_idx} interval [{}, {}] (nan={}, inf={})",
+                        iv.lo, iv.hi, iv.may_be_nan, iv.may_be_inf
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(merge) = &opt.merge {
+        let merge_args: Vec<_> = merge
+            .args
+            .iter()
+            .map(|&ty| {
+                results
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| interp.unconstrained_for_type(ty))
+            })
+            .collect();
+        let merge_results = interp.eval_function_in(
+            FnScope::Merge,
+            merge,
+            &merge_args,
+            &CallRelContext::default(),
+        );
+        for (r_idx, abs) in merge_results.iter().enumerate() {
+            for (c_idx, iv) in abs.flatten_intervals().into_iter().enumerate() {
+                if !iv.is_finite() {
+                    all_finite = false;
+                    non_finite_reasons.push(format!(
+                        "`merge` result {r_idx}.{c_idx} interval [{}, {}] (nan={}, inf={})",
+                        iv.lo, iv.hi, iv.may_be_nan, iv.may_be_inf
+                    ));
+                }
+            }
+        }
     }
 
     let no_div_zero = if interp.div_zero_risks.is_empty() {

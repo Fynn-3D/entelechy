@@ -14,6 +14,7 @@ use crate::{DeviceImage, Driver, GpuBackend, WgpuBackend};
 
 #[derive(Clone)]
 pub(crate) struct WgpuDisplay {
+    device_id: u64,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -43,6 +44,7 @@ impl WgpuBackend {
     pub(crate) fn wgpu_display(&self) -> WgpuDisplay {
         let (instance, adapter, device, queue) = self.parts();
         WgpuDisplay {
+            device_id: self.device_id,
             instance: instance.clone(),
             adapter: adapter.clone(),
             device: device.clone(),
@@ -814,7 +816,8 @@ impl WgpuDisplay {
         let enc = encoding_code(encoding)?;
         let image = device
             .downcast_ref::<DeviceImage>()
-            .ok_or_else(|| "image is resident on a different backend".to_string())?;
+            .filter(|img| img.device_id == self.device_id)
+            .ok_or_else(|| "image is resident on a different backend or GPU device".to_string())?;
         let buffer = image.buffer.as_ref().ok_or_else(|| {
             "resident compressed texture cannot be presented directly without unpacking".to_string()
         })?;
@@ -1161,7 +1164,10 @@ impl WgpuDisplay {
                     let enc = encoding_code(tile.encoding)?;
                     let img = dev
                         .downcast_ref::<DeviceImage>()
-                        .ok_or_else(|| "image is resident on a different backend".to_string())?;
+                        .filter(|img| img.device_id == self.device_id)
+                        .ok_or_else(|| {
+                            "image is resident on a different backend or GPU device".to_string()
+                        })?;
                     let buf = img.buffer.as_ref().ok_or_else(|| {
                         "resident compressed texture cannot be presented directly without unpacking"
                             .to_string()

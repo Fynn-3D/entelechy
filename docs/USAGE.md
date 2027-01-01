@@ -166,12 +166,13 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
 ```
 
 - `cpu` is the interpreter, the reference, and what `trace` walks.
-- `jit` compiles the IR to native code through Cranelift, bit for bit
-  the interpreter's results; it is the default.
-- `native` compiles the IR directly to AArch64 (with 4-wide NEON SIMD) or
-  x86-64 (with 4-wide SSE4.1 SIMD, SysV AMD64 and Windows x64 ABI) machine
-  code through Entelechy's first-party zero-dependency JIT, bit for bit the
-  interpreter's results.
+- `jit` is the default: on AArch64 (4-wide NEON) and x86-64 (8-wide AVX2 /
+  4-wide SSE4.1, SysV AMD64 and Windows x64 ABI) it compiles the IR directly
+  to native machine code through Entelechy's first-party zero-dependency JIT
+  (and WebAssembly on `wasm32`), bit for bit the interpreter's results.
+- `native` explicitly selects the first-party zero-dependency native JIT;
+  `cranelift` selects the optional third-party Cranelift backend when built
+  with `--features cranelift`.
 - `gpu` runs the IR as WGSL compute through wgpu and keeps Fields on the
   device; small runs and what the device cannot take go to the JIT, said
   with why. Where the device exposes a pipeline cache, compiled pipelines
@@ -211,10 +212,9 @@ stage: `Cmd+O` (`Ctrl+O` elsewhere, when `--folder` is not set) chooses a
 `.esn`, `.entc`, `.replay`, or project folder onto the window switches to it in
 place over the same warm backend. Opening a `.entc` file, `ent://<world_hash>`,
 or `http(s)://.../*.entc` URL verifies its NIST Post-Quantum signature and
-enforces the zero-trust sandbox (`:trust` inspects full provenance and proof
-certificates; `:fork [name]` unpacks signed sources into a live editable
-in-memory overlay; `:capsule <out.entc> <key.pqkey> [title]` re-signs the
-active remix into a child capsule inheriting its `parent_world_hash`). It takes `run`'s `--library`,
+enforces the zero-trust sandbox (provenance inspection, unfolding into an
+editable directory, and child capsule re-signing are available via
+`entelechy verify` / `unfold` / `capsule`, MCP, or a mounted Shell). It takes `run`'s `--library`,
 `--input`, `--output`, `--backend`, `--memory`, `--work`, `--small`,
 `--allow` and `--grant`, and:
 

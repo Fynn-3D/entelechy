@@ -2412,8 +2412,15 @@ pub unsafe extern "C" fn entelechy_jit_read_rows(
     out: *mut u32,
 ) {
     let view = unsafe { view(ctx, input) };
-    let count = view.width * view.height * view.depth;
-    let index = i.clamp(0, count as i32 - 1) as usize;
+    let count = (view.width as usize)
+        .saturating_mul(view.height as usize)
+        .saturating_mul(view.depth as usize);
+    if count == 0 {
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, view.stride as usize) };
+        out_slice.fill(0);
+        return;
+    }
+    let index = (i.max(0) as usize).min(count - 1);
     unsafe { copy_out(view, index, out) };
 }
 
@@ -2576,8 +2583,10 @@ pub unsafe extern "C" fn entelechy_jit_filtered(
         unsafe { (*view.schema).clone() }
     };
     let words = unsafe { std::slice::from_raw_parts(view.words, view.len) };
-    let tmp = entelechy_abi::FieldData::from_storage(schema, domain, words.to_vec())
-        .expect("memory view storage matches domain");
+    let Ok(tmp) = entelechy_abi::FieldData::from_storage(schema, domain, words.to_vec()) else {
+        out_slice.fill(0);
+        return;
+    };
     entelechy_abi::mip::sample_filtered(&tmp, [x, y, z], repeat, lod, grad, out_slice);
 }
 

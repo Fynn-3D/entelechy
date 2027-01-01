@@ -224,7 +224,12 @@ fn load_sidecar_aot(
         }
         candidates.push(dir.join(default_lib));
     }
-    if let Some(path) = file
+    let is_capsule_file = file
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("entc"));
+    if !is_capsule_file
+        && let Some(path) = file
         && let Some(dir) = path.parent()
     {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {

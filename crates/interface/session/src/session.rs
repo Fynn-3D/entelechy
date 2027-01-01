@@ -103,6 +103,14 @@ pub(crate) struct World {
     /// Per-world zero-trust loop-iteration cap applied while this world is
     /// active on a shared multiverse `Runtime`.
     pub(crate) sandbox_work: Option<u64>,
+    /// Transient non-destructive node-port output overrides (`(node, port) -> Handle`),
+    /// scoped per `World` so multiverse branches stay isolated.
+    pub(crate) port_overrides: BTreeMap<(entelechy_graph::NodeId, String), Handle>,
+    /// Cached overridden graph view keyed by `(base_graph_weak, override_keys)` so
+    /// value-only updates preserve `Arc<Graph>` identity and avoid replanning.
+    pub(crate) override_graph_cache: Option<OverrideGraphCache>,
+    /// Monotonic counter bumped whenever any port override value or set changes.
+    pub(crate) override_epoch: u64,
 }
 
 impl World {
@@ -114,15 +122,22 @@ impl World {
             capsule_sources: Vec::new(),
             forked_from: None,
             sandbox_work: None,
+            port_overrides: BTreeMap::new(),
+            override_graph_cache: None,
+            override_epoch: 0,
         }
     }
 
     /// Releases every Host handle retained by this parked world's backing
-    /// inputs and warm evaluator cache.
+    /// inputs, transient port overrides, and warm evaluator cache.
     pub(crate) fn release_handles(mut self, runtime: &mut Runtime) {
         for handle in self.backing.handles().values().copied() {
             let _ = runtime.release(handle);
         }
+        for (_, handle) in std::mem::take(&mut self.port_overrides) {
+            let _ = runtime.release(handle);
+        }
+        self.override_graph_cache = None;
         self.evaluator.clear(runtime);
     }
 }
@@ -217,20 +232,19 @@ pub struct Session {
     /// Latest JSON reply text held in `= protocol` inputs, avoiding redundant
     /// allocations when unchanged.
     last_protocol_reply: Option<String>,
-    /// Transient non-destructive node-port output overrides (`(node, port) -> Handle`),
-    /// injected via synthetic external bindings without mutating `.esn` source or committed state.
-    port_overrides: BTreeMap<(entelechy_graph::NodeId, String), Handle>,
-    /// Cached overridden graph view keyed by `(base_graph_weak, override_keys)` so
-    /// value-only updates preserve `Arc<Graph>` identity and avoid replanning.
-    override_graph_cache: Option<OverrideGraphCache>,
-    /// Monotonic counter bumped whenever any port override value or set changes.
-    override_epoch: u64,
-    /// In-memory named snapshots keyed by slot name (`snapshot { slot }` / `restore { slot }`).
+    /// Bounded in-memory named snapshots keyed by slot name (`snapshot { slot }` / `restore { slot }`).
     #[cfg(feature = "documents")]
     snapshot_slots: BTreeMap<String, crate::Snapshot>,
+    /// Insertion/update order for FIFO eviction of [`Self::snapshot_slots`].
+    #[cfg(feature = "documents")]
+    snapshot_slot_order: VecDeque<String>,
     /// Content-addressed multiverse DAG retaining zero-copy universe snapshots.
     pub(super) multiverse: crate::multiverse::Multiverse,
 }
+
+/// Maximum number of in-memory named snapshot slots retained simultaneously per session.
+#[cfg(feature = "documents")]
+const MAX_SNAPSHOT_SLOTS: usize = 16;
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -239,7 +253,7 @@ impl Drop for Session {
     }
 }
 
-struct OverrideGraphCache {
+pub(crate) struct OverrideGraphCache {
     base: std::sync::Weak<Graph>,
     keys: Vec<(entelechy_graph::NodeId, String)>,
     graph: Arc<Graph>,
@@ -596,11 +610,10 @@ impl Session {
             eval_frames: 0,
             last_stage_dev: None,
             last_protocol_reply: None,
-            port_overrides: BTreeMap::new(),
-            override_graph_cache: None,
-            override_epoch: 0,
             #[cfg(feature = "documents")]
             snapshot_slots: BTreeMap::new(),
+            #[cfg(feature = "documents")]
+            snapshot_slot_order: VecDeque::new(),
             multiverse: crate::multiverse::Multiverse::default(),
         }
     }
@@ -1903,6 +1916,7 @@ impl Session {
     /// Forgets committed state; `<~` bindings restart from their initial
     /// sources on the next evaluation.
     pub fn reset_state(&mut self) {
+        self.clear_port_overrides();
         self.world.evaluator.reset_state(&mut self.runtime);
         self.has_evaluated = false;
         self.eval_frames = 0;
@@ -2468,7 +2482,7 @@ impl Session {
 
     /// Monotonic counter bumped whenever any transient port override changes.
     pub fn override_epoch(&self) -> u64 {
-        self.override_epoch
+        self.world.override_epoch
     }
 
     /// Installs or updates a transient non-destructive output override for
@@ -2478,10 +2492,10 @@ impl Session {
         &mut self,
         node: &entelechy_graph::NodeId,
         port: &str,
-        values: &[f32],
+        values: &[f64],
     ) -> Result<usize, String> {
         let key = (node.clone(), port.to_owned());
-        let (schema, domain) = if let Some(&existing) = self.port_overrides.get(&key) {
+        let (schema, domain) = if let Some(&existing) = self.world.port_overrides.get(&key) {
             let host = self.runtime.host();
             (
                 host.schema(existing).map_err(|e| e.to_string())?.clone(),
@@ -2512,8 +2526,20 @@ impl Session {
                 .iter()
                 .find(|o| o.name == port)
                 .ok_or_else(|| format!("node `{node}` has no output port `{port}`"))?;
+            if out_port.ty.shape != entelechy_ir::Shape::Rows {
+                return Err(format!(
+                    "`{node}.{port}` has shape {} and has no cached domain yet; evaluate first before overriding",
+                    out_port.ty.shape
+                ));
+            }
             let schema = out_port.ty.schema.clone();
-            let stride = schema.scalars().len().max(1);
+            let mut stride = 0usize;
+            let mut w = 0usize;
+            while w < schema.scalars().len() {
+                stride += 1;
+                w += schema.scalars()[w].words();
+            }
+            let stride = stride.max(1);
             if values.is_empty() || !values.len().is_multiple_of(stride) {
                 return Err(format!(
                     "`{node}.{port}` expects a non-empty multiple of {stride} value(s), got {}",
@@ -2524,7 +2550,14 @@ impl Session {
             (schema, entelechy_graph::Domain::Rows(count))
         };
 
-        let scalars = schema.scalars();
+        let raw_scalars = schema.scalars();
+        let mut scalars = Vec::with_capacity(raw_scalars.len());
+        let mut sw = 0usize;
+        while sw < raw_scalars.len() {
+            let s = raw_scalars[sw];
+            scalars.push(s);
+            sw += s.words();
+        }
         let expected_vals = domain.count() * scalars.len();
         if values.len() != expected_vals {
             return Err(format!(
@@ -2541,11 +2574,11 @@ impl Session {
             for (i, scalar) in scalars.iter().enumerate() {
                 let v = values[base + i];
                 match scalar {
-                    entelechy_kernel::Scalar::Float => words.push(v.to_bits()),
+                    entelechy_kernel::Scalar::Float => words.push((v as f32).to_bits()),
                     entelechy_kernel::Scalar::Int => words.push((v as i32) as u32),
                     entelechy_kernel::Scalar::Bool => words.push(u32::from(v != 0.0)),
                     entelechy_kernel::Scalar::Double => {
-                        let bits = f64::from(v).to_bits();
+                        let bits = v.to_bits();
                         words.push(bits as u32);
                         words.push((bits >> 32) as u32);
                     }
@@ -2567,16 +2600,16 @@ impl Session {
             .host_mut()
             .adopt(data)
             .map_err(|e| e.to_string())?;
-        let is_new_key = !self.port_overrides.contains_key(&key);
-        if let Some(old) = self.port_overrides.insert(key, handle)
+        let is_new_key = !self.world.port_overrides.contains_key(&key);
+        if let Some(old) = self.world.port_overrides.insert(key, handle)
             && old != handle
         {
             let _ = self.runtime.host_mut().release(old);
         }
         if is_new_key {
-            self.override_graph_cache = None;
+            self.world.override_graph_cache = None;
         }
-        self.override_epoch = self.override_epoch.wrapping_add(1);
+        self.world.override_epoch = self.world.override_epoch.wrapping_add(1);
         Ok(word_count)
     }
 
@@ -2584,29 +2617,29 @@ impl Session {
     /// node's normal DAG evaluation on the next frame.
     pub fn clear_port_override(&mut self, node: &entelechy_graph::NodeId, port: &str) -> bool {
         let key = (node.clone(), port.to_owned());
-        let Some(old) = self.port_overrides.remove(&key) else {
+        let Some(old) = self.world.port_overrides.remove(&key) else {
             return false;
         };
         let _ = self.world.evaluator.confirm(&mut self.runtime);
         let _ = self.runtime.host_mut().release(old);
-        self.override_graph_cache = None;
-        self.override_epoch = self.override_epoch.wrapping_add(1);
+        self.world.override_graph_cache = None;
+        self.world.override_epoch = self.world.override_epoch.wrapping_add(1);
         true
     }
 
-    /// Removes all active transient port overrides.
+    /// Removes all active transient port overrides on the active world.
     pub fn clear_port_overrides(&mut self) -> bool {
-        if self.port_overrides.is_empty() {
+        if self.world.port_overrides.is_empty() {
             return false;
         }
         let _ = self.world.evaluator.confirm(&mut self.runtime);
-        let removed = std::mem::take(&mut self.port_overrides);
+        let removed = std::mem::take(&mut self.world.port_overrides);
         let host = self.runtime.host_mut();
         for (_, h) in removed {
             let _ = host.release(h);
         }
-        self.override_graph_cache = None;
-        self.override_epoch = self.override_epoch.wrapping_add(1);
+        self.world.override_graph_cache = None;
+        self.world.override_epoch = self.world.override_epoch.wrapping_add(1);
         true
     }
 
@@ -2617,12 +2650,12 @@ impl Session {
         &mut self,
         graph: Arc<Graph>,
     ) -> (Arc<Graph>, Option<BTreeMap<String, Handle>>) {
-        if self.port_overrides.is_empty() {
+        if self.world.port_overrides.is_empty() {
             return (graph, None);
         }
         let keys: Vec<(entelechy_graph::NodeId, String)> =
-            self.port_overrides.keys().cloned().collect();
-        let overridden_graph = match &self.override_graph_cache {
+            self.world.port_overrides.keys().cloned().collect();
+        let overridden_graph = match &self.world.override_graph_cache {
             Some(cached)
                 if cached
                     .base
@@ -2664,7 +2697,7 @@ impl Session {
                     }
                 }
                 let built = Arc::new(g);
-                self.override_graph_cache = Some(OverrideGraphCache {
+                self.world.override_graph_cache = Some(OverrideGraphCache {
                     base: Arc::downgrade(&graph),
                     keys,
                     graph: Arc::clone(&built),
@@ -2673,19 +2706,42 @@ impl Session {
             }
         };
         let mut merged = self.world.backing.handles().clone();
-        for ((n, p), &h) in &self.port_overrides {
+        for ((n, p), &h) in &self.world.port_overrides {
             merged.insert(format!("__override__::{n}::{p}"), h);
         }
         (overridden_graph, Some(merged))
     }
 
-    /// Stores a snapshot in memory under `slot` for zero-IO Play/Edit rollback.
+    /// Stores a snapshot in memory under `slot` for zero-IO Play/Edit rollback,
+    /// bounded to [`MAX_SNAPSHOT_SLOTS`] entries with oldest-slot eviction.
     #[cfg(feature = "documents")]
     pub fn save_snapshot_slot(&mut self, slot: String) -> Result<(u64, u64), String> {
         let snap = self.snapshot()?;
         let pos = (snap.revision, snap.frame);
+        self.snapshot_slot_order.retain(|existing| existing != &slot);
+        while self.snapshot_slots.len() >= MAX_SNAPSHOT_SLOTS {
+            let Some(oldest) = self.snapshot_slot_order.pop_front() else {
+                break;
+            };
+            self.snapshot_slots.remove(&oldest);
+        }
+        self.snapshot_slot_order.push_back(slot.clone());
         self.snapshot_slots.insert(slot, snap);
         Ok(pos)
+    }
+
+    /// Removes one saved in-memory snapshot slot, releasing its retained state copy.
+    #[cfg(feature = "documents")]
+    pub fn clear_snapshot_slot(&mut self, slot: &str) -> bool {
+        self.snapshot_slot_order.retain(|existing| existing != slot);
+        self.snapshot_slots.remove(slot).is_some()
+    }
+
+    /// Removes all saved in-memory snapshot slots.
+    #[cfg(feature = "documents")]
+    pub fn clear_snapshot_slots(&mut self) {
+        self.snapshot_slots.clear();
+        self.snapshot_slot_order.clear();
     }
 
     /// Clones a previously saved in-memory snapshot slot.

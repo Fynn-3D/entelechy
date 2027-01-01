@@ -93,7 +93,7 @@ through:
 | `evaluate` | `nodes`?: [string], `steps`?: integer, `dt`?: number, `until`?: string, `settle`?: bool, `measure`?: bool, `clock`?: bool, `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `text`?: string, `window`?: [w, h], `scale`?: number | executed, reused, committed, outputs, timings, measured, device, let_go (nodes let go to make room in the Host); when `steps` or `until` is given, steps, active, time, millis, stopped (`"steps"` \| `"until"` \| `"settled"` \| `"nonfinite"`), until; in the Player, ignored (the context fields it gave, which the window's own input stands in for) and a note |
 | `read` | `output`?: string, `node`?: string, `port`?: string, `input`?: string, `format`?: "png" \| "rgba32f" \| "ppm" \| "wav" \| "summary" \| "words" \| "field", `alpha`?: bool, `rate`?: integer, `from`?: integer, `count`?: integer | a picture: width, height, format, data (base64). A sound (`wav`): frames, channels, rate, duration_s, peak, rms, clipped, format, data (base64). Any other Field: shape, extent, count, schema, `fields` (each number's name in an element of several, `hp`, `pos.x`), and its summary (each number's min, max, min_at, max_at, sum, mean, rms, how many were not zero, and when any were not finite: nonfinite, nan, inf, first_nonfinite), or `values` from `from` (a number, or a list for an element of several), or format and data (base64) |
 | `write` | `node`: string, `port`?: string, `data`?: string, `format`?: "words" \| "field", `override`?: bool, `values`?: [number] | the state replaced or transient override updated |
-| `snapshot` | `to`?: string, `slot`?: string | the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file/slot written |
+| `snapshot` | `to`?: string, `slot`?: string, `clear`?: bool | the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file/slot written |
 | `restore` | `snapshot`?: object, `from`?: string, `slot`?: string, `laws`: "current" \| "snapshot", `structure`?: "current" \| "snapshot", `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `text`?: string, `window`?: [w, h], `scale`?: number | revision, frame, report |
 | `pause` | `paused`?: bool, `time`?: number, `step`?: integer | paused, time (the scene's, in seconds); refused where the caller gives the time (`serve`: `evaluate`'s `time`) |
 | `open` | `scene`?: string, `organ`?: string, `overlay`?: bool, `fork`?: bool | opened, scene, title, kind, loaded, refused, optional capsule provenance, and optional organ metadata (Player only; refused on headless `serve`) |
@@ -397,12 +397,17 @@ format takes back, checked against the port's layout and extent. `write`
 with a `node`, a `port` and `data` (base64 words in the same layout)
 replaces that port's committed state for the next evaluation's `<~`
 readers. The port must be state, read by some `<~` binding, and the
-word count must match. Words are the Kernel's, one per scalar (two for a
-`Double` or `Long`, low first); a narrow Field is read widened and
-written narrowed by the Host's rule, and only the `field` format carries
-its packed bytes. After a failed evaluation, `read` shows the output it
-computed, and a read of one it kept from being made is told the failure:
-the node that failed, why, and the nodes run fused into it.
+word count must match. Passing `override: true` with `values` (a numeric
+array matching the output's scalar layout) instead installs a transient
+per-world output override (for example, an interactive editor free camera)
+without mutating authored documents; `override: false` clears it, and
+reloading or switching worlds clears active overrides automatically. Words
+are the Kernel's, one per scalar (two for a `Double` or `Long`, low first);
+a narrow Field is read widened and written narrowed by the Host's rule, and
+only the `field` format carries its packed bytes. After a failed evaluation,
+`read` shows the output it computed, and a read of one it kept from being
+made is told the failure: the node that failed, why, and the nodes run fused
+into it.
 
 `reset` forgets committed state; the next evaluation's `<~` readers
 restart from their initial sources. With a `node` (and a `port`,
@@ -418,13 +423,16 @@ running scene uses or places (each with its relative `path`, `version` and
 `text`), and every port's committed state (`layout`, `shape`, `extent`,
 `data` as base64 words), under `"snapshot": 1`, the format version. Only
 committed state is taken. With `to`, it is written to that file, where
-`--allow file.write` allows.
+`--allow file.write` allows. With `slot`, the snapshot is stored in a named
+in-memory session slot instead of returning the payload on the wire (pass
+`slot` with `clear: true` to release that slot).
 
-`restore` takes a snapshot as `snapshot` gave it, or `from` a file the
-session may read. `laws` is required: `"current"` puts the snapshot's
-state under the running Kernels, migrated where a layout changed,
-restarted where nothing carries it; `"snapshot"` first publishes the
-snapshot's Kernels back, together, where their sources differ.
+`restore` takes a snapshot as `snapshot` gave it, `from` a file the
+session may read, or `slot` naming an in-memory slot saved by `snapshot`.
+`laws` is required: `"current"` puts the snapshot's state under the running
+Kernels, migrated where a layout changed, restarted where nothing carries
+it; `"snapshot"` first publishes the snapshot's Kernels back, together,
+where their sources differ.
 `structure` (`"current"` by default) with `"snapshot"` first writes back
 the snapshot's scene document and its local documents together, checked as
 `compose` checks them, with their Kernels in place. A state port the

@@ -545,7 +545,7 @@ fn compile_function(
     };
 
     // Temp buffer for `Op::Subscript` when an array is not already contiguous on stack.
-    let max_sub_bytes = max_subscript_bytes(module, &function.body, &types);
+    let max_sub_bytes = max_subscript_bytes(module, &function.body, &types, &plan.values);
     let subscript_tmp_off = if max_sub_bytes > 0 {
         alloc_slot(max_sub_bytes, 8)
     } else {
@@ -3624,19 +3624,36 @@ fn max_call_buffers(module: &Module, body: &[Instruction]) -> (u32, u32) {
     (max_ret, max_ovf)
 }
 
-fn max_subscript_bytes(module: &Module, body: &[Instruction], types: &[Type]) -> u32 {
+fn max_subscript_bytes(
+    module: &Module,
+    body: &[Instruction],
+    types: &[Type],
+    values: &[Vec<(Loc, Lane)>],
+) -> u32 {
     let mut max_b = 0u32;
-    fn walk(module: &Module, body: &[Instruction], types: &[Type], max_b: &mut u32) {
+    fn walk(
+        module: &Module,
+        body: &[Instruction],
+        types: &[Type],
+        values: &[Vec<(Loc, Lane)>],
+        max_b: &mut u32,
+    ) {
         for inst in body {
             if let Op::Subscript(array, _) = &inst.op {
-                let b = byte_size(&layout::lanes(module, types[array.0 as usize]));
-                *max_b = (*max_b).max(b);
+                let idx = array.0 as usize;
+                let contiguous = values
+                    .get(idx)
+                    .is_some_and(|locs| is_contiguous_stack(locs).is_some());
+                if !contiguous {
+                    let b = byte_size(&layout::lanes(module, types[idx]));
+                    *max_b = (*max_b).max(b);
+                }
             }
             inst.op
-                .for_each_block(|b| walk(module, &b.body, types, max_b));
+                .for_each_block(|b| walk(module, &b.body, types, values, max_b));
         }
     }
-    walk(module, body, types, &mut max_b);
+    walk(module, body, types, values, &mut max_b);
     max_b
 }
 

@@ -163,61 +163,77 @@ pub(crate) fn outputs_fit(
     Ok(scope.can_hold(&fields)?)
 }
 
-/// The output and the memories as the scope's resident Fields; on a
-/// failure, whatever was adopted is released.
-pub(crate) fn adopt_outputs(
-    scope: &mut Scope<'_>,
-    module: &Validated,
-    output_domain: entelechy_abi::Domain,
-    final_buffer: wgpu::Buffer,
-    further_outputs: Vec<wgpu::Buffer>,
-    memory_outputs: Vec<(usize, wgpu::Buffer, entelechy_abi::Domain)>,
-    spare: Option<Spare>,
-) -> Result<Vec<Handle>, ExecutionError> {
-    let output_port = &module.manifest.outputs[0];
-    let device = Box::new(DeviceImage::new(final_buffer, spare.clone(), None));
-    let output = scope.adopt_resident(output_port.ty.schema.clone(), output_domain, device)?;
-    let mut outputs = vec![output];
-    // A map's further outputs over the same domain, then the memories,
-    // which is the manifest's order.
-    let further = module
-        .manifest
-        .outputs
-        .iter()
-        .skip(1)
-        .zip(further_outputs)
-        .map(|(port, buffer)| (port.ty.schema.clone(), output_domain, buffer));
-    let memories = memory_outputs.into_iter().map(|(index, buffer, extent)| {
-        (
-            module.manifest.inputs[index].ty.schema.clone(),
-            extent,
-            buffer,
-        )
-    });
-    for (schema, extent, buffer) in further.chain(memories) {
-        let adopted = scope.adopt_resident(
-            schema,
-            extent,
-            Box::new(DeviceImage::new(buffer, spare.clone(), None)),
-        );
-        match adopted {
-            Ok(handle) => outputs.push(handle),
-            Err(error) => {
-                for handle in outputs {
-                    let _ = scope.release(handle);
+impl WgpuBackend {
+    /// The output and the memories as the scope's resident Fields; on a
+    /// failure, whatever was adopted is released.
+    pub(crate) fn adopt_outputs(
+        &self,
+        scope: &mut Scope<'_>,
+        module: &Validated,
+        output_domain: entelechy_abi::Domain,
+        final_buffer: wgpu::Buffer,
+        further_outputs: Vec<wgpu::Buffer>,
+        memory_outputs: Vec<(usize, wgpu::Buffer, entelechy_abi::Domain)>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        let spare = Some(self.spare.clone());
+        let output_port = &module.manifest.outputs[0];
+        let device = Box::new(DeviceImage::new(
+            self.device_id,
+            final_buffer,
+            spare.clone(),
+            None,
+        ));
+        let output = scope.adopt_resident(output_port.ty.schema.clone(), output_domain, device)?;
+        let mut outputs = vec![output];
+        // A map's further outputs over the same domain, then the memories,
+        // which is the manifest's order.
+        let further = module
+            .manifest
+            .outputs
+            .iter()
+            .skip(1)
+            .zip(further_outputs)
+            .map(|(port, buffer)| (port.ty.schema.clone(), output_domain, buffer));
+        let memories = memory_outputs.into_iter().map(|(index, buffer, extent)| {
+            (
+                module.manifest.inputs[index].ty.schema.clone(),
+                extent,
+                buffer,
+            )
+        });
+        for (schema, extent, buffer) in further.chain(memories) {
+            let adopted = scope.adopt_resident(
+                schema,
+                extent,
+                Box::new(DeviceImage::new(
+                    self.device_id,
+                    buffer,
+                    spare.clone(),
+                    None,
+                )),
+            );
+            match adopted {
+                Ok(handle) => outputs.push(handle),
+                Err(error) => {
+                    for handle in outputs {
+                        let _ = scope.release(handle);
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
             }
         }
+        Ok(outputs)
     }
-    Ok(outputs)
-}
 
-impl WgpuBackend {
     /// Returns the resident storage buffer of `image`, lazily unpacking a
     /// hardware block-compressed texture on the GPU if `image` has no storage
     /// buffer yet.
     pub(crate) fn buffer_of(&self, image: &DeviceImage) -> Result<wgpu::Buffer, ExecutionError> {
+        if image.device_id != self.device_id {
+            return Err(ExecutionError::Device(
+                "image is resident on a different GPU device".to_owned(),
+            ));
+        }
         if let Some(buffer) = &image.buffer {
             return Ok(buffer.clone());
         }
@@ -248,7 +264,7 @@ impl WgpuBackend {
         }
         if let Some(view) = scope
             .resident(handle)?
-            .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+            .and_then(|dev| self.resident_image(dev))
             .and_then(|img| img.compressed.as_ref())
             .map(|ct| ct.view.clone())
         {
@@ -272,7 +288,11 @@ impl WgpuBackend {
         scope.make_resident_bytes(
             handle,
             bytes,
-            Box::new(DeviceImage::compressed(ct, Some(self.spare.clone()))),
+            Box::new(DeviceImage::compressed(
+                self.device_id,
+                ct,
+                Some(self.spare.clone()),
+            )),
         )?;
         Ok(Some(view))
     }
@@ -293,7 +313,7 @@ impl WgpuBackend {
     ) -> Result<(wgpu::Buffer, u64, u64), ExecutionError> {
         if let Some(image) = scope
             .resident(handle)?
-            .and_then(|device| device.downcast_ref::<DeviceImage>())
+            .and_then(|device| self.resident_image(device))
         {
             let buf = self.buffer_of(image)?;
             return Ok((buf, image.id, image.created_eval));
@@ -338,7 +358,12 @@ impl WgpuBackend {
             words: scope.version(handle)?,
             made,
         };
-        let device_image = DeviceImage::new(buffer.clone(), Some(self.spare.clone()), Some(holds));
+        let device_image = DeviceImage::new(
+            self.device_id,
+            buffer.clone(),
+            Some(self.spare.clone()),
+            Some(holds),
+        );
         let image_id = device_image.id;
         let created_eval = device_image.created_eval;
         scope.make_resident(handle, Box::new(device_image))?;
@@ -357,10 +382,8 @@ impl WgpuBackend {
         if !scope.holds(words).ok()? {
             return None;
         }
-        let from = scope
-            .resident(words.field())
-            .ok()??
-            .downcast_ref::<DeviceImage>()?
+        let from = self
+            .resident_image(scope.resident(words.field()).ok()??)?
             .buffer
             .as_ref()?
             .clone();
@@ -683,10 +706,10 @@ impl WgpuBackend {
                 }
                 let image = scope
                     .resident(handle)?
-                    .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+                    .and_then(|dev| self.resident_image(dev))
                     .ok_or_else(|| {
                         ExecutionError::Device(
-                            "textured input is not resident on the GPU".to_owned(),
+                            "textured input is not resident on this GPU device".to_owned(),
                         )
                     })?;
                 let want_mips = handle_wants_mips
@@ -1566,7 +1589,7 @@ impl WgpuBackend {
         };
         for (handle, mirror) in commit_mirrors {
             if let Ok(Some(dev)) = scope.resident(handle)
-                && let Some(image) = dev.downcast_ref::<DeviceImage>()
+                && let Some(image) = self.resident_image(dev)
             {
                 *image.mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(mirror);
             }

@@ -169,9 +169,10 @@ pub struct AheadGroup {
     pub absorbed: Vec<NodeId>,
 }
 
-/// WGSL-aligned `(size, align)` of an IR type for estimating workgroup shared
-/// memory of tiled stencil fusion candidates.
-fn wgsl_type_layout(structs: &[entelechy_ir::StructDef], ty: Type) -> (u64, u64) {
+/// Naturally aligned `(size, align)` of an IR type under standard GPU/shared
+/// tile memory layout rules, used to estimate workgroup shared memory of tiled
+/// stencil fusion candidates without naming any specific shader language.
+fn shared_tile_type_layout(structs: &[entelechy_ir::StructDef], ty: Type) -> (u64, u64) {
     let scalar = |kind: entelechy_ir::Scalar| -> u64 {
         if matches!(
             kind,
@@ -201,7 +202,7 @@ fn wgsl_type_layout(structs: &[entelechy_ir::StructDef], ty: Type) -> (u64, u64)
             let mut offset = 0u64;
             let mut widest = 1u64;
             for field in &structs[index as usize].fields {
-                let (bytes, align) = wgsl_type_layout(structs, field.ty);
+                let (bytes, align) = shared_tile_type_layout(structs, field.ty);
                 offset = offset.next_multiple_of(align) + bytes;
                 widest = widest.max(align);
             }
@@ -240,20 +241,21 @@ fn stencil_tile_bytes(
     let mut total = 0u64;
     for func in &consumer_module.functions {
         if let Some(r) = entelechy_ir::tile_fn_radius(&func.name) {
-            let (bytes, align) = wgsl_type_layout(&consumer_module.structs, func.result_type());
+            let (bytes, align) =
+                shared_tile_type_layout(&consumer_module.structs, func.result_type());
             let side = u64::from(wg + 2 * r);
             total = total.saturating_add(bytes.next_multiple_of(align).saturating_mul(side * side));
         }
     }
     let (new_bytes, new_align) = if unique_outputs.len() == 1 {
         let ty = producer_module.manifest.outputs[unique_outputs[0] as usize].element();
-        wgsl_type_layout(&producer_module.structs, ty)
+        shared_tile_type_layout(&producer_module.structs, ty)
     } else {
         let mut offset = 0u64;
         let mut widest = 1u64;
         for &out_idx in unique_outputs {
             let ty = producer_module.manifest.outputs[out_idx as usize].element();
-            let (bytes, align) = wgsl_type_layout(&producer_module.structs, ty);
+            let (bytes, align) = shared_tile_type_layout(&producer_module.structs, ty);
             offset = offset.next_multiple_of(align) + bytes;
             widest = widest.max(align);
         }

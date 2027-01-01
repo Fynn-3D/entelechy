@@ -104,7 +104,7 @@ pub(crate) fn write(session: &mut Session, request: &Request) -> Result<Json, Js
             if !n.is_finite() {
                 return Err(failure("`values` must contain finite numbers"));
             }
-            vals.push(n as f32);
+            vals.push(n);
         }
         let words = session
             .override_port_values(&node_id, &port, &vals)
@@ -671,7 +671,17 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 /// words. Returned, or written to `to` where `--allow file.write` allows;
 /// the session keeps no copy.
 pub(crate) fn snapshot(session: &mut Session, request: &Request) -> Result<Json, Json> {
+    if request.get("slot").is_some() && request.get("to").is_some() {
+        return Err(failure("`snapshot` takes either `slot` or `to`, not both"));
+    }
     if let Some(slot) = request.get("slot").and_then(Json::as_str) {
+        if request.get("clear").and_then(Json::as_bool) == Some(true) {
+            let cleared = session.clear_snapshot_slot(slot);
+            return Ok(json!({
+                "slot": slot,
+                "cleared": cleared,
+            }));
+        }
         let (revision, frame) = session
             .save_snapshot_slot(slot.to_owned())
             .map_err(failure)?;

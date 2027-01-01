@@ -1708,7 +1708,7 @@ pub(crate) fn rasterize(
             let (mw, mh) = (mask_size.width(), mask_size.height());
             let cached_alpha = scope
                 .resident(mask_h)?
-                .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+                .and_then(|dev| gpu.resident_image(dev))
                 .and_then(|image| {
                     image
                         .alpha_minmax
@@ -2111,7 +2111,7 @@ pub(crate) fn rasterize(
         );
         if let Some(image) = scope
             .resident(mask_h)?
-            .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+            .and_then(|dev| gpu.resident_image(dev))
         {
             *image.alpha_minmax.lock().unwrap_or_else(|p| p.into_inner()) = Some(pyramid);
         }
@@ -2354,7 +2354,12 @@ pub(crate) fn rasterize(
     let output = scope.adopt_resident(
         schema,
         domain,
-        Box::new(DeviceImage::new(output_buffer, Some(gpu.spare()), None)),
+        Box::new(DeviceImage::new(
+            gpu.device_id,
+            output_buffer,
+            Some(gpu.spare()),
+            None,
+        )),
     )?;
     Ok(vec![output])
 }

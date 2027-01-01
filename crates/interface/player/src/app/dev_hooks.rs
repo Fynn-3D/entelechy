@@ -646,6 +646,7 @@ impl WindowHooks for DevHooks {
                 };
                 let view = runner.view();
                 if let Some(scene) = scene_req
+                    && runner.session.allowed_read(Path::new(scene)).is_ok()
                     && let Some(res) = runner.hooks.try_hot_swap_shell_capsule(
                         Path::new(scene),
                         &mut runner.play,
@@ -1031,13 +1032,22 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
             if let Err(error) = entelechy_protocol::ops::check(request) {
                 return Some((entelechy_protocol::envelope(id, Err(error)), false));
             }
-            if let Some(paused) = request.get("paused").and_then(Json::as_bool) {
+            let paused_arg = request.get("paused").and_then(Json::as_bool);
+            let time_arg = request.get("time").and_then(Json::as_f64);
+            let step_arg = request.get("step").and_then(Json::as_i64);
+            if let Some(paused) = paused_arg {
                 self.0.play.pause(paused);
-                self.0.sync_audio_pause();
             }
-            if let Some(step) = request.get("step").and_then(Json::as_i64) {
+            if let Some(seconds) = time_arg {
+                self.0.play.seek(seconds);
+            }
+            if let Some(step) = step_arg {
                 self.0.play.step(step.clamp(-100_000, 100_000) as i32);
             }
+            if paused_arg.is_none() && time_arg.is_none() && step_arg.is_none() {
+                self.0.play.pause(!self.0.play.paused());
+            }
+            self.0.sync_audio_pause();
             self.0.say();
             let answer =
                 serde_json::json!({ "paused": self.0.play.paused(), "time": self.0.play.time() });

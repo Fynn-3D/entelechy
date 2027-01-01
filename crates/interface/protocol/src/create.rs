@@ -149,12 +149,23 @@ pub(crate) fn compose_with(
         "events": events_json(&events),
         "version": document_version(&text),
         "path": session.display_path(&root),
-        "written": true,
     });
+    mark_write_persistence(session, &mut out);
     if reset_applied {
         out["reset"] = json!(true);
     }
     Ok(out)
+}
+
+/// Records whether a committed document mutation actually flushed to disk
+/// (`written: true`) or was staged into an active Shell working buffer
+/// (`written: false, buffered: true`) until explicit `save`.
+pub(crate) fn mark_write_persistence(session: &Session, out: &mut Json) {
+    let buffered = session.has_working_buffer();
+    out["written"] = json!(!buffered);
+    if buffered {
+        out["buffered"] = json!(true);
+    }
 }
 
 fn attach_draft_error(session: &Session, refused: &mut Json, draft: &ComposeDraft) {
@@ -679,7 +690,6 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         "events": events_json(&events),
         "version": scene,
         "path": root,
-        "written": true,
         "documents": merged.iter().map(|c| {
             let mut item = json!({ "path": session.display_path(&c.path), "version": c.new_version() });
             if let StagedContent::Field { detail, .. } = &c.content {
@@ -688,6 +698,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
             item
         }).collect::<Vec<_>>(),
     });
+    mark_write_persistence(session, &mut out);
     if reset_applied {
         out["reset"] = json!(true);
     }
@@ -1137,11 +1148,11 @@ pub(crate) fn publish_begin(
         let mut answer = json!({
             "id": id.to_string(),
             "generation": generation,
-            "written": true,
             "path": session.display_path(path),
             "version": document_version(text),
             "events": events_json(&events),
         });
+        mark_write_persistence(session, &mut answer);
         attach_kept_resets(session, &id, &mut answer);
         return Ok(PublishInFlight::Persisted(Some(Ok(answer))));
     }
@@ -1255,7 +1266,7 @@ pub(crate) fn publish_poll(
                     answer["generation"] = json!(live.generation().0);
                 }
                 let (path, text) = &planned[0];
-                answer["written"] = json!(true);
+                mark_write_persistence(session, &mut answer);
                 answer["path"] = json!(session.display_path(path));
                 answer["version"] = json!(document_version(text));
                 answer["events"] = json!(events_json(&events));
@@ -1291,7 +1302,7 @@ pub(crate) fn publish_poll(
                         }
                     }
                 }
-                answer["written"] = json!(true);
+                mark_write_persistence(session, &mut answer);
                 answer["documents"] = json!(
                     planned
                         .iter()

@@ -510,9 +510,11 @@ pub(crate) fn veil(
                     };
                     let image = scope
                         .resident(sprite_h)?
-                        .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+                        .and_then(|dev| gpu.resident_image(dev))
                         .ok_or_else(|| {
-                            ExecutionError::Device("veil sprite not resident on GPU".into())
+                            ExecutionError::Device(
+                                "veil sprite not resident on this GPU device".into(),
+                            )
                         })?;
                     let (view, plan) = gpu.plan_texture_mirror(
                         image, sprite_h, &spr_port, spr_size, 0, false, false, None,
@@ -843,7 +845,7 @@ pub(crate) fn veil(
 
     if let Some((handle, mirror)) = commit_mirror
         && let Ok(Some(dev)) = scope.resident(handle)
-        && let Some(image) = dev.downcast_ref::<DeviceImage>()
+        && let Some(image) = gpu.resident_image(dev)
     {
         *image.mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(mirror);
     }
@@ -851,7 +853,12 @@ pub(crate) fn veil(
     let output = scope.adopt_resident(
         light_schema(),
         domain,
-        Box::new(DeviceImage::new(output_buffer, Some(gpu.spare()), None)),
+        Box::new(DeviceImage::new(
+            gpu.device_id,
+            output_buffer,
+            Some(gpu.spare()),
+            None,
+        )),
     )?;
     Ok(vec![output])
 }

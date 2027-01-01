@@ -4159,3 +4159,401 @@ fn conditional_wide_struct_field_projection_narrows_all_branches_to_part() {
         "all three branches must emit narrow Op::Part reads"
     );
 }
+
+#[test]
+fn prover_soundness_additive_init_merge_f16_pow_and_contracts_fixed_point() {
+    use crate::egraph::prove_equivalent;
+
+    let mut req = Capabilities::default();
+    req.insert(Capability::FieldWrite);
+
+    // 1. Overflowing additive integer loop (>256 trips) MUST wrap to full i32_range
+    //    under strict_wrapping (`derive_safety_facts`), never eliding `100 / (acc + 1)`.
+    let ovf_loop = validate(Module {
+        manifest: Manifest {
+            id: "sound.ovf_loop@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Int,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Int]),
+                },
+            }],
+            memories: vec![],
+            budget: 1_000_000,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(0)),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Int,
+                    op: Op::Loop {
+                        count: 300,
+                        bound: None,
+                        init: ValueId(0),
+                        until: None,
+                        body: Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(2),
+                                    ty: Type::Int,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(3),
+                                    ty: Type::Int,
+                                    op: Op::Const(Value::Int(10_000_000)),
+                                },
+                                Instruction {
+                                    id: ValueId(4),
+                                    ty: Type::Int,
+                                    op: Op::Binary(BinaryOp::Add, ValueId(2), ValueId(3)),
+                                },
+                            ],
+                            result: ValueId(4),
+                        },
+                    },
+                },
+                Instruction {
+                    id: ValueId(5),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(1)),
+                },
+                Instruction {
+                    id: ValueId(6),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Add, ValueId(1), ValueId(5)),
+                },
+                Instruction {
+                    id: ValueId(7),
+                    ty: Type::Int,
+                    op: Op::Const(Value::Int(100)),
+                },
+                Instruction {
+                    id: ValueId(8),
+                    ty: Type::Int,
+                    op: Op::Binary(BinaryOp::Div, ValueId(7), ValueId(6)),
+                },
+            ],
+            results: vec![ValueId(8)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let facts = derive_safety_facts(&ovf_loop);
+    assert!(
+        !facts.entry.safe_div_rem.contains(&ValueId(8)),
+        "overflowing additive int loop must NOT elide div check under strict_wrapping"
+    );
+
+    // 2. `prove_module` must catch div-zero inside `Mode::Reduce`'s `merge`, and
+    //    `prove_equivalent` must distinguish two Reduce kernels with different `merge`.
+    let make_reduce = |id: &str, merge_op: BinaryOp, div_zero_merge: bool| {
+        let mut merge_body = vec![
+            Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Arg(0),
+            },
+            Instruction {
+                id: ValueId(1),
+                ty: Type::Float,
+                op: Op::Arg(1),
+            },
+        ];
+        let res_id = if div_zero_merge {
+            merge_body.push(Instruction {
+                id: ValueId(2),
+                ty: Type::Float,
+                op: Op::Const(Value::Float(0.0)),
+            });
+            merge_body.push(Instruction {
+                id: ValueId(3),
+                ty: Type::Float,
+                op: Op::Binary(BinaryOp::Div, ValueId(0), ValueId(2)),
+            });
+            ValueId(3)
+        } else {
+            merge_body.push(Instruction {
+                id: ValueId(2),
+                ty: Type::Float,
+                op: Op::Binary(merge_op, ValueId(0), ValueId(1)),
+            });
+            ValueId(2)
+        };
+        let mut r = Capabilities::default();
+        r.insert(Capability::FieldRead);
+        r.insert(Capability::FieldWrite);
+        validate(Module {
+            manifest: Manifest {
+                id: id.parse::<KernelId>().unwrap(),
+                mode: Mode::Reduce,
+                requires: r,
+                inputs: vec![Port {
+                    name: "xs".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::encoded(vec![Scalar::Float], vec![Encoding::Unorm8]).unwrap(),
+                    },
+                }],
+                params: vec![],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: 1000,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Sample(0),
+                }],
+                results: vec![ValueId(0)],
+                bindings: vec![],
+            },
+            merge: Some(Function {
+                name: "merge".into(),
+                args: vec![Type::Float, Type::Float],
+                body: merge_body,
+                results: vec![res_id],
+                bindings: vec![],
+            }),
+            init: None,
+        })
+        .unwrap()
+    };
+
+    let red_add = make_reduce("sound.red_add@1", BinaryOp::Add, false);
+    let red_mul = make_reduce("sound.red_mul@1", BinaryOp::Mul, false);
+    let red_div0 = make_reduce("sound.red_div0@1", BinaryOp::Add, true);
+
+    let div0_cert = prove_module(
+        &red_div0,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(
+        !div0_cert.no_div_zero.is_proved() && !div0_cert.is_clean(),
+        "div-by-zero inside Reduce merge must fail no_div_zero & is_clean: {div0_cert:?}"
+    );
+    let eq = prove_equivalent(&red_add, &red_mul, SaturateLimits::default());
+    assert!(
+        !eq.verdict.is_proved(),
+        "Reduce kernels with different merge functions must NOT prove equivalent: {eq:?}"
+    );
+
+    // 3. `F16` inputs, negative-base `Pow`, and `FromBits` must NOT prove finite_output.
+    let mut r_rw = Capabilities::default();
+    r_rw.insert(Capability::FieldRead);
+    r_rw.insert(Capability::FieldWrite);
+    let f16_mod = validate(Module {
+        manifest: Manifest {
+            id: "sound.f16@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: r_rw,
+            inputs: vec![Port {
+                name: "src".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::encoded(vec![Scalar::Float], vec![Encoding::F16]).unwrap(),
+                },
+            }],
+            params: vec![],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Float]),
+                },
+            }],
+            memories: vec![],
+            budget: 1000,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Sample(0),
+            }],
+            results: vec![ValueId(0)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let f16_cert = prove_module(
+        &f16_mod,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(
+        !f16_cert.finite_output.is_proved(),
+        "F16 encoding preserves NaN/Inf and must not claim finite_output: {f16_cert:?}"
+    );
+
+    let pow_neg = validate(Module {
+        manifest: Manifest {
+            id: "sound.pow_neg@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Float]),
+                },
+            }],
+            memories: vec![],
+            budget: 1000,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(-1.0)),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(0.5)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Float,
+                    op: Op::Intrinsic(Intrinsic::Pow, vec![ValueId(0), ValueId(1)]),
+                },
+            ],
+            results: vec![ValueId(2)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let pow_cert = prove_module(
+        &pow_neg,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(
+        !pow_cert.finite_output.is_proved(),
+        "pow(-1.0, 0.5) yields NaN and must not claim finite_output: {pow_cert:?}"
+    );
+
+    // 4. Strict float `requires x > 0.0` MUST NOT prove `ensures result >= 1e-13`.
+    let eps_mod = validate(Module {
+        manifest: Manifest {
+            id: "sound.eps@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Float]),
+                },
+            }],
+            memories: vec![],
+            budget: 1000,
+        },
+        structs: vec![],
+        functions: vec![Function {
+            name: "id_pos".into(),
+            args: vec![Type::Float],
+            body: vec![Instruction {
+                id: ValueId(0),
+                ty: Type::Float,
+                op: Op::Arg(0),
+            }],
+            results: vec![ValueId(0)],
+            bindings: vec![],
+        }],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(1.0)),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Call(0, vec![ValueId(0)]),
+                },
+            ],
+            results: vec![ValueId(1)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let eps_specs = vec![FnContractSpec {
+        fn_index: 0,
+        name: "id_pos".into(),
+        arg_names: vec!["x".into()],
+        requires: vec!["x > 0.0".into()],
+        ensures: vec!["result >= 1e-13".into()],
+    }];
+    let eps_violations = verify_fn_contracts(
+        &eps_mod,
+        &ProofAssumptions::default(),
+        &eps_specs,
+        SaturateLimits::default(),
+    );
+    assert!(
+        !eps_violations.is_empty(),
+        "x > 0.0 must NOT prove result >= 1e-13 via fabricated epsilon"
+    );
+}
+

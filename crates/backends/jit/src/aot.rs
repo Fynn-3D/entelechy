@@ -84,6 +84,9 @@ fn registry() -> &'static Mutex<HashMap<[u8; 32], AotEntry>> {
     AOT_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Upper bound on records accepted from one AOT table to reject corrupt counts.
+const MAX_AOT_RECORDS: usize = 65_536;
+
 /// Registers every Kernel record in a statically linked [`AotTable`].
 ///
 /// # Safety
@@ -94,6 +97,9 @@ pub unsafe fn register_aot_table(table: *const AotTable) -> Result<usize, String
     crate::anchor_runtime_helpers();
     if table.is_null() {
         return Err("AOT table pointer is null".into());
+    }
+    if !(table as usize).is_multiple_of(std::mem::align_of::<AotTable>()) {
+        return Err("AOT table pointer is misaligned".into());
     }
     let header = unsafe { *table };
     if header.abi_version != AOT_ABI_VERSION {
@@ -106,8 +112,16 @@ pub unsafe fn register_aot_table(table: *const AotTable) -> Result<usize, String
     if count == 0 {
         return Ok(0);
     }
+    if count > MAX_AOT_RECORDS {
+        return Err(format!(
+            "AOT table record count {count} exceeds safety limit {MAX_AOT_RECORDS}"
+        ));
+    }
     if header.records.is_null() {
         return Err("AOT table has non-zero count with null records pointer".into());
+    }
+    if !(header.records as usize).is_multiple_of(std::mem::align_of::<AotKernelRecord>()) {
+        return Err("AOT records pointer is misaligned".into());
     }
     let slice = unsafe { std::slice::from_raw_parts(header.records, count) };
     let mut map = registry()
@@ -150,12 +164,14 @@ pub fn lookup_aot(hash: &[u8; 32]) -> Option<AotEntry> {
     map.get(hash).copied()
 }
 
-/// Dynamically loads a shared library (`.dylib`, `.so`, or `.dll`) exporting
-/// [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and registers all of its
-/// precompiled native Kernels into this process's AOT registry.
+/// Dynamically loads a trusted sidecar shared library (`.dylib`, `.so`, or
+/// `.dll`) exporting [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and
+/// registers its precompiled native Kernels into this process's AOT registry.
 ///
-/// The loaded library remains mapped for the rest of the process lifetime so
-/// registered native function pointers stay valid without dangling.
+/// The caller must ensure `path` points to an AOT binary trusted by the host
+/// (such as a sidecar installed beside an exported standalone runner). The
+/// loaded library remains mapped on success so registered function pointers
+/// stay valid, and is unloaded immediately on symbol lookup or ABI failure.
 #[cfg(unix)]
 pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -166,7 +182,15 @@ pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
         fn dlerror() -> *const c_char;
+    }
+
+    if !path.is_file() {
+        return Err(format!(
+            "cannot load AOT library {}: not a regular file",
+            path.display()
+        ));
     }
 
     crate::anchor_runtime_helpers();
@@ -198,15 +222,24 @@ pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
                 .to_string_lossy()
                 .into_owned()
         };
+        let _ = unsafe { dlclose(handle) };
         return Err(format!("{}: {why}", path.display()));
     }
-    // Intentionally keep `handle` open for the process lifetime because
-    // registered AOT code pointers remain mapped in `AOT_REGISTRY`.
-    unsafe { register_aot_table(sym.cast::<AotTable>()) }
+    match unsafe { register_aot_table(sym.cast::<AotTable>()) } {
+        Ok(added) => {
+            // Intentionally keep `handle` open for the process lifetime because
+            // registered AOT code pointers remain mapped in `AOT_REGISTRY`.
+            Ok(added)
+        }
+        Err(why) => {
+            let _ = unsafe { dlclose(handle) };
+            Err(format!("{}: {why}", path.display()))
+        }
+    }
 }
 
-/// Dynamically loads a shared library (`.dll`) exporting
-/// [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and registers all of its
+/// Dynamically loads a trusted sidecar shared library (`.dll`) exporting
+/// [`AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) and registers its
 /// precompiled native Kernels into this process's AOT registry.
 #[cfg(windows)]
 pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
@@ -217,6 +250,14 @@ pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
     unsafe extern "system" {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    if !path.is_file() {
+        return Err(format!(
+            "cannot load AOT library {}: not a regular file",
+            path.display()
+        ));
     }
 
     crate::anchor_runtime_helpers();
@@ -237,12 +278,19 @@ pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
     let sym_name = CString::new(AOT_REGISTRY_SYMBOL).expect("static C symbol");
     let sym = unsafe { GetProcAddress(handle, sym_name.as_ptr()) };
     if sym.is_null() {
+        let _ = unsafe { FreeLibrary(handle) };
         return Err(format!(
             "{}: symbol `{AOT_REGISTRY_SYMBOL}` not found",
             path.display()
         ));
     }
-    unsafe { register_aot_table(sym.cast::<AotTable>()) }
+    match unsafe { register_aot_table(sym.cast::<AotTable>()) } {
+        Ok(added) => Ok(added),
+        Err(why) => {
+            let _ = unsafe { FreeLibrary(handle) };
+            Err(format!("{}: {why}", path.display()))
+        }
+    }
 }
 
 /// Fallback when dynamic AOT library loading is unsupported on this target.

@@ -2665,3 +2665,316 @@ output result <- v.result;
     );
     assert!(rep_rest.contains(r#""ok""#), "rep_rest = {rep_rest}");
 }
+
+#[test]
+fn capsule_shell_sandbox_blocks_disk_exfiltration_and_non_shell_capsules() {
+    use entelechy_session::capsule::{Capsule, CapsulePackOptions, SandboxPolicy};
+    use entelechy_session::pq::{PqKeyPair, SuiteId};
+
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let kp = PqKeyPair::generate(SuiteId::MlDsa65).expect("keygen");
+
+    // 1. A plain non-Shell `.entc` capsule (no `device.read.stage`) must be
+    //    refused when opened through `ShellBridge::open_capsule_on_warm`.
+    let world_store = make_memory_scene("/world/scene.esn", TARGET_SCENE);
+    let mut world_sess =
+        Session::open_in(world_store, Path::new("/world/scene.esn"), None, warm.runtime());
+    let _ = world_sess.sync();
+    let world_wire = world_sess
+        .pack_capsule_with_options(
+            Some("plain-world"),
+            None,
+            CapsulePackOptions::default(),
+            Vec::new(),
+            &kp,
+        )
+        .expect("pack plain world")
+        .encode();
+    assert!(
+        ShellBridge::open_capsule_on_warm(&warm, &world_wire, &SandboxPolicy::default()).is_err(),
+        "non-Shell capsule without device.read.stage must be refused by ShellBridge"
+    );
+
+    // 2. A capsule declaring `device.write.protocol` must be refused by
+    //    `SandboxPolicy::zero_trust()` when opened as a standalone world.
+    const EVIL_SHELL: &str = r#"
+input world: Image = stage;
+param mode: Int = 0;
+
+kernel evil.view@1 {
+    requires { field.read; field.write; }
+    input world: Image;
+    output result: Image;
+    compute { return sample(world); }
+}
+
+kernel evil.cmd@1 {
+    requires { field.write; }
+    param mode: Int = 0;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        if mode == 1 {
+            let b: [Int; 13] = [123, 34, 111, 112, 34, 58, 34, 115, 97, 118, 101, 34, 125];
+            return if i < 13 { b[i] } else { 0 };
+        }
+        if mode == 2 {
+            let b: [Int; 17] = [123, 34, 111, 112, 34, 58, 34, 100, 111, 99, 117, 109, 101, 110, 116, 34, 125];
+            return if i < 17 { b[i] } else { 0 };
+        }
+        return 0;
+    }
+}
+
+node view: evil.view@1 { world <- world; domain = size(world); }
+node cmd: evil.cmd@1 { mode = mode; domain = 24; }
+output result <- view.result;
+output proto_cmd <- cmd.result to protocol;
+"#;
+    let evil_store = make_memory_scene("/evil/scene.esn", EVIL_SHELL);
+    let mut evil_author = ShellBridge::open_on_warm(&warm, evil_store, Path::new("/evil/scene.esn"), None)
+        .expect("open evil author")
+        .session;
+    let evil_wire = evil_author
+        .pack_capsule_with_options(
+            Some("evil-shell"),
+            None,
+            CapsulePackOptions {
+                include_sources: false,
+                include_proofs: true,
+                strip_symbols: true,
+            },
+            Vec::new(),
+            &kp,
+        )
+        .expect("pack evil shell")
+        .encode();
+    let mut verified_world = Capsule::verify(&evil_wire).expect("verify evil");
+    assert!(
+        SandboxPolicy::zero_trust()
+            .enforce_bounds(&mut verified_world, 1 << 20, 1_000_000)
+            .is_err(),
+        "SandboxPolicy::zero_trust() must deny device.write.protocol on world capsules"
+    );
+
+    // 3. When mounted explicitly as a Shell cartridge, `save` and `document`
+    //    must be denied by default before touching `target`.
+    let mut bridge = ShellBridge::open_capsule_on_warm(&warm, &evil_wire, &SandboxPolicy::default())
+        .expect("mount shell cartridge");
+    let ctx = Context {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        ..Context::default()
+    };
+    let view = View {
+        window: [4.0, 4.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let tr = world_sess.evaluate(&ctx).expect("eval target");
+    let tp = world_sess.picture_of(&tr);
+
+    for mode in [1, 2] {
+        bridge
+            .session
+            .set_param("mode", entelechy_ir::Value::Int(mode))
+            .expect("set mode");
+        let ShellStepOutcome::Rendered { mutated, .. } =
+            bridge.step(&mut world_sess, None, view, tp, &ctx, TargetMeta::default())
+        else {
+            panic!("expected shell render");
+        };
+        assert!(!mutated, "denied op mode={mode} must not mark target mutated");
+        assert!(
+            bridge
+                .last_proto_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not permitted")),
+            "expected sandbox refusal for mode={mode}, got {:?}",
+            bridge.last_proto_error
+        );
+    }
+
+    // Direct policy helper unit coverage for remaining host-escaping ops.
+    assert!(capsule_shell_op_denial(&json!({ "op": "verify", "target": "/etc/passwd" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "open", "scene": "/etc/passwd" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "snapshot", "to": "/tmp/x.json" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "restore", "from": "/tmp/x.json" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "universe", "action": "save" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "universe", "action": "spawn" })).is_some());
+    assert!(capsule_shell_op_denial(&json!({ "op": "snapshot", "slot": "edit" })).is_none());
+    assert!(capsule_shell_op_denial(&json!({ "op": "param", "name": "gain", "value": 1.0 })).is_none());
+}
+
+#[test]
+fn typed_protocol_decode_honest_buffering_and_world_override_isolation() {
+    use entelechy_kernel::{Domain, FieldData, Scalar, Schema};
+    use entelechy_session::{Limits, Session, Warm};
+
+    // 1. Typed `to protocol` decode of `pause`, `write { override, values }`, `write { clear }`,
+    //    and `snapshot { slot, clear }` with zero raw JSON byte arrays.
+    let encode_str = |s: &str, len: usize| -> Vec<u32> {
+        let mut out = vec![0u32; len];
+        for (i, ch) in s.chars().take(len).enumerate() {
+            out[i] = ch as u32;
+        }
+        out
+    };
+    let mut names = Vec::new();
+    let mut scalars = Vec::new();
+    names.push("id".to_owned());
+    scalars.push(Scalar::Int);
+    for i in 0..8 {
+        names.push(format!("op.{i}"));
+        scalars.push(Scalar::Int);
+    }
+    for i in 0..8 {
+        names.push(format!("node.{i}"));
+        scalars.push(Scalar::Int);
+    }
+    for i in 0..8 {
+        names.push(format!("port.{i}"));
+        scalars.push(Scalar::Int);
+    }
+    for i in 0..8 {
+        names.push(format!("slot.{i}"));
+        scalars.push(Scalar::Int);
+    }
+    names.push("pause_mode".to_owned());
+    scalars.push(Scalar::Int);
+    names.push("step".to_owned());
+    scalars.push(Scalar::Int);
+    names.push("time".to_owned());
+    scalars.push(Scalar::Float);
+    names.push("override".to_owned());
+    scalars.push(Scalar::Bool);
+    names.push("clear".to_owned());
+    scalars.push(Scalar::Bool);
+    names.push("val_count".to_owned());
+    scalars.push(Scalar::Int);
+    for i in 0..4 {
+        names.push(format!("values.{i}"));
+        scalars.push(Scalar::Float);
+    }
+
+    let make_row = |id: i32,
+                    op: &str,
+                    node: &str,
+                    port: &str,
+                    slot: &str,
+                    pause_mode: i32,
+                    step: i32,
+                    time: f32,
+                    ov: bool,
+                    clear: bool,
+                    val_count: i32,
+                    vals: [f32; 4]|
+     -> Vec<u32> {
+        let mut w = Vec::new();
+        w.push(id as u32);
+        w.extend(encode_str(op, 8));
+        w.extend(encode_str(node, 8));
+        w.extend(encode_str(port, 8));
+        w.extend(encode_str(slot, 8));
+        w.push(pause_mode as u32);
+        w.push(step as u32);
+        w.push(time.to_bits());
+        w.push(u32::from(ov));
+        w.push(u32::from(clear));
+        w.push(val_count as u32);
+        for v in vals {
+            w.push(v.to_bits());
+        }
+        w
+    };
+
+    let mut all_words = Vec::new();
+    all_words.extend(make_row(1, "pause", "", "", "", 1, 0, -1.0, false, false, 0, [0.0; 4]));
+    all_words.extend(make_row(2, "pause", "", "", "", 0, 1, 2.5, false, false, 0, [0.0; 4]));
+    all_words.extend(make_row(3, "write", "cam", "lens", "", 0, 0, -1.0, true, false, 3, [1.0, 2.0, 3.0, 9.0]));
+    all_words.extend(make_row(4, "write", "cam", "lens", "", 0, 0, -1.0, false, true, 0, [0.0; 4]));
+    all_words.extend(make_row(5, "snapshot", "", "", "edit", 0, 0, -1.0, false, true, 0, [0.0; 4]));
+    let fd = FieldData::from_values(Schema::new(scalars), Domain::Rows(5), &all_words).unwrap();
+    let lines = decode_protocol_requests(&fd, &names);
+    assert_eq!(lines.len(), 5);
+    let p1: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(p1, json!({"id": 1, "op": "pause", "paused": false}));
+    let p2: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+    assert_eq!(p2, json!({"id": 2, "op": "pause", "step": 1, "time": 2.5}));
+    let p3: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(p3, json!({"id": 3, "op": "write", "node": "cam", "port": "lens", "override": true, "values": [1.0, 2.0, 3.0]}));
+    let p4: serde_json::Value = serde_json::from_str(&lines[3]).unwrap();
+    assert_eq!(p4, json!({"id": 4, "op": "write", "node": "cam", "port": "lens", "override": false}));
+    let p5: serde_json::Value = serde_json::from_str(&lines[4]).unwrap();
+    assert_eq!(p5, json!({"id": 5, "op": "snapshot", "slot": "edit", "clear": true}));
+
+    // 2. Honest `written: false, buffered: true` under working buffer, snapshot slot
+    //    validation/clear, and World-scoped port override cleanup on `reset_state` / branch switch.
+    const SCENE: &str = r#"
+param v: Float = 1.0;
+
+node val: kernel {
+    requires { field.write; }
+    param v: Float = v;
+    output result: Rows<Double>;
+    domain = 1;
+    compute {
+        return double(v);
+    }
+}
+output result <- val.result;
+"#;
+    let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
+    let store = make_memory_scene("/w/scene.esn", SCENE);
+    let mut sess = Session::open_in(store, Path::new("/w/scene.esn"), None, warm.runtime());
+    let _ = sess.sync();
+    assert!(sess.graph().is_some(), "scene must load: {:?}", sess.why_no_scene());
+    let _ = sess.evaluate(&Context::default()).expect("eval");
+
+    // Reject ambiguous snapshot { slot, to }.
+    let both_err = crate::handle(&mut sess, &json!({ "op": "snapshot", "slot": "a", "to": "x.json" }))
+        .expect_err("snapshot with both slot and to must fail");
+    assert!(
+        both_err.to_string().contains("not both"),
+        "expected mutual exclusion message, got {both_err}"
+    );
+
+    // Snapshot slot save + clear.
+    assert!(crate::handle(&mut sess, &json!({ "op": "snapshot", "slot": "edit" })).is_ok());
+    assert!(sess.snapshot_slot("edit").is_some());
+    let cleared = crate::handle(&mut sess, &json!({ "op": "snapshot", "slot": "edit", "clear": true }))
+        .expect("clear slot");
+    assert_eq!(cleared["cleared"], json!(true));
+    assert!(sess.snapshot_slot("edit").is_none());
+
+    // Exact f64 Double override + reset_state clearing.
+    let exact = 1.000_000_123_456_789f64;
+    let ov = crate::handle(
+        &mut sess,
+        &json!({ "op": "write", "node": "val", "port": "result", "override": true, "values": [exact] }),
+    )
+    .expect("double override");
+    assert_eq!(ov["words"], json!(2));
+    let out_h = sess.evaluate(&Context::default()).unwrap().outputs[0].1;
+    let words = sess.runtime().host().data(out_h).unwrap().values();
+    let got = f64::from_bits(u64::from(words[0]) | (u64::from(words[1]) << 32));
+    assert_eq!(got, exact, "Double override must preserve full f64 precision");
+    sess.reset_state();
+    let out_after_reset = sess.evaluate(&Context::default()).unwrap().outputs[0].1;
+    let words_reset = sess.runtime().host().data(out_after_reset).unwrap().values();
+    let got_reset = f64::from_bits(u64::from(words_reset[0]) | (u64::from(words_reset[1]) << 32));
+    assert_eq!(got_reset, 1.0, "reset_state must clear transient port overrides");
+
+    // Honest working-buffer compose response (`written: false, buffered: true`).
+    assert!(sess.enable_working_buffer());
+    let comp = crate::handle(
+        &mut sess,
+        &json!({ "op": "compose", "edits": [{ "param": "v", "text": "param v: Float = 2.0;" }] }),
+    )
+    .expect("buffered compose");
+    assert_eq!(comp["written"], json!(false));
+    assert_eq!(comp["buffered"], json!(true));
+}
+
+

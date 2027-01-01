@@ -234,7 +234,7 @@ fn handle_inner(session: &mut Session, request: &Request) -> Result<Json, Json> 
         "document" => inspect::document(session, request),
         "history" => inspect::history(session, request),
         "help" => inspect::help(request),
-        "verify" => inspect::verify(request),
+        "verify" => inspect::verify(session, request),
         "compose" => create::compose(session, request),
         "trial" => trial::trial(session, request),
         "sync" => create::sync(session),

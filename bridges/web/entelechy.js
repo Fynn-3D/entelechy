@@ -293,6 +293,10 @@ class EntelechyInPage {
     this.turn = promising("entelechy_play_turn");
     this.play_frame = promising("entelechy_play_frame");
     this.shell_attach = promising("entelechy_shell_attach");
+    this.shell_attach_capsule =
+      typeof exports.entelechy_shell_attach_capsule === "function"
+        ? promising("entelechy_shell_attach_capsule")
+        : null;
     this.files = typeof exports.entelechy_files === "function" ? exports.entelechy_files() : 0;
     this.shellFiles = 0;
     this.shellAttached = false;
@@ -949,6 +953,38 @@ class EntelechyInPage {
         } catch {}
       }
       this.shellFiles = ownedStore;
+      this.shellAttached = true;
+      await this.loaded(options);
+    });
+  }
+
+  /// Mounts a signed Post-Quantum `.entc` World Capsule (`Uint8Array` or `ArrayBuffer`)
+  /// as a self-hosted Shell cartridge over the open session on the same Warm backend.
+  async attachShellCapsule(capsuleBytes, options = {}) {
+    return this.inTurn(async () => {
+      if (!this.session) throw new Error("no scene is open");
+      if (!this.shell_attach_capsule) {
+        throw new Error("this WebAssembly build lacks entelechy_shell_attach_capsule");
+      }
+      const bytes =
+        capsuleBytes instanceof Uint8Array
+          ? capsuleBytes
+          : new Uint8Array(capsuleBytes);
+      const status = await this.withBytes(bytes, (data, length) =>
+        this.shell_attach_capsule(this.session, data, length),
+      );
+      if (status < 0) {
+        throw new Error(
+          this.text(this.x.entelechy_error(this.session)) ||
+            "failed to attach shell capsule",
+        );
+      }
+      if (this.shellFiles) {
+        try {
+          this.x.entelechy_files_free(this.shellFiles);
+        } catch {}
+        this.shellFiles = 0;
+      }
       this.shellAttached = true;
       await this.loaded(options);
     });

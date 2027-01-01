@@ -1414,12 +1414,12 @@ fn build_bvh_pipelines(
     })
 }
 
-fn image_id(scope: &Scope<'_>, handle: Handle) -> Option<u64> {
+fn image_id(gpu: &WgpuBackend, scope: &Scope<'_>, handle: Handle) -> Option<u64> {
     scope
         .resident(handle)
         .ok()
         .flatten()
-        .and_then(|any| any.downcast_ref::<DeviceImage>())
+        .and_then(|any| gpu.resident_image(any))
         .map(|dev| dev.id)
 }
 
@@ -1523,6 +1523,7 @@ fn dispatch_clear_misses(
         .pop(gpu.wait, "")
         .map_err(|error| ExecutionError::Device(error.said()))?;
     let dev = Box::new(DeviceImage::new(
+        gpu.device_id,
         output_buffer,
         Some(gpu.spare().clone()),
         None,
@@ -1948,8 +1949,8 @@ fn trace_hw(
     let rays_buf = gpu.bind_input(scope, rays_h)?;
     let verts_buf = gpu.bind_input(scope, verts_h)?;
     let tris_buf = gpu.bind_input(scope, tris_h)?;
-    let verts_id = image_id(scope, verts_h).unwrap_or(0);
-    let tris_id = image_id(scope, tris_h).unwrap_or(0);
+    let verts_id = image_id(gpu, scope, verts_h).unwrap_or(0);
+    let tris_id = image_id(gpu, scope, tris_h).unwrap_or(0);
 
     // Phase 1: Resolve cache & any Host/GPU reads BEFORE allocating batch uniforms or
     // opening the shared command encoder.
@@ -2021,8 +2022,8 @@ fn trace_hw(
         }
         meshes_buf = gpu.bind_input(scope, mh)?;
         insts_buf = gpu.bind_input(scope, ih)?;
-        let meshes_id = image_id(scope, mh).unwrap_or(0);
-        let insts_id = image_id(scope, ih).unwrap_or(0);
+        let meshes_id = image_id(gpu, scope, mh).unwrap_or(0);
+        let insts_id = image_id(gpu, scope, ih).unwrap_or(0);
         let tlas_key = (verts_id, tris_id, meshes_id, insts_id);
         let cached = {
             let mut cache = gpu
@@ -2676,6 +2677,7 @@ fn trace_hw(
         temp_buffers,
     )?;
     let dev = Box::new(DeviceImage::new(
+        gpu.device_id,
         output_buffer,
         Some(gpu.spare().clone()),
         None,
@@ -2782,8 +2784,8 @@ fn trace_bvh(
     let rays_buf = gpu.bind_input(scope, rays_h)?;
     let verts_buf = gpu.bind_input(scope, verts_h)?;
     let tris_buf = gpu.bind_input(scope, tris_h)?;
-    let verts_id = image_id(scope, verts_h).unwrap_or(0);
-    let tris_id = image_id(scope, tris_h).unwrap_or(0);
+    let verts_id = image_id(gpu, scope, verts_h).unwrap_or(0);
+    let tris_id = image_id(gpu, scope, tris_h).unwrap_or(0);
 
     // Phase 1: Plan Full-GPU zero-readback LBVH builds for both single-mesh
     // (`native.trace@1`) and instanced multi-mesh + dynamic TLAS (`native.trace@2`).
@@ -2817,8 +2819,8 @@ fn trace_bvh(
         }
         let _ = gpu.bind_input(scope, mh)?;
         let insts_buf = gpu.bind_input(scope, ih)?;
-        let meshes_id = image_id(scope, mh).unwrap_or(0);
-        let insts_id = image_id(scope, ih).unwrap_or(0);
+        let meshes_id = image_id(gpu, scope, mh).unwrap_or(0);
+        let insts_id = image_id(gpu, scope, ih).unwrap_or(0);
         let mesh_key = (verts_id, tris_id, meshes_id);
         let cached_meshes = {
             let mut cache = gpu
@@ -3436,6 +3438,7 @@ fn trace_bvh(
         temp_buffers,
     )?;
     let dev = Box::new(DeviceImage::new(
+        gpu.device_id,
         output_buffer,
         Some(gpu.spare().clone()),
         None,

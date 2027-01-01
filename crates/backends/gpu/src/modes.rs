@@ -201,15 +201,7 @@ impl WgpuBackend {
             }
         }
         // What the last time wrote is what the run gives.
-        adopt_outputs(
-            scope,
-            module,
-            domain,
-            last,
-            Vec::new(),
-            Vec::new(),
-            Some(self.spare.clone()),
-        )
+        self.adopt_outputs(scope, module, domain, last, Vec::new(), Vec::new())
     }
 
     /// A hierarchical parallel prefix fold on the device: scans contiguous
@@ -688,11 +680,7 @@ impl WgpuBackend {
             | wgpu::BufferUsages::COPY_DST;
         let needed_bytes = (target_count * output_words * 4) as u64;
         let buffer = {
-            let image = scope
-                .resident(base_handle)
-                .ok()
-                .flatten()?
-                .downcast_ref::<DeviceImage>()?;
+            let image = self.resident_image(scope.resident(base_handle).ok().flatten()?)?;
             if image.compressed.is_some()
                 || image.holds.is_some()
                 || image.moved.load(std::sync::atomic::Ordering::Acquire)
@@ -712,7 +700,7 @@ impl WgpuBackend {
             .resident(base_handle)
             .ok()
             .flatten()
-            .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+            .and_then(|dev| self.resident_image(dev))
         {
             image
                 .moved

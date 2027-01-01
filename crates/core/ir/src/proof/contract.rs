@@ -82,144 +82,169 @@ pub fn verify_fn_contracts(
     if specs.is_empty() {
         return Vec::new();
     }
-    let mut violations = Vec::new();
     let mut by_fn: HashMap<usize, Vec<usize>> = HashMap::new();
     for (idx, spec) in specs.iter().enumerate() {
         by_fn.entry(spec.fn_index).or_default().push(idx);
     }
 
-    // 1. Verify each contracted function's `ensures` postconditions under its
-    //    `requires` assumptions, and observe any calls made inside its body.
-    let mut all_calls = Vec::new();
-    let mut verified_ensures: Vec<FnContractSpec> = Vec::new();
-    for (spec_index, spec) in specs.iter().enumerate() {
-        let Some(func) = module.functions.get(spec.fn_index) else {
-            continue;
-        };
-        let mut interp = IntervalInterp::new(module, assumptions)
-            .with_record_calls()
-            .with_verified_contracts(&verified_ensures);
-        let (arg_vals, rel) = seed_fn_args(&interp, func, spec);
-        let (results, arg_ids, oct) =
-            interp.eval_function_detailed(FnScope::Helper(spec.fn_index), func, &arg_vals, &rel);
-        // Calls inside contracted functions are verified under the caller's own
-        // `requires` assumptions.
-        all_calls.extend(interp.take_observed_calls());
+    // Iterate to a fixed point so no function's `ensures` is ever trusted while
+    // its own `requires` (or a transitive callee's) fails at a reachable call.
+    let mut revoked: BTreeSet<usize> = BTreeSet::new();
+    let max_rounds = specs.len().saturating_add(1);
+    let mut final_violations = Vec::new();
 
-        let Some(ret_abs) = results.first() else {
-            continue;
-        };
-        let ret_id = func.results.first().copied();
-        let before_violations = violations.len();
-        for (clause_index, clause_text) in spec.ensures.iter().enumerate() {
-            if let Err(reason) = check_postcondition(
-                module,
+    for _ in 0..max_rounds {
+        let mut violations = Vec::new();
+        let mut all_calls = Vec::new();
+        let mut verified_ensures: Vec<FnContractSpec> = Vec::new();
+
+        // 1. Verify each contracted function's `ensures` postconditions under its
+        //    `requires` assumptions, using only non-revoked callee `ensures`.
+        for (spec_index, spec) in specs.iter().enumerate() {
+            let Some(func) = module.functions.get(spec.fn_index) else {
+                continue;
+            };
+            let mut interp = IntervalInterp::new(module, assumptions)
+                .with_strict_wrapping()
+                .with_record_calls()
+                .with_verified_contracts(&verified_ensures);
+            let (arg_vals, rel) = seed_fn_args(&interp, func, spec);
+            let (results, arg_ids, oct) = interp.eval_function_detailed(
+                FnScope::Helper(spec.fn_index),
                 func,
-                spec,
-                &interp,
                 &arg_vals,
-                ret_abs,
-                &arg_ids,
-                ret_id,
-                &oct,
-                clause_text,
-                limits,
-            ) {
-                violations.push(ContractViolation {
-                    spec_index,
-                    fn_name: spec.name.clone(),
-                    clause: clause_text.clone(),
-                    kind: ContractViolationKind::Postcondition { clause_index },
-                    reason,
+                &rel,
+            );
+            all_calls.extend(interp.take_observed_calls());
+
+            let Some(ret_abs) = results.first() else {
+                continue;
+            };
+            let ret_id = func.results.first().copied();
+            let before_violations = violations.len();
+            for (clause_index, clause_text) in spec.ensures.iter().enumerate() {
+                if let Err(reason) = check_postcondition(
+                    module,
+                    func,
+                    spec,
+                    &interp,
+                    &arg_vals,
+                    ret_abs,
+                    &arg_ids,
+                    ret_id,
+                    &oct,
+                    clause_text,
+                    limits,
+                ) {
+                    violations.push(ContractViolation {
+                        spec_index,
+                        fn_name: spec.name.clone(),
+                        clause: clause_text.clone(),
+                        kind: ContractViolationKind::Postcondition { clause_index },
+                        reason,
+                    });
+                }
+            }
+            if violations.len() == before_violations
+                && !revoked.contains(&spec_index)
+                && !spec.ensures.is_empty()
+            {
+                verified_ensures.push(FnContractSpec {
+                    fn_index: spec.fn_index,
+                    name: spec.name.clone(),
+                    arg_names: spec.arg_names.clone(),
+                    requires: Vec::new(),
+                    ensures: spec.ensures.clone(),
                 });
             }
         }
-        if violations.len() == before_violations && !spec.ensures.is_empty() {
-            verified_ensures.push(FnContractSpec {
-                fn_index: spec.fn_index,
-                name: spec.name.clone(),
-                arg_names: spec.arg_names.clone(),
-                requires: Vec::new(),
-                ensures: spec.ensures.clone(),
-            });
-        }
-    }
 
-    // 2. Observe every reachable `Op::Call` from `entry`, `init`, and `merge`
-    //    with path-sensitive argument intervals and Octagon relations, using
-    //    verified callee `ensures` postconditions modularly at call boundaries.
-    let mut entry_interp = IntervalInterp::new(module, assumptions)
-        .with_record_calls()
-        .with_verified_contracts(&verified_ensures);
-    let _ = entry_interp.eval_function_in(
-        FnScope::Entry,
-        &module.entry,
-        &[],
-        &CallRelContext::default(),
-    );
-    if let Some(init) = &module.init {
-        let _ = entry_interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
-    }
-    if let Some(merge) = &module.merge {
-        let merge_args: Vec<_> = merge
-            .args
-            .iter()
-            .map(|&ty| entry_interp.abstract_of_type(ty, Interval::any_finite()))
-            .collect();
+        // 2. Observe every reachable `Op::Call` from `entry`, `init`, and `merge`
+        //    under `strict_wrapping` using only admitted non-revoked `ensures`.
+        let mut entry_interp = IntervalInterp::new(module, assumptions)
+            .with_strict_wrapping()
+            .with_record_calls()
+            .with_verified_contracts(&verified_ensures);
         let _ = entry_interp.eval_function_in(
-            FnScope::Merge,
-            merge,
-            &merge_args,
+            FnScope::Entry,
+            &module.entry,
+            &[],
             &CallRelContext::default(),
         );
-    }
-    all_calls.extend(entry_interp.take_observed_calls());
+        if let Some(init) = &module.init {
+            let _ =
+                entry_interp.eval_function_in(FnScope::Init, init, &[], &CallRelContext::default());
+        }
+        if let Some(merge) = &module.merge {
+            let merge_args: Vec<_> = merge
+                .args
+                .iter()
+                .map(|&ty| entry_interp.unconstrained_for_type(ty))
+                .collect();
+            let _ = entry_interp.eval_function_in(
+                FnScope::Merge,
+                merge,
+                &merge_args,
+                &CallRelContext::default(),
+            );
+        }
+        all_calls.extend(entry_interp.take_observed_calls());
 
-    // 3. Verify every observed call against the callee's `requires` clauses.
-    let mut seen: BTreeSet<(usize, ContractViolationKind)> = BTreeSet::new();
-    for call in &all_calls {
-        let Some(spec_indices) = by_fn.get(&call.callee) else {
-            continue;
-        };
-        let Some(callee_fn) = module.functions.get(call.callee) else {
-            continue;
-        };
-        let caller_fn = match call.caller {
-            FnScope::Helper(i) => Some(i),
-            FnScope::Entry | FnScope::Init | FnScope::Merge => None,
-        };
-        for &spec_index in spec_indices {
-            let spec = &specs[spec_index];
-            for (clause_index, clause_text) in spec.requires.iter().enumerate() {
-                if let Err(reason) = check_precondition(
-                    module,
-                    callee_fn,
-                    spec,
-                    &entry_interp,
-                    &call.args,
-                    &call.rel,
-                    clause_text,
-                ) {
-                    let kind = ContractViolationKind::PreconditionAtCall {
-                        caller_fn,
-                        call_site: call.call_site,
-                        clause_index,
-                    };
-                    if seen.insert((spec_index, kind.clone())) {
-                        violations.push(ContractViolation {
-                            spec_index,
-                            fn_name: spec.name.clone(),
-                            clause: clause_text.clone(),
-                            kind,
-                            reason,
-                        });
+        // 3. Verify every observed call against the callee's `requires` clauses.
+        let mut seen: BTreeSet<(usize, ContractViolationKind)> = BTreeSet::new();
+        let mut newly_revoked = false;
+        for call in &all_calls {
+            let Some(spec_indices) = by_fn.get(&call.callee) else {
+                continue;
+            };
+            let Some(callee_fn) = module.functions.get(call.callee) else {
+                continue;
+            };
+            let caller_fn = match call.caller {
+                FnScope::Helper(i) => Some(i),
+                FnScope::Entry | FnScope::Init | FnScope::Merge => None,
+            };
+            for &spec_index in spec_indices {
+                let spec = &specs[spec_index];
+                for (clause_index, clause_text) in spec.requires.iter().enumerate() {
+                    if let Err(reason) = check_precondition(
+                        module,
+                        callee_fn,
+                        spec,
+                        &entry_interp,
+                        &call.args,
+                        &call.rel,
+                        clause_text,
+                    ) {
+                        let kind = ContractViolationKind::PreconditionAtCall {
+                            caller_fn,
+                            call_site: call.call_site,
+                            clause_index,
+                        };
+                        if seen.insert((spec_index, kind.clone())) {
+                            if revoked.insert(spec_index) {
+                                newly_revoked = true;
+                            }
+                            violations.push(ContractViolation {
+                                spec_index,
+                                fn_name: spec.name.clone(),
+                                clause: clause_text.clone(),
+                                kind,
+                                reason,
+                            });
+                        }
                     }
                 }
             }
         }
+
+        final_violations = violations;
+        if !newly_revoked {
+            break;
+        }
     }
 
-    violations
+    final_violations
 }
 
 /// Tightens incoming abstract arguments and relational context with a
@@ -382,7 +407,6 @@ fn apply_requires_clause(
 fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
     let prev = slot.as_scalar();
     let is_int = matches!(ty, Type::Int | Type::Long);
-    let step = if is_int { 1.0 } else { 1.0e-12 };
     let next = match rel {
         RelOp::Ge => {
             let mut s =
@@ -394,12 +418,15 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
             s
         }
         RelOp::Gt => {
-            let lo = if is_int { c.floor() + step } else { c + step };
+            let lo = if is_int { c.floor() + 1.0 } else { c };
             let mut s =
                 AbsScalar::from_interval(prev.iv.intersect(Interval::range(lo, f64::INFINITY)));
             if c >= 0.0 || prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
+                if c > 0.0 {
+                    s.min_abs = s.min_abs.max(c);
+                }
             }
             s
         }
@@ -413,12 +440,15 @@ fn refine_arg_const(ty: Type, slot: &mut AbsVal, rel: RelOp, c: f64) {
             s
         }
         RelOp::Lt => {
-            let hi = if is_int { c.ceil() - step } else { c - step };
+            let hi = if is_int { c.ceil() - 1.0 } else { c };
             let mut s =
                 AbsScalar::from_interval(prev.iv.intersect(Interval::range(f64::NEG_INFINITY, hi)));
             if c <= 0.0 || prev.nonzero {
                 s.nonzero = true;
                 s.min_abs = s.min_abs.max(prev.min_abs);
+                if c < 0.0 {
+                    s.min_abs = s.min_abs.max(-c);
+                }
             }
             s
         }
@@ -615,6 +645,20 @@ fn proves_scalar_rel(ls: AbsScalar, rs: AbsScalar, rel: RelOp) -> bool {
             RelOp::Lt => diff.hi < 0.0,
         };
         if by_diff {
+            return true;
+        }
+    } else if !ls.iv.may_be_nan && !rs.iv.may_be_nan {
+        let (llo, lhi) = (ls.iv.eff_lo(), ls.iv.eff_hi());
+        let (rlo, rhi) = (rs.iv.eff_lo(), rs.iv.eff_hi());
+        let by_ends = match rel {
+            RelOp::Eq => llo == lhi && rlo == rhi && llo == rlo,
+            RelOp::Ne => llo > rhi || lhi < rlo,
+            RelOp::Ge => llo >= rhi,
+            RelOp::Gt => llo > rhi,
+            RelOp::Le => lhi <= rlo,
+            RelOp::Lt => lhi < rlo,
+        };
+        if by_ends {
             return true;
         }
     }

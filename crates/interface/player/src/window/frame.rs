@@ -38,7 +38,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             && let Some([_, _, vw, vh]) = self.hooks.shell_route().viewport
         {
             View {
-                window: [vw.max(1.0), vh.max(1.0)],
+                window: [vw.floor().max(1.0), vh.floor().max(1.0)],
                 ..full_view
             }
         } else {
@@ -416,11 +416,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                 match result {
                     Ok(Some(placement)) => {
                         self.last_present_error = None;
-                        self.last_size = (width, height);
+                        if !use_shell {
+                            self.last_size = (width, height);
+                        }
                         return (Some(placement), "presented on the device", false);
                     }
                     Ok(None) => {
-                        self.last_size = (width, height);
+                        if !use_shell {
+                            self.last_size = (width, height);
+                        }
                         return (None, "window not ready", false);
                     }
                     Err(error) => {
@@ -465,11 +469,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                 match result {
                     Ok(Some(placement)) => {
                         self.last_present_error = None;
-                        self.last_size = (w, h);
+                        if !use_shell {
+                            self.last_size = (w, h);
+                        }
                         return (Some(placement), "uploaded to device presenter", false);
                     }
                     Ok(None) => {
-                        self.last_size = (w, h);
+                        if !use_shell {
+                            self.last_size = (w, h);
+                        }
                         return (None, "window not ready", false);
                     }
                     Err(error) => {
@@ -495,7 +503,9 @@ impl<H: WindowHooks> WindowRunner<H> {
         };
         let downloaded = match downloaded_image {
             Some(image) => {
-                self.last_size = (image.width(), image.height());
+                if !use_shell {
+                    self.last_size = (image.width(), image.height());
+                }
                 self.last_frame = Some(image);
                 true
             }

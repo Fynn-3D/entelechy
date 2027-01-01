@@ -27,6 +27,33 @@ use super::{
 #[cfg(feature = "documents")]
 use super::{UniverseAdoptResult, UniverseSaveResult, UniverseSpawnRequest};
 
+#[cfg(feature = "documents")]
+fn validate_relative_doc_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("document path must not be empty".into());
+    }
+    if path.is_absolute() {
+        return Err(format!(
+            "document path `{}` must be relative to the scene directory",
+            path.display()
+        ));
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "document path `{}` may not traverse outside the scene directory",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     /// Spawns a verified Post-Quantum `.entc` World Capsule into its own
     /// read-only `Backing::Bundled` universe workspace sharing this `Session`'s
@@ -265,6 +292,24 @@ impl Session {
             .head_node
             .ok_or_else(|| "multiverse has no active HEAD".to_owned())?;
 
+        let parent_restricted = self.reads_restricted();
+        let parent_allowed_reads = self.allowed_read_dirs();
+        for (rel, _) in &req.documents {
+            validate_relative_doc_path(rel)?;
+        }
+        if parent_restricted {
+            if let Some(scene_path) = &req.scene {
+                self.allowed_read(scene_path)?;
+            }
+            if let Some(dir_path) = &req.dir {
+                if req.overlay {
+                    self.allowed_read(dir_path)?;
+                } else {
+                    self.allowed_write(&dir_path.join("scene.esn"))?;
+                }
+            }
+        }
+
         // Collect package search directories from the active session or env so
         // spawned universes can immediately `use` all standard `.entpkg` packages.
         let mut packages = match &self.world.backing {
@@ -337,21 +382,27 @@ impl Session {
 
         // Write optional sibling documents and root scene text into the new store.
         let home = root.parent().unwrap_or(Path::new("."));
+        let writes_to_disk = overlay.is_none();
         for (rel, text) in &req.documents {
-            let target = if rel.is_absolute() {
-                rel.clone()
-            } else {
-                home.join(rel)
-            };
+            let target = home.join(rel);
+            if writes_to_disk && parent_restricted {
+                self.allowed_write(&target)?;
+            }
             store
                 .write(&target, text.as_bytes())
                 .map_err(|e| format!("{}: {e}", target.display()))?;
         }
         if let Some(scene_text) = &req.text {
+            if writes_to_disk && parent_restricted {
+                self.allowed_write(&root)?;
+            }
             store
                 .write(&root, scene_text.as_bytes())
                 .map_err(|e| format!("{}: {e}", root.display()))?;
         } else if store.kind(&root).is_none() {
+            if writes_to_disk && parent_restricted {
+                self.allowed_write(&root)?;
+            }
             const BLANK_UNIVERSE_SCENE: &str = "\
 node void: kernel {\n\
     requires { field.write; }\n\
@@ -366,6 +417,14 @@ output result <- void.result;\n";
         }
 
         let new_backing = Self::make_docs_backing(store, &root, None);
+        if parent_restricted {
+            let docs = new_backing.docs();
+            let mut reads = entelechy_documents::reads::lock(&docs.reads);
+            let _ = reads.restrict();
+            for allowed in &parent_allowed_reads {
+                let _ = reads.allow(docs.scene.store().as_ref(), allowed);
+            }
+        }
         let mut ws_key = req.name.clone();
         if self.multiverse.workspaces.contains_key(&ws_key) {
             let mut n = 2usize;
@@ -599,9 +658,9 @@ output result <- void.result;\n";
                 .clone()
                 .ok_or_else(|| "detached HEAD: specify `target` branch to save".to_owned())?,
         };
-        self.with_universe(&branch, false, |session| {
+        let (dest_dir, to_write) = self.with_universe(&branch, false, |session| {
             let Backing::Documents(docs) = &session.world.backing else {
-                return Err("cannot save documents from a bundled session".into());
+                return Err("cannot save documents from a bundled session".to_owned());
             };
             let root = docs.scene.root().to_path_buf();
             let base_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -648,21 +707,31 @@ output result <- void.result;\n";
                     }
                 }
             }
+            Ok((dest_dir, to_write))
+        })??;
 
-            let disk = entelechy_documents::store::Disk::default();
-            let mut written = Vec::with_capacity(to_write.len());
-            for (rel, text) in &to_write {
-                let out_path = dest_dir.join(rel);
-                disk.write(&out_path, text.as_bytes())
-                    .map_err(|e| format!("{}: {e}", out_path.display()))?;
-                written.push(rel.clone());
-            }
-            Ok(UniverseSaveResult {
-                branch: branch.clone(),
-                directory: dest_dir,
-                written,
-            })
-        })?
+        // Validate every relative path and check host write authority BEFORE
+        // creating or overwriting any file on disk.
+        let mut resolved_targets = Vec::with_capacity(to_write.len());
+        for (rel, text) in &to_write {
+            validate_relative_doc_path(Path::new(rel))?;
+            let out_path = dest_dir.join(rel);
+            let checked = self.allowed_write(&out_path)?;
+            resolved_targets.push((rel.clone(), checked, text.as_bytes()));
+        }
+
+        let disk = entelechy_documents::store::Disk::default();
+        let mut written = Vec::with_capacity(resolved_targets.len());
+        for (rel, out_path, bytes) in resolved_targets {
+            disk.write(&out_path, bytes)
+                .map_err(|e| format!("{}: {e}", out_path.display()))?;
+            written.push(rel);
+        }
+        Ok(UniverseSaveResult {
+            branch,
+            directory: dest_dir,
+            written,
+        })
     }
 
     /// Copies `.ent` Kernels, subgraphs, or scene-local data assets (`.csv`,

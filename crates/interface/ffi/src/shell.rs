@@ -340,6 +340,7 @@ pub unsafe extern "C" fn entelechy_shell_attach(
             Err(why) => return s.fail(why),
         };
         let mut play = Play::new(clock);
+        play.set_standalone(true);
         play.wake();
         s.shell = Some(ShellHost {
             bridge,
@@ -400,6 +401,7 @@ pub unsafe extern "C" fn entelechy_shell_attach_capsule(
             Err(why) => return s.fail(why),
         };
         let mut play = Play::new(clock);
+        play.set_standalone(true);
         play.wake();
         s.shell = Some(ShellHost {
             bridge,

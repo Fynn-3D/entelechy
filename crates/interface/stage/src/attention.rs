@@ -1419,7 +1419,7 @@ mod tests {
 
         let m1 = att.push_human_mention(
             "@gemini",
-            "把火焰边缘调柔和一点",
+            "soften the flame edges slightly",
             att.selected_node().map(str::to_owned),
             None,
             Some("main".into()),
@@ -1440,19 +1440,19 @@ mod tests {
                 Some(1),
                 Some(MentionStatus::Working),
                 Some("gemini"),
-                Some("正在查阅 kernels/fire8.ent..."),
+                Some("inspecting kernels/fire8.ent..."),
                 None,
                 3.0,
             )
             .expect("working status accepted");
         let u = updated.unwrap();
         assert_eq!(u.status, MentionStatus::Working);
-        assert_eq!(u.progress.as_deref(), Some("正在查阅 kernels/fire8.ent..."));
+        assert_eq!(u.progress.as_deref(), Some("inspecting kernels/fire8.ent..."));
         assert!(reply.is_none());
         assert_eq!(att.online_agents(3.0)[0].active_intent, Some(1));
         assert_eq!(
             att.online_agents(3.0)[0].progress.as_deref(),
-            Some("正在查阅 kernels/fire8.ent...")
+            Some("inspecting kernels/fire8.ent...")
         );
         assert!(!att.has_pending_mention_for(Some("gemini"), 0));
 
@@ -1462,7 +1462,7 @@ mod tests {
                 None,
                 Some("gemini"),
                 None,
-                Some("已柔化火焰外缘并保持 0.1ms 帧耗"),
+                Some("softened outer flame edge while keeping 0.1ms frame time"),
                 4.0,
             )
             .expect("reply accepted");
@@ -1480,7 +1480,7 @@ mod tests {
 
         // Cancelling an in-flight mention clears active progress, emits an event,
         // and drops late stale progress/reply packets for that cancelled id.
-        let m3 = att.push_human_mention("@gemini", "错误指令", None, None, None, 5.0);
+        let m3 = att.push_human_mention("@gemini", "erroneous instruction", None, None, None, 5.0);
         assert_eq!(m3.id, 3);
         att.update_mention(
             Some(3),

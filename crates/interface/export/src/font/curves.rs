@@ -245,8 +245,9 @@ pub fn curved(run: &[(i32, i32)]) -> Vec<Point> {
 mod tests {
     use super::*;
 
-    /// A 撇's outline whose start is mitred against a level stroke's end
-    /// (又's): its sides run on as curves up to the mitre, not as chords.
+    /// A falling-left stroke (U+4E3F) outline whose start is mitred against a
+    /// horizontal stroke's end (as in CJK glyph U+53C8): its sides run on as
+    /// curves up to the mitre, not as chords.
     #[test]
     fn a_curve_beside_a_mitre_stays_a_curve() {
         let run = [

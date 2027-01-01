@@ -147,8 +147,8 @@ binding and the check share.
 
 **Where.** `Graph::read_through` ([graph](../crates/core/graph/src/lib.rs)),
 `type_fault` ([bind](../crates/core/graph/src/evaluate/bind.rs)); held by
-[the unread tests](../crates/interface/session/tests/unread.rs) and
-[the binding tests](../crates/interface/session/tests/binds.rs).
+[the unread tests](../crates/interface/session/tests/integration/unread.rs) and
+[the binding tests](../crates/interface/session/tests/integration/binds.rs).
 
 ## A node may sleep by what a row says
 
@@ -173,9 +173,9 @@ a sleeper reads; the frame a row turns pays one frame's lag.
 **Where.** `Graph::read_awake` ([graph](../crates/core/graph/src/lib.rs)),
 `Evaluator::asleep` ([evaluate](../crates/core/graph/src/evaluate/mod.rs));
 held by `a_node_asleep_is_not_run_nor_what_only_it_reads_and_its_readers_take_its_last`
-([composition](../crates/interface/session/tests/composition.rs)) and
+([composition](../crates/interface/session/tests/integration/composition.rs)) and
 `a_placements_awake_holds_for_every_node_it_places_beside_their_own`
-([placed](../crates/interface/session/tests/placed.rs)).
+([placed](../crates/interface/session/tests/integration/placed.rs)).
 
 ## The language grows only by the owner's word
 
@@ -325,8 +325,8 @@ legitimate code.
 hold behavior, not ownership. A guard per broken rule is few and
 precise; a guard per rule is patterns readers learn to silence.
 
-**Where.** [`owners.rs`](../crates/interface/entelechy/tests/owners.rs)
-and [`layers.rs`](../crates/interface/entelechy/tests/layers.rs).
+**Where.** [`owners.rs`](../crates/interface/entelechy/tests/cli/owners.rs)
+and [`layers.rs`](../crates/interface/entelechy/tests/cli/layers.rs).
 
 ## A Kernel's effects are data the Host carries out after a commit
 
@@ -343,7 +343,7 @@ can undo it. The allowance is the person's, never claimed by a Kernel or
 an agent.
 
 **Where.** [`writes.rs`](../crates/interface/documents/src/writes.rs);
-held by [the write tests](../crates/interface/session/tests/writes.rs).
+held by [the write tests](../crates/interface/session/tests/integration/writes.rs).
 
 ## A world may write its own laws
 
@@ -363,7 +363,7 @@ author's law is.
 
 **Where.** `Origin::Output` in the [history](../crates/interface/documents/src/history.rs),
 `Kept` in the [store](../crates/interface/documents/src/store.rs); held by
-[the genesis tests](../crates/interface/session/tests/genesis.rs) and
+[the genesis tests](../crates/interface/session/tests/integration/genesis.rs) and
 [the genesis example](../examples/genesis/README.md).
 
 ## What a served scene reaches is what the person running it gave
@@ -382,7 +382,7 @@ person visits can reach a socket on their machine.
 **Where.** The session's [inputs](../crates/interface/documents/src/inputs/mod.rs)
 and [writes](../crates/interface/documents/src/writes.rs), the protocol's
 [transport](../crates/interface/protocol/src/transport.rs); held by
-[the protocol tests](../crates/interface/entelechy/tests/protocol.rs).
+[the protocol tests](../crates/interface/entelechy/tests/cli/protocol.rs).
 
 ## What a scene reads of the Host's world is an input or a node
 
@@ -633,9 +633,9 @@ never to fail on.
 the GPU's [`declines`](../crates/backends/gpu/src/lib.rs),
 [`size.rs`](../crates/core/ir/src/size.rs); held by
 [`placement.rs`](../crates/core/kernel/tests/placement.rs),
-[`routing.rs`](../crates/interface/session/tests/routing.rs),
-[the unbuilt test](../crates/interface/session/tests/unbuilt.rs) and
-[the large test](../crates/interface/session/tests/large.rs).
+[`routing.rs`](../crates/interface/session/tests/integration/routing.rs),
+[the unbuilt test](../crates/interface/session/tests/integration/unbuilt.rs) and
+[the large test](../crates/interface/session/tests/integration/large.rs).
 
 ## A change prepares off the frames; nothing invalid publishes
 
@@ -887,7 +887,7 @@ composes Entelechy's existing Multiverse Runtime and Adjoint engine directly:
 [constraint solver](../crates/core/graph/src/constraint.rs),
 two-stage Multiverse × Adjoint orchestration in
 [session solve](../crates/interface/session/src/session/solve.rs),
-zero-copy CoW helpers in [multiverse](../crates/interface/session/src/multiverse.rs),
+zero-copy CoW helpers in [multiverse](../crates/interface/session/src/multiverse/mod.rs),
 and protocol wiring in [protocol solve](../crates/interface/protocol/src/solve.rs).
 
 ## Temporary browser WebGPU workarounds

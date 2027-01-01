@@ -665,13 +665,13 @@ fn check_eligible(
                             meta.has_trap = true;
                         }
                     }
-                    BinaryOp::Equal | BinaryOp::NotEqual => {
-                        if !ta.is_float_kind() && !ta.is_int_kind() && ta != Type::Bool {
-                            return Err((
-                                "simd_struct_eq",
-                                "mixed-type equality uses scalar path".into(),
-                            ));
-                        }
+                    BinaryOp::Equal | BinaryOp::NotEqual
+                        if !ta.is_float_kind() && !ta.is_int_kind() && ta != Type::Bool =>
+                    {
+                        return Err((
+                            "simd_struct_eq",
+                            "mixed-type equality uses scalar path".into(),
+                        ));
                     }
                     _ => {}
                 }
@@ -1069,12 +1069,10 @@ fn block_uses_own_index(body: &[Instruction]) -> bool {
             }
             Op::Match {
                 arms, otherwise, ..
-            } => {
-                if arms.iter().any(|(_, arm)| block_uses_own_index(&arm.body))
-                    || block_uses_own_index(&otherwise.body)
-                {
-                    return true;
-                }
+            } if arms.iter().any(|(_, arm)| block_uses_own_index(&arm.body))
+                || block_uses_own_index(&otherwise.body) =>
+            {
+                return true;
             }
             _ => {}
         }

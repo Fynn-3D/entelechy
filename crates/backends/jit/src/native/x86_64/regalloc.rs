@@ -27,7 +27,7 @@ use crate::native::analysis::{
 };
 
 /// Where one SSA scalar lane lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Loc {
     /// Physical general-purpose register (`r32` for `I32`, `r64` for `I64`).
     Gpr(Reg),
@@ -951,7 +951,7 @@ pub(crate) fn allocate(
                 .collect();
             continue;
         }
-        if stack_only[id] {
+        if stack_only[id] || lanes.len() > 16 {
             let base = if let Some(&off) = array_slots.get(&(id as u32)) {
                 off
             } else {
@@ -1393,14 +1393,30 @@ pub(crate) fn store_fpr(asm: &mut Asm, dst: Loc, src: Xmm, lane: Lane) {
 /// and `read_fpr`'s `XMM14`).
 pub(crate) fn emit_parallel_moves(asm: &mut Asm, moves: &[(Loc, Loc, Lane)]) {
     debug_assert!(
-        moves
-            .iter()
-            .enumerate()
-            .all(|(i, (d, _, _))| { moves[i + 1..].iter().all(|(other_d, _, _)| other_d != d) }),
+        {
+            let mut seen = HashSet::with_capacity(moves.len());
+            moves.iter().all(|(d, _, _)| seen.insert(*d))
+        },
         "parallel move list contains duplicate destination: {moves:?}"
     );
     let mut pending: Vec<(Loc, Loc, Lane)> =
         moves.iter().copied().filter(|(d, s, _)| d != s).collect();
+
+    if pending.len() > 32 {
+        let dsts: HashSet<Loc> = pending.iter().map(|(d, _, _)| *d).collect();
+        if pending.iter().all(|(_, s, _)| !dsts.contains(s)) {
+            for (d, s, lane) in pending {
+                if lane.is_float() {
+                    let vr = read_fpr(asm, s, lane, Xmm::XMM14);
+                    store_fpr(asm, d, vr, lane);
+                } else {
+                    let gr = read_gpr(asm, s, lane, Reg::R11);
+                    store_gpr(asm, d, gr, lane);
+                }
+            }
+            return;
+        }
+    }
 
     while !pending.is_empty() {
         if let Some(pos) = pending

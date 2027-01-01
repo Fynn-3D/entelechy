@@ -238,6 +238,7 @@ impl Session {
         );
         match restored {
             Ok(report) => {
+                self.clear_port_overrides();
                 let docs = self.world.backing.docs_mut();
                 docs.compose_draft = None;
                 for id in &published {

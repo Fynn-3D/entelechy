@@ -848,7 +848,7 @@ impl WgpuBackend {
                 let is_dynamic_plain = |index: usize| -> bool {
                     let handle = invocation.inputs[index];
                     scope.resident(handle).ok().flatten().is_some_and(|dev| {
-                        dev.downcast_ref::<DeviceImage>().is_some_and(|img| {
+                        self.resident_image(dev).is_some_and(|img| {
                             img.holds.is_none()
                                 && img.compressed.is_none()
                                 && img.created_eval == now

@@ -126,6 +126,7 @@ pub(super) fn extract_additive_loop_bounds(
     init: &AbsVal,
     body_env: &HashMap<ValueId, AbsVal>,
     structs: &[StructDef],
+    strict_wrapping: bool,
 ) -> Option<AbsVal> {
     let mut ctx = AdditiveCtx {
         body_env,
@@ -149,6 +150,7 @@ pub(super) fn extract_additive_loop_bounds(
         init,
         &ctx,
         structs,
+        strict_wrapping,
         &mut any_additive,
     );
     if any_additive { Some(out) } else { None }
@@ -360,6 +362,7 @@ fn build_additive_tree(
     init: &AbsVal,
     ctx: &AdditiveCtx<'_>,
     structs: &[StructDef],
+    strict_wrapping: bool,
     any_additive: &mut bool,
 ) -> AbsVal {
     match (ty, init) {
@@ -378,6 +381,7 @@ fn build_additive_tree(
                     init_p,
                     ctx,
                     structs,
+                    strict_wrapping,
                     any_additive,
                 ));
                 path.pop();
@@ -399,6 +403,7 @@ fn build_additive_tree(
                         init_p,
                         ctx,
                         structs,
+                        strict_wrapping,
                         any_additive,
                     ));
                     path.pop();
@@ -431,8 +436,24 @@ fn build_additive_tree(
                     may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
                 };
                 let iv = match ty {
-                    Type::Int => raw.clamp_i32(),
-                    Type::Long => raw.clamp_i64(),
+                    Type::Int => {
+                        if strict_wrapping
+                            && (raw.lo < f64::from(i32::MIN) || raw.hi > f64::from(i32::MAX))
+                        {
+                            Interval::i32_range()
+                        } else {
+                            raw.clamp_i32()
+                        }
+                    }
+                    Type::Long => {
+                        if strict_wrapping
+                            && (raw.lo < i64::MIN as f64 || raw.hi > i64::MAX as f64)
+                        {
+                            Interval::i64_range()
+                        } else {
+                            raw.clamp_i64()
+                        }
+                    }
                     _ => raw,
                 };
                 *any_additive = true;

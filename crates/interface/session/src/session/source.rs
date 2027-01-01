@@ -647,19 +647,49 @@ impl Session {
             .check(text, &readable, &granted)
     }
 
+    /// Whether this session restricts reads to allowed directories (always true
+    /// for bundled/capsule sessions and any served session after `restrict_reads`).
+    pub fn reads_restricted(&self) -> bool {
+        let Some(docs) = self.world.backing.try_docs() else {
+            return true;
+        };
+        entelechy_documents::reads::lock(&docs.reads).is_restricted()
+    }
+
+    /// Resolved directories explicitly allowed via [`Session::allow_reads`].
+    pub(crate) fn allowed_read_dirs(&self) -> Vec<PathBuf> {
+        let Some(docs) = self.world.backing.try_docs() else {
+            return Vec::new();
+        };
+        entelechy_documents::reads::lock(&docs.reads)
+            .allowed_dirs()
+            .to_vec()
+    }
+
     /// Whether `path` may be read on the session's behalf: anywhere,
     /// unless reads are restricted ([`Session::restrict_reads`]), and then
     /// where the scene's documents are or use, in a package directory, or
-    /// where allowed.
+    /// where allowed. Bundled/capsule sessions refuse arbitrary host reads.
     pub fn allowed_read(&self, path: &Path) -> Result<(), String> {
-        entelechy_documents::reads::lock(&self.world.backing.docs().reads).check(self.store(), path)
+        let Some(docs) = self.world.backing.try_docs() else {
+            return Err(format!(
+                "cannot read {}: bundled/capsule session has no host filesystem read authority",
+                path.display()
+            ));
+        };
+        entelechy_documents::reads::lock(&docs.reads).check(self.store(), path)
     }
 
     /// Where a write to `path` lands, if inside an allowed directory
     /// ([`Session::allow_writes`]). Callers acting for an agent ask this
-    /// before every write.
+    /// before every write. Bundled/capsule sessions refuse arbitrary host writes.
     pub fn allowed_write(&self, path: &Path) -> Result<PathBuf, String> {
-        let docs = self.world.backing.docs();
+        let Some(docs) = self.world.backing.try_docs() else {
+            return Err(format!(
+                "cannot write {}: bundled/capsule session has no host filesystem write authority",
+                path.display()
+            ));
+        };
         docs.writes.place(docs.scene.store().as_ref(), path)
     }
 

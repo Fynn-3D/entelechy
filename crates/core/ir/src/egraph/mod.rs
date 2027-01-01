@@ -345,6 +345,37 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
         }
     }
 
+    if a.manifest.memories != b.manifest.memories {
+        let v = ProofVerdict::Disproved {
+            reason: "memory declarations differ".into(),
+        };
+        return EquivalenceResult {
+            verdict: v,
+            alpha_identical: false,
+            per_output: Vec::new(),
+        };
+    }
+    if a.init.is_some() != b.init.is_some() {
+        let v = ProofVerdict::Disproved {
+            reason: "scan `init` presence differs".into(),
+        };
+        return EquivalenceResult {
+            verdict: v,
+            alpha_identical: false,
+            per_output: Vec::new(),
+        };
+    }
+    if a.merge.is_some() != b.merge.is_some() {
+        let v = ProofVerdict::Disproved {
+            reason: "reduce `merge` presence differs".into(),
+        };
+        return EquivalenceResult {
+            verdict: v,
+            alpha_identical: false,
+            per_output: Vec::new(),
+        };
+    }
+
     // Optimize (inline short helpers + fold constants) before lifting both into
     // one shared E-Graph so helper-factored vs inlined expressions match cleanly.
     let ma = crate::optimize((**a).clone());
@@ -373,12 +404,114 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
         Some(&mut shared_opaques),
     );
 
+    let mut next_opaque = lifted_b.next_opaque;
+    let init_pairs: Vec<(Id, Id)> = if let (Some(ia), Some(ib)) = (&ma.init, &mb.init) {
+        let la = lift_function_with_opaques(
+            &mut eg,
+            ia,
+            &ma.structs,
+            &ma.functions,
+            &ma.manifest.inputs,
+            None,
+            next_opaque,
+            Some(&mut shared_opaques),
+        );
+        let lb = lift_function_with_opaques(
+            &mut eg,
+            ib,
+            &mb.structs,
+            &mb.functions,
+            &mb.manifest.inputs,
+            None,
+            la.next_opaque,
+            Some(&mut shared_opaques),
+        );
+        next_opaque = lb.next_opaque;
+        if la.results.len() != lb.results.len() {
+            return EquivalenceResult {
+                verdict: ProofVerdict::Disproved {
+                    reason: format!(
+                        "init result counts differ: {} vs {}",
+                        la.results.len(),
+                        lb.results.len()
+                    ),
+                },
+                alpha_identical: false,
+                per_output: Vec::new(),
+            };
+        }
+        la.results.into_iter().zip(lb.results).collect()
+    } else {
+        Vec::new()
+    };
+
+    let merge_pairs: Vec<(Id, Id)> =
+        if let (Some(fa), Some(fb)) = (&ma.merge, &mb.merge) {
+            if fa.args.len() != fb.args.len() {
+                return EquivalenceResult {
+                    verdict: ProofVerdict::Disproved {
+                        reason: format!(
+                            "merge arg counts differ: {} vs {}",
+                            fa.args.len(),
+                            fb.args.len()
+                        ),
+                    },
+                    alpha_identical: false,
+                    per_output: Vec::new(),
+                };
+            }
+            let sym_args: Vec<Id> = fa
+                .args
+                .iter()
+                .enumerate()
+                .map(|(i, &ty)| eg.add(ty, ENode::Arg(i as u32)))
+                .collect();
+            let la = lift_function_with_opaques(
+                &mut eg,
+                fa,
+                &ma.structs,
+                &ma.functions,
+                &ma.manifest.inputs,
+                Some(&sym_args),
+                next_opaque,
+                Some(&mut shared_opaques),
+            );
+            let lb = lift_function_with_opaques(
+                &mut eg,
+                fb,
+                &mb.structs,
+                &mb.functions,
+                &mb.manifest.inputs,
+                Some(&sym_args),
+                la.next_opaque,
+                Some(&mut shared_opaques),
+            );
+            if la.results.len() != lb.results.len() {
+                return EquivalenceResult {
+                    verdict: ProofVerdict::Disproved {
+                        reason: format!(
+                            "merge result counts differ: {} vs {}",
+                            la.results.len(),
+                            lb.results.len()
+                        ),
+                    },
+                    alpha_identical: false,
+                    per_output: Vec::new(),
+                };
+            }
+            la.results.into_iter().zip(lb.results).collect()
+        } else {
+            Vec::new()
+        };
+
     let report = saturate_until(&mut eg, RewriteMode::Algebraic, limits, |g| {
         lifted_a
             .results
             .iter()
             .zip(&lifted_b.results)
             .all(|(&ra, &rb)| g.equiv(ra, rb))
+            && init_pairs.iter().all(|&(ra, rb)| g.equiv(ra, rb))
+            && merge_pairs.iter().all(|&(ra, rb)| g.equiv(ra, rb))
     });
 
     let mut per_output = Vec::with_capacity(lifted_a.results.len());
@@ -412,6 +545,46 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
                 first_failure = Some(verdict.clone());
             }
             per_output.push(verdict);
+        }
+    }
+
+    for (idx, &(ra, rb)) in init_pairs.iter().enumerate() {
+        if !eg.equiv(ra, rb) {
+            all_proved = false;
+            if first_failure.is_none() {
+                let verdict = match probe_disagreement(&eg, &ma.structs, &mb.structs, ra, rb, &[]) {
+                    Some(reason) => ProofVerdict::Disproved {
+                        reason: format!("init {idx}: {reason}"),
+                    },
+                    None => ProofVerdict::Unknown {
+                        reason: format!(
+                            "init {idx} did not unify within {} iterations ({} e-classes)",
+                            report.iterations, report.eclasses
+                        ),
+                    },
+                };
+                first_failure = Some(verdict);
+            }
+        }
+    }
+
+    for (idx, &(ra, rb)) in merge_pairs.iter().enumerate() {
+        if !eg.equiv(ra, rb) {
+            all_proved = false;
+            if first_failure.is_none() {
+                let verdict = match probe_disagreement(&eg, &ma.structs, &mb.structs, ra, rb, &[]) {
+                    Some(reason) => ProofVerdict::Disproved {
+                        reason: format!("merge {idx}: {reason}"),
+                    },
+                    None => ProofVerdict::Unknown {
+                        reason: format!(
+                            "merge {idx} did not unify within {} iterations ({} e-classes)",
+                            report.iterations, report.eclasses
+                        ),
+                    },
+                };
+                first_failure = Some(verdict);
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 //! `sqrt(N)` checkpointing), `IVec4` fixed-point `Op::Emit` scatter, and the
 //! real 289-weight `examples/neural-live` Fourier MLP (`neural_live.loss@1`).
 
-#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#![cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 
 use entelechy_abi::{
     Capabilities, Capability, Context, Domain, FieldData, Host, Invocation, Scalar, Schema, Scope,
@@ -13,7 +13,14 @@ use entelechy_compiler::compile;
 use entelechy_cpu::CpuBackend;
 use entelechy_ir::Validated;
 use entelechy_ir::adjoint::{AdjointKernel, AdjointKind, AdjointTarget, adjoint};
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 use entelechy_jit::JitBackend;
+#[cfg(all(
+    feature = "native",
+    not(feature = "cranelift"),
+    not(target_arch = "wasm32")
+))]
+use entelechy_jit::native::NativeJitBackend as JitBackend;
 use entelechy_rules::Backend;
 
 fn all() -> Capabilities {

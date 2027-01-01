@@ -11,6 +11,9 @@ use crate::codec::VerifiedCapsule;
 /// Host device name for clipboard feeds/outputs (matches `entelechy-documents::devices`).
 const CLIPBOARD_DEVICE: &str = "clipboard";
 
+/// Host device name for Creation Protocol feeds/outputs (matches `entelechy-documents::devices`).
+const PROTOCOL_DEVICE: &str = "protocol";
+
 /// Default zero-trust Host memory cap in 32-bit words (512 MiB).
 pub const DEFAULT_SANDBOX_WORDS: usize = 512 * (1024 * 1024 / 4);
 
@@ -30,6 +33,8 @@ pub struct SandboxPolicy {
     pub allow_saves: bool,
     /// Whether host clipboard read/write devices are permitted.
     pub allow_clipboard: bool,
+    /// Whether Creation Protocol feeds/outputs (`= protocol`, `to protocol`) are permitted.
+    pub allow_protocol: bool,
 }
 
 impl Default for SandboxPolicy {
@@ -40,7 +45,8 @@ impl Default for SandboxPolicy {
 
 impl SandboxPolicy {
     /// Default zero-trust world-browser sandbox: 512 MiB Host memory cap, 1B
-    /// work-unit cap, no filesystem access, no persistent saves, no clipboard.
+    /// work-unit cap, no filesystem access, no persistent saves, no clipboard,
+    /// and no Creation Protocol bridge access.
     pub fn zero_trust() -> Self {
         let denied = [
             "file.read",
@@ -48,6 +54,8 @@ impl SandboxPolicy {
             "file.delete",
             "clipboard.read",
             "clipboard.write",
+            "device.read.protocol",
+            "device.write.protocol",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -58,6 +66,7 @@ impl SandboxPolicy {
             denied_capabilities: denied,
             allow_saves: false,
             allow_clipboard: false,
+            allow_protocol: false,
         }
     }
 
@@ -84,6 +93,22 @@ impl SandboxPolicy {
             self.denied_capabilities.insert("clipboard.read".to_owned());
             self.denied_capabilities
                 .insert("clipboard.write".to_owned());
+        }
+        self
+    }
+
+    /// Allows Creation Protocol device access (`device.read.protocol`,
+    /// `device.write.protocol`) when mounting a verified Shell cartridge.
+    pub fn with_protocol(mut self, allow: bool) -> Self {
+        self.allow_protocol = allow;
+        if allow {
+            self.denied_capabilities.remove("device.read.protocol");
+            self.denied_capabilities.remove("device.write.protocol");
+        } else {
+            self.denied_capabilities
+                .insert("device.read.protocol".to_owned());
+            self.denied_capabilities
+                .insert("device.write.protocol".to_owned());
         }
         self
     }
@@ -127,6 +152,16 @@ impl SandboxPolicy {
                 .bundle
                 .presented
                 .retain(|(_, dev)| dev != CLIPBOARD_DEVICE);
+        }
+        if !self.allow_protocol {
+            verified
+                .bundle
+                .feeds
+                .retain(|(_, dev)| dev != PROTOCOL_DEVICE);
+            verified
+                .bundle
+                .presented
+                .retain(|(_, dev)| dev != PROTOCOL_DEVICE);
         }
         verified.trust.sandboxed = true;
         Ok((clamped_words, clamped_work))

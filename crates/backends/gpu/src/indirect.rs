@@ -504,14 +504,13 @@ impl WgpuBackend {
             };
             (Some(sub), scoped)
         };
-        let outputs = crate::stage::adopt_outputs(
+        let outputs = self.adopt_outputs(
             scope,
             module,
             output_domain,
             final_buffer,
             further_outputs,
             memory_outputs,
-            Some(self.spare.clone()),
         )?;
         let mut checks: Vec<Box<dyn Check>> = Vec::new();
         if let Some(s) = scoped {

@@ -653,19 +653,10 @@ fn types_and_consts_in(
                                 0
                             }
                         }
-                        (Intrinsic::Fma, [a, b, c]) => {
-                            if (get_ff(*a) & get_ff(*b) & get_ff(*c) & FF_FINITE) != 0 {
-                                FF_NON_NAN
-                            } else {
-                                0
-                            }
-                        }
-                        (Intrinsic::Mix, [a, b, t]) => {
-                            if (get_ff(*a) & get_ff(*b) & get_ff(*t) & FF_FINITE) != 0 {
-                                FF_NON_NAN
-                            } else {
-                                0
-                            }
+                        (Intrinsic::Fma | Intrinsic::Mix, [a, b, c])
+                            if (get_ff(*a) & get_ff(*b) & get_ff(*c) & FF_FINITE) != 0 =>
+                        {
+                            FF_NON_NAN
                         }
                         _ => 0,
                     },

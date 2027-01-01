@@ -267,7 +267,7 @@ impl<'a> IntervalInterp<'a> {
         }
     }
 
-    fn encoding_interval(enc: Encoding, ty: Type) -> Interval {
+    fn encoding_interval(enc: Encoding, ty: Type, strict_wrapping: bool) -> Interval {
         match enc {
             Encoding::Unorm8 | Encoding::Unorm16 => Interval::range(0.0, 1.0),
             Encoding::Snorm8 => Interval::range(-1.0, 1.0),
@@ -275,10 +275,27 @@ impl<'a> IntervalInterp<'a> {
             Encoding::I8 => Interval::range(-128.0, 127.0),
             Encoding::U16 => Interval::range(0.0, 65535.0),
             Encoding::I16 => Interval::range(-32768.0, 32767.0),
-            Encoding::F16 => Interval::range(-65504.0, 65504.0),
+            // Half-precision storage preserves NaN and ±Inf (host/encoding.rs).
+            Encoding::F16 => Interval {
+                lo: -65504.0,
+                hi: 65504.0,
+                may_be_nan: true,
+                may_be_inf: true,
+            },
             Encoding::Word if ty == Type::Int => Interval::i32_range(),
+            Encoding::Word if ty == Type::Long => Interval::i64_range(),
+            Encoding::Word if strict_wrapping => Interval::top(),
             Encoding::Word => Interval::any_finite(),
         }
+    }
+
+    pub(super) fn unconstrained_for_type(&self, ty: Type) -> AbsVal {
+        self.build_named_abs(ty, "", &mut |_, leaf_ty| match leaf_ty {
+            Type::Int => Interval::i32_range(),
+            Type::Long => Interval::i64_range(),
+            _ if self.strict_wrapping => Interval::top(),
+            _ => Interval::any_finite(),
+        })
     }
 
     pub(super) fn input_abs(&self, input_idx: u32) -> AbsVal {
@@ -287,6 +304,7 @@ impl<'a> IntervalInterp<'a> {
         };
         let encodings = port.ty.schema.encodings();
         let mut cursor = 0usize;
+        let strict = self.strict_wrapping;
         self.build_named_abs(port.ty.element, &port.name, &mut |full_name, leaf_ty| {
             let enc = encodings.get(cursor).copied().unwrap_or(Encoding::Word);
             cursor += 1;
@@ -298,7 +316,7 @@ impl<'a> IntervalInterp<'a> {
             {
                 Interval::range(lo, hi)
             } else {
-                Self::encoding_interval(enc, leaf_ty)
+                Self::encoding_interval(enc, leaf_ty, strict)
             }
         })
     }
@@ -307,6 +325,7 @@ impl<'a> IntervalInterp<'a> {
         let Some(param) = self.module.manifest.params.get(param_idx as usize) else {
             return AbsVal::scalar(Interval::top());
         };
+        let strict = self.strict_wrapping;
         self.build_named_abs(param.ty, &param.name, &mut |full_name, leaf_ty| {
             if let Some(&(lo, hi)) = self
                 .assumptions
@@ -317,6 +336,10 @@ impl<'a> IntervalInterp<'a> {
                 Interval::range(lo, hi)
             } else if leaf_ty == Type::Int {
                 Interval::i32_range()
+            } else if leaf_ty == Type::Long {
+                Interval::i64_range()
+            } else if strict {
+                Interval::top()
             } else {
                 Interval::any_finite()
             }
@@ -648,7 +671,8 @@ impl<'a> IntervalInterp<'a> {
                     match step {
                         crate::Step::Field(k) => cur = cur.extract(*k as usize),
                         crate::Step::Index(_) => {
-                            cur = self.abstract_of_type(inst.ty, Interval::any_finite());
+                            cur = join_aggregate_elements(&cur)
+                                .unwrap_or_else(|| self.unconstrained_for_type(inst.ty));
                             break;
                         }
                     }
@@ -918,7 +942,9 @@ impl<'a> IntervalInterp<'a> {
                         self.record_subscript_safety(inst.id, iv_ok || oct_ok);
                     }
                 }
-                self.abstract_of_type(inst.ty, Interval::any_finite())
+                let src_val = get(env, *array);
+                join_aggregate_elements(&src_val)
+                    .unwrap_or_else(|| self.unconstrained_for_type(inst.ty))
             }
             Op::Call(callee, cargs) => self.eval_call(inst, *callee, cargs, env, ops, types, oct),
             Op::Intrinsic(intr, iargs) => {
@@ -1070,19 +1096,17 @@ impl<'a> IntervalInterp<'a> {
                 rel: rel.clone(),
             });
         }
-        let mut ret = if !self.record_calls
-            && let Some(cached) = self.summaries.get(&callee_idx).and_then(|list| {
-                list.iter()
-                    .find(|e| e.rel == rel && abs_slice_exact_eq(&e.args, &cv))
-                    .map(|e| e.results.clone())
-            }) {
+        let mut ret = if let Some(cached) = self.summaries.get(&callee_idx).and_then(|list| {
+            list.iter()
+                .find(|e| e.rel == rel && abs_slice_exact_eq(&e.args, &cv))
+                .map(|e| e.results.clone())
+        }) {
             self.fn_summary_hits += 1;
             cached
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| self.abstract_of_type(inst.ty, Interval::top()))
-        } else if !self.record_calls
-            && let Some(wide) = self.widened_summaries.get(&callee_idx)
+        } else if let Some(wide) = self.widened_summaries.get(&callee_idx)
             && abs_slice_subsumes(&wide.args, &cv)
         {
             self.fn_summary_hits += 1;
@@ -1095,9 +1119,7 @@ impl<'a> IntervalInterp<'a> {
                 .summaries
                 .get(&callee_idx)
                 .is_some_and(|list| list.len() >= MAX_SUMMARIES_PER_FN);
-            if !self.record_calls
-                && (per_fn_saturated || self.total_call_evals >= MAX_TOTAL_CALL_EVALS)
-            {
+            if per_fn_saturated || self.total_call_evals >= MAX_TOTAL_CALL_EVALS {
                 let (wide_args, next_steps) =
                     if let Some(prev) = self.widened_summaries.get(&callee_idx) {
                         let joined: Vec<AbsVal> =
@@ -1481,6 +1503,7 @@ impl<'a> IntervalInterp<'a> {
                             &state,
                             &e,
                             &self.module.structs,
+                            self.strict_wrapping,
                         );
                     }
                     let mut joined = widened.join(&next);
@@ -2122,35 +2145,45 @@ impl<'a> IntervalInterp<'a> {
                     }
                 }
             }),
-            (Intrinsic::Pow, [base, exp]) => base.zip_scalars(exp, &mut |b, e| {
-                if b.is_finite() && e.is_finite() {
-                    if b.lo >= 0.0 && e.lo == 0.0 && e.hi == 0.0 {
-                        return Interval::point(1.0);
-                    }
-                    if b.lo > 0.0 || (b.lo >= 0.0 && e.lo > 0.0) {
-                        let c1 = b.lo.powf(e.lo);
-                        let c2 = b.lo.powf(e.hi);
-                        let c3 = b.hi.powf(e.lo);
-                        let c4 = b.hi.powf(e.hi);
-                        let lo = c1.min(c2).min(c3).min(c4);
-                        let hi = c1.max(c2).max(c3).max(c4);
-                        if lo.is_finite()
-                            && hi.is_finite()
-                            && lo.abs() <= f32::MAX as f64
-                            && hi.abs() <= f32::MAX as f64
-                        {
-                            return Interval::range(lo, hi);
+            (Intrinsic::Pow, [base, exp]) => {
+                let mut domain_fault = false;
+                let out = base.zip_scalars(exp, &mut |b, e| {
+                    if b.is_finite() && e.is_finite() {
+                        if b.lo >= 0.0 && e.lo == 0.0 && e.hi == 0.0 {
+                            return Interval::point(1.0);
                         }
-                        return Interval {
-                            lo: if lo.is_finite() { lo } else { 0.0 },
-                            hi: f64::INFINITY,
-                            may_be_nan: false,
-                            may_be_inf: true,
-                        };
+                        if b.lo > 0.0 || (b.lo >= 0.0 && e.lo > 0.0) {
+                            let c1 = b.lo.powf(e.lo);
+                            let c2 = b.lo.powf(e.hi);
+                            let c3 = b.hi.powf(e.lo);
+                            let c4 = b.hi.powf(e.hi);
+                            let lo = c1.min(c2).min(c3).min(c4);
+                            let hi = c1.max(c2).max(c3).max(c4);
+                            if lo.is_finite()
+                                && hi.is_finite()
+                                && lo.abs() <= f32::MAX as f64
+                                && hi.abs() <= f32::MAX as f64
+                            {
+                                return Interval::range(lo, hi);
+                            }
+                            return Interval {
+                                lo: if lo.is_finite() { lo } else { 0.0 },
+                                hi: f64::INFINITY,
+                                may_be_nan: false,
+                                may_be_inf: true,
+                            };
+                        }
                     }
+                    if b.lo < 0.0 || (b.contains_zero() && e.lo <= 0.0) {
+                        domain_fault = true;
+                    }
+                    Interval::top()
+                });
+                if domain_fault {
+                    self.record_domain_fault(format!("{id}: pow base/exponent domain may yield NaN or Inf"));
                 }
-                Interval::any_finite()
-            }),
+                out
+            }
             (Intrinsic::Min, [a, b]) => a.zip_scalars(b, &mut |x, y| x.min(y)),
             (Intrinsic::Max, [a, b]) => a.zip_scalars(b, &mut |x, y| x.max(y)),
             (Intrinsic::Step, [_, _]) => self.abstract_of_type(ty, Interval::range(0.0, 1.0)),
@@ -2219,7 +2252,14 @@ impl<'a> IntervalInterp<'a> {
                     _ => x.map_scalars(&mut |iv| trunc_scalar(iv)),
                 }
             }
-            _ => self.abstract_of_type(ty, Interval::any_finite()),
+            _ => {
+                let fallback = match ty.scalar() {
+                    Some(Type::Int) => Interval::i32_range(),
+                    Some(Type::Long) => Interval::i64_range(),
+                    _ => Interval::top(),
+                };
+                self.abstract_of_type(ty, fallback)
+            }
         }
     }
 
@@ -2234,6 +2274,15 @@ impl<'a> IntervalInterp<'a> {
             self.domain_faults.push(msg);
         }
     }
+}
+
+fn join_aggregate_elements(val: &AbsVal) -> Option<AbsVal> {
+    let AbsVal::Aggregate(elems) = val else {
+        return None;
+    };
+    let mut iter = elems.iter();
+    let first = iter.next()?.clone();
+    Some(iter.fold(first, |acc, elem| acc.join(elem)))
 }
 
 fn is_integer_value(id: ValueId, types: &HashMap<ValueId, Type>) -> bool {
@@ -2256,13 +2305,14 @@ fn refine_abs_operand(
     let Some(inner_prev) = env.get(&inner_id).map(AbsVal::as_scalar) else {
         return;
     };
-    const EPS: f64 = 1.0e-12;
     match eff {
         BinaryOp::Greater if bound.lo >= 0.0 => {
-            env.insert(
-                inner_id,
-                AbsVal::Scalar(inner_prev.with_min_abs(bound.lo + EPS)),
-            );
+            let mut next = inner_prev;
+            next.nonzero = true;
+            if bound.lo > 0.0 {
+                next.min_abs = next.min_abs.max(bound.lo);
+            }
+            env.insert(inner_id, AbsVal::Scalar(next));
         }
         BinaryOp::GreaterEqual if bound.lo > 0.0 => {
             env.insert(inner_id, AbsVal::Scalar(inner_prev.with_min_abs(bound.lo)));
@@ -2741,19 +2791,41 @@ fn refine_for_condition(
                     }
                 }
             }
-            if li.may_be_nan || ri.may_be_nan {
-                return;
-            }
-            let step = if is_integer_value(lhs, types) && is_integer_value(rhs, types) {
-                1.0
+            let proves_ordered_non_nan = (taken
+                && matches!(
+                    cmp,
+                    BinaryOp::Less
+                        | BinaryOp::LessEqual
+                        | BinaryOp::Greater
+                        | BinaryOp::GreaterEqual
+                        | BinaryOp::Equal
+                ))
+                || (!taken && cmp == BinaryOp::NotEqual);
+            let (li, ri) = if li.may_be_nan || ri.may_be_nan {
+                if proves_ordered_non_nan {
+                    (
+                        Interval {
+                            may_be_nan: false,
+                            ..li
+                        },
+                        Interval {
+                            may_be_nan: false,
+                            ..ri
+                        },
+                    )
+                } else {
+                    return;
+                }
             } else {
-                1.0e-12
+                (li, ri)
             };
-            let update_scalar = |prev: AbsScalar, iv: Interval| -> AbsVal {
+            let both_int = is_integer_value(lhs, types) && is_integer_value(rhs, types);
+            let step = if both_int { 1.0 } else { 0.0 };
+            let update_scalar = |prev: AbsScalar, iv: Interval, force_nonzero: bool, min_abs_floor: f64| -> AbsVal {
                 let mut next = AbsScalar::from_interval(iv);
-                if prev.nonzero {
+                if prev.nonzero || force_nonzero {
                     next.nonzero = true;
-                    next.min_abs = next.min_abs.max(prev.min_abs);
+                    next.min_abs = next.min_abs.max(prev.min_abs).max(min_abs_floor);
                 }
                 AbsVal::Scalar(next)
             };
@@ -2762,16 +2834,24 @@ fn refine_for_condition(
                     let new_l = li.intersect(Interval::range(ri.eff_lo() + step, f64::INFINITY));
                     let new_r =
                         ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi() - step));
-                    env.insert(lhs, update_scalar(ls, new_l));
-                    env.insert(rhs, update_scalar(rs, new_r));
+                    let l_nz = ri.eff_lo() >= 0.0;
+                    let r_nz = li.eff_hi() <= 0.0;
+                    env.insert(
+                        lhs,
+                        update_scalar(ls, new_l, l_nz, if ri.eff_lo() > 0.0 { ri.eff_lo() } else { 0.0 }),
+                    );
+                    env.insert(
+                        rhs,
+                        update_scalar(rs, new_r, r_nz, if li.eff_hi() < 0.0 { -li.eff_hi() } else { 0.0 }),
+                    );
                     refine_abs_operand(lhs, BinaryOp::Greater, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Less, li, ops, env);
                 }
                 BinaryOp::GreaterEqual => {
                     let new_l = li.intersect(Interval::range(ri.eff_lo(), f64::INFINITY));
                     let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi()));
-                    env.insert(lhs, update_scalar(ls, new_l));
-                    env.insert(rhs, update_scalar(rs, new_r));
+                    env.insert(lhs, update_scalar(ls, new_l, false, 0.0));
+                    env.insert(rhs, update_scalar(rs, new_r, false, 0.0));
                     refine_abs_operand(lhs, BinaryOp::GreaterEqual, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::LessEqual, li, ops, env);
                 }
@@ -2779,23 +2859,31 @@ fn refine_for_condition(
                     let new_l =
                         li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi() - step));
                     let new_r = ri.intersect(Interval::range(li.eff_lo() + step, f64::INFINITY));
-                    env.insert(lhs, update_scalar(ls, new_l));
-                    env.insert(rhs, update_scalar(rs, new_r));
+                    let l_nz = ri.eff_hi() <= 0.0;
+                    let r_nz = li.eff_lo() >= 0.0;
+                    env.insert(
+                        lhs,
+                        update_scalar(ls, new_l, l_nz, if ri.eff_hi() < 0.0 { -ri.eff_hi() } else { 0.0 }),
+                    );
+                    env.insert(
+                        rhs,
+                        update_scalar(rs, new_r, r_nz, if li.eff_lo() > 0.0 { li.eff_lo() } else { 0.0 }),
+                    );
                     refine_abs_operand(lhs, BinaryOp::Less, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Greater, li, ops, env);
                 }
                 BinaryOp::LessEqual => {
                     let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi()));
                     let new_r = ri.intersect(Interval::range(li.eff_lo(), f64::INFINITY));
-                    env.insert(lhs, update_scalar(ls, new_l));
-                    env.insert(rhs, update_scalar(rs, new_r));
+                    env.insert(lhs, update_scalar(ls, new_l, false, 0.0));
+                    env.insert(rhs, update_scalar(rs, new_r, false, 0.0));
                     refine_abs_operand(lhs, BinaryOp::LessEqual, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::GreaterEqual, li, ops, env);
                 }
                 BinaryOp::Equal => {
                     let inter = li.intersect(ri);
-                    env.insert(lhs, update_scalar(ls, inter));
-                    env.insert(rhs, update_scalar(rs, inter));
+                    env.insert(lhs, update_scalar(ls, inter, false, 0.0));
+                    env.insert(rhs, update_scalar(rs, inter, false, 0.0));
                 }
                 BinaryOp::NotEqual => {
                     if ri.is_finite() && ri.lo == 0.0 && ri.hi == 0.0 {

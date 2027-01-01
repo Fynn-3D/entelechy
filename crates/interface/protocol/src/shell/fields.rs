@@ -281,6 +281,7 @@ pub(crate) fn decode_protocol_requests(data: &FieldData, names: &[String]) -> Ve
         let mut word_at = 0usize;
         let mut str_runs: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
         let mut str_order: Vec<&str> = Vec::new();
+        let mut float_runs: HashMap<&str, Vec<(usize, f32)>> = HashMap::new();
         let mut ints: HashMap<&str, i32> = HashMap::new();
         let mut floats: HashMap<&str, f32> = HashMap::new();
         let mut bools: HashMap<&str, bool> = HashMap::new();
@@ -304,6 +305,12 @@ pub(crate) fn decode_protocol_requests(data: &FieldData, names: &[String]) -> Ve
                         .entry(field)
                         .or_default()
                         .push((ci, words[word_at]));
+                }
+                (Scalar::Float, Some(fi)) => {
+                    float_runs
+                        .entry(field)
+                        .or_default()
+                        .push((fi, f32::from_bits(words[word_at])));
                 }
                 (Scalar::Int, None) => {
                     ints.insert(field, words[word_at] as i32);
@@ -446,6 +453,74 @@ pub(crate) fn decode_protocol_requests(data: &FieldData, names: &[String]) -> Ve
                 };
                 map.insert("value".to_owned(), jval);
             }
+            "pause" => {
+                match ints.get("pause_mode").copied() {
+                    Some(1) => {
+                        map.insert("paused".to_owned(), serde_json::Value::Bool(false));
+                    }
+                    Some(2) => {
+                        map.insert("paused".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    None if bools.get("paused").copied() == Some(true) => {
+                        map.insert("paused".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    _ => {}
+                }
+                if let Some(&step) = ints.get("step")
+                    && step != 0
+                {
+                    map.insert("step".to_owned(), serde_json::json!(step));
+                }
+                if let Some(&t) = floats.get("time")
+                    && t.is_finite()
+                    && t >= 0.0
+                {
+                    map.insert("time".to_owned(), json_clean_f32(t));
+                }
+            }
+            "write" => {
+                for &field in &str_order {
+                    if field == "op" || field == "raw" {
+                        continue;
+                    }
+                    if let Some(s) = strings.get(field).filter(|s| !s.is_empty()) {
+                        map.insert(field.to_owned(), serde_json::Value::String(s.clone()));
+                    }
+                }
+                if bools.get("clear").copied().unwrap_or(false) {
+                    map.insert("override".to_owned(), serde_json::Value::Bool(false));
+                } else if bools.get("override").copied().unwrap_or(false) {
+                    map.insert("override".to_owned(), serde_json::Value::Bool(true));
+                    if let Some(mut run) = float_runs.remove("values") {
+                        run.sort_unstable_by_key(|(idx, _)| *idx);
+                        let limit = ints
+                            .get("val_count")
+                            .copied()
+                            .filter(|&n| n >= 0)
+                            .map(|n| n as usize)
+                            .unwrap_or(run.len());
+                        let arr: Vec<serde_json::Value> = run
+                            .into_iter()
+                            .take(limit)
+                            .map(|(_, v)| json_clean_f32(v))
+                            .collect();
+                        map.insert("values".to_owned(), serde_json::Value::Array(arr));
+                    }
+                }
+            }
+            "snapshot" => {
+                for &field in &str_order {
+                    if field == "op" || field == "raw" {
+                        continue;
+                    }
+                    if let Some(s) = strings.get(field).filter(|s| !s.is_empty()) {
+                        map.insert(field.to_owned(), serde_json::Value::String(s.clone()));
+                    }
+                }
+                if bools.get("clear").copied().unwrap_or(false) {
+                    map.insert("clear".to_owned(), serde_json::Value::Bool(true));
+                }
+            }
             _ => {
                 for &field in &str_order {
                     if field == "op" || field == "raw" {
@@ -463,7 +538,7 @@ pub(crate) fn decode_protocol_requests(data: &FieldData, names: &[String]) -> Ve
                     map.insert("enabled".to_owned(), serde_json::Value::Bool(on));
                 }
                 for &field in &bool_order {
-                    if field == "clear" || field == "enabled" {
+                    if field == "clear" || field == "enabled" || field == "override" {
                         continue;
                     }
                     if bools.get(field).copied().unwrap_or(false) {

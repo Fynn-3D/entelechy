@@ -956,7 +956,7 @@ fn sample_node_at(session: &mut Session, spec: &str, point: AttentionPoint) -> R
 
 fn decode_element_json(schema: &Schema, words: &[u32], names: Option<&[String]>) -> Json {
     let scalars = schema.scalars();
-    let mut vals: Vec<Json> = Vec::new();
+    let mut vals: Vec<Json> = Vec::with_capacity(scalars.len());
     let mut w = 0usize;
     while w < scalars.len() && w < words.len() {
         let s = scalars[w];
@@ -1017,12 +1017,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_element_json_handles_mixed_wide_and_narrow_scalars() {
+        let schema = Schema::new(vec![
+            Scalar::Double,
+            Scalar::Double,
+            Scalar::Float,
+            Scalar::Long,
+            Scalar::Long,
+            Scalar::Int,
+        ]);
+        let d_bits = 3.25f64.to_bits();
+        let f_bits = 1.5f32.to_bits();
+        let l_bits = (-42_000_000_000i64) as u64;
+        let words = [
+            d_bits as u32,
+            (d_bits >> 32) as u32,
+            f_bits,
+            l_bits as u32,
+            (l_bits >> 32) as u32,
+            7u32,
+        ];
+        let names = vec!["d".into(), "f".into(), "l".into(), "i".into()];
+        let decoded = decode_element_json(&schema, &words, Some(&names));
+        assert_eq!(
+            decoded,
+            json!({ "d": 3.25, "f": 1.5, "l": -42_000_000_000i64, "i": 7 })
+        );
+    }
+
+    #[test]
     fn attention_round_trips_mentions_presence_and_replies() {
         let mut session =
             Session::open(std::path::Path::new("mem://test/scene.esn"), None, 1 << 20);
         let mut play = Play::new(|| 10.0);
         play.set_selected_node(Some("fire".into()));
-        let mention = play.push_human_mention("gemini", "让火焰更柔和", Some("main".into()));
+        let mention = play.push_human_mention("gemini", "soften the flame edge", Some("main".into()));
         assert_eq!(mention.id, 1);
 
         let view = View {
@@ -1053,7 +1082,7 @@ mod tests {
                 "agent": "gemini",
                 "intent_id": 1,
                 "intent_status": "working",
-                "progress": "正在查阅 kernels/fire8.ent..."
+                "progress": "inspecting kernels/fire8.ent..."
             }),
         )
         .expect("working status succeeds");
@@ -1061,12 +1090,12 @@ mod tests {
         assert_eq!(work["mentions"][0]["status"], json!("working"));
         assert_eq!(
             work["mentions"][0]["progress"],
-            json!("正在查阅 kernels/fire8.ent...")
+            json!("inspecting kernels/fire8.ent...")
         );
         assert_eq!(work["agents_online"][0]["active_intent"], json!(1));
         assert_eq!(
             work["agents_online"][0]["progress"],
-            json!("正在查阅 kernels/fire8.ent...")
+            json!("inspecting kernels/fire8.ent...")
         );
 
         let done = handle_window(
@@ -1078,7 +1107,7 @@ mod tests {
                 "op": "attention",
                 "agent": "gemini",
                 "intent_id": 1,
-                "reply": "已柔化火焰边缘并降低噪点。"
+                "reply": "Softened the flame edge and reduced noise."
             }),
         )
         .expect("reply succeeds");
@@ -1095,7 +1124,7 @@ mod tests {
 
         // Cancelling an active mention surfaces `cancelled: true` on late updates
         // and refuses to append a stale reply.
-        let m3 = play.push_human_mention("gemini", "误发指令", Some("main".into()));
+        let m3 = play.push_human_mention("gemini", "cancelled command", Some("main".into()));
         assert_eq!(m3.id, 3);
         let _ = handle_window(
             &mut session,

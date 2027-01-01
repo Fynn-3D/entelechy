@@ -1016,6 +1016,11 @@ pub fn operations() -> Vec<Operation> {
                     Ty::Str,
                     "an in-memory slot name to keep the snapshot in without disk IO",
                 ),
+                may(
+                    "clear",
+                    Ty::Bool,
+                    "when true with `slot`, removes that in-memory snapshot slot instead of saving",
+                ),
             ],
             "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file/slot written",
         ),

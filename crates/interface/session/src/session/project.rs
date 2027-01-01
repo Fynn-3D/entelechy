@@ -626,6 +626,15 @@ impl Session {
         true
     }
 
+    /// Whether an in-memory [`Kept`] working buffer currently intercepts writes
+    /// before explicit [`Session::save_working_buffer`].
+    pub fn has_working_buffer(&self) -> bool {
+        self.world
+            .backing
+            .try_docs()
+            .is_some_and(|docs| docs.working_buffer.is_some())
+    }
+
     /// Whether the active working buffer holds unsaved in-memory edits that
     /// differ from the underlying disk/base store.
     pub fn is_dirty(&self) -> bool {

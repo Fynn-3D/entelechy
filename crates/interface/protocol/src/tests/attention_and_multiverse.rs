@@ -732,7 +732,24 @@ output result <- mech_drill.result;\n";
         );
     }
 
-    // Save `dig_sand` cleanly to a brand-new project directory on disk.
+    // Save `dig_sand` must be refused until `save_dir` is explicitly granted via `--allow file.write`.
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let refused_save = handle(
+        &mut session,
+        &json!({
+            "op": "universe",
+            "action": "save",
+            "target": "dig_sand",
+            "dir": save_dir.display().to_string()
+        }),
+    );
+    assert!(
+        refused_save.is_err(),
+        "universe save without allow_writes must be refused"
+    );
+    session.allow_writes(&save_dir).unwrap();
+
+    // Save `dig_sand` cleanly to the allowed project directory on disk.
     let saved = handle(
         &mut session,
         &json!({
@@ -1222,3 +1239,84 @@ output result <- g.result;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn restricted_session_blocks_universe_spawn_traversal_and_verify_bypass() {
+    let root = std::env::temp_dir().join(format!(
+        "entelechy-protocol-sec-{}",
+        std::process::id()
+    ));
+    let scene_dir = root.join("scene");
+    let secret_dir = root.join("secret");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&scene_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+
+    let base_scene = "\
+node paint: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(4, 4);\n\
+    compute { return vec4(0.2, 0.3, 0.4, 1.0); }\n\
+}\n\
+output result <- paint.result;\n";
+    let scene_path = scene_dir.join("scene.esn");
+    let secret_path = secret_dir.join("secret.entc");
+    std::fs::write(&scene_path, base_scene).unwrap();
+    std::fs::write(&secret_path, b"not-a-capsule").unwrap();
+
+    let mut session = Session::open(&scene_path, None, entelechy_session::DEFAULT_BUDGET_WORDS);
+    session.restrict_reads().unwrap();
+    session.sync();
+
+    // 1. `universe spawn` must refuse absolute or `..` document paths.
+    let abs_err = handle(
+        &mut session,
+        &json!({
+            "op": "universe",
+            "action": "spawn",
+            "name": "evil_abs",
+            "documents": [{ "path": secret_dir.join("pwn.ent").display().to_string(), "text": "//" }],
+        }),
+    );
+    assert!(abs_err.is_err(), "absolute doc path in spawn must be refused");
+
+    let dotdot_err = handle(
+        &mut session,
+        &json!({
+            "op": "universe",
+            "action": "spawn",
+            "name": "evil_dotdot",
+            "documents": [{ "path": "../secret/pwn.ent", "text": "//" }],
+        }),
+    );
+    assert!(dotdot_err.is_err(), "`..` doc path in spawn must be refused");
+
+    // 2. `universe spawn` with an ungranted external `dir` must be refused.
+    let dir_err = handle(
+        &mut session,
+        &json!({
+            "op": "universe",
+            "action": "spawn",
+            "name": "evil_dir",
+            "dir": secret_dir.display().to_string(),
+        }),
+    );
+    assert!(dir_err.is_err(), "ungranted dir in spawn must be refused");
+
+    // 3. `verify` on a restricted session must refuse ungranted local paths and remote HTTP(S) URLs.
+    let local_verify = handle(
+        &mut session,
+        &json!({ "op": "verify", "target": secret_path.display().to_string() }),
+    );
+    assert!(local_verify.is_err(), "ungranted local path in verify must be refused");
+
+    let ssrf_verify = handle(
+        &mut session,
+        &json!({ "op": "verify", "target": "http://127.0.0.1:1/secret.entc" }),
+    );
+    assert!(ssrf_verify.is_err(), "remote HTTP URL in restricted verify must be refused");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+

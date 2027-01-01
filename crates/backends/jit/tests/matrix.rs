@@ -1,12 +1,19 @@
 //! The feature matrix on the JIT: every feature under every mode, bit
 //! for bit against the interpreter.
 
-#![cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#![cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
 
 use entelechy_abi::{Capabilities, Capability, Host, Invocation, Scope};
 use entelechy_compiler::compile;
 use entelechy_cpu::CpuBackend;
+#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 use entelechy_jit::JitBackend;
+#[cfg(all(
+    feature = "native",
+    not(feature = "cranelift"),
+    not(target_arch = "wasm32")
+))]
+use entelechy_jit::native::NativeJitBackend as JitBackend;
 use entelechy_rules::Backend;
 
 fn all() -> Capabilities {
@@ -148,7 +155,7 @@ fn differences(cases: &[entelechy_conformance::Case]) -> Vec<String> {
 /// that does not fails at the first such element, in any addition order.
 #[test]
 fn integer_sums_are_whole_totals_on_jit_as_everywhere() {
-    let Some(backend) = entelechy_jit::JitBackend::new().ok() else {
+    let Some(backend) = JitBackend::new().ok() else {
         return;
     };
     let failures: Vec<String> = entelechy_conformance::sum_cases()

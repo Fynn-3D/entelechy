@@ -16,6 +16,9 @@ pub(crate) struct DeviceImage {
     /// Monotonic unique identity for this immutable resident Field, preventing
     /// stale cache hits when a recycled buffer from [`Spare`] backs a new Field.
     pub(crate) id: u64,
+    /// Monotonic identity of the [`WgpuBackend`] / `wgpu::Device` that created
+    /// this image, preventing foreign-device buffers from crossing devices.
+    pub(crate) device_id: u64,
     /// Evaluation generation in which this resident Field was adopted, letting
     /// the GPU backend distinguish static `ONCE` textures from dynamic
     /// per-frame Grids without extra buffer-to-texture mirror copies.
@@ -45,10 +48,16 @@ pub(crate) struct DeviceImage {
 }
 
 impl DeviceImage {
-    pub(crate) fn new(buffer: wgpu::Buffer, spare: Option<Spare>, holds: Option<Held>) -> Self {
+    pub(crate) fn new(
+        device_id: u64,
+        buffer: wgpu::Buffer,
+        spare: Option<Spare>,
+        holds: Option<Held>,
+    ) -> Self {
         let created_eval = spare.as_ref().map_or(0, Spare::current_eval);
         Self {
             id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            device_id,
             created_eval,
             buffer: Some(buffer),
             moved: AtomicBool::new(false),
@@ -62,12 +71,14 @@ impl DeviceImage {
     }
 
     pub(crate) fn compressed(
+        device_id: u64,
         texture: crate::texture::CompressedTexture,
         spare: Option<Spare>,
     ) -> Self {
         let created_eval = spare.as_ref().map_or(0, Spare::current_eval);
         Self {
             id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            device_id,
             created_eval,
             buffer: None,
             moved: AtomicBool::new(false),
