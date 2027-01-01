@@ -493,7 +493,10 @@ fn decode_v2(r: &mut Reader<'_>) -> Result<PackageArchive, String> {
     };
 
     let compression = r.u8()?;
-    let raw_len = r.u64()? as usize;
+    let raw_len_u64 = r.u64()?;
+    let raw_len = usize::try_from(raw_len_u64).map_err(|_| {
+        format!("package uncompressed size {raw_len_u64} exceeds addressable memory")
+    })?;
     if raw_len > MAX_PACKAGE_BYTES {
         return Err(format!(
             "package uncompressed size {raw_len} exceeds bound {MAX_PACKAGE_BYTES}"
@@ -583,7 +586,7 @@ fn decode_file_table(r: &mut Reader<'_>) -> Result<Vec<(String, Vec<u8>)>, Strin
     if count > MAX_PACKAGE_FILES {
         return Err(format!("package archive declares too many files ({count})"));
     }
-    let mut files = Vec::with_capacity(count);
+    let mut files = Vec::with_capacity(count.min(1024));
     let mut seen = BTreeSet::new();
     let mut total_bytes = 0usize;
     for _ in 0..count {
@@ -592,7 +595,10 @@ fn decode_file_table(r: &mut Reader<'_>) -> Result<Vec<(String, Vec<u8>)>, Strin
         if !seen.insert(clean.clone()) {
             return Err(format!("duplicate file `{clean}` in package archive"));
         }
-        let data_len = r.u64()? as usize;
+        let data_len_u64 = r.u64()?;
+        let data_len = usize::try_from(data_len_u64).map_err(|_| {
+            format!("package file `{clean}` size {data_len_u64} exceeds addressable memory")
+        })?;
         if data_len > MAX_PACKAGE_BYTES {
             return Err(format!(
                 "package file `{clean}` exceeds maximum size ({data_len} bytes)"

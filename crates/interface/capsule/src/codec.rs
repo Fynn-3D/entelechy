@@ -810,7 +810,7 @@ fn decode_body(r: &mut Reader<'_>, version: u32) -> Result<CapsuleBody, String> 
     if ir_count > MAX_CAPSULE_MODULES {
         return Err(format!("capsule declares too many IR modules ({ir_count})"));
     }
-    let mut ir_hashes = Vec::with_capacity(ir_count);
+    let mut ir_hashes = Vec::with_capacity(ir_count.min(1024));
     for _ in 0..ir_count {
         let id = r.string(4096)?;
         let digest = IrHash::from_bytes(r.arr32()?);
@@ -833,7 +833,7 @@ fn decode_body(r: &mut Reader<'_>, version: u32) -> Result<CapsuleBody, String> 
     if proof_count > MAX_CAPSULE_PROOFS {
         return Err(format!("capsule declares too many proofs ({proof_count})"));
     }
-    let mut proofs = Vec::with_capacity(proof_count);
+    let mut proofs = Vec::with_capacity(proof_count.min(1024));
     for _ in 0..proof_count {
         let kernel_id = r.string(4096)?;
         let kind = r.string(256)?;
@@ -853,7 +853,7 @@ fn decode_body(r: &mut Reader<'_>, version: u32) -> Result<CapsuleBody, String> 
             "capsule declares too many source files ({source_count})"
         ));
     }
-    let mut sources = Vec::with_capacity(source_count);
+    let mut sources = Vec::with_capacity(source_count.min(1024));
     let mut seen_paths = BTreeSet::new();
     for _ in 0..source_count {
         let raw_path = r.string(4096)?;
@@ -878,7 +878,7 @@ fn decode_body(r: &mut Reader<'_>, version: u32) -> Result<CapsuleBody, String> 
                 "capsule declares too many package lineage entries ({pkg_count})"
             ));
         }
-        packages.reserve(pkg_count);
+        packages.reserve(pkg_count.min(256));
         for _ in 0..pkg_count {
             let raw_name = r.string(256)?;
             let name = crate::pkg::clean_package_name(&raw_name)?;
