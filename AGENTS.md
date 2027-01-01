@@ -308,15 +308,13 @@ frontend on core, and a backend on core alone, never on another backend;
 a backend's tests may also measure it against the compiler, the
 reference interpreter and the conformance matrix. Only the interface
 layer may depend on everything.
-Keep core, frontend, the interpreter and the conformance matrix free of
-external dependencies. Two backends may take the one dependency their machine
-needs and keep it behind the `Backend` boundary: `entelechy-gpu` takes wgpu (and
+Keep core, frontend, the interpreter, the JIT (`entelechy-jit`, first-party
+native machine-code emission plus WebAssembly emission on `wasm32`), and the
+conformance matrix free of external dependencies. Only `entelechy-gpu` may take
+the dependencies its machine needs behind the `Backend` boundary: wgpu (and
 pollster to wait on it) to reach a device, and in a page the crates wgpu
 reaches the browser with (js-sys, wasm-bindgen and its futures) to ask the
-browser for a pipeline off the thread that answers the device; and `entelechy-jit`
-defaults to its zero-dependency first-party native compiler (`native`, and
-WebAssembly emission on `wasm32`) while keeping Cranelift optional (`--features
-cranelift`). The interface layer (`entelechy-session`, `entelechy-protocol`,
+browser for a pipeline off the thread that answers the device. The interface layer (`entelechy-session`, `entelechy-protocol`,
 the `entelechy` CLI, the Player, `entelechy-import`, `entelechy-export`, `entelechy-ffi`) is the
 only other place that may take external dependencies, for devices, for formats that are not
 worth decoding twice, and for the protocol's JSON; `entelechy-formats`,

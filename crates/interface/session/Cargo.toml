@@ -65,8 +65,8 @@ entelechy-capsule = { version = "0.2.0", path = "../../interface/capsule" }
 entelechy-std-packages = { version = "0.2.0", path = "../std-packages", optional = true }
 
 # iOS forbids mapping executable pages for a runtime JIT; bundled iOS apps run
-# on Metal (`entelechy-gpu`) with zero-Cranelift AOT native code (when linked)
-# and the fast CPU interpreter (`entelechy-cpu`) beside it.
+# on Metal (`entelechy-gpu`) with AOT native code (when linked) and the fast
+# CPU interpreter (`entelechy-cpu`) beside it.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 entelechy-jit = { version = "0.2.0", path = "../../backends/jit", default-features = false, optional = true }
 

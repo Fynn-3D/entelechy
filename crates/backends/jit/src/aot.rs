@@ -1,19 +1,19 @@
 //! Ahead-of-Time (AOT) static native execution and object emission.
 //!
-//! - **Runtime (always available on native targets, zero Cranelift dependency)**:
+//! - **Runtime (always available on native targets, zero external dependencies)**:
 //!   [`AotTable`], [`AotKernelRecord`], [`register_aot_table`], and
 //!   [`AotBackend`] execute statically linked machine code produced at export
-//!   time through the exact same execution engine, 4-wide SIMD path, resident
-//!   work-stealing thread pool, and C ABI math/field helpers as [`crate::JitBackend`],
-//!   with zero runtime executable page mapping (W^X compliant for iOS and
-//!   minimal standalone runners). Any Kernel not present in the registered AOT
-//!   tables transparently falls back to an optional fallback [`Backend`] (such
-//!   as `entelechy-cpu`).
+//!   time through the exact same execution engine, SIMD path, resident
+//!   work-stealing thread pool, and C ABI math/field helpers as
+//!   [`crate::JitBackend`], with zero runtime executable page mapping (W^X
+//!   compliant for iOS and minimal standalone runners). Any Kernel not present
+//!   in the registered AOT tables transparently falls back to an optional
+//!   fallback [`Backend`] (such as `entelechy-cpu`).
 //! - **Compiler (`feature = "aot-compile"`)**:
 //!   [`compile_object`] lowers a scene's validated Kernels through the first-party
-//!   zero-Cranelift native scalar + SIMD + proof-elision pipeline into a single
-//!   relocatable native object file (Mach-O `.o`, ELF64 `.o`, or COFF `.obj`)
-//!   exporting `entelechy_aot_registry`.
+//!   native scalar + SIMD + proof-elision pipeline into a single relocatable
+//!   native object file (Mach-O `.o`, ELF64 `.o`, or COFF `.obj`) exporting
+//!   `entelechy_aot_registry`.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -302,7 +302,7 @@ pub fn load_aot_library(path: &std::path::Path) -> Result<usize, String> {
     ))
 }
 
-/// Zero-Cranelift ahead-of-time native CPU backend.
+/// Ahead-of-time native CPU backend.
 ///
 /// Dispatches any Kernel whose `semantic_hash` appears in the registered
 /// [`AotTable`]s directly to precompiled native (and 4-wide SIMD) machine code
@@ -561,7 +561,7 @@ pub struct AotObject {
 /// (or the host machine when `None`).
 ///
 /// Deduplicates modules by canonical IR [`Validated::semantic_hash`] and runs
-/// the zero-Cranelift first-party CPU-inlining, proof-elision, constant-match-LUT,
+/// the first-party CPU-inlining, proof-elision, constant-match-LUT,
 /// and native SIMD (AArch64 NEON / x86-64 AVX2 & SSE4.1) compilation pipeline.
 #[cfg(feature = "aot-compile")]
 pub fn compile_object(

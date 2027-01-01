@@ -8,10 +8,7 @@ use crate::Shared;
 /// A division or a remainder by zero.
 pub(crate) const DIVISION_BY_ZERO: u32 = 1;
 /// An integer result that does not fit.
-#[cfg_attr(
-    not(any(target_arch = "wasm32", feature = "cranelift")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) const OVERFLOW: u32 = 2;
 /// More loop iterations than the Kernel's budget.
 pub(crate) const EXHAUSTED: u32 = 3;

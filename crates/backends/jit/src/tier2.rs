@@ -187,8 +187,8 @@ struct Tracker {
     submitted: Vec<u64>,
 }
 
-/// Per-prepared-kernel Tier-2 adaptive state shared by Cranelift and first-party
-/// native JIT backends.
+/// Per-prepared-kernel Tier-2 adaptive state for the first-party native JIT
+/// backend.
 pub(crate) struct Tier2State<C> {
     has_any: AtomicBool,
     variants: RwLock<Vec<Variant<C>>>,

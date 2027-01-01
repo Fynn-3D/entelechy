@@ -3,7 +3,7 @@
 //! Alpha-equivalent Kernels (differing only in `KernelId`, comments, local
 //! binding names, port/parameter names, struct/field names, or helper names)
 //! compute the exact same [`IrHash`] and reuse the already-prepared backend
-//! pipeline in O(1) without recompiling WGSL, Cranelift, or bytecode.
+//! pipeline in O(1) without recompiling WGSL, native machine code, or bytecode.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

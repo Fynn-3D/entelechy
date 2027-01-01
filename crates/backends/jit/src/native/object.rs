@@ -3,8 +3,7 @@
 //! Packages raw machine code produced by the first-party AArch64 and x86-64
 //! backends into standard linkable `.o` / `.obj` object files exporting
 //! [`crate::aot::AOT_REGISTRY_SYMBOL`] (`entelechy_aot_registry`) with 100%
-//! PIC relocations — completely eliminating `cranelift-object` from the
-//! default workspace build.
+//! PIC relocations and zero external compiler dependencies.
 
 #[cfg(any(feature = "aot-compile", test))]
 use std::collections::{BTreeMap, HashMap};

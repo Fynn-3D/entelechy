@@ -766,8 +766,8 @@ impl Session {
 
     /// The processor backend kept beside a GPU for small or ordered runs:
     /// prefers registered precompiled AOT native code (zero startup compile
-    /// latency when bundled), else runtime JIT (first-party zero-Cranelift
-    /// native JIT or optional Cranelift), else the CPU bytecode interpreter.
+    /// latency when bundled), else runtime first-party native JIT, else the
+    /// CPU bytecode interpreter.
     fn ordered_beside_gpu() -> Option<Box<dyn Backend>> {
         if let Ok(aot) = Self::aot() {
             return Some(aot);

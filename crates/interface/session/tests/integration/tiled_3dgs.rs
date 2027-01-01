@@ -215,7 +215,7 @@ output pair_count <- gs.pair_count;
         );
     }
 
-    // Cross-backend (CPU, Cranelift JIT, Metal GPU) exact numerical parity on 1,024 splats!
+    // Cross-backend (CPU, native JIT, Metal GPU) exact numerical parity on 1,024 splats!
     let ctx_small = Context {
         window: [128.0, 72.0],
         scale: 1.0,

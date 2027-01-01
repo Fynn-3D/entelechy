@@ -89,7 +89,7 @@ impl InlineLimits {
         caller_limit: INLINE_CALLER_LIMIT,
     };
 
-    /// Aggressive CPU/JIT limits: native Cranelift compiles linearly without
+    /// Aggressive CPU/JIT limits: the native JIT compiles linearly without
     /// GPU shader-driver explosion, so flattening helper functions eliminates
     /// call-stack marshaling and unlocks cross-call CSE, LICM, and SPMD SIMD.
     const CPU: Self = Self {
@@ -114,7 +114,7 @@ pub fn optimize(module: Module) -> Module {
 }
 
 /// Optimizes a module with higher CPU/JIT inlining budgets so helper calls
-/// flatten into straight-line IR for native Cranelift codegen and SPMD SIMD.
+/// flatten into straight-line IR for native JIT codegen and SPMD SIMD.
 /// Every rewrite remains bit-exact and preserves work accounting (`Spend`/`Look`).
 pub fn optimize_for_cpu(module: Module) -> Module {
     optimize_with(module, InlineLimits::CPU)

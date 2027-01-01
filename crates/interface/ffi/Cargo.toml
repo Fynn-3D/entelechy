@@ -39,7 +39,7 @@ entelechy-gpu = { version = "0.2.0", path = "../../backends/gpu" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 entelechy-jit = { version = "0.2.0", path = "../../backends/jit", default-features = false, features = ["wasm-host"] }
 
-# Native hosts (including iOS) link the zero-Cranelift AOT runtime so C/Obj-C
+# Native hosts (including iOS) link the zero-dependency AOT runtime so C/Obj-C
 # hosts can register statically linked `entelechy_aot_registry` tables.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 entelechy-jit = { version = "0.2.0", path = "../../backends/jit", default-features = false }

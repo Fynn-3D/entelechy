@@ -2,8 +2,8 @@
 //!
 //! Compiles Entelechy IR directly to native machine code (AArch64 + 4-wide NEON
 //! and x86-64 + 8-wide AVX2 / 4-wide SSE4.1/4.2) with **zero third-party compiler
-//! dependencies** (no Cranelift), reusing the shared multi-threaded work-stealing
-//! executors and C-ABI runtime helpers in `entelechy-jit`.
+//! dependencies**, reusing the shared multi-threaded work-stealing executors
+//! and C-ABI runtime helpers in `entelechy-jit`.
 
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -651,7 +651,7 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
     (hasher.finish(), key, consts)
 }
 
-/// Zero-Cranelift first-party ahead-of-time native object compiler (`Mach-O 64` / `ELF64` / `COFF`).
+/// First-party ahead-of-time native object compiler (`Mach-O 64` / `ELF64` / `COFF`).
 ///
 /// Compiles `modules` for `target_triple` (or the host architecture when `None`)
 /// through the native AArch64 NEON or x86-64 AVX2/SSE4.1 pipeline and packages
@@ -751,4 +751,214 @@ pub(crate) fn compile_aot_object(
         elided_checks,
         const_match_tables,
     })
+}
+
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod tests {
+    use super::*;
+    use entelechy_abi::Domain;
+    use entelechy_rules::ArithmeticError;
+
+    fn valid(source: &str) -> Validated {
+        entelechy_compiler::compile(source).expect("valid kernel")
+    }
+
+    #[test]
+    fn structurally_identical_modules_share_compiled_code_until_dropped() {
+        let jit = NativeJitBackend::new().expect("native jit");
+        let a = valid(
+            "kernel alpha.one@1 {
+                requires { field.read; field.write; }
+                input src_a: Rows<Float>;
+                param gain_a: Float = 1.0;
+                output out_a: Rows<Float>;
+                struct PairA { lo: Float; hi: Float; }
+                fn mix_a(p: PairA, k: Float) -> Float { return p.lo * k + p.hi; }
+                compute {
+                    let v = sample(src_a);
+                    return mix_a(PairA { lo: v, hi: 2.5 }, gain_a);
+                }
+            }",
+        );
+        let b = valid(
+            "kernel beta.two@7 {
+                requires { field.read; field.write; }
+                input src_b: Rows<Float>;
+                param gain_b: Float = 99.0;
+                output out_b: Rows<Float>;
+                struct PairB { first: Float; second: Float; }
+                fn blend_b(q: PairB, scale: Float) -> Float { return q.first * scale + q.second; }
+                compute {
+                    let x = sample(src_b);
+                    return blend_b(PairB { first: x, second: 2.5 }, gain_b);
+                }
+            }",
+        );
+
+        let prep_a = jit.prepare(&a).expect("prepare a");
+        let prep_b = jit.prepare(&b).expect("prepare b");
+        jit.finish(prep_a.as_ref());
+        jit.finish(prep_b.as_ref());
+
+        let slot_a = prep_a
+            .as_any()
+            .downcast_ref::<PreparedNative>()
+            .and_then(|p| p.compiled.get())
+            .expect("built a")
+            .clone();
+        let slot_b = prep_b
+            .as_any()
+            .downcast_ref::<PreparedNative>()
+            .and_then(|p| p.compiled.get())
+            .expect("built b")
+            .clone();
+        assert!(Arc::ptr_eq(&slot_a, &slot_b));
+
+        let weak = Arc::downgrade(&slot_a);
+        drop(slot_a);
+        drop(slot_b);
+        drop(prep_a);
+        assert_eq!(weak.strong_count(), 1);
+        drop(prep_b);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn precomputed_mipmapped_inputs_match_lod_and_grad_reads_only() {
+        let jit = NativeJitBackend::new().expect("native jit");
+        let module = valid(
+            "kernel test.mips_mask@1 {
+                requires { field.read; field.write; }
+                input plain_at: Grid<Float>;
+                input repeat_2: Grid<Float>;
+                input with_lod: Grid<Float>;
+                input with_grad: Grid<Float>;
+                output out: Grid<Float>;
+                fn sample_lod(uv: Vec2) -> Float {
+                    return at_linear(with_lod, uv, 1.0);
+                }
+                compute {
+                    let c = coord();
+                    let a = at(plain_at, c);
+                    let b = at_repeat(repeat_2, c);
+                    let d = sample_lod(c);
+                    let e = at_repeat(with_grad, c, vec2(1.0, 0.0), vec2(0.0, 1.0));
+                    return a + b + d + e;
+                }
+            }",
+        );
+        let prep = jit.prepare(&module).expect("prepare");
+        let native = prep
+            .as_any()
+            .downcast_ref::<PreparedNative>()
+            .expect("native prepared");
+        assert_eq!(
+            native.mipmapped_inputs.as_ref(),
+            &[false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn simd_trap_replay_reports_exact_failing_lane() {
+        let jit = NativeJitBackend::new().expect("native jit");
+        let module = valid(
+            "kernel test.simd_trap@1 {
+                requires { field.write; }
+                output out: Grid<Int>;
+                compute {
+                    let c = coord();
+                    let ix = int(c.x);
+                    let iy = int(c.y);
+                    // Trigger overflow specifically at lane 1 of quad x=12..15 on row y=2.
+                    let big = if ix == 13 && iy == 2 { 2147483647 } else { 10 };
+                    return big + 1;
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let domain = Domain::Grid(32, 8);
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let inv = Invocation {
+            inputs: vec![],
+            params: vec![],
+            context: entelechy_abi::Context::default(),
+            domain,
+        };
+        let j_err = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                .expect_err("jit must fail")
+        };
+        let c_err = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            entelechy_cpu::CpuBackend
+                .execute(&module, &inv, &mut scope)
+                .expect_err("cpu must fail")
+        };
+        assert_eq!(j_err, c_err);
+        assert_eq!(
+            j_err,
+            ExecutionError::Arithmetic {
+                x: 13,
+                y: 2,
+                error: ArithmeticError::Overflow
+            }
+        );
+    }
+
+    #[test]
+    fn non_uniform_key_and_button_queries_stay_lane_accurate() {
+        let jit = NativeJitBackend::new().expect("native jit");
+        let module = valid(
+            "kernel test.non_uniform_input@1 {
+                requires { field.write; input.read; }
+                output out: Grid<Int>;
+                compute {
+                    let ix = int(coord().x);
+                    let k = if key(ix) { 10 } else { 0 };
+                    let b = if button(ix) { 1 } else { 0 };
+                    return k + b;
+                }
+            }",
+        );
+        let jit_prep = jit.prepare(&module).expect("jit prepare");
+        let domain = Domain::Grid(16, 2);
+        let mut ctx = entelechy_abi::Context::default();
+        ctx.input.set_key(1, true);
+        ctx.input.set_key(7, true);
+        ctx.input.set_key(13, true);
+        ctx.input.set_button(0, true);
+        ctx.input.set_button(2, true);
+        let all_caps: entelechy_abi::Capabilities =
+            entelechy_abi::Capability::ALL.into_iter().collect();
+        let mut host = entelechy_abi::Host::new(1 << 20);
+        let inv = Invocation {
+            inputs: vec![],
+            params: vec![],
+            context: ctx,
+            domain,
+        };
+        let j_out = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
+                .expect("jit run")[0]
+        };
+        let c_out = {
+            let mut scope = Scope::new(&mut host, all_caps);
+            entelechy_cpu::CpuBackend
+                .execute(&module, &inv, &mut scope)
+                .expect("cpu run")[0]
+        };
+        assert_eq!(
+            host.data(j_out).expect("j").storage(),
+            host.data(c_out).expect("c").storage()
+        );
+    }
 }

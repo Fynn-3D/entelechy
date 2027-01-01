@@ -1,19 +1,12 @@
 //! The JIT against the CPU interpreter: the same words and the same
 //! integer failures over a map Kernel's whole vocabulary.
 
-#![cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
+#![cfg(any(target_arch = "wasm32", feature = "native"))]
 
 use entelechy_abi::{Capabilities, Capability, Context, Domain, Host, Invocation, Scope, Value};
 use entelechy_compiler::compile;
 use entelechy_cpu::{ArithmeticError, CpuBackend, ExecutionError};
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
 use entelechy_jit::JitBackend;
-#[cfg(all(
-    feature = "native",
-    not(feature = "cranelift"),
-    not(target_arch = "wasm32")
-))]
-use entelechy_jit::native::NativeJitBackend as JitBackend;
 use entelechy_rules::Backend;
 
 fn all() -> Capabilities {

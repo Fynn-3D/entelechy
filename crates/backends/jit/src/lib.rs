@@ -1,11 +1,13 @@
 #![warn(missing_docs)]
 //! JIT backend.
 //!
-//! Compiles a [`Validated`] module's functions with Cranelift on first
-//! need (or when [`Backend::finish`] asks) and runs them on as many threads
-//! as pay off. The contract is the CPU interpreter's, bit for bit: word
-//! layout, integer checks, reads through the scope's gate, and libm. Native
-//! operations run on the wrapped CPU backend.
+//! Compiles a [`Validated`] module's functions directly to native machine code
+//! (AArch64 NEON / x86-64 AVX2 & SSE4.1) on first need (or when
+//! [`entelechy_rules::Backend::finish`] asks) and runs them on as many threads
+//! as pay off, with zero external compiler dependencies. The contract is the
+//! CPU interpreter's, bit for bit: word layout, integer checks, reads through
+//! the scope's gate, and libm. Native operations run on the shared rules
+//! helpers.
 //!
 //! When Entelechy is itself WebAssembly, the code is WebAssembly (`wasm`),
 //! loaded into Entelechy's function table; a table index stands for a
@@ -17,46 +19,38 @@
 mod analysis;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod aot;
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-mod codegen;
 mod failure;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod frame;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod layout;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub mod native;
 mod pool;
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-mod simd;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(feature = "cranelift", feature = "native")
-))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 mod tier2;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub use native::NativeJitBackend as JitBackend;
+
+#[cfg(target_arch = "wasm32")]
 use std::any::Any;
 use std::collections::HashMap;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, OnceLock, Weak};
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-use cranelift_codegen::isa::TargetIsa;
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-use cranelift_codegen::settings::{self, Configurable};
 use entelechy_abi::{Domain, Handle, Invocation, Scope};
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 use entelechy_ir::Mode;
 use entelechy_ir::{Combine, Validated};
 use entelechy_rules::NativeOp;
 use entelechy_rules::{ArithmeticError, CompileNote, ExecutionError};
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 use entelechy_rules::{Backend, Prepared, check_invocation};
 
 /// One input as the compiled code sees it: its memory and its extent.
@@ -176,69 +170,27 @@ type Init = unsafe extern "C" fn(*mut Ctx, *mut u32);
 type Merge = unsafe extern "C" fn(*mut Ctx, *const u32, *const u32, *mut u32);
 
 /// Shared compiled code keyed by nameless structural IR so repeated fused
-/// groups, sibling graph nodes, and Tier-2 specialized variants compile once
-/// and share one hot L1i instruction footprint while any version holds them.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+/// groups and sibling graph nodes compile once and share one compiled module
+/// while any version holds them.
+#[cfg(target_arch = "wasm32")]
 type SharedSlot = OnceLock<Result<Arc<Compiled>, String>>;
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 type CodeEntry = (entelechy_ir::Module, Vec<u32>, Weak<SharedSlot>);
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) type CodeMemo = Mutex<HashMap<u64, Vec<CodeEntry>>>;
 
 /// Bounded per-backend compilation diagnostic ledger keyed by `(kernel_id, tier)`.
 pub(crate) type NoteLog = Mutex<HashMap<(String, String), CompileNote>>;
 
-/// Kernel-agnostic compilation summary stored on [`Compiled`] so structurally
-/// deduplicated modules in [`CodeMemo`] stamp accurate notes per Kernel id.
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-#[derive(Clone, Debug)]
-pub(crate) struct CompileReport {
-    pub(crate) path_suffix: &'static str,
-    pub(crate) loss: Option<String>,
-    pub(crate) pass: String,
-    pub(crate) reason: String,
-    pub(crate) elided_checks: usize,
-    pub(crate) const_match_tables: usize,
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-pub(crate) fn record_compile_note(
-    notes: &NoteLog,
-    kernel_id: &str,
-    tier: &str,
-    report: &CompileReport,
-) {
-    let mut map = notes
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.len() >= 512 && !map.contains_key(&(kernel_id.to_owned(), tier.to_owned())) {
-        return;
-    }
-    map.insert(
-        (kernel_id.to_owned(), tier.to_owned()),
-        CompileNote {
-            kernel: kernel_id.to_owned(),
-            path: format!("{tier}.{}", report.path_suffix),
-            loss: report.loss.clone(),
-            pass: report.pass.clone(),
-            reason: report.reason.clone(),
-            elided_checks: report.elided_checks,
-            const_match_tables: report.const_match_tables,
-        },
-    );
-}
-
-/// The JIT backend: a target ISA to compile for, and a weak table of live
-/// compiled code shared across structurally identical modules.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+/// The WebAssembly JIT backend: a weak table of live compiled WebAssembly
+/// modules shared across structurally identical IR modules.
+#[cfg(target_arch = "wasm32")]
 pub struct JitBackend {
-    #[cfg(not(target_arch = "wasm32"))]
-    isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
     notes: Arc<NoteLog>,
 }
 
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 impl std::fmt::Debug for JitBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "JitBackend({})", self.target())
@@ -262,79 +214,6 @@ impl JitBackend {
     /// The target the code is compiled for, for diagnostics.
     pub fn target(&self) -> String {
         "wasm32".into()
-    }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-impl JitBackend {
-    /// Opens the backend for this machine.
-    pub fn new() -> Result<Self, String> {
-        let mut flags = settings::builder();
-        flags
-            .set("opt_level", "speed")
-            .map_err(|error| error.to_string())?;
-        // Frames past one 4 KiB guard page touch each page inline as they
-        // open, matching Windows stack growth without an external helper.
-        flags
-            .set("enable_probestack", "true")
-            .map_err(|error| error.to_string())?;
-        flags
-            .set("probestack_strategy", "inline")
-            .map_err(|error| error.to_string())?;
-        let isa = cranelift_native::builder()
-            .map_err(|error| error.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            isa,
-            memo: Arc::default(),
-            notes: Arc::default(),
-        })
-    }
-
-    /// The target the code is compiled for, for diagnostics.
-    pub fn target(&self) -> String {
-        self.isa.triple().to_string()
-    }
-}
-
-/// A module's compiled code. Its function pointers are valid while the
-/// JIT module lives, which is as long as the Kernel version.
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-pub(crate) struct Compiled {
-    module: Option<cranelift_jit::JITModule>,
-    entry: usize,
-    entry_simd: Option<usize>,
-    /// A scan's `init`.
-    init: Option<usize>,
-    /// A reduction's `merge`.
-    merge: Option<usize>,
-    /// Structured compilation diagnostic report (`--jit-notes` / `status`).
-    pub(crate) report: CompileReport,
-}
-
-// The module is read-only after `prepare`; its code is called from any
-// thread.
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-unsafe impl Send for Compiled {}
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-unsafe impl Sync for Compiled {}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-impl Drop for Compiled {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // The runtime drops prepared code after its last executing
-            // thread lets go.
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-impl Compiled {
-    fn simd_entry(&self) -> Option<usize> {
-        self.entry_simd
     }
 }
 
@@ -379,149 +258,9 @@ fn check_ports(module: &Validated) -> Result<(), String> {
     Ok(())
 }
 
-/// Compiles an already-optimized `module` to native code and verifies its
-/// measured stack frames. When 4-wide SIMD fails strictly due to `Outgrown`
-/// (frame size or NEON register-spill bloat) and a conservative un-inlined
-/// `fallback` module is available, retries once conservatively to rescue SIMD.
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-pub(crate) fn compile_raw(
-    module: &Validated,
-    conservative: Option<&Validated>,
-    isa: Arc<dyn TargetIsa>,
-) -> Result<Compiled, String> {
-    let code = codegen::compile(module, isa.clone())?;
-    let refused = frame::refusal(module, code.frames.as_ref());
-    if let Some(reason) = refused {
-        drop(code);
-        return Err(reason);
-    }
-
-    // Adaptive outgrown retry: if aggressive inlining bloated the
-    // 4-wide SIMD frame past budget, try the un-inlined conservative module
-    // once before conceding to scalar.
-    let mut final_code = code;
-    let mut rescued_reason: Option<String> = None;
-    let mut retry_note: Option<String> = None;
-    if final_code.entry_simd.is_none()
-        && final_code.simd_outcome.outgrown
-        && let Some(cons) = conservative
-        && let Ok(retry) = codegen::compile(cons, isa)
-    {
-        if retry.entry_simd.is_some() && frame::refusal(cons, retry.frames.as_ref()).is_none() {
-            rescued_reason = Some(format!(
-                "rescued 4-wide SIMD via conservative un-inlined retry after: {}",
-                final_code.simd_outcome.reason
-            ));
-            final_code = retry;
-        } else {
-            retry_note = Some(format!(
-                "{} (conservative retry also remained scalar: {})",
-                final_code.simd_outcome.reason, retry.simd_outcome.reason
-            ));
-        }
-    }
-
-    let report = if let Some(rescued) = rescued_reason {
-        CompileReport {
-            path_suffix: "simd_4wide",
-            loss: Some("simd_outgrown_retry".to_owned()),
-            pass: "simd.budget".to_owned(),
-            reason: rescued,
-            elided_checks: final_code.elided_checks,
-            const_match_tables: final_code.const_match_tables,
-        }
-    } else {
-        CompileReport {
-            path_suffix: if final_code.entry_simd.is_some() {
-                "simd_4wide"
-            } else {
-                "scalar"
-            },
-            loss: final_code.simd_outcome.loss.map(str::to_owned),
-            pass: final_code.simd_outcome.pass.to_owned(),
-            reason: retry_note.unwrap_or_else(|| final_code.simd_outcome.reason.clone()),
-            elided_checks: final_code.elided_checks,
-            const_match_tables: final_code.const_match_tables,
-        }
-    };
-
-    Ok(Compiled {
-        module: Some(final_code.module),
-        entry: final_code.entry,
-        entry_simd: final_code.entry_simd,
-        init: final_code.init,
-        merge: final_code.merge,
-        report,
-    })
-}
-
-/// Compiles an already-optimized Tier-2 module through the shared structural
-/// `CodeMemo` so identical specialized sibling nodes share one executable image.
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-pub(crate) fn compile_memoized(
-    memo: &CodeMemo,
-    module: &Validated,
-    conservative: Option<&Validated>,
-    isa: &Arc<dyn TargetIsa>,
-) -> Result<Arc<Compiled>, String> {
-    let (hash, key, consts) = structural_key(module);
-    let slot = {
-        let mut map = memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bucket = map.entry(hash).or_default();
-        bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
-        if let Some(found) = bucket.iter().find_map(|(seen_key, seen_consts, weak)| {
-            (seen_key == &key && seen_consts == &consts)
-                .then(|| weak.upgrade())
-                .flatten()
-        }) {
-            found
-        } else {
-            let fresh = Arc::new(OnceLock::new());
-            bucket.push((key, consts, Arc::downgrade(&fresh)));
-            if map.len() > 256 {
-                map.retain(|_, entries| {
-                    entries.retain(|(_, _, weak)| weak.strong_count() > 0);
-                    !entries.is_empty()
-                });
-            }
-            fresh
-        }
-    };
-    let result =
-        slot.get_or_init(|| compile_raw(module, conservative, Arc::clone(isa)).map(Arc::new));
-    match result {
-        Ok(compiled) => Ok(Arc::clone(compiled)),
-        Err(error) => Err(error.clone()),
-    }
-}
-
-/// Tier-1 compiler entry: flattens helper functions with CPU-oriented
-/// inlining limits when safe, then emits native + 4-wide SIMD code (with
-/// conservative `Outgrown` retry when aggressive inlining bloats SIMD spills).
-#[cfg(all(not(target_arch = "wasm32"), feature = "cranelift"))]
-fn compile_checked(module: &Validated, isa: Arc<dyn TargetIsa>) -> Result<Compiled, String> {
-    let cpu_module;
-    let (target, conservative) =
-        if !module.functions.is_empty() && !matches!(module.manifest.mode, Mode::Group { .. }) {
-            let opt = entelechy_ir::optimize_for_cpu((**module).clone());
-            match entelechy_ir::validate(opt) {
-                Ok(validated) if frame::bound(&validated) <= frame::MAX_FRAME_BYTES => {
-                    cpu_module = validated;
-                    (&cpu_module, Some(module))
-                }
-                _ => (module, None),
-            }
-        } else {
-            (module, None)
-        };
-    compile_raw(target, conservative, isa)
-}
-
 /// Strips diagnostic names and defaults that machine-code generation never
 /// reads, so structurally identical modules compare equal.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 fn nameless(module: &entelechy_ir::Module) -> entelechy_ir::Module {
     fn strip_fn(function: &entelechy_ir::Function) -> entelechy_ir::Function {
         entelechy_ir::Function {
@@ -593,7 +332,7 @@ fn nameless(module: &entelechy_ir::Module) -> entelechy_ir::Module {
 
 /// Raw bit words of every constant in `module` (keeping `-0.0` distinct from
 /// `+0.0`) and a structural hash for bucket lookup.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, Vec<u32>) {
     fn collect_consts(body: &[entelechy_ir::Instruction], out: &mut Vec<u32>) {
         for inst in body {
@@ -632,26 +371,12 @@ fn structural_key(module: &entelechy_ir::Module) -> (u64, entelechy_ir::Module, 
     (hasher.finish(), key, consts)
 }
 
-/// A prepared module, compiled on first run or when [`Backend::finish`]
-/// asks, and kept from then on. Hot `Mode::Map` kernels also track parameter
-/// stability and asynchronously upgrade to a Tier-2 specialized + E-Graph +
-/// 4-wide SIMD build.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+/// A prepared WebAssembly module, compiled on first run or when
+/// [`Backend::finish`] asks, and kept from then on.
+#[cfg(target_arch = "wasm32")]
 struct Lazy {
-    #[cfg(not(target_arch = "wasm32"))]
-    kernel_id: String,
-    #[cfg(not(target_arch = "wasm32"))]
-    isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
-    #[cfg(not(target_arch = "wasm32"))]
-    notes: Arc<NoteLog>,
     module: Mutex<Option<Validated>>,
-    /// Retained validated IR for `Mode::Map` kernels so background Tier-2 can
-    /// specialize on newly stable live parameters at any time.
-    #[cfg(not(target_arch = "wasm32"))]
-    source: Option<Arc<Validated>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    tier2: Arc<tier2::Tier2State<Compiled>>,
     /// Per-input-port flag indicating whether the module samples that input
     /// with explicit `lod` or `grad`, precomputed once in [`Backend::prepare`]
     /// so `shared()` never rescans the IR per invocation.
@@ -659,46 +384,17 @@ struct Lazy {
     compiled: OnceLock<Arc<SharedSlot>>,
 }
 
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 impl Lazy {
     fn is_built(&self) -> bool {
-        let tier1 = self.compiled.get().is_some_and(|slot| slot.get().is_some());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            tier1 || self.tier2.has_published()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            tier1
-        }
+        self.compiled.get().is_some_and(|slot| slot.get().is_some())
     }
 
     fn select_for_map(
         &self,
-        params: &[entelechy_abi::Value],
-        elements: usize,
+        _params: &[entelechy_abi::Value],
+        _elements: usize,
     ) -> Result<Arc<Compiled>, ExecutionError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(source) = &self.source {
-            let isa = Arc::clone(&self.isa);
-            let memo = Arc::clone(&self.memo);
-            let notes = Arc::clone(&self.notes);
-            let kernel_id = self.kernel_id.clone();
-            if let Some(upgraded) = self.tier2.lookup_or_schedule(
-                source,
-                params,
-                elements,
-                move |current, conservative| {
-                    let compiled = compile_memoized(&memo, current, conservative, &isa).ok()?;
-                    record_compile_note(&notes, &kernel_id, "tier2", &compiled.report);
-                    Some(compiled)
-                },
-            ) {
-                return Ok(upgraded);
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (params, elements);
         self.built_arc()
     }
 
@@ -740,20 +436,7 @@ impl Lazy {
                     fresh
                 }
             };
-            let _ = slot.get_or_init(|| {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    compile_checked(&module, self.isa.clone()).map(Arc::new)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    wasm::compile(&module).map(Arc::new)
-                }
-            });
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(Ok(compiled)) = slot.get() {
-                record_compile_note(&self.notes, &self.kernel_id, "tier1", &compiled.report);
-            }
+            let _ = slot.get_or_init(|| wasm::compile(&module).map(Arc::new));
             slot
         });
         match slot.get() {
@@ -777,14 +460,14 @@ impl Lazy {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 impl Prepared for Lazy {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-#[cfg(any(target_arch = "wasm32", feature = "cranelift"))]
+#[cfg(target_arch = "wasm32")]
 impl Backend for JitBackend {
     fn name(&self) -> &'static str {
         "jit"
@@ -812,27 +495,6 @@ impl Backend for JitBackend {
         out
     }
 
-    /// A module whose estimated frames fit is taken unseen; one whose
-    /// estimate passes the bound is compiled, and its frames as compiled
-    /// decide.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn declines(&self, module: &Validated) -> Option<String> {
-        if matches!(module.manifest.mode, Mode::Group { .. }) {
-            let Ok(laned) = entelechy_ir::lanes(module) else {
-                return None;
-            };
-            if frame::bound(&laned) <= frame::MAX_FRAME_BYTES {
-                return None;
-            }
-            return compile_checked(&laned, self.isa.clone()).err();
-        }
-        if frame::bound(module) <= frame::MAX_FRAME_BYTES {
-            return None;
-        }
-        compile_checked(module, self.isa.clone()).err()
-    }
-
-    #[cfg(target_arch = "wasm32")]
     fn declines(&self, module: &Validated) -> Option<String> {
         if matches!(module.manifest.mode, Mode::Group { .. }) {
             let Ok(laned) = entelechy_ir::lanes(module) else {
@@ -843,51 +505,6 @@ impl Backend for JitBackend {
         frame::refusal(module, None)
     }
 
-    /// Validates `module`'s lanes and frame bound; machine code is compiled
-    /// when [`Backend::finish`] or the first run needs it, unless the
-    /// estimated frame bound requires measuring the compiled frames up front.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
-        // A group's entry runs its lanes ([`entelechy_ir::lanes`]).
-        let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
-        check_ports(&laned)?;
-        let kernel_id = laned.manifest.id.to_string();
-        let mipmapped_inputs = collect_mipmapped_inputs(&laned);
-        let source = (laned.manifest.mode == Mode::Map).then(|| Arc::new(laned.clone()));
-        let tier2 = Arc::new(tier2::Tier2State::new());
-        if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
-            let compiled = compile_checked(&laned, self.isa.clone())?;
-            record_compile_note(&self.notes, &kernel_id, "tier1", &compiled.report);
-            let slot = Arc::new(OnceLock::new());
-            let _ = slot.set(Ok(Arc::new(compiled)));
-            let cell = OnceLock::new();
-            let _ = cell.set(slot);
-            return Ok(Box::new(Lazy {
-                kernel_id,
-                isa: self.isa.clone(),
-                memo: Arc::clone(&self.memo),
-                notes: Arc::clone(&self.notes),
-                module: Mutex::new(None),
-                source,
-                tier2,
-                mipmapped_inputs,
-                compiled: cell,
-            }));
-        }
-        Ok(Box::new(Lazy {
-            kernel_id,
-            isa: self.isa.clone(),
-            memo: Arc::clone(&self.memo),
-            notes: Arc::clone(&self.notes),
-            module: Mutex::new(Some(laned)),
-            source,
-            tier2,
-            mipmapped_inputs,
-            compiled: OnceLock::new(),
-        }))
-    }
-
-    #[cfg(target_arch = "wasm32")]
     fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
         let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
         check_ports(&laned)?;
@@ -2968,7 +2585,7 @@ pub(crate) fn anchor_runtime_helpers() {
 }
 
 /// Resolves a runtime helper function address back to its exported C symbol name
-/// for zero-Cranelift native AOT relocations.
+/// for native AOT relocations.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub(crate) fn helper_symbol_name(addr: usize) -> Option<&'static str> {
     static BY_ADDR: std::sync::OnceLock<HashMap<usize, &'static str>> = std::sync::OnceLock::new();
@@ -2982,7 +2599,7 @@ pub(crate) fn helper_symbol_name(addr: usize) -> Option<&'static str> {
 }
 
 /// The helpers by symbol name, for the JIT and native AOT emitter to import.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         (
@@ -3063,7 +2680,7 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
 }
 
 /// Byte offsets of the context's fields, for the compiled code's loads.
-#[cfg(any(target_arch = "wasm32", feature = "cranelift", feature = "native"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub(crate) mod offsets {
     use super::{Ctx, View};
     pub const VIEWS: i32 = std::mem::offset_of!(Ctx, views) as i32;
@@ -3099,671 +2716,6 @@ pub(crate) mod offsets {
     pub const VIEW_COUNT: i32 = std::mem::offset_of!(View, count) as i32;
     #[cfg(not(target_arch = "wasm32"))]
     pub const VIEW_CHANGED_BITS: i32 = std::mem::offset_of!(View, changed_bits) as i32;
-}
-
-#[cfg(all(test, not(target_arch = "wasm32"), feature = "cranelift"))]
-mod tests {
-    use super::*;
-
-    fn valid(source: &str) -> Validated {
-        entelechy_compiler::compile(source).expect("valid kernel")
-    }
-
-    #[test]
-    fn structurally_identical_modules_share_compiled_code_until_dropped() {
-        let jit = JitBackend::new().expect("jit");
-        let a = valid(
-            "kernel alpha.one@1 {
-                requires { field.read; field.write; }
-                input src_a: Rows<Float>;
-                param gain_a: Float = 1.0;
-                output out_a: Rows<Float>;
-                struct PairA { lo: Float; hi: Float; }
-                fn mix_a(p: PairA, k: Float) -> Float { return p.lo * k + p.hi; }
-                compute {
-                    let v = sample(src_a);
-                    return mix_a(PairA { lo: v, hi: 2.5 }, gain_a);
-                }
-            }",
-        );
-        let b = valid(
-            "kernel beta.two@7 {
-                requires { field.read; field.write; }
-                input src_b: Rows<Float>;
-                param gain_b: Float = 99.0;
-                output out_b: Rows<Float>;
-                struct PairB { first: Float; second: Float; }
-                fn blend_b(q: PairB, scale: Float) -> Float { return q.first * scale + q.second; }
-                compute {
-                    let x = sample(src_b);
-                    return blend_b(PairB { first: x, second: 2.5 }, gain_b);
-                }
-            }",
-        );
-
-        let prep_a = jit.prepare(&a).expect("prepare a");
-        let prep_b = jit.prepare(&b).expect("prepare b");
-        jit.finish(prep_a.as_ref());
-        jit.finish(prep_b.as_ref());
-
-        let slot_a = prep_a
-            .as_any()
-            .downcast_ref::<Lazy>()
-            .and_then(|lazy| lazy.compiled.get())
-            .expect("built a")
-            .clone();
-        let slot_b = prep_b
-            .as_any()
-            .downcast_ref::<Lazy>()
-            .and_then(|lazy| lazy.compiled.get())
-            .expect("built b")
-            .clone();
-        assert!(Arc::ptr_eq(&slot_a, &slot_b));
-
-        let weak = Arc::downgrade(&slot_a);
-        drop(slot_a);
-        drop(slot_b);
-        drop(prep_a);
-        assert_eq!(weak.strong_count(), 1);
-        drop(prep_b);
-        assert_eq!(weak.strong_count(), 0);
-    }
-
-    #[test]
-    fn precomputed_mipmapped_inputs_match_lod_and_grad_reads_only() {
-        let jit = JitBackend::new().expect("jit");
-        let module = valid(
-            "kernel test.mips_mask@1 {
-                requires { field.read; field.write; }
-                input plain_at: Grid<Float>;
-                input repeat_2: Grid<Float>;
-                input with_lod: Grid<Float>;
-                input with_grad: Grid<Float>;
-                output out: Grid<Float>;
-                fn sample_lod(uv: Vec2) -> Float {
-                    return at_linear(with_lod, uv, 1.0);
-                }
-                compute {
-                    let c = coord();
-                    let a = at(plain_at, c);
-                    let b = at_repeat(repeat_2, c);
-                    let d = sample_lod(c);
-                    let e = at_repeat(with_grad, c, vec2(1.0, 0.0), vec2(0.0, 1.0));
-                    return a + b + d + e;
-                }
-            }",
-        );
-        let prep = jit.prepare(&module).expect("prepare");
-        let lazy = prep
-            .as_any()
-            .downcast_ref::<Lazy>()
-            .expect("jit lazy prepared");
-        assert_eq!(lazy.mipmapped_inputs.as_ref(), &[false, false, true, true]);
-    }
-
-    #[test]
-    fn tier2_live_param_specialization_and_dynamic_retarget_match_cpu_bit_for_bit() {
-        let jit = JitBackend::new().expect("jit");
-        let module = valid(
-            "kernel test.tier2_spec@1 {
-                requires { field.read; field.write; }
-                input src: Grid<Float>;
-                param mode: Int = 0;
-                param gain: Float = 1.5;
-                output out: Grid<Float>;
-                compute {
-                    let c = coord();
-                    let a = sample(src);
-                    let r = at(src, c + vec2(1.0, 0.0));
-                    let l = at(src, c - vec2(1.0, 0.0));
-                    let u = at(src, c + vec2(0.0, 1.0));
-                    let d = at(src, c - vec2(0.0, 1.0));
-                    return if mode == 0 {
-                        (a + r + l + u + d) * (0.2 * gain)
-                    } else {
-                        (r - l) * gain + (u - d) * (gain * 0.5)
-                    };
-                }
-            }",
-        );
-        let jit_prep = jit.prepare(&module).expect("jit prepare");
-        let domain = Domain::Grid(64, 64);
-        let schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]);
-        let input_vals: Vec<u32> = (0..64 * 64)
-            .map(|i| (((i * 17 + 3) % 97) as f32 * 0.01).to_bits())
-            .collect();
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-
-        let run_both = |mode: i32, gain: f32| -> (Vec<u32>, Vec<u32>) {
-            let mut host = entelechy_abi::Host::new(1 << 22);
-            let h_in = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        schema.clone(),
-                        domain,
-                        input_vals.clone(),
-                    )
-                    .expect("field data"),
-                )
-                .expect("adopt");
-            let inv = Invocation {
-                inputs: vec![h_in],
-                params: vec![
-                    entelechy_abi::Value::Int(mode),
-                    entelechy_abi::Value::Float(gain),
-                ],
-                context: entelechy_abi::Context::default(),
-                domain,
-            };
-            let j_out = {
-                let mut scope = Scope::new(&mut host, all_caps);
-                jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
-                    .expect("jit run")[0]
-            };
-            let c_out = {
-                let mut scope = Scope::new(&mut host, all_caps);
-                entelechy_cpu::CpuBackend
-                    .execute(&module, &inv, &mut scope)
-                    .expect("cpu run")[0]
-            };
-            let jw = host.data(j_out).expect("j vals").storage().to_vec();
-            let cw = host.data(c_out).expect("c vals").storage().to_vec();
-            (jw, cw)
-        };
-
-        // Run several frames with stable params so async/sync Tier-2 triggers
-        // and specializes, verifying exact bit-for-bit parity throughout.
-        for _ in 0..8 {
-            let (jw, cw) = run_both(0, 1.5);
-            assert_eq!(jw, cw);
-        }
-        // Poll briefly for background Tier-2 publish in async mode.
-        let lazy = jit_prep.as_any().downcast_ref::<Lazy>().expect("lazy");
-        for _ in 0..40 {
-            if lazy.tier2.has_published() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            tier2::tier2_mode() == tier2::Tier2Mode::Off || lazy.tier2.has_published(),
-            "Tier-2 should publish for hot Grid<64,64>"
-        );
-        let (jw_after, cw_after) = run_both(0, 1.5);
-        assert_eq!(jw_after, cw_after);
-
-        // Now change parameters mid-flight (slider drag / mode switch) and
-        // verify instant zero-stutter fallback + re-specialization parity.
-        for _ in 0..6 {
-            let (jw, cw) = run_both(1, 2.25);
-            assert_eq!(jw, cw);
-        }
-        // Switching back to original params hits the cached Tier-2 variant.
-        let (jw_back, cw_back) = run_both(0, 1.5);
-        assert_eq!(jw_back, cw_back);
-    }
-
-    #[test]
-    fn simd_4wide_trap_replay_reports_exact_failing_lane() {
-        let jit = JitBackend::new().expect("jit");
-        let module = valid(
-            "kernel test.simd_trap@1 {
-                requires { field.write; }
-                output out: Grid<Int>;
-                compute {
-                    let c = coord();
-                    let ix = int(c.x);
-                    let iy = int(c.y);
-                    // Trigger overflow specifically at lane 1 of quad x=12..15 on row y=2.
-                    let big = if ix == 13 && iy == 2 { 2147483647 } else { 10 };
-                    return big + 1;
-                }
-            }",
-        );
-        let jit_prep = jit.prepare(&module).expect("jit prepare");
-        let domain = Domain::Grid(32, 8);
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-        let mut host = entelechy_abi::Host::new(1 << 20);
-        let inv = Invocation {
-            inputs: vec![],
-            params: vec![],
-            context: entelechy_abi::Context::default(),
-            domain,
-        };
-        let j_err = {
-            let mut scope = Scope::new(&mut host, all_caps);
-            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
-                .expect_err("jit must fail")
-        };
-        let c_err = {
-            let mut scope = Scope::new(&mut host, all_caps);
-            entelechy_cpu::CpuBackend
-                .execute(&module, &inv, &mut scope)
-                .expect_err("cpu must fail")
-        };
-        assert_eq!(j_err, c_err);
-        assert_eq!(
-            j_err,
-            ExecutionError::Arithmetic {
-                x: 13,
-                y: 2,
-                error: ArithmeticError::Overflow
-            }
-        );
-    }
-
-    #[test]
-    fn phase5_simd_fast_paths_match_cpu_bit_for_bit() {
-        let jit = JitBackend::new().expect("jit");
-        // Exercises every Phase 5 fast path together on odd + edge dimensions:
-        // - Row-invariant hoisting (y-dependent trig, uniform At from Rows<Float>)
-        // - Uniform If, Match, and non-until Loop with uniform bound
-        // - Generalized lane-invariant-y Vec4 2D stencil (dynamic offset + OOB + NaN)
-        // - 4x4 AoS<->SoA SIMD transpose loads & stores (Vec4 + Vec3 + Vec2)
-        // - Row-aligned AtLinear zero-weight corner skipping + contiguous loads
-        // - Direct in-place 4-lane transcendentals (exp, sin, cos, pow, atan2, %)
-        let module = valid(
-            "kernel test.phase5_simd@1 {
-                requires { field.read; field.write; }
-                input grid4: Grid<Vec4>;
-                input state: Rows<Float>;
-                param mode: Int = 1;
-                param step: Float = 3.0;
-                output out4: Grid<Vec4>;
-                output out3: Grid<Vec3>;
-                fn row_gain(y: Float, s: Float) -> Float {
-                    return sin(y * 0.25 + s) * 0.5 + cos(s);
-                }
-                compute {
-                    let c = coord();
-                    let s0 = at(state, 0);
-                    let g = row_gain(c.y, s0);
-                    let mode_scale = match mode {
-                        0 => 0.5,
-                        1 => 1.25,
-                        _ => 2.0,
-                    };
-                    let branch_bias = if mode == 1 { g * mode_scale } else { -g };
-                    // Uniform-bound fixed loop with dynamic step stencil (Jump Flood style).
-                    let rounds = if mode == 0 { 2 } else { 3 };
-                    let acc = loop rounds with cur = sample(grid4) {
-                        let i = index();
-                        let off = vec2(step * float(i - 1), float(i - 1));
-                        let nb = at(grid4, c + off);
-                        let lin = at_linear(grid4, vec2(c.x + 0.5, c.y + 0.5));
-                        // Exercise edge/OOB/NaN lane clamping on dynamic uniform-y address.
-                        let bad_x = if int(c.x) == 5 { 0.0 / 0.0 } else { c.x - 2.0 };
-                        let edge = at(grid4, vec2(bad_x, c.y));
-                        cur * 0.5 + (nb + lin + edge) * 0.16
-                    };
-                    let r = exp(acc.x * 0.1) + sin(c.x * 0.3) + branch_bias;
-                    let gr = pow(abs(acc.y) + 0.25, 0.75) + cos(c.x * 0.2);
-                    let b = atan2(acc.z, acc.w + 0.5) + (c.x % 3.5);
-                    let a = acc.w + g;
-                    return { out4: vec4(r, gr, b, a), out3: vec3(r - b, gr * 0.5, a) };
-                }
-            }",
-        );
-        let jit_prep = jit.prepare(&module).expect("jit prepare");
-        // Width 19 exercises 4 full 4-wide quads (incl. border quads x=0..3 and
-        // x=12..15) PLUS 3 scalar tail elements (x=16..18).
-        let domain = Domain::Grid(19, 11);
-        let grid4_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]);
-        let rows_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float]);
-        let grid4_words: Vec<u32> = (0..19 * 11 * 4)
-            .map(|i| (((i * 31 + 7) % 101) as f32 * 0.02 - 1.0).to_bits())
-            .collect();
-        let state_words = vec![0.37_f32.to_bits(), 1.25_f32.to_bits()];
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-
-        let mut host = entelechy_abi::Host::new(1 << 22);
-        let h_grid4 = host
-            .adopt(
-                entelechy_abi::FieldData::from_storage(grid4_schema, domain, grid4_words)
-                    .expect("grid4"),
-            )
-            .expect("adopt grid4");
-        let h_state = host
-            .adopt(
-                entelechy_abi::FieldData::from_storage(rows_schema, Domain::Rows(2), state_words)
-                    .expect("state"),
-            )
-            .expect("adopt state");
-
-        for (mode, step) in [(0, 1.0_f32), (1, 3.0_f32), (2, -2.0_f32)] {
-            let inv = Invocation {
-                inputs: vec![h_grid4, h_state],
-                params: vec![
-                    entelechy_abi::Value::Int(mode),
-                    entelechy_abi::Value::Float(step),
-                ],
-                context: entelechy_abi::Context::default(),
-                domain,
-            };
-            let j_outs = {
-                let mut scope = Scope::new(&mut host, all_caps);
-                jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
-                    .expect("jit run")
-            };
-            let c_outs = {
-                let mut scope = Scope::new(&mut host, all_caps);
-                entelechy_cpu::CpuBackend
-                    .execute(&module, &inv, &mut scope)
-                    .expect("cpu run")
-            };
-            for (jh, ch) in j_outs.into_iter().zip(c_outs) {
-                let jw = host.data(jh).expect("j").storage().to_vec();
-                let cw = host.data(ch).expect("c").storage().to_vec();
-                assert_eq!(jw, cw, "mode={mode} step={step}");
-            }
-        }
-    }
-
-    #[test]
-    fn non_uniform_key_and_button_queries_stay_lane_accurate() {
-        let jit = JitBackend::new().expect("jit");
-        let module = valid(
-            "kernel test.non_uniform_input@1 {
-                requires { field.write; input.read; }
-                output out: Grid<Int>;
-                compute {
-                    let ix = int(coord().x);
-                    let k = if key(ix) { 10 } else { 0 };
-                    let b = if button(ix) { 1 } else { 0 };
-                    return k + b;
-                }
-            }",
-        );
-        let jit_prep = jit.prepare(&module).expect("jit prepare");
-        let domain = Domain::Grid(16, 2);
-        let mut ctx = entelechy_abi::Context::default();
-        ctx.input.set_key(1, true);
-        ctx.input.set_key(7, true);
-        ctx.input.set_key(13, true);
-        ctx.input.set_button(0, true);
-        ctx.input.set_button(2, true);
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-        let mut host = entelechy_abi::Host::new(1 << 20);
-        let inv = Invocation {
-            inputs: vec![],
-            params: vec![],
-            context: ctx,
-            domain,
-        };
-        let j_out = {
-            let mut scope = Scope::new(&mut host, all_caps);
-            jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
-                .expect("jit run")[0]
-        };
-        let c_out = {
-            let mut scope = Scope::new(&mut host, all_caps);
-            entelechy_cpu::CpuBackend
-                .execute(&module, &inv, &mut scope)
-                .expect("cpu run")[0]
-        };
-        assert_eq!(
-            host.data(j_out).expect("j").storage(),
-            host.data(c_out).expect("c").storage()
-        );
-    }
-
-    #[test]
-    fn inline_scan_put_wide_and_narrow_preserve_exact_values_and_dirty_pages() {
-        let jit = JitBackend::new().expect("jit");
-        let module = valid(
-            "kernel test.inline_scan_put@1 {
-                budget 200000;
-                requires { field.read; field.write; }
-                input steps: Rows<Int>;
-                memory ram_u8: Rows<Int as u8>;
-                memory ram_i16: Rows<Int as i16>;
-                memory bus: Rows<Int>;
-                memory vecs: Rows<Vec2>;
-                output result: Rows<Int>;
-                fn read_u8(ram_u8: Rows<Int as u8>, addr: Int) -> Int {
-                    return at(ram_u8, addr) & 0xFF;
-                }
-                fn step_hw(
-                    ram_u8: Rows<Int as u8>,
-                    ram_i16: Rows<Int as i16>,
-                    bus: Rows<Int>,
-                    vecs: Rows<Vec2>,
-                    k: Int
-                ) -> Int {
-                    // In-bounds writes across multiple 4096-word pages plus OOB writes.
-                    let addr8 = k * 5000;
-                    put(ram_u8, addr8, k * 13 + 7);
-                    put(ram_u8, -1, 99);
-                    put(ram_u8, 40000, 99);
-                    // No-op rewrite of identical value must keep pages clean.
-                    put(ram_u8, 1, read_u8(ram_u8, 1));
-                    put(ram_i16, k * 2500, -1000 + k * 37);
-                    put(bus, k * 4100, k * 101 + 3);
-                    put(bus, -5, 777);
-                    put(vecs, k * 2100, vec2(float(k), float(k) * 0.5));
-                    return read_u8(ram_u8, addr8) + at(bus, k * 4100);
-                }
-                scan over steps with acc = 0 {
-                    let s = step_hw(ram_u8, ram_i16, bus, vecs, index());
-                    return acc + s;
-                }
-            }",
-        );
-        let jit_prep = jit.prepare(&module).expect("jit prepare");
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-
-        let run_frames = |use_jit: bool| -> Vec<Vec<u32>> {
-            let mut host = entelechy_abi::Host::new(1 << 23);
-            let h_steps = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
-                        Domain::Rows(6),
-                        vec![0, 1, 2, 3, 4, 5],
-                    )
-                    .expect("steps"),
-                )
-                .expect("adopt steps");
-            let u8_schema = entelechy_abi::Schema::encoded(
-                vec![entelechy_abi::Scalar::Int],
-                vec![entelechy_abi::Encoding::U8],
-            )
-            .expect("u8 schema");
-            let i16_schema = entelechy_abi::Schema::encoded(
-                vec![entelechy_abi::Scalar::Int],
-                vec![entelechy_abi::Encoding::I16],
-            )
-            .expect("i16 schema");
-            let int_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]);
-            let vec2_schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 2]);
-
-            let mut h_u8 = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        u8_schema.clone(),
-                        Domain::Rows(32000),
-                        vec![0u32; u8_schema.storage_words(32000)],
-                    )
-                    .expect("u8"),
-                )
-                .expect("adopt u8");
-            let mut h_i16 = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        i16_schema.clone(),
-                        Domain::Rows(16000),
-                        vec![0u32; i16_schema.storage_words(16000)],
-                    )
-                    .expect("i16"),
-                )
-                .expect("adopt i16");
-            let mut h_bus = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        int_schema,
-                        Domain::Rows(25000),
-                        vec![0u32; 25000],
-                    )
-                    .expect("bus"),
-                )
-                .expect("adopt bus");
-            let mut h_vecs = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        vec2_schema,
-                        Domain::Rows(12000),
-                        vec![0u32; 24000],
-                    )
-                    .expect("vecs"),
-                )
-                .expect("adopt vecs");
-
-            // Run 3 consecutive frames releasing prior buffers to exercise
-            // `Host::working` spare-buffer page-diff reuse on both wide & narrow!
-            let mut last_outs = Vec::new();
-            for _ in 0..3 {
-                let inv = Invocation {
-                    inputs: vec![h_steps, h_u8, h_i16, h_bus, h_vecs],
-                    params: vec![],
-                    context: entelechy_abi::Context::default(),
-                    domain: Domain::Rows(6),
-                };
-                let outs = {
-                    let mut scope = Scope::new(&mut host, all_caps);
-                    if use_jit {
-                        jit.execute(jit_prep.as_ref(), &module, &inv, &mut scope)
-                            .expect("jit run")
-                    } else {
-                        entelechy_cpu::CpuBackend
-                            .execute(&module, &inv, &mut scope)
-                            .expect("cpu run")
-                    }
-                };
-                for old in [h_u8, h_i16, h_bus, h_vecs] {
-                    host.release(old).expect("release prior");
-                }
-                h_u8 = outs[1];
-                h_i16 = outs[2];
-                h_bus = outs[3];
-                h_vecs = outs[4];
-                last_outs = outs;
-            }
-            last_outs
-                .into_iter()
-                .map(|h| host.data(h).expect("out").storage().to_vec())
-                .collect()
-        };
-
-        assert_eq!(run_frames(true), run_frames(false));
-    }
-
-    #[test]
-    fn const_match_tables_no_overflow_int_and_compile_notes_match_cpu() {
-        let jit = JitBackend::new().expect("jit");
-        let all_caps: entelechy_abi::Capabilities =
-            entelechy_abi::Capability::ALL.into_iter().collect();
-
-        // 1. Dense pure-constant `match` (both 1-word Int and 4-word Vec4) +
-        //    masked bitwise arithmetic (`no_overflow_int`) running on 4-wide SIMD
-        //    AND scalar tail (width 13 = 3 quads + 1 scalar tail), including
-        //    negative / out-of-range / `i32::MIN` scrutinees.
-        let module = valid(
-            "kernel demo.lut_ovf@1 {
-                requires { field.read; field.write; }
-                input ops: Rows<Int>;
-                output color: Rows<Vec4>;
-                compute {
-                    let raw = sample(ops);
-                    let cycles = match raw {
-                        -2 => 11,
-                        -1 => 22,
-                        0 => 4,
-                        1 => 7,
-                        2 | 3 => 12,
-                        5 => 16,
-                        _ => 99,
-                    };
-                    let pal = match raw & 7 {
-                        0 => vec4(0.1, 0.2, 0.3, 1.0),
-                        1 => vec4(0.4, 0.5, 0.6, 1.0),
-                        2 => vec4(0.7, 0.8, 0.9, 1.0),
-                        3 => vec4(1.0, 0.0, 0.5, 1.0),
-                        _ => vec4(0.0, 0.0, 0.0, 1.0),
-                    };
-                    let lo = raw & 255;
-                    let hi = (raw >>> 8) & 255;
-                    let packed = (hi << 8) | lo;
-                    let prod = packed * 3 - lo + (cycles & 255);
-                    return pal + vec4(float(prod), float(-lo), 0.0, 0.0);
-                }
-            }",
-        );
-        let prep = jit.prepare(&module).expect("prepare");
-        let inputs_raw: Vec<i32> = vec![i32::MIN, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 1024, i32::MAX];
-        let words: Vec<u32> = inputs_raw.iter().map(|&v| v as u32).collect();
-
-        let run_one = |use_jit: bool| -> Vec<u32> {
-            let mut host = entelechy_abi::Host::new(1 << 20);
-            let h_in = host
-                .adopt(
-                    entelechy_abi::FieldData::from_storage(
-                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
-                        Domain::Rows(words.len() as u32),
-                        words.clone(),
-                    )
-                    .expect("field"),
-                )
-                .expect("adopt");
-            let inv = Invocation {
-                inputs: vec![h_in],
-                params: vec![],
-                context: entelechy_abi::Context::default(),
-                domain: Domain::Rows(words.len() as u32),
-            };
-            let outs = {
-                let mut scope = Scope::new(&mut host, all_caps);
-                if use_jit {
-                    jit.execute(prep.as_ref(), &module, &inv, &mut scope)
-                        .expect("jit run")
-                } else {
-                    entelechy_cpu::CpuBackend
-                        .execute(&module, &inv, &mut scope)
-                        .expect("cpu run")
-                }
-            };
-            host.data(outs[0]).expect("out").storage().to_vec()
-        };
-
-        assert_eq!(run_one(true), run_one(false));
-
-        // 2. Verify structured `CompileNote` reports 4-wide SIMD, elided checks,
-        //    and lowered pure-constant match tables.
-        let notes = jit.compile_notes();
-        let note = notes
-            .iter()
-            .find(|n| n.kernel == "demo.lut_ovf@1")
-            .expect("compile note recorded for demo.lut_ovf@1");
-        assert_eq!(note.path, "tier1.simd_4wide");
-        assert!(
-            note.loss.is_none(),
-            "expected clean SIMD path, got {note:?}"
-        );
-        assert!(
-            note.elided_checks >= 3,
-            "expected no_overflow_int elisions, got {}",
-            note.elided_checks
-        );
-        assert!(
-            note.const_match_tables >= 2,
-            "expected both pure-constant matches lowered to lookup tables, got {}",
-            note.const_match_tables
-        );
-    }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

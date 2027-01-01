@@ -32,7 +32,7 @@
 
 **Entelechy** is a deterministic, hot-swappable runtime for interactive simulation, rendering, audio synthesis, neural-symbolic computation, and embeddable machine control. Programs are factored into pure, typed computational laws (`.ent` Kernels of the form $Y = K(X, P, C)$) and declarative reactive graphs (`.esn` Scenes) operating over a single numerical resource abstraction—the **Typed Field** (`Rows<T>`, `Grid<T>`, `Volume<T>`).
 
-Every Kernel lowers to one backend-neutral, SSA-structured intermediate representation (**Entelechy IR**) that supports: (1) source-to-IR reverse-mode automatic differentiation with zero-tape loop pruning (`stop_grad`) and $O(\sqrt{T})$ checkpointed backpropagation through time (BPTT); (2) semantic content addressing (`IrHash`) over a Copy-on-Write multiverse DAG (`universe`); (3) static interval verification, monotonic-cost E-Graph rewriting (`prove`), and bidirectional causal constraint solving coupled with multi-universe search (`solve`); and (4) deterministic execution across five compilation targets (`cpu`, first-party zero-dependency native `jit` with optional Cranelift, WebAssembly/WASI `jit`, WGSL `gpu`, and GLSL `gpu`) plus a zero-copy C ABI (`entelechy-ffi`).
+Every Kernel lowers to one backend-neutral, SSA-structured intermediate representation (**Entelechy IR**) that supports: (1) source-to-IR reverse-mode automatic differentiation with zero-tape loop pruning (`stop_grad`) and $O(\sqrt{T})$ checkpointed backpropagation through time (BPTT); (2) semantic content addressing (`IrHash`) over a Copy-on-Write multiverse DAG (`universe`); (3) static interval verification, monotonic-cost E-Graph rewriting (`prove`), and bidirectional causal constraint solving coupled with multi-universe search (`solve`); and (4) deterministic execution across five compilation targets (`cpu`, first-party zero-dependency native `jit`, WebAssembly/WASI `jit`, WGSL `gpu`, and GLSL `gpu`) plus a zero-copy C ABI (`entelechy-ffi`).
 
 ---
 
@@ -51,7 +51,7 @@ Layer 1  Host Core         Memory allocation · Compute dispatch · Devices · F
 
 ### Structural Invariants
 
-- **Layer isolation and dependency discipline.** `core` depends exclusively on `core`; `frontend` depends on `core`; each backend (`cpu`, `jit`, `gpu`) depends exclusively on `core`; only `interface` bridges multiple layers. All of `core`, `frontend`, and the `cpu` reference backend carry **zero external crate dependencies**. `unsafe` Rust is restricted solely to `entelechy-jit` (invoking emitted machine code), `entelechy-ffi` (marshaling raw C pointers), and two isolated native `wgpu` opt-ins inside `#![deny(unsafe_code)]` `entelechy-gpu` (hardware ray queries and disk pipeline caches).
+- **Layer isolation and dependency discipline.** `core` depends exclusively on `core`; `frontend` depends on `core`; each backend (`cpu`, `jit`, `gpu`) depends exclusively on `core`; only `interface` bridges multiple layers. All of `core`, `frontend`, the `cpu` reference backend, and the `jit` backend carry **zero external crate dependencies**. `unsafe` Rust is restricted solely to `entelechy-jit` (invoking emitted machine code), `entelechy-ffi` (marshaling raw C pointers), and two isolated native `wgpu` opt-ins inside `#![deny(unsafe_code)]` `entelechy-gpu` (hardware ray queries and disk pipeline caches).
 - **Unified numerical substrate.** Images, PCM audio, triangle meshes, signed distance fields, skeletal rigs, physics state, neural weights, and virtual-machine memory share one storage and lifetime model: a [`Typed Field`](docs/TYPED-FIELD-ARCHITECTURE.md) parameterized by `(Schema, Domain, Residency)`. Kernels execute in six pure/structured modes: pointwise `Map`, named `Multi-Output`, associative `Reduce` (`merge`), sequential `Scan`, deterministic atomic `Scatter`, and off-frame `Async` ([`examples/modes`](examples/modes/README.md)).
 - **Atomic hot-swap.** Replacing a Kernel or Graph compiles, type-checks, capability-checks, and prepares the candidate beside the active graph, then commits atomically at the frame boundary. Rejected candidates report exact `file:line:column` diagnostics without mutating committed `<~` state.
 
@@ -173,7 +173,7 @@ The authoritative operation table and syntax reference are generated directly fr
 | Target | Implementation | Characteristics |
 | --- | --- | --- |
 | `cpu` | `entelechy-cpu` | Zero-dependency reference interpreter; authoritative bit-level specification |
-| `jit` (native) | `entelechy-jit` (Cranelift) | Native machine code matching `cpu` bit-for-bit |
+| `jit` (native) | `entelechy-jit` (first-party) | Zero-dependency native machine code (AArch64 NEON, x86-64 AVX2/SSE4.1) matching `cpu` bit-for-bit |
 | `jit` (WebAssembly) | `entelechy-jit` (WASM) | Browser and WASI execution matching `cpu` bit-for-bit |
 | `gpu` (WGSL) | `entelechy-gpu` (`wgpu`) | Metal, Vulkan, DirectX 12, and WebGPU compute shaders; persistent device residency |
 | `gpu` (GLSL) | `entelechy-gpu` | WebGL fallback compute/fragment emission from the same IR |

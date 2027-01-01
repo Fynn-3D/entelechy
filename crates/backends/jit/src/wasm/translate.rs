@@ -744,7 +744,7 @@ impl<'a> Fx<'a> {
         ran
     }
 
-    /// [`Op::Look`], as the Cranelift translation does it.
+    /// [`Op::Look`], matching the native JIT's budget accounting.
     fn look(&mut self) -> W {
         let (Some(budget), Some((count, next, seen))) = (self.budget, self.work) else {
             return self.i32c(0);
@@ -2476,7 +2476,7 @@ impl<'a> Fx<'a> {
                 fx.arith(v, f, [0, 0, 0x93, 0xa1])
             }),
             Intrinsic::Abs if is_int(self, 0) => map1(self, &mut |fx, v| {
-                // Wrapping, as Cranelift's `iabs`: MIN stays MIN.
+                // Wrapping integer abs: MIN stays MIN.
                 let (shift, sra, xor, sub) = match v.1 {
                     Val::I64 => (63, I64_SHR_S, 0x85, 0x7d),
                     _ => (31, 0x75, I32_XOR, I32_SUB),

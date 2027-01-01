@@ -1,4 +1,4 @@
-//! Ultimate 4-Peak Integration Suite across CPU, Cranelift JIT, and Metal GPU:
+//! Ultimate 4-Peak Integration Suite across CPU, native JIT, and Metal GPU:
 //! - Peak 4: `.safetensors` (`f16` narrow GPU weights) + binary `.ply` 3DGS
 //!   import straight into one GPU-resident Typed Field `.esn` scene alongside
 //!   Instant-NGP HashGrid, 3D Gaussian Splatting with symbolic depth occlusion,

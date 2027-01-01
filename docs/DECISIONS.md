@@ -832,7 +832,7 @@ layer boundary:
 
 - **IR primitive (`stop_grad`).** `stop_grad(x: T) -> T` (`Intrinsic::StopGrad`)
   is a single polymorphic zero-overhead identity in forward execution on every
-  backend (`cpu`, Cranelift `jit`, WASM `jit`, `wgsl`, `glsl`) and a strict
+  backend (`cpu`, native `jit`, WASM `jit`, `wgsl`, `glsl`) and a strict
   gradient barrier (`d/dx = 0`) in reverse-mode AD. Forward loops isolated
   behind `stop_grad` are excluded from reverse-pass activity analysis so the
   adjoint emits no loop tape and no reverse loop, enabling zero-tape implicit
@@ -917,7 +917,7 @@ dependency to `core`, `frontend`, `cpu`, or `conformance`:
   zero-dependency integer Octagon difference-bound matrix (`2n × 2n`) with
   interprocedural `FunctionSummary` memoization derives per-instruction
   [`SafetyFacts`](../crates/core/ir/src/proof/mod.rs) under strict signed
-  wrapping semantics. Cranelift JIT, Wasm32 JIT, and WebGPU WGSL consume those
+  wrapping semantics. Native JIT, Wasm32 JIT, and WebGPU WGSL consume those
   facts to elide redundant bounds clamps on `Op::At` / `Op::Part` /
   `Op::Subscript` and redundant zero/overflow guards on integer `Div` / `Rem`
   while preserving bit-for-bit parity with the reference CPU interpreter.
@@ -936,7 +936,7 @@ dependency to `core`, `frontend`, `cpu`, or `conformance`:
   E-Graph saturation with zero runtime instructions.
 
 **Why.** Preserving the existing L3 IR boundary means every elevated language
-construct automatically runs on CPU, Cranelift JIT, Wasm32 JIT, WebGPU WGSL,
+construct automatically runs on CPU, native JIT, Wasm32 JIT, WebGPU WGSL,
 and reverse-mode AD (`grad`) with identical determinism, work budgets, and
 hot-reload safety, while relational proofs eliminate defensive overhead in
 generated native and GPU code without sacrificing safety.
@@ -945,7 +945,7 @@ generated native and GPU code without sacrificing safety.
 [contract verifier](../crates/core/ir/src/proof/contract.rs),
 [SSA lowering](../crates/frontend/compiler/src/lower/ssa.rs),
 [generics & higher-order specialization](../crates/frontend/compiler/src/lower/generics.rs),
-[Cranelift/Wasm elision](../crates/backends/jit/src/codegen.rs), and
+[native/Wasm elision](../crates/backends/jit/src/native/mod.rs), and
 [WGSL elision](../crates/backends/gpu/src/wgsl/emitter.rs).
 
 ## One world per session; tools compose in `.ent` / `.esn` or over the Creation Protocol

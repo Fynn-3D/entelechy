@@ -170,9 +170,7 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
   4-wide SSE4.1, SysV AMD64 and Windows x64 ABI) it compiles the IR directly
   to native machine code through Entelechy's first-party zero-dependency JIT
   (and WebAssembly on `wasm32`), bit for bit the interpreter's results.
-- `native` explicitly selects the first-party zero-dependency native JIT;
-  `cranelift` selects the optional third-party Cranelift backend when built
-  with `--features cranelift`.
+- `native` explicitly selects the first-party zero-dependency native JIT.
 - `gpu` runs the IR as WGSL compute through wgpu and keeps Fields on the
   device; small runs and what the device cannot take go to the JIT, said
   with why. Where the device exposes a pipeline cache, compiled pipelines
@@ -447,7 +445,7 @@ carried in the bundle and stored automatically by each host:
   initial logical window size; `--app-id` sets a `.app`'s bundle identifier
   (`run.entelechy.<slug>` by default); `entelechy-runner --save-dir <dir>`
   overrides the user save folder. For a minimal standalone Windows runner
-  (Vulkan GPU + interpreter, without Cranelift JIT, DX12, software blitting,
+  (Vulkan GPU + interpreter, without runtime JIT, DX12, software blitting,
   clipboard, or gamepad tables), build `cargo build --profile small -p
   entelechy-player --bin entelechy-runner --no-default-features --features
   slim-windows` (or `slim-windows-pad` to keep controller support, and

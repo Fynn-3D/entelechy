@@ -1,5 +1,5 @@
 //! Full conformance matrix, fuzzing, SIMD (`NEON` 4-wide / `AVX2` 8-wide / `SSE4.1` 4-wide),
-//! and inline scan-put bit-exact parity tests for the first-party zero-Cranelift native JIT.
+//! and inline scan-put bit-exact parity tests for the first-party native JIT.
 
 #![cfg(all(
     not(target_arch = "wasm32"),

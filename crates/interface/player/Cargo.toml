@@ -49,7 +49,7 @@ software-blit = ["dep:softbuffer"]
 clipboard = ["dep:arboard"]
 # Ultra-slim Windows standalone runner: Vulkan GPU (instant SPIR-V compile,
 # no legacy FXC stalls, no `dxcompiler.dll`) + fast CPU interpreter + native
-# fatal error dialogs, without Cranelift JIT, DX12, softbuffer, clipboard, or
+# fatal error dialogs, without runtime JIT, DX12, softbuffer, clipboard, or
 # gamepad tables.
 slim-windows = ["cpu", "gpu-vulkan", "dialogs"]
 # Ultra-slim Windows standalone runner with full controller support (`gilrs`).

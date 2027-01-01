@@ -11,31 +11,19 @@ use std::path::{Path, PathBuf};
 /// The layers, in the order a crate may look down them.
 const LAYERS: [&str; 4] = ["core", "frontend", "backends", "interface"];
 
-/// The external dependencies a non-interface crate may take: a backend's
-/// machine, and for the device in a page the crates wgpu reaches the
-/// browser with.
-const MACHINES: [(&str, &[&str]); 2] = [
-    (
-        "entelechy-gpu",
-        &[
-            "wgpu",
-            "pollster",
-            "js-sys",
-            "wasm-bindgen",
-            "wasm-bindgen-futures",
-        ],
-    ),
-    (
-        "entelechy-jit",
-        &[
-            "cranelift-codegen",
-            "cranelift-frontend",
-            "cranelift-jit",
-            "cranelift-module",
-            "cranelift-native",
-        ],
-    ),
-];
+/// The external dependencies a non-interface crate may take: only the GPU
+/// backend's machine, and for the device in a page the crates wgpu reaches
+/// the browser with. `entelechy-jit` takes zero external dependencies.
+const MACHINES: [(&str, &[&str]); 1] = [(
+    "entelechy-gpu",
+    &[
+        "wgpu",
+        "pollster",
+        "js-sys",
+        "wasm-bindgen",
+        "wasm-bindgen-futures",
+    ],
+)];
 
 /// What a backend's tests may reach beyond its layers.
 const YARDSTICKS: [&str; 3] = [

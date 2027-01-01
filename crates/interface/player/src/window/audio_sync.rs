@@ -17,7 +17,7 @@ use super::{WindowHooks, WindowRunner};
 
 /// Background preparation job compiling audio Kernels and synthesizing Tick 0
 /// off the main UI thread so Frame 1 presents immediately without blocking on
-/// Cranelift JIT setup.
+/// JIT setup.
 pub(super) struct PendingAudioStart {
     source_graph: Arc<Graph>,
     slice: AudioSlice,

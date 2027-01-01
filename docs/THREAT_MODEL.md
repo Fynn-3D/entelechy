@@ -49,7 +49,7 @@ The following components are **trusted**, not formally verified:
 
 1. **Entelechy Rust Host, IR Validator, Prover, and Runtime**: `entelechy-abi`, `entelechy-ir` (including `validate`, `proof`, `egraph`, `binary`), `entelechy-rules`, `entelechy-kernel`, `entelechy-graph`, `entelechy-capsule`, and `entelechy-pq`.
 2. **Code Generators & Hardware Drivers**:
-   * Entelechy's first-party zero-dependency Native JIT & AOT emitter (`aarch64` NEON and `x86_64` AVX2/SSE4.1), the WebAssembly JIT emitter (`wasm32`), optional Cranelift (`--features cranelift`: `cranelift-codegen`, `cranelift-jit`), and the host CPU ISA (all verified empirically against the `cpu` reference interpreter via parity, matrix, native, adjoint, and fuzz suites).
+   * Entelechy's first-party zero-dependency Native JIT & AOT emitter (`aarch64` NEON and `x86_64` AVX2/SSE4.1), the WebAssembly JIT emitter (`wasm32`), and the host CPU ISA (all verified empirically against the `cpu` reference interpreter via parity, matrix, native, adjoint, and fuzz suites).
    * `wgpu` / Naga / WebGPU / WebGL2 / Metal / Vulkan / DX12 shader compilers and GPU kernel drivers.
    * Rust standard library and `rustc` / LLVM toolchain.
 3. **Post-Quantum Cryptography Primitives**: the `ML-DSA-65` and `SLH-DSA-128s/f` implementations and FIPS 180-4 SHA-256.

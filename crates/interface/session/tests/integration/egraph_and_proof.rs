@@ -192,7 +192,7 @@ kernel eg.heavy@1 {
         "algebraic-optimized kernel must formally prove equivalent to original: {alg_equiv:?}"
     );
 
-    // 3. Execute original, exact-optimized, and algebraic-optimized on CPU, Cranelift JIT, and Metal GPU!
+    // 3. Execute original, exact-optimized, and algebraic-optimized on CPU, native JIT, and Metal GPU!
     let n = 64u32;
     let mut cpu_orig_floats: Option<Vec<f32>> = None;
 

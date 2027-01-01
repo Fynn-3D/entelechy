@@ -1,6 +1,6 @@
 [package]
 name = "entelechy-jit"
-description = "JIT backend: first-party zero-dependency native machine-code JIT (AArch64 NEON, x86-64 AVX2/SSE4.1), WebAssembly JIT on wasm32, and optional Cranelift"
+description = "JIT backend: first-party zero-dependency native machine-code JIT (AArch64 NEON, x86-64 AVX2/SSE4.1) and WebAssembly JIT on wasm32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,17 +17,9 @@ doctest = false
 
 [features]
 default = ["native"]
-# Optional Cranelift JIT compiler (maps executable memory at runtime).
-cranelift = [
-    "dep:cranelift-codegen",
-    "dep:cranelift-frontend",
-    "dep:cranelift-jit",
-    "dep:cranelift-module",
-    "dep:cranelift-native",
-]
 # First-party zero-dependency native machine-code JIT (AArch64 4-wide NEON + x86-64 8-wide AVX2 / 4-wide SSE4.1).
 native = []
-# Ahead-of-time static native object emitter (first-party zero-Cranelift Mach-O / ELF64 / COFF `.o`).
+# Ahead-of-time static native object emitter (first-party Mach-O / ELF64 / COFF `.o`).
 aot-compile = ["native"]
 # On WebAssembly, the code the JIT makes is WebAssembly, which the host
 # loads (`entelechy.load`, an import the host provides); without this the JIT
@@ -38,17 +30,6 @@ wasm-host = []
 entelechy-rules = { version = "0.2.0", path = "../../core/rules" }
 entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
 entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
-
-# Cranelift makes native code; on WebAssembly the JIT writes WebAssembly
-# itself. Omitting `cranelift` leaves the zero-Cranelift AOT runtime executor
-# and C ABI math/field helpers for W^X-restricted hosts (such as iOS).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# 0.131 is the newest Cranelift that builds on Rust 1.93; later ones want 1.94.
-cranelift-codegen = { version = "0.131", optional = true }
-cranelift-frontend = { version = "0.131", optional = true }
-cranelift-jit = { version = "0.131", optional = true }
-cranelift-module = { version = "0.131", optional = true }
-cranelift-native = { version = "0.131", optional = true }
 
 [dev-dependencies]
 entelechy-cpu = { path = "../../backends/cpu" }
