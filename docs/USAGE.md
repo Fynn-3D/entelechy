@@ -504,10 +504,10 @@ alongside read-only resources (`entelechy://quickstart`,
 | `universe` | Spawns, forks, stages, steps, diffs, merges, adopts, saves, and drops content-addressed parallel universes over the live session, sharing one Host, GPU device… |
 | `solve` | Compute exact reverse-mode AD / BPTT gradients (`action: "grad"` or `wrt`) or solve bidirectional constraints & inverse objectives across Multiverse × Adjoint (`constraints` / `minimize`). |
 | `prove` | Proves compile-time safety and symbolic conservation laws on a Kernel, checks E-Graph equivalence against another Kernel or candidate source… |
-| `replay` | Execute one or more declarative `.replay` verification tests in-process over a shared warm backend without disturbing the active live session. Returns structured pass/fail counts, frame/check totals, `show` values, saved outputs, and failure diagnostics. |
+| `replay` | Run `.replay` verification tests in-process over a shared warm backend without disturbing the live session. |
 | `capsule` | Post-Quantum `.entc`/`.entpkg` World Capsule lifecycle: `pack`, `unfold`, `keygen`, `sign_digest`, or `verify`. |
-| `import` | Convert external assets into Host files via `entelechy-import`: glTF/GLB meshes & rigged animations, `.safetensors` neural weights (`Rows<Float>` or compact `f16` + tensor manifest), `.ply` 3D Gaussian Splats (`Rows<Gaussian3D>`), PNG/PPM/PGM/KTX2/DDS textures (into hardware BC7/BC5/BC4/BC1 `.ktx2`/`.dds` or compact `dct+zlib` `.field`), MP3/OGG/FLAC/AAC/M4A/WAV audio, MIDI scores, SVG vectors, and TTF/OTF fonts. |
-| `export` | Export the active scene (or explicit Host `.field`/`.png` inputs) via `entelechy-export` to a standalone web page (`.html`), binary bundle (`.bundle`), desktop app (`.app`, `.exe`, `.bin`, `.entapp`), mobile project (`.ios`, `.android`), or external asset (`.glb`, `.wav`, `.png`, `.mid`, `.ttf`, `.otf`, `.woff`). |
+| `import` | Convert external assets (glTF/GLB, `.safetensors`, `.ply`, PNG/KTX2/DDS, audio, MIDI, SVG, TTF/OTF) into Host files via `entelechy-import`. |
+| `export` | Export the active scene or Host files via `entelechy-export` to `.html`, `.bundle`, `.app`/`.exe`/`.bin`/`.entapp`, `.ios`/`.android`, or `.glb`/`.wav`/`.png`/`.mid`/fonts. |
 <!-- end -->
 
 ## In your own process
