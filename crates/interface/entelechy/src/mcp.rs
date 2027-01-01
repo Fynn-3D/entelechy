@@ -29,6 +29,9 @@ pub struct Config {
     pub window: Option<([f32; 2], f32)>,
     /// Optional remote Creation Protocol TCP address passed via `--attach`.
     pub attach: Option<String>,
+    /// Expose all 44 raw protocol/host tools in `tools/list` instead of the
+    /// converged 18-tool minimalist surface (`--all-tools`).
+    pub all_tools: bool,
 }
 
 /// Runs the native `entelechy mcp` stdio server until stdin reaches EOF.
@@ -43,6 +46,7 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut host = LocalMcpHost {
         base_options: config.options.clone(),
         default_window: config.window,
+        all_tools: config.all_tools,
         target: Target::Idle,
         last_frame: None,
         active_capsule: None,
@@ -73,11 +77,17 @@ pub(crate) fn validate_backend(backend: &str) -> Result<(), String> {
     }
 }
 
+/// Default logical window size for headless local MCP sessions when neither
+/// CLI `--window` nor a per-call `window` argument is given, so scaffolded
+/// `domain = window();` scenes render on the very first `frame({})` call.
+pub(crate) const DEFAULT_HEADLESS_WINDOW: ([f32; 2], f32) = ([512.0, 512.0], 1.0);
+
 fn open_local_session(
     options: &SessionOptions,
     scene: &Path,
     window: Option<([f32; 2], f32)>,
 ) -> Result<(Session, Option<ActiveCapsuleOrigin>), String> {
+    let effective_window = window.or(Some(DEFAULT_HEADLESS_WINDOW));
     let scene_str = scene.to_string_lossy();
     if entelechy_session::capsule::transport::WorldUri::is_capsule_target(&scene_str) {
         let opened = entelechy_session::capsule::open_capsule_target(
@@ -87,7 +97,7 @@ fn open_local_session(
             entelechy_session::capsule::CapsuleForkMode::Auto,
         )?;
         let mut session = opened.session;
-        session.set_window(window);
+        session.set_window(effective_window);
         if session.runtime().has_device() {
             session.set_clocked(true);
         }
@@ -100,7 +110,7 @@ fn open_local_session(
         return Ok((session, Some(origin)));
     }
     let mut session = options.open("jit")?;
-    session.set_window(window);
+    session.set_window(effective_window);
     session.restrict_reads()?;
     let _ = session.sync();
     if session.runtime().has_device() {
@@ -241,6 +251,7 @@ pub(crate) struct ActiveCapsuleOrigin {
 pub struct LocalMcpHost {
     pub(crate) base_options: SessionOptions,
     pub(crate) default_window: Option<([f32; 2], f32)>,
+    pub(crate) all_tools: bool,
     pub(crate) target: Target,
     pub(crate) last_frame: Option<PerceptualFrame>,
     pub(crate) active_capsule: Option<ActiveCapsuleOrigin>,
@@ -254,6 +265,7 @@ impl LocalMcpHost {
         Self {
             base_options: options,
             default_window: window,
+            all_tools: false,
             target: Target::Idle,
             last_frame: None,
             active_capsule: None,
@@ -266,7 +278,7 @@ impl LocalMcpHost {
         match &mut self.target {
             Target::Idle => Err(json!({
                 "message": format!(
-                    "`{op}` needs an active session; call `player({{}})` for an instant live 60 FPS stage, `new({{ dir, kind }})` to scaffold a project, `open({{ scene }})` for an existing `.esn`, or `attach` for a running Player"
+                    "`{op}` needs an active session; call `stage({{ action: \"player\" }})` for an instant 60 FPS window, `stage({{ action: \"new\", dir, kind }})` to scaffold a project, `stage({{ action: \"open\", scene }})` for an existing `.esn`, or `stage({{ action: \"attach\", address }})` for a running Player"
                 ),
             })),
             Target::Local(session) => {
@@ -305,7 +317,7 @@ impl LocalMcpHost {
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
-                "hint": "Call `player({})` for an instant live 60 FPS stage, `new({ dir, kind })` to scaffold a project, `open({ scene })` for an existing `.esn` or `.entc` capsule, or `attach` for a running Player. First time? Call `help({ name: \"quickstart\" })` or read `entelechy://quickstart`.",
+                "hint": "Call `stage({ action: \"player\" })` for an instant live 60 FPS window, `stage({ action: \"new\", dir, kind })` to scaffold a project, `stage({ action: \"open\", scene })` for an existing `.esn`/`.entc`, or `stage({ action: \"attach\", address })` for a running Player. First time? Call `help({ name: \"quickstart\" })` or read `entelechy://quickstart`.",
             })),
             Target::Local(_) => {
                 let mut ans = self.dispatch_protocol("status", &status_payload)?;
@@ -354,7 +366,7 @@ impl LocalMcpHost {
         }
     }
 
-    fn call_verify(&mut self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_verify(&mut self, args: &Json) -> Result<Json, Json> {
         match &mut self.target {
             Target::Idle | Target::Local(_) => entelechy_protocol::verify_target(args),
             Target::Attached(_) => self.dispatch_protocol("verify", args),
@@ -569,6 +581,7 @@ impl LocalMcpHost {
             None => self.default_window,
         };
 
+        let effective_window = window.or(Some(DEFAULT_HEADLESS_WINDOW));
         let is_capsule = entelechy_session::capsule::transport::WorldUri::is_capsule_target(scene);
         if is_capsule {
             let fork_mode = match args.get("fork").and_then(Json::as_bool) {
@@ -580,7 +593,7 @@ impl LocalMcpHost {
                 entelechy_session::capsule::open_capsule_target(scene, &opts, "jit", fork_mode)
                     .map_err(|m| json!({ "message": m }))?;
             let mut session = opened.session;
-            session.set_window(window);
+            session.set_window(effective_window);
             if session.runtime().has_device() {
                 session.set_clocked(true);
             }
@@ -607,7 +620,7 @@ impl LocalMcpHost {
         }
 
         let mut session = opts.open("jit").map_err(|m| json!({ "message": m }))?;
-        session.set_window(window);
+        session.set_window(effective_window);
         session
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
@@ -697,7 +710,7 @@ impl LocalMcpHost {
         Ok(out)
     }
 
-    fn call_frame(&mut self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_frame(&mut self, args: &Json) -> Result<Json, Json> {
         if matches!(self.target, Target::Idle) {
             return Err(json!({
                 "message": "`frame` needs an active session; call `open` or `attach` first",
@@ -979,7 +992,7 @@ impl LocalMcpHost {
         Ok("result".to_owned())
     }
 
-    fn call_check(&self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_check(&self, args: &Json) -> Result<Json, Json> {
         let Some(paths) = args.get("paths").and_then(Json::as_array) else {
             return Err(json!({ "message": "`check` requires array of file `paths`" }));
         };
@@ -1017,7 +1030,7 @@ impl LocalMcpHost {
         }))
     }
 
-    fn call_inspect(&self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_inspect(&self, args: &Json) -> Result<Json, Json> {
         let Some(paths) = args.get("paths").and_then(Json::as_array) else {
             return Err(json!({ "message": "`inspect` requires array of file `paths`" }));
         };
@@ -1061,6 +1074,14 @@ impl LocalMcpHost {
 }
 
 impl McpHost for LocalMcpHost {
+    fn advertised_tools(&self) -> Option<Vec<ToolSpec>> {
+        if self.all_tools {
+            None
+        } else {
+            Some(crate::mcp_surface::converged_tools())
+        }
+    }
+
     fn extra_tools(&self) -> Vec<ToolSpec> {
         let mut tools = vec![
             ToolSpec {
@@ -1179,12 +1200,15 @@ impl McpHost for LocalMcpHost {
 
     fn call_tool(&mut self, name: &str, arguments: &Json) -> Result<Json, Json> {
         match name {
+            "stage" => self.call_stage(arguments),
+            "compose" => self.call_compose_unified(arguments),
+            "frame" => self.call_frame_unified(arguments),
+            "inspect" => self.call_inspect_unified(arguments),
+            "solve" => self.call_solve_unified(arguments),
             "open" => self.call_open(arguments),
             "attach" => self.call_attach(arguments),
             "detach" => self.call_detach(arguments),
-            "frame" => self.call_frame(arguments),
             "check" => self.call_check(arguments),
-            "inspect" => self.call_inspect(arguments),
             "new" => self.call_new(arguments),
             "save" => self.call_save(arguments),
             "player" => self.call_player(arguments),
@@ -1318,7 +1342,7 @@ fn round_ms(ms: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-fn compact_evaluation(eval: &Json) -> Json {
+pub(crate) fn compact_evaluation(eval: &Json) -> Json {
     if eval.get("steps").is_some() {
         return eval.clone();
     }

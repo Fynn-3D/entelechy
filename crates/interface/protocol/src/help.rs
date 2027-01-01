@@ -229,21 +229,22 @@ pub fn quickstart() -> String {
 ## 1. Three-Step Live Creation Loop
 
 1. **Start a live canvas**
-   - Instant zero-disk 60 FPS desktop window: `player({})`
-   - Disk project scaffold (`picture` | `game` | `sound`): `new({ dir: "my_app", kind: "picture" })`
-   - Open existing scene: `open({ scene: "path/to/scene.esn" })`
+   - Instant zero-disk 60 FPS desktop window: `stage({ action: "player" })`
+   - Disk project scaffold (`picture` | `game` | `sound`): `stage({ action: "new", dir: "my_app", kind: "picture" })`
+   - Open existing scene/capsule: `stage({ action: "open", scene: "path/to/scene.esn" })`
 2. **Compose atomically**
    - Multi-file write: `compose({ documents: [{ path: "kernels/main.ent", text: "..." }, { text: "..." }] })`
+   - Live in-memory Kernel hot-swap: `compose({ source: "kernel ...@1 { ... }" })`
    - Declarative partial update (omit target key to upsert 1..N top-level `fn`/`struct`/`kernel`/`node` items): `compose({ path: "kernels/main.ent", edits: [{ text: "fn helper(...) -> Float { ... }" }] })`
    - If a `compose` fails, it writes nothing and returns a staged `draft` id: pass `draft` back with patches for only the failing file(s).
 3. **See & iterate**
    - `frame({})` evaluates and returns a native `image/png` plus `visual_diff`.
    - `param({ name: value })` tweaks live parameters with zero recompile.
    - `catalog({})` returns a compact overview of all built-in `.entpkg` packages (`random`, `ui`, `controls`, `physics`, `neural`, etc.); filter with `catalog({ package: "random" })` or `catalog({ query: "noise" })` to inspect exported `fn`s, Kernels, and preset graphs before writing primitives from scratch.
-   - `save({ dir: "my_app" })` persists a RAM stage; `export({ out: "app.html" })` ships standalone builds.
+   - `stage({ action: "save", dir: "my_app" })` persists a RAM stage; `export({ out: "app.html" })` ships standalone builds.
 
-### Top Starter Tools (out of the full toolset)
-`player`, `new`, `compose`, `frame`, `param`, `catalog`, `status`, `trace`, `help`, `save`, `export`.
+### Core Toolset (18 orthogonal tools)
+`stage`, `compose`, `frame`, `param`, `inspect`, `status`, `document`, `catalog`, `help`, `attention`, `trial`, `universe`, `solve`, `prove`, `replay`, `capsule`, `import`, `export`.
 
 ## 2. Six `.ent` Laws (Avoid Common GLSL/Rust Pitfalls)
 
@@ -358,7 +359,7 @@ output audio <- synth.result to sound;
 ## 4. Lookup & Debugging
 - Lookup any single builtin/form/op: `help({ name: "loop" })`, `help({ name: "mul_wrap" })`, `help({ name: "compose" })`.
 - Full language & API reference: `help({})` or resource `entelechy://reference`.
-- Diagnose NaNs/faults/values: `status`, `read({ node: "...", format: "summary" })`, `trace({ node: "...", at: [0, 0] })`.
+- Diagnose NaNs/faults/values: `status`, `inspect({ node: "...", format: "summary" })`, `inspect({ node: "...", at: [0, 0] })`.
 "#
     .to_owned()
 }

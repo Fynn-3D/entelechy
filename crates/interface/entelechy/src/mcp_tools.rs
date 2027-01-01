@@ -177,27 +177,38 @@ impl LocalMcpHost {
                 validate_backend(backend).map_err(|m| json!({ "message": m }))?;
                 opts.backend = Some(backend.to_owned());
             }
-            let window =
-                match args.get("window").and_then(Json::as_array) {
-                    Some(arr) if arr.len() == 2 => {
-                        let w = arr[0].as_f64().ok_or_else(
-                            || json!({ "message": "`window` must be [width, height]" }),
-                        )? as f32;
-                        let h = arr[1].as_f64().ok_or_else(
-                            || json!({ "message": "`window` must be [width, height]" }),
-                        )? as f32;
-                        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-                            return Err(json!({
-                                "message": "`window` dimensions must be finite positive numbers",
-                            }));
-                        }
-                        Some(([w, h], 1.0))
+            let window = match args.get("window").and_then(Json::as_array) {
+                Some(arr) if arr.len() == 2 => {
+                    let w = arr[0]
+                        .as_f64()
+                        .ok_or_else(|| json!({ "message": "`window` must be [width, height]" }))?
+                        as f32;
+                    let h = arr[1]
+                        .as_f64()
+                        .ok_or_else(|| json!({ "message": "`window` must be [width, height]" }))?
+                        as f32;
+                    let scale = args
+                        .get("scale")
+                        .and_then(Json::as_f64)
+                        .map_or(1.0f32, |s| s as f32);
+                    if !w.is_finite()
+                        || !h.is_finite()
+                        || !scale.is_finite()
+                        || w <= 0.0
+                        || h <= 0.0
+                        || scale <= 0.0
+                    {
+                        return Err(json!({
+                            "message": "`window` dimensions and `scale` must be finite positive numbers",
+                        }));
                     }
-                    Some(_) => {
-                        return Err(json!({ "message": "`window` must be [width, height]" }));
-                    }
-                    None => self.default_window,
-                };
+                    Some(([w, h], scale))
+                }
+                Some(_) => {
+                    return Err(json!({ "message": "`window` must be [width, height]" }));
+                }
+                None => self.default_window,
+            };
 
             let virtual_dir = std::env::temp_dir()
                 .join("entelechy-memory")
@@ -220,7 +231,7 @@ impl LocalMcpHost {
                 .open_over_in(runtime, kept)
                 .map_err(|m| json!({ "message": m }))?;
             session.start_from_nothing_saved();
-            session.set_window(window);
+            session.set_window(window.or(Some(crate::mcp::DEFAULT_HEADLESS_WINDOW)));
             session
                 .restrict_reads()
                 .map_err(|m| json!({ "message": m }))?;
@@ -288,10 +299,16 @@ impl LocalMcpHost {
         if should_open {
             let mut open_args = serde_json::Map::new();
             open_args.insert("scene".to_owned(), json!(scene_str));
-            if !matches!(self.target, Target::Attached(_))
-                && let Some(backend) = args.get("backend").and_then(Json::as_str)
-            {
-                open_args.insert("backend".to_owned(), json!(backend));
+            if !matches!(self.target, Target::Attached(_)) {
+                if let Some(backend) = args.get("backend").and_then(Json::as_str) {
+                    open_args.insert("backend".to_owned(), json!(backend));
+                }
+                if let Some(window) = args.get("window") {
+                    open_args.insert("window".to_owned(), window.clone());
+                }
+                if let Some(scale) = args.get("scale") {
+                    open_args.insert("scale".to_owned(), scale.clone());
+                }
             }
             let opened = self.call_open(&Json::Object(open_args))?;
             out.insert("opened".to_owned(), opened);

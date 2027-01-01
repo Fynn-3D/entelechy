@@ -139,8 +139,8 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
     let ping = mcp.request("ping", json!({}));
     assert!(ping["result"].is_object());
 
-    // tools/list includes both local workflow tools and Creation Protocol ops,
-    // with no duplicate tool names (e.g. `open` owned once by the MCP host).
+    // Default tools/list exposes the converged 18-tool minimalist surface,
+    // with no duplicates and compact total byte budget.
     let tools_reply = mcp.request("tools/list", json!({}));
     let tools = tools_reply["result"]["tools"].as_array().expect("tools");
     let mut seen = std::collections::HashSet::new();
@@ -148,16 +148,47 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
         let name = tool["name"].as_str().expect("tool name");
         assert!(seen.insert(name), "duplicate tool `{name}` in tools/list");
     }
-    for required in [
-        "open", "attach", "detach", "frame", "check", "inspect", "new", "player", "replay",
-        "import", "export", "capsule", "publish", "compose", "evaluate", "read", "trace", "grad",
-        "universe", "prove", "solve", "help", "catalog", "param",
-    ] {
+    let expected_converged = [
+        "stage",
+        "compose",
+        "frame",
+        "param",
+        "inspect",
+        "status",
+        "document",
+        "catalog",
+        "help",
+        "attention",
+        "trial",
+        "universe",
+        "solve",
+        "prove",
+        "replay",
+        "capsule",
+        "import",
+        "export",
+    ];
+    assert_eq!(tools.len(), expected_converged.len());
+    for required in expected_converged {
         assert!(
             tools.iter().any(|t| t["name"] == required),
-            "missing tool `{required}`"
+            "missing converged tool `{required}`"
         );
     }
+    let tools_wire_bytes = serde_json::to_string(&tools_reply).unwrap().len();
+    assert!(
+        tools_wire_bytes < 28_000,
+        "converged 18-tool tools/list exceeded budget: {tools_wire_bytes} bytes"
+    );
+
+    // Converged tools (`compose({ check })`, `inspect({ paths })`) AND legacy
+    // direct tool names (`check`, `inspect`) work seamlessly in idle mode.
+    let checked_converged = mcp.call_tool(
+        "compose",
+        json!({ "check": [scene_path.to_str().unwrap()] }),
+    );
+    assert_eq!(checked_converged["structuredContent"]["ok"], true);
+    assert_eq!(checked_converged["structuredContent"]["problems"], 0);
 
     // Idle status, help, check, and inspect work without opening a scene.
     let status = mcp.call_tool("status", json!({}));
@@ -1135,12 +1166,12 @@ fn idle_mcp_exposes_quickstart_onboarding_loop_via_instructions_resource_prompt_
     assert!(instructions.contains("pow(max(col, 0.0), 1.0 / 2.2)"));
     assert!(!instructions.contains("pow(max(col, vec3(0.0))"));
 
-    // Idle status hint guides directly to `player({})`, `new`, and `quickstart`.
+    // Idle status hint guides directly to `stage({ action: "player" })`, `new`, and `quickstart`.
     let status = mcp.call_tool("status", json!({}));
     assert_eq!(status["structuredContent"]["mode"], "idle");
     let hint = status["structuredContent"]["hint"].as_str().unwrap();
     assert!(
-        hint.contains("player({})") && hint.contains("quickstart"),
+        hint.contains("stage({ action: \"player\" })") && hint.contains("quickstart"),
         "{hint}"
     );
 
@@ -1173,9 +1204,34 @@ fn idle_mcp_exposes_quickstart_onboarding_loop_via_instructions_resource_prompt_
     let ptext = prompt["result"]["messages"][0]["content"]["text"]
         .as_str()
         .unwrap();
-    assert!(ptext.contains("8-bit pixel fireball") && ptext.contains("player({})"));
+    assert!(
+        ptext.contains("8-bit pixel fireball") && ptext.contains("stage({ action: \"player\" })")
+    );
 
     mcp.finish();
+
+    // `--all-tools` exposes all raw protocol/host tools in `tools/list`.
+    let mut full = McpProc::spawn(&["--all-tools"]);
+    let _ = full.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    let full_tools = full.request("tools/list", json!({}));
+    let list = full_tools["result"]["tools"].as_array().unwrap();
+    assert!(
+        list.len() >= 40,
+        "expected full tool list, got {}",
+        list.len()
+    );
+    for raw in [
+        "open", "player", "publish", "evaluate", "read", "trace", "grad", "verify",
+    ] {
+        assert!(
+            list.iter().any(|t| t["name"] == raw),
+            "missing `{raw}` in --all-tools"
+        );
+    }
+    full.finish();
 }
 
 #[test]
@@ -1922,5 +1978,148 @@ fn pure_memory_new_and_multi_universe_direct_capsule_pack() {
     mcp.finish();
     server_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn converged_18_tool_surface_closed_loop_with_default_headless_window() {
+    let dir = temp_dir("converged-18");
+    let proj_dir = dir.join("orb");
+    let key_path = dir.join("creator.pqkey");
+    let cap_path = dir.join("orb.entc");
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp.notify("notifications/initialized");
+
+    // 1. `stage(new)` without `window` must initialize a default headless window
+    //    so `domain = window();` scenes render on the very first `frame({})` call!
+    let created = mcp.call_tool(
+        "stage",
+        json!({
+            "action": "new",
+            "dir": proj_dir.to_str().unwrap(),
+            "kind": "picture",
+            "backend": "cpu",
+        }),
+    );
+    assert!(
+        created.get("isError").is_none(),
+        "stage(new) failed: {created}"
+    );
+    let scene_path = proj_dir.join("scene.esn");
+
+    // 2. Turn-1 `frame({})` renders native 512x512 PNG + visual_diff immediately.
+    let f1 = mcp.call_tool("frame", json!({}));
+    assert!(f1.get("isError").is_none(), "turn-1 frame failed: {f1}");
+    assert_eq!(f1["structuredContent"]["width"], 512);
+    assert_eq!(f1["structuredContent"]["height"], 512);
+    assert_eq!(f1["structuredContent"]["visual_diff"]["first"], true);
+    assert_eq!(f1["content"][1]["type"], "image");
+
+    // 3. `frame({ headless: true, params })` applies params atomically without PNG
+    //    and keeps evaluation compact (no placements).
+    let f2 = mcp.call_tool(
+        "frame",
+        json!({ "headless": true, "params": { "rate": 1.25 }, "time": 0.5 }),
+    );
+    assert!(f2.get("isError").is_none(), "headless frame failed: {f2}");
+    assert_eq!(f2["structuredContent"]["params"]["rate"], 1.25);
+    assert!(f2["structuredContent"].get("placements").is_none());
+    assert_eq!(f2["content"].as_array().unwrap().len(), 1);
+
+    // 4. `inspect({})` auto-infers `graph`; `node` infers `read`; `at` infers `trace`.
+    let g = mcp.call_tool("inspect", json!({}));
+    assert!(g.get("isError").is_none(), "inspect({{}}) failed: {g}");
+    assert!(g["structuredContent"]["outputs"].is_array());
+
+    let rd = mcp.call_tool("inspect", json!({ "node": "picture", "format": "summary" }));
+    assert!(rd.get("isError").is_none(), "inspect(read) failed: {rd}");
+    assert!(rd["structuredContent"]["summary"].is_array());
+
+    let tr = mcp.call_tool("inspect", json!({ "node": "picture", "at": [0, 0] }));
+    assert!(tr.get("isError").is_none(), "inspect(trace) failed: {tr}");
+    assert_eq!(tr["structuredContent"]["node"], "picture");
+
+    // 5. `compose({ source })` auto-infers `publish` live hot-swap; single-string `check` works too.
+    let swapped = mcp.call_tool(
+        "compose",
+        json!({
+            "source": r#"kernel orb.draw@1 {
+    requires { field.write; time.read; }
+    param rate: Float = 0.35;
+    output result: Image;
+    compute {
+        return vec4(saturate(rate * 0.5), 0.25, 0.75, 1.0);
+    }
+}
+"#
+        }),
+    );
+    assert!(
+        swapped.get("isError").is_none(),
+        "compose(source) failed: {swapped}"
+    );
+    let chk = mcp.call_tool("compose", json!({ "check": scene_path.to_str().unwrap() }));
+    assert_eq!(chk["structuredContent"]["ok"], true);
+
+    // 6. `solve` auto-infers `grad` when `wrt` is given, and `solve` when `constraints` is given.
+    let grad = mcp.call_tool(
+        "solve",
+        json!({ "output": "result", "field": "r", "at": [0, 0], "wrt": ["rate"] }),
+    );
+    assert!(grad.get("isError").is_none(), "solve(grad) failed: {grad}");
+    assert!(
+        (grad["structuredContent"]["params"]["rate"]
+            .as_f64()
+            .unwrap()
+            - 0.5)
+            .abs()
+            < 1e-4,
+        "unexpected d(r)/d(rate): {grad}"
+    );
+
+    let eq = mcp.call_tool(
+        "solve",
+        json!({ "constraints": ["2 * x == 10"], "pins": {} }),
+    );
+    assert!(
+        eq.get("isError").is_none(),
+        "solve(constraints) failed: {eq}"
+    );
+    assert!((eq["structuredContent"]["values"]["x"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+
+    // 7. `capsule` now covers `keygen`, `pack`, and `verify` under one tool.
+    let kg = mcp.call_tool(
+        "capsule",
+        json!({ "action": "keygen", "out": key_path.to_str().unwrap() }),
+    );
+    assert!(kg.get("isError").is_none(), "capsule(keygen) failed: {kg}");
+    let pk = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+            "out": cap_path.to_str().unwrap(),
+            "title": "Converged Orb",
+        }),
+    );
+    assert!(pk.get("isError").is_none(), "capsule(pack) failed: {pk}");
+    let vf = mcp.call_tool(
+        "capsule",
+        json!({ "action": "verify", "target": cap_path.to_str().unwrap() }),
+    );
+    assert!(vf.get("isError").is_none(), "capsule(verify) failed: {vf}");
+    assert_eq!(vf["structuredContent"]["verified"], true);
+
+    // 8. `stage(detach)` returns cleanly to idle.
+    let det = mcp.call_tool("stage", json!({ "action": "detach" }));
+    assert!(det.get("isError").is_none(), "stage(detach) failed: {det}");
+    assert_eq!(det["structuredContent"]["mode"], "idle");
+
+    mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }

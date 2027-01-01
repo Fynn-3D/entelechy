@@ -948,6 +948,7 @@ fn mcp_cmd(args: &[String]) -> Result<(), String> {
     let mut options = entelechy_session::SessionOptions::from_environment();
     let mut attach = None;
     let mut window = None;
+    let mut all_tools = false;
     let mut iter = args.iter().cloned();
     while let Some(arg) = iter.next() {
         if options.read(&arg, &mut || iter.next())? {
@@ -957,6 +958,7 @@ fn mcp_cmd(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--attach" => attach = Some(value("--attach")?),
             "--window" => window = Some(entelechy_session::parse_window(&value("--window")?)?),
+            "--all-tools" => all_tools = true,
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -964,6 +966,7 @@ fn mcp_cmd(args: &[String]) -> Result<(), String> {
         options,
         window,
         attach,
+        all_tools,
     })
 }
 

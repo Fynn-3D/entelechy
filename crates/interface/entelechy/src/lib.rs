@@ -7,6 +7,7 @@ pub mod help;
 pub mod inspect;
 pub mod mcp;
 mod mcp_capsule;
+mod mcp_surface;
 mod mcp_tools;
 pub mod package;
 pub mod pq_cmd;

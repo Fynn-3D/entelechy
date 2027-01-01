@@ -29,14 +29,14 @@ pub(crate) fn capsule_tool() -> ToolSpec {
     ToolSpec {
         name: "capsule",
         title: "Pack, Unfold & Sign PQ World Capsules",
-        description: "Close the Post-Quantum `.entc v2` World Capsule lifecycle over MCP: `action: \"pack\"` folds & NIST PQ-signs the live session (including in-memory `compose`/`publish` hot-swaps on a forked `.entc` overlay or an attached live Player, automatically chaining `parent_world_hash`) or an explicit `scene` path into a self-verified `.entc` capsule; `action: \"unfold\"` verifies and materializes a forkable `.entc` (local path, `ent://<hash>`, or `http(s)://...`) into a local project directory; `action: \"keygen\"` generates a 0600 `.pqkey` creator keypair without echoing secret bytes; `action: \"sign_digest\"` signs a 32-byte detached `signing_digest` (e.g. from Web Studio `prepare_capsule`) completely offline without exposing secret bytes. Use `open({ scene: \"world.entc\" })` to open/fork a `.entc` live in memory and `verify` to inspect provenance.".into(),
+        description: "Post-Quantum `.entc`/`.entpkg` World Capsule lifecycle: `pack`, `unfold`, `keygen`, `sign_digest`, or `verify`.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["pack", "unfold", "keygen", "sign_digest"],
-                    "description": "Operation: `pack` (fold & sign `.entc`), `unfold` (verify & extract `.entc` sources to disk), `keygen` (generate `.pqkey`), or `sign_digest` (offline 32-byte detached digest signature for two-phase sealing)."
+                    "enum": ["pack", "unfold", "keygen", "sign_digest", "verify"],
+                    "description": "Operation: pack, unfold, keygen, sign_digest, or verify"
                 },
                 "key": {
                     "type": "string",
@@ -160,8 +160,9 @@ impl LocalMcpHost {
             "unfold" => self.call_capsule_unfold(args),
             "keygen" => self.call_capsule_keygen(args),
             "sign_digest" => self.call_capsule_sign_digest(args),
+            "verify" => self.call_verify(args),
             other => Err(json!({
-                "message": format!("unknown `capsule` action `{other}` (expected \"pack\", \"unfold\", \"keygen\", or \"sign_digest\")"),
+                "message": format!("unknown `capsule` action `{other}` (expected \"pack\", \"unfold\", \"keygen\", \"sign_digest\", or \"verify\")"),
             })),
         }
     }

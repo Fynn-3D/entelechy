@@ -29,8 +29,8 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
 Entelechy native MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-First-Time Quickstart (3 steps): (1) Call `player({})` for an instant 60 FPS desktop stage, `new({ dir?, kind: \"picture\"|\"game\"|\"sound\" })` for a project, or `open({ scene })` for an existing `.esn`/`.entc`. (2) Read `entelechy://quickstart` (or `help({ name: \"quickstart\" })`) and call `catalog({})` to discover built-in `.entpkg` packages (`random`, `ui`, `controls`, `physics`, `neural`, etc.) before writing primitives from scratch. (3) Iterate with atomic `compose` / `publish` + `frame` (native PNG + `visual_diff`) + `param`, then `save` or `export`.\n\
-Core `.ent`/`.esn` Contracts: (1) `let` is immutable; local mutable SSA uses `var x = ...;` (`=`, `+=`, `-=`, `*=`, `/=`; no `let mut`, no global `const`). (2) Bounded loops only (no `for`/`while`): functional `loop n with acc = init [until cond] { next }` or statement `loop n [until cond] { var_updates; }` with `index()` and `break`. (3) Strict `Int`/`Float` (`float(i)`/`int(x)`); vector constructors take all components (`vec3(0.0, 0.0, 0.0)`), scalars broadcast; integer `+`/`-`/`*` trap on overflow—use `add_wrap`/`sub_wrap`/`mul_wrap` for hashes/PRNGs. (4) Declare capabilities in `requires { field.write; ... }`; state feedback uses `<~` (keep `@1` unchanged on `publish` to preserve state); `Image` outputs are sRGB in [0..1]—apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly; audio outputs `Rows<Float>` routed `to sound`. (5) Multi-file interface changes must go through atomic `compose({ documents })` or `publish({ sources })` (failed `compose` returns a staged `draft` id for single-file retry). (6) Never guess syntax or tool fields—call `help({ name })` or `catalog`.";
+First-Time Quickstart (3 steps): (1) Call `stage({ action: \"player\" })` for an instant 60 FPS desktop window, `stage({ action: \"new\", dir?, kind: \"picture\"|\"game\"|\"sound\" })` for a project, or `stage({ action: \"open\", scene })` for an existing `.esn`/`.entc`. (2) Read `entelechy://quickstart` (or `help({ name: \"quickstart\" })`) and call `catalog({})` to discover built-in `.entpkg` packages (`random`, `ui`, `controls`, `physics`, `neural`, etc.) before writing primitives from scratch. (3) Iterate with atomic `compose` (multi-file `documents`/`edits` or in-memory `source`/`sources` publish) + `frame` (native PNG + `visual_diff`) + `param`, inspect via `inspect`/`status`, then `stage({ action: \"save\" })` or `export`.\n\
+Core `.ent`/`.esn` Contracts: (1) `let` is immutable; local mutable SSA uses `var x = ...;` (`=`, `+=`, `-=`, `*=`, `/=`; no `let mut`, no global `const`). (2) Bounded loops only (no `for`/`while`): functional `loop n with acc = init [until cond] { next }` or statement `loop n [until cond] { var_updates; }` with `index()` and `break`. (3) Strict `Int`/`Float` (`float(i)`/`int(x)`); vector constructors take all components (`vec3(0.0, 0.0, 0.0)`), scalars broadcast; integer `+`/`-`/`*` trap on overflow—use `add_wrap`/`sub_wrap`/`mul_wrap` for hashes/PRNGs. (4) Declare capabilities in `requires { field.write; ... }`; state feedback uses `<~` (keep `@1` unchanged on live `compose({ source })` publish to preserve state); `Image` outputs are sRGB in [0..1]—apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly; audio outputs `Rows<Float>` routed `to sound`. (5) Failed `compose` writes nothing and returns a staged `draft` id for single-file retry. (6) Never guess syntax or tool fields—call `help({ name })` or `catalog`.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -83,6 +83,14 @@ pub struct PromptSpec {
 /// Host bridge backing an MCP server: dispatches tool calls, exposes live
 /// resources, and supplies workflow prompts.
 pub trait McpHost {
+    /// Optional explicit tool list overriding the default `extra_tools() + protocol_tools()`
+    /// projection in `tools/list`. When `Some`, `tools/list` advertises only these
+    /// tools while `tools/call` still routes both advertised tools and every legacy
+    /// `extra_tools()` / `protocol_tools()` name.
+    fn advertised_tools(&self) -> Option<Vec<ToolSpec>> {
+        None
+    }
+
     /// Extra tools registered alongside the Creation Protocol operations
     /// (for example `open`, `attach`, `detach`, `frame`, `check`, `inspect`).
     fn extra_tools(&self) -> Vec<ToolSpec> {
@@ -351,17 +359,19 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
         "create_scene" => {
             let goal = arg("goal").ok_or_else(|| json!({ "message": "`goal` is required" }))?;
             let open_step = match arg("scene") {
-                Some(path) => format!("1. Call `open({{ \"scene\": \"{path}\" }})` to load the live session.\n"),
-                None => "1. Call `status` to check if a session is open; if idle, call `player({})` for an instant 60 FPS live RAM stage or `new({ \"dir\": \"...\", \"kind\": \"picture\"|\"game\"|\"sound\" })` for a disk project.\n".to_owned(),
+                Some(path) => format!(
+                    "1. Call `stage({{ \"action\": \"open\", \"scene\": \"{path}\" }})` to load the live session.\n"
+                ),
+                None => "1. Call `status` to check if a session is open; if idle, call `stage({ \"action\": \"player\" })` for an instant 60 FPS live desktop window or `stage({ \"action\": \"new\", \"dir\": \"...\", \"kind\": \"picture\"|\"game\"|\"sound\" })` for a disk project.\n".to_owned(),
             };
             let text = format!(
                 "Build this Entelechy creation: {goal}\n\n\
                  Follow the live creation loop:\n\
                  {open_step}\
-                 2. Call `catalog` to discover reusable Kernels, PQ-signed `.entpkg` capability packages (including `neural.entpkg`), and preset graphs before writing primitives from scratch.\n\
-                 3. Author or hot-swap `.ent` Kernels atomically: use `publish({{ \"sources\": [...] }})` for multi-Kernel interface updates or `compose({{ \"documents\": [...] }})` for multi-file `.ent`/`.esn` edits (keep `@1` unchanged so `<~` state persists).\n\
-                 4. Call `frame` (inspecting both the returned PNG and quantitative `visual_diff`) or `attention({{ \"since\": seq, \"since_visual\": vseq, \"watch_ms\": 2500, \"include_frame\": \"if_changed\", \"probe\": true }})` during live human co-creation.\n\
-                 5. Check `status.last_frame.bottleneck` and `memory.top` until visuals, motion, and GPU timings are clean."
+                 2. Call `catalog` to discover reusable Kernels, exported `.ent` functions, and preset graphs before writing primitives from scratch.\n\
+                 3. Author or hot-swap `.ent`/`.esn` atomically via `compose` (`documents`/`edits` for multi-file writes, or `source`/`sources` for live in-memory hot-swap keeping `@1` unchanged so `<~` state persists).\n\
+                 4. Call `frame` (native PNG + `visual_diff`) or `attention({{ \"since\": seq, \"since_visual\": vseq, \"watch_ms\": 2500, \"include_frame\": \"if_changed\", \"probe\": true }})` during live co-creation.\n\
+                 5. Check `status` (`last_frame.bottleneck`, `memory.top`) and `inspect` until visuals, motion, and GPU timings are clean."
             );
             Ok(json!({
                 "description": "Live Entelechy creation workflow",
@@ -373,10 +383,10 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
             let symptom = arg("symptom").unwrap_or("unexpected output or fault");
             let text = format!(
                 "Debug node `{node}` (symptom: {symptom}) using Entelechy's proprioception tools:\n\
-                 1. Call `status` and `graph` to check for compiler/runtime faults, bindings, and extents.\n\
-                 2. Call `read({{ \"node\": \"{node}\", \"format\": \"summary\" }})` to inspect min/max/mean/rms and any `first_nonfinite` coordinate.\n\
-                 3. Call `trace({{ \"node\": \"{node}\", \"at\": <coord> }})` on the suspicious coordinate (or `[0, 0]`) to see every binding and exact fault line (if `integer overflow` occurs in a hash/PRNG, replace `*`/`+`/`-` with `mul_wrap`/`add_wrap`/`sub_wrap`).\n\
-                 4. Hot-fix the Kernel with `publish` and confirm with `read` + `frame`."
+                 1. Call `status` and `inspect({{ \"mode\": \"graph\" }})` to check for compiler/runtime faults, bindings, and extents.\n\
+                 2. Call `inspect({{ \"node\": \"{node}\", \"format\": \"summary\" }})` to inspect min/max/mean/rms and any `first_nonfinite` coordinate.\n\
+                 3. Call `inspect({{ \"node\": \"{node}\", \"at\": <coord> }})` on the suspicious coordinate (or `[0, 0]`) to see every binding and exact fault line (if `integer overflow` occurs in a hash/PRNG, replace `*`/`+`/`-` with `mul_wrap`/`add_wrap`/`sub_wrap`).\n\
+                 4. Hot-fix the Kernel with `compose` and confirm with `inspect` + `frame`."
             );
             Ok(json!({
                 "description": "Entelechy Kernel debugging workflow",
@@ -403,9 +413,9 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
             let text = format!(
                 "Use Entelechy's native differentiable IR & neural primitives to optimize: {objective}\n\
                  Target variables: {params}\n\n\
-                 1. Inspect `graph` and `catalog({{ \"package\": \"neural\" }})` to see existing differentiable nodes and `neural.entpkg` primitives (`HashGrid`, `NeuralAdam`, `SIREN`, tiled `3DGS`, `stop_grad`).\n\
+                 1. Inspect `inspect({{ \"mode\": \"graph\" }})` and `catalog({{ \"package\": \"neural\" }})` to see existing differentiable nodes and `neural.entpkg` primitives (`HashGrid`, `NeuralAdam`, `SIREN`, tiled `3DGS`, `stop_grad`).\n\
                  2. Express the target error as a scalar node/output in the Graph (using `stop_grad` where non-differentiable branches should detach).\n\
-                 3. Call `grad({{ \"output\": \"<loss>\", \"wrt\": [...] }})` (with optional `steps`/`dt` for checkpointed multi-frame BPTT) to verify exact non-zero gradients.\n\
+                 3. Call `solve({{ \"action\": \"grad\", \"output\": \"<loss>\", \"wrt\": [...] }})` (with optional `steps`/`dt` for checkpointed multi-frame BPTT) to verify exact non-zero gradients.\n\
                  4. Run `solve({{ \"minimize\": \"<loss>\", \"free\": [...], \"bounds\": {{ ... }}, \"universes\": 4, \"refine\": true, \"apply\": true }})` or wire `neural.adam_step@1` inside `<~` for live GPU-resident optimization, then inspect with `frame`."
             );
             Ok(json!({
@@ -564,13 +574,18 @@ fn handle_single(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
         | "notifications/roots/list_changed" => return None,
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let mut all = host.extra_tools();
-            let extra_names: Vec<&'static str> = all.iter().map(|t| t.name).collect();
-            all.extend(
-                protocol_tools()
-                    .into_iter()
-                    .filter(|t| !extra_names.contains(&t.name)),
-            );
+            let all = if let Some(advertised) = host.advertised_tools() {
+                advertised
+            } else {
+                let mut merged = host.extra_tools();
+                let extra_names: Vec<&'static str> = merged.iter().map(|t| t.name).collect();
+                merged.extend(
+                    protocol_tools()
+                        .into_iter()
+                        .filter(|t| !extra_names.contains(&t.name)),
+                );
+                merged
+            };
             let tools: Vec<Json> = all
                 .into_iter()
                 .map(|mut t| {
@@ -604,7 +619,10 @@ fn handle_single(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
                     jsonrpc_error(reply_id, -32602, "tools/call `arguments` must be an object")
                 });
             }
-            let known = host.extra_tools().iter().any(|t| t.name == name)
+            let known = host
+                .advertised_tools()
+                .is_some_and(|list| list.iter().any(|t| t.name == name))
+                || host.extra_tools().iter().any(|t| t.name == name)
                 || protocol_tools().iter().any(|t| t.name == name);
             if !known {
                 return (!is_notification)
