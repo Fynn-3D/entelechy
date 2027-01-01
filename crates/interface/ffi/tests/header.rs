@@ -5,6 +5,9 @@
 const HEADER: &str = include_str!("../include/entelechy.h");
 const SOURCE: &str = concat!(
     include_str!("../src/lib.rs"),
+    include_str!("../src/open.rs"),
+    include_str!("../src/pq.rs"),
+    include_str!("../src/files.rs"),
     include_str!("../src/play.rs")
 );
 

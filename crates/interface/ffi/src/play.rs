@@ -12,9 +12,11 @@ use std::path::Path;
 
 use entelechy_stage::{Frame, PadAxis, PadButton, PointerLook, View, hud};
 
+#[cfg(feature = "full")]
+use crate::open::{Opening, opened};
 use crate::{EntelechyField, EntelechySession, c_string, clock, enter, guarded, text};
 #[cfg(feature = "full")]
-use crate::{EntelechyFiles, OPEN_ERROR, Opening, opened};
+use crate::{EntelechyFiles, OPEN_ERROR};
 
 #[cfg(feature = "full")]
 const EMPTY_STAGE_CS: &CStr = match CStr::from_bytes_until_nul(
