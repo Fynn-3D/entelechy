@@ -457,7 +457,10 @@ pub fn catalog_result_json_with_mode(
                     .map(|p| format!("{}: {}", p.name, p.ty))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let ret = e.outputs.first().map_or("Void", |p| p.ty.as_str());
+                let ret = match e.outputs.as_slice() {
+                    [ret_port, ..] => ret_port.ty.as_str(),
+                    [] => "Void",
+                };
                 obj.insert("sig".into(), json!(format!("fn {}({args}) -> {ret}", e.id)));
                 if let Some(doc) = &e.doc {
                     let first = doc.lines().next().unwrap_or(doc).trim();

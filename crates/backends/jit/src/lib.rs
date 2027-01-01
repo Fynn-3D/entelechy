@@ -53,7 +53,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 
 #[cfg(target_arch = "wasm32")]
-use entelechy_abi::{Domain, Handle, Invocation, Scope};
+use entelechy_abi::{Handle, Invocation, Scope};
 #[cfg(target_arch = "wasm32")]
 use entelechy_ir::Mode;
 use entelechy_ir::Validated;
@@ -652,6 +652,7 @@ impl Backend for JitBackend {
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::*;
+    use entelechy_abi::Domain;
 
     #[test]
     fn wasm_bytes_are_position_independent_and_export_mutable_frame() {
