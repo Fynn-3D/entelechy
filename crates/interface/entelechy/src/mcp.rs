@@ -382,8 +382,8 @@ impl LocalMcpHost {
 
     fn call_verify(&mut self, args: &Json) -> Result<Json, Json> {
         match &mut self.target {
-            Target::Idle => entelechy_protocol::verify_target(args),
-            Target::Local(_) | Target::Attached(_) => self.dispatch_protocol("verify", args),
+            Target::Idle | Target::Local(_) => entelechy_protocol::verify_target(args),
+            Target::Attached(_) => self.dispatch_protocol("verify", args),
         }
     }
 
