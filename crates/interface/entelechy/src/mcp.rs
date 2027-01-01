@@ -339,10 +339,16 @@ impl LocalMcpHost {
     fn call_catalog(&mut self, args: &Json) -> Result<Json, Json> {
         match &mut self.target {
             Target::Idle => {
-                let filter = entelechy_protocol::parse_catalog_query(args)?;
+                let mut filter = entelechy_protocol::parse_catalog_query(args)?;
+                let bare = entelechy_protocol::is_bare_catalog_query(args);
+                if bare {
+                    filter.limit = None;
+                }
                 let store = self.base_options.store();
                 let res = entelechy_session::catalog::query(store.as_ref(), None, &filter);
-                Ok(entelechy_protocol::catalog_result_json(&res))
+                Ok(entelechy_protocol::catalog_result_json_with_mode(
+                    &res, bare,
+                ))
             }
             Target::Local(_) | Target::Attached(_) => self.dispatch_protocol("catalog", args),
         }
@@ -938,10 +944,7 @@ impl LocalMcpHost {
                 let mut ans = self.dispatch_protocol("attention", &Json::Object(final_args))?;
                 if let Some(obj) = ans.as_object_mut() {
                     obj.insert("watched".to_owned(), json!(true));
-                    obj.insert(
-                        "woke_on_change".to_owned(),
-                        json!(ev_moved || vis_moved),
-                    );
+                    obj.insert("woke_on_change".to_owned(), json!(ev_moved || vis_moved));
                 }
                 return Ok(ans);
             }

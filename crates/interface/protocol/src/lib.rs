@@ -43,7 +43,10 @@ use crate::request::Request;
 
 pub use answers::{Answers, Served};
 pub use envelope::{envelope, parse_request};
-pub use inspect::{catalog_result_json, parse_catalog_query, verify_target, versions};
+pub use inspect::{
+    catalog_result_json, catalog_result_json_with_mode, is_bare_catalog_query, parse_catalog_query,
+    verify_target, versions,
+};
 pub use run::{evaluation_json, measure_asked, step_for_window, steps_asked};
 pub use transport::{Incoming, Reply, listen, serve, stdin_into, stdin_lines};
 pub use wire::{

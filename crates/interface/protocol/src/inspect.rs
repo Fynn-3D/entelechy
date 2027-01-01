@@ -323,10 +323,27 @@ pub(crate) fn kernels(session: &Session) -> Result<Json, Json> {
     }))
 }
 
-/// Searches reachable packages, Kernels, and preset graphs without loading them.
+/// Searches reachable packages, Kernels, preset graphs, and exported functions without loading them.
 pub(crate) fn catalog(session: &Session, request: &Request) -> Result<Json, Json> {
-    let filter = parse_catalog_query(request.json())?;
-    Ok(catalog_result_json(&session.catalog(&filter)))
+    let args = request.json();
+    let mut filter = parse_catalog_query(args)?;
+    let bare = is_bare_catalog_query(args);
+    if bare {
+        filter.limit = None;
+    }
+    Ok(catalog_result_json_with_mode(
+        &session.catalog(&filter),
+        bare,
+    ))
+}
+
+/// Whether `args` requests an unfiltered overview (`catalog({})`).
+pub fn is_bare_catalog_query(args: &Json) -> bool {
+    [
+        "query", "package", "kind", "mode", "input", "output", "requires", "limit",
+    ]
+    .iter()
+    .all(|key| args.get(*key).is_none())
 }
 
 /// Parses a `catalog` request JSON object into a [`entelechy_session::catalog::CatalogQuery`].
@@ -336,9 +353,10 @@ pub fn parse_catalog_query(args: &Json) -> Result<entelechy_session::catalog::Ca
         None => None,
         Some("kernel") => Some(CatalogKind::Kernel),
         Some("graph") => Some(CatalogKind::Graph),
+        Some("fn") => Some(CatalogKind::Fn),
         Some(other) => {
             return Err(failure(format!(
-                "`kind` is \"kernel\" or \"graph\", not `{other}`"
+                "`kind` is \"kernel\", \"graph\", or \"fn\", not `{other}`"
             )));
         }
     };
@@ -376,33 +394,120 @@ pub fn parse_catalog_query(args: &Json) -> Result<entelechy_session::catalog::Ca
 
 /// Formats a [`entelechy_session::catalog::CatalogResult`] in the protocol's JSON shape.
 pub fn catalog_result_json(res: &entelechy_session::catalog::CatalogResult) -> Json {
-    json!({
-        "packages": res.packages.iter().map(|p| json!({
-            "name": p.name,
-            "id": p.id,
-            "doc": p.doc,
-            "use_path": p.use_path,
-            "path": p.path.display().to_string(),
-            "kernels": p.kernels,
-            "graphs": p.graphs,
-            "pkg_hash": p.pkg_hash,
-            "author_fingerprint": p.author_fingerprint,
-        })).collect::<Vec<_>>(),
-        "total": res.total,
-        "entries": res.entries.iter().map(|e| json!({
-            "kind": e.kind.as_str(),
-            "id": e.id,
-            "package": e.package,
-            "use": e.use_stmt,
-            "path": e.path.display().to_string(),
-            "doc": e.doc,
-            "mode": e.mode,
-            "requires": e.requires,
-            "inputs": e.inputs.iter().map(|p| json!({ "name": p.name, "type": p.ty, "doc": p.doc })).collect::<Vec<_>>(),
-            "params": e.params.iter().map(|p| json!({ "name": p.name, "type": p.ty, "default": p.default, "doc": p.doc })).collect::<Vec<_>>(),
-            "outputs": e.outputs.iter().map(|p| json!({ "name": p.name, "type": p.ty, "doc": p.doc })).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-    })
+    catalog_result_json_with_mode(res, false)
+}
+
+/// Formats a [`entelechy_session::catalog::CatalogResult`]; when `overview_only`
+/// is true (unfiltered `catalog({})`), returns the package overview plus local
+/// scene entries only so an initial discovery call stays compact.
+pub fn catalog_result_json_with_mode(
+    res: &entelechy_session::catalog::CatalogResult,
+    overview_only: bool,
+) -> Json {
+    let entries_iter = res
+        .entries
+        .iter()
+        .filter(|e| !overview_only || e.package.is_none());
+    let packages: Vec<Json> = res
+        .packages
+        .iter()
+        .map(|p| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(p.name));
+            obj.insert("id".into(), json!(p.id));
+            if let Some(doc) = &p.doc {
+                obj.insert("doc".into(), json!(doc));
+            }
+            obj.insert("use_path".into(), json!(p.use_path));
+            obj.insert("path".into(), json!(p.path.display().to_string()));
+            obj.insert("kernels".into(), json!(p.kernels));
+            obj.insert("graphs".into(), json!(p.graphs));
+            obj.insert("functions".into(), json!(p.functions));
+            if let Some(hash) = &p.pkg_hash {
+                obj.insert("pkg_hash".into(), json!(hash));
+            }
+            if let Some(fp) = &p.author_fingerprint {
+                obj.insert("author_fingerprint".into(), json!(fp));
+            }
+            Json::Object(obj)
+        })
+        .collect();
+    let entries: Vec<Json> = entries_iter
+        .map(|e| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!(e.kind.as_str()));
+            obj.insert("id".into(), json!(e.id));
+            if let Some(pkg) = &e.package {
+                obj.insert("package".into(), json!(pkg));
+            }
+            obj.insert("use".into(), json!(e.use_stmt));
+            obj.insert("path".into(), json!(e.path.display().to_string()));
+            if let Some(doc) = &e.doc {
+                obj.insert("doc".into(), json!(doc));
+            }
+            if let Some(mode) = &e.mode {
+                obj.insert("mode".into(), json!(mode));
+            }
+            if !e.requires.is_empty() {
+                obj.insert("requires".into(), json!(e.requires));
+            }
+            let port_json = |p: &entelechy_session::catalog::PortEntry| {
+                let mut m = serde_json::Map::new();
+                m.insert("name".into(), json!(p.name));
+                m.insert("type".into(), json!(p.ty));
+                if let Some(doc) = &p.doc {
+                    m.insert("doc".into(), json!(doc));
+                }
+                Json::Object(m)
+            };
+            if !e.inputs.is_empty() {
+                obj.insert(
+                    "inputs".into(),
+                    Json::Array(e.inputs.iter().map(port_json).collect()),
+                );
+            }
+            if !e.params.is_empty() {
+                obj.insert(
+                    "params".into(),
+                    Json::Array(
+                        e.params
+                            .iter()
+                            .map(|p| {
+                                let mut m = serde_json::Map::new();
+                                m.insert("name".into(), json!(p.name));
+                                m.insert("type".into(), json!(p.ty));
+                                m.insert("default".into(), json!(p.default));
+                                if let Some(doc) = &p.doc {
+                                    m.insert("doc".into(), json!(doc));
+                                }
+                                Json::Object(m)
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            if !e.outputs.is_empty() {
+                obj.insert(
+                    "outputs".into(),
+                    Json::Array(e.outputs.iter().map(port_json).collect()),
+                );
+            }
+            Json::Object(obj)
+        })
+        .collect();
+    let mut out = serde_json::Map::new();
+    out.insert("packages".into(), Json::Array(packages));
+    out.insert("total".into(), json!(res.total));
+    out.insert("entries".into(), Json::Array(entries));
+    if overview_only {
+        out.insert(
+            "hint".into(),
+            json!(
+                "Showing package overview and local entries. Pass `package` (e.g. `package: \"random\"` or `package: \"ui\"`), `query`, `kind` (\"kernel\" | \"graph\" | \"fn\"), `input`, `output`, or `limit` to inspect package entries."
+            ),
+        );
+    }
+    Json::Object(out)
 }
 
 /// One Kernel's manifest and the source `publish` takes.

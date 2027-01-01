@@ -520,7 +520,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "catalog",
-            "Searches available packages, Kernels, and preset graphs reachable from the session's store without loading them.",
+            "Searches available packages, Kernels, preset graphs, and exported `.ent` functions reachable from the session's store without loading them.",
             vec![
                 may(
                     "query",
@@ -534,8 +534,8 @@ pub fn operations() -> Vec<Operation> {
                 ),
                 may(
                     "kind",
-                    Ty::Words(&["kernel", "graph"]),
-                    "filter to Kernels or preset graphs alone",
+                    Ty::Words(&["kernel", "graph", "fn"]),
+                    "filter to Kernels, preset graphs, or exported `.ent` functions alone",
                 ),
                 may(
                     "mode",
@@ -560,10 +560,10 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "limit",
                     Ty::Int,
-                    "maximum entries returned (50 by default, 1 to 500)",
+                    "maximum entries returned (50 by default when filtered, 1 to 500)",
                 ),
             ],
-            "packages (name, id, doc, use_path, kernels, graphs), total (matches before limit), entries (kind, id, package, use, path, doc, mode, requires, inputs, params, outputs)",
+            "packages (name, id, doc, use_path, kernels, graphs, functions), total (matches before limit), entries (kind, id, package, use, path, doc, mode, requires, inputs, params, outputs); unfiltered `catalog({})` returns the package overview and local entries with a filter hint",
         ),
         op(
             "kernel",

@@ -125,10 +125,28 @@ pub fn protocol_tools() -> Vec<ToolSpec> {
         .map(|op| ToolSpec {
             name: op.name,
             title: op.name,
-            description: format!("{} Returns: {}.", op.summary, op.answer),
+            description: compact_tool_description(op.name, op.summary, op.answer),
             input_schema: op.input_schema(),
         })
         .collect()
+}
+
+fn compact_tool_description(name: &str, summary: &str, answer: &str) -> String {
+    const MAX_ANSWER_BYTES: usize = 240;
+    if answer.len() <= MAX_ANSWER_BYTES {
+        return format!("{summary} Returns: {answer}.");
+    }
+    let mut cut = MAX_ANSWER_BYTES;
+    while cut > 0 && !answer.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = &answer[..cut];
+    let trimmed = prefix
+        .rfind(", ")
+        .or_else(|| prefix.rfind(' '))
+        .map_or(prefix, |i| &prefix[..i])
+        .trim_end_matches([',', ';', '(', ' ']);
+    format!("{summary} Returns: {trimmed}… (see `help({{ name: \"{name}\" }})` for all fields).")
 }
 
 /// Default built-in workflow prompts for Entelechy creation, debugging, and
@@ -363,7 +381,7 @@ pub fn tool_result(answer: Result<Json, Json>) -> Json {
                     }));
                 }
             }
-            let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+            let text = serde_json::to_string(&shown).unwrap_or_else(|_| shown.to_string());
             content.insert(0, json!({ "type": "text", "text": text }));
             let structured = if shown.is_object() {
                 shown

@@ -239,7 +239,7 @@ pub fn quickstart() -> String {
 3. **See & iterate**
    - `frame({})` evaluates and returns a native `image/png` plus `visual_diff`.
    - `param({ name: value })` tweaks live parameters with zero recompile.
-   - `catalog({})` discovers reusable `.entpkg` packages (`random`, `controls`, `neural`, etc.) before writing primitives from scratch.
+   - `catalog({})` returns a compact overview of all built-in `.entpkg` packages (`random`, `ui`, `controls`, `physics`, `neural`, etc.); filter with `catalog({ package: "random" })` or `catalog({ query: "noise" })` to inspect exported `fn`s, Kernels, and preset graphs before writing primitives from scratch.
    - `save({ dir: "my_app" })` persists a RAM stage; `export({ out: "app.html" })` ships standalone builds.
 
 ### Top Starter Tools (out of the full toolset)
@@ -247,9 +247,9 @@ pub fn quickstart() -> String {
 
 ## 2. Six `.ent` Laws (Avoid Common GLSL/Rust Pitfalls)
 
-1. **Immutable `let` bindings**: No `mut`, no reassignment (`x = ...` / `x += ...`), no `const` (use `let`, `param`, or zero-arg `fn`).
-2. **Bounded functional loops**: No `for` or `while`. Write `loop count with acc = init [until cond] { next_acc }`, read `0..count-1` with `index()`, and exit early with `break val;`.
-3. **Nested early exits work natively**: Statement-level `if / else if / else` may nest to any depth and `return val;` (or `break val;` in a `loop`) on some paths while falling through to following statements on the rest.
+1. **`let` is immutable; local mutable SSA uses `var`**: No `let mut` and no global `const` (use `let`, `param`, or `const N` generics). Write `let x = ...;` for immutable bindings, or `var acc = 0.0;` for block-scoped SSA variables updated with `=`, `+=`, `-=`, `*=`, `/=` (on names, nested struct fields, vector swizzles, and array indices).
+2. **Bounded loops (functional or statement)**: No `for` or `while`. Write either functional `loop count with acc = init [until cond] { next_acc }` (or multi-carry `loop count with (a = 0, b = 1.0) { ... }`, early exit via `break val;`), OR statement `loop count [until cond] { var_updates; if done { break; } }`. Read `0..count-1` with `index()`.
+3. **Nested early exits, enums & generics work natively**: Statement-level `if / else if / else` may nest to any depth and `return val;` (or `break`) on some paths while falling through on the rest. Payloaded enums (`type Hit = enum { Miss, Circle(Float), Node { id: Int; dist: Float; } };`) with exhaustive `match`, tuples `(A, B)`, nested struct updates (`S { ..s, a.b: v }`), generics `<T, const N>`, and non-escaping closures `|x| expr` are all first-class.
 4. **Strict numeric types & vector constructors**: No implicit `Int`↔`Float` conversion (use `float(i)`, `int(x)`). Vectors take all components (`vec3(0.0, 0.0, 0.0)`—not `vec3(0.0)`), while scalars broadcast beside vectors in arithmetic and `max`/`min`/`clamp`/`mix`/`pow`.
 5. **Checked integer arithmetic**: Integer `+`, `-`, `*` fail the element on overflow. For hashes, PRNGs, or intentional wraparound, use `add_wrap`, `sub_wrap`, `mul_wrap`.
 6. **Explicit capabilities & sRGB**: Declare every capability in `requires { field.write; ... }` (`field.read` for `sample`/`at`, `time.read` for `time()`/`clock()`/`rate()`, `input.read` for `key()`/`pointer()`). `Image` outputs are Display-Referred sRGB in `[0..1]`: apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly.

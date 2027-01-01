@@ -259,7 +259,12 @@ fn catalog_cmd(args: &[String]) -> Result<(), String> {
                 kind = Some(match raw.as_str() {
                     "kernel" => CatalogKind::Kernel,
                     "graph" => CatalogKind::Graph,
-                    _ => return Err(format!("--kind takes `kernel` or `graph`, not `{raw}`")),
+                    "fn" => CatalogKind::Fn,
+                    _ => {
+                        return Err(format!(
+                            "--kind takes `kernel`, `graph`, or `fn`, not `{raw}`"
+                        ));
+                    }
                 });
             }
             "--mode" => mode = Some(take(arg)?),
@@ -312,6 +317,7 @@ fn catalog_cmd(args: &[String]) -> Result<(), String> {
                 "path": p.path.display().to_string(),
                 "kernels": p.kernels,
                 "graphs": p.graphs,
+                "functions": p.functions,
                 "pkg_hash": p.pkg_hash,
                 "author_fingerprint": p.author_fingerprint,
             })).collect::<Vec<_>>(),
@@ -351,7 +357,7 @@ fn catalog_cmd(args: &[String]) -> Result<(), String> {
             .iter()
             .map(|p| format!("{}: {}", p.name, p.ty))
             .collect();
-        let tag = e.mode.as_deref().unwrap_or("graph");
+        let tag = e.mode.as_deref().unwrap_or(e.kind.as_str());
         let pkg = e.package.as_deref().unwrap_or("local");
         println!(
             "  [{pkg}] {} ({tag}) ({}) -> ({})",

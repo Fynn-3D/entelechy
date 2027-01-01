@@ -402,7 +402,7 @@ pub fn forms() -> Vec<Form> {
             "enum",
             "kernel",
             "type Mode = enum { Idle, Walk, Attack = 10, Guard };   Mode.Walk   match m { Mode.Idle => a, Mode.Walk | Mode.Attack | Mode.Guard => b }",
-            "Named Ints: a variant is the number written after it, else one past the variant before it, the first 0, so `Mode.Guard` is 11; no two are one number. `Mode` is a type a value, a field, a port's element and a parameter may have, and a scene writes a variant where it writes a number. A variant whose number is kept in state, a memory or a file, is written with its number, so no variant written before it moves it.",
+            "Fixed-size tagged enums, both unit-only (named Ints: each variant is the number written after it, else one past the previous starting at 0, so `Mode.Guard` is 11; usable as a scene param/literal) and payloaded variants (`type Hit = enum { Miss, Circle(Float), Node { id: Int; dist: Float; } };`, generic `enum<T, const N>` supported). Constructed via `Type.Variant`, `Type.Variant(args...)`, or `Type.Variant { field: val }` and inspected with exhaustive `match`.",
         ),
         form(
             "let",
@@ -432,19 +432,19 @@ pub fn forms() -> Vec<Form> {
             "match",
             "expression",
             "match i { 0 => a, 1 | 2 => b, 8..16 => c, 16..=31 => d, _ => e }",
-            "On an Int: the arm whose values hold it, else the `_` arm, which comes last; arms naming every variant of an enum need none, and a value that is no variant takes the last arm. The GPU runs it as a switch. A range is the values it holds, `..` stopping before its end and `..=` taking it, at most 256 to an arm.",
+            "Matches an Int or enum value: on Ints, supports literals, `|` alternatives, `..`/`..=` ranges (at most 256 per arm), and trailing `_` wildcard; on enums (including payloaded enums), destructures tuple or struct payloads (`Hit.Circle(r)`, `Hit.Node { dist, .. }`) and requires exhaustiveness (no `_` needed when every variant is covered). The GPU lowers it to a switch.",
         ),
         form(
             "loop",
             "expression",
             "loop n with x = init until done { next }",
-            "A bounded fold: `n` is a literal, which is its bound (at most 65536), or any Int expression read once and run whole, the element's budget its bound; `index()` is the iteration, and `until` stops it early, as `break` does from inside.",
+            "A bounded loop (`n` is a literal bound at most 65536, or an Int expression bounded by the element's budget): either a functional fold carrying one or a tuple of accumulators (`with acc = init` or `with (a = 0, b = 1.0)`), or a statement loop `loop n [until cond] { var_updates; }` updating local `var` bindings. `index()` returns the 0-based iteration; `until` or `break` exits early.",
         ),
         form(
             "break",
             "expression",
             "loop n with x = init { if done { break x; } next }",
-            "Among a loop body's statements: the loop stops after this iteration and gives that value, which is of the type it carries; the iterations after it do not run, and a `break` belongs to the innermost loop around it.",
+            "Exits the innermost enclosing `loop` immediately: `break val;` in a carrying `loop ... with` yields `val` as the loop's result; bare `break;` in a statement `loop` stops further iterations while keeping current `var` values.",
         ),
         form(
             "each",

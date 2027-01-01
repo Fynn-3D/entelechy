@@ -9,26 +9,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use entelechy_language::doc::{kernel_docs, with_doc};
+use entelechy_language::doc::{doc_above, kernel_docs, with_doc};
 
 use crate::sources::{package_files, package_manifest};
 use crate::store::{Kind, Store};
 
-/// Whether a catalog entry is a Kernel or a reusable preset `.esn` graph.
+/// Whether a catalog entry is a Kernel, a reusable preset `.esn` graph, or an
+/// exported `.ent` helper function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CatalogKind {
     /// A `.ent` Kernel (`domain.name@version`).
     Kernel,
     /// A `.esn` preset graph (`pkg.entpkg/graphs/name.esn`).
     Graph,
+    /// An exported `.ent` helper function (`fn name(...) -> Ret`).
+    Fn,
 }
 
 impl CatalogKind {
-    /// Lowercase wire name (`"kernel"` or `"graph"`).
+    /// Lowercase wire name (`"kernel"`, `"graph"`, or `"fn"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Kernel => "kernel",
             Self::Graph => "graph",
+            Self::Fn => "fn",
         }
     }
 }
@@ -77,6 +81,8 @@ pub struct PackageSummary {
     pub kernels: usize,
     /// Number of preset graphs indexed from this package.
     pub graphs: usize,
+    /// Number of exported `.ent` helper functions indexed from this package.
+    pub functions: usize,
     /// Canonical 64-hex `pkg_hash` when loaded from a single-file `.entpkg` archive.
     pub pkg_hash: Option<String>,
     /// Verified PQ author fingerprint (`pq:<16-hex>`) when loaded from a PQ-signed `.entpkg`.
@@ -149,7 +155,15 @@ pub struct CatalogResult {
 /// Discovers and filters every reachable package, Kernel, and preset graph
 /// from `store` and optional `scene_dir`.
 pub fn query(store: &dyn Store, scene_dir: Option<&Path>, filter: &CatalogQuery) -> CatalogResult {
-    let (packages, all_entries) = scan(store, scene_dir);
+    let (mut packages, all_entries) = scan(store, scene_dir);
+    if let Some(pkg) = &filter.package {
+        let wanted = pkg.strip_suffix(".entpkg").unwrap_or(pkg);
+        if wanted.eq_ignore_ascii_case("local") {
+            packages.clear();
+        } else {
+            packages.retain(|p| p.name.eq_ignore_ascii_case(wanted));
+        }
+    }
     let mut scored: Vec<(u32, CatalogEntry)> = all_entries
         .into_iter()
         .filter_map(|entry| {
@@ -237,6 +251,7 @@ pub fn scan(
                 .iter()
                 .filter(|e| e.kind == CatalogKind::Graph)
                 .count();
+            let before_f = entries.iter().filter(|e| e.kind == CatalogKind::Fn).count();
 
             // Index Kernels exported by `package.esn`.
             let kernel_files = package_files(store, &candidate).unwrap_or_default();
@@ -286,6 +301,7 @@ pub fn scan(
                 .filter(|e| e.kind == CatalogKind::Graph)
                 .count()
                 - before_g;
+            let functions = entries.iter().filter(|e| e.kind == CatalogKind::Fn).count() - before_f;
 
             let trust = store.package_trust(&candidate);
             packages.push(PackageSummary {
@@ -296,6 +312,7 @@ pub fn scan(
                 path: candidate,
                 kernels,
                 graphs,
+                functions,
                 pkg_hash: trust.as_ref().map(|t| t.pkg_hash_hex()),
                 author_fingerprint: trust.and_then(|t| t.author_fingerprint),
             });
@@ -472,6 +489,45 @@ fn index_kernel_file(
             outputs,
             internal,
             default_domain,
+        });
+    }
+    for func in &document.functions {
+        let inputs = func
+            .args
+            .iter()
+            .map(|(name, ty)| PortEntry {
+                name: name.value.clone(),
+                structural: None,
+                ty: ty.value.clone(),
+                doc: None,
+            })
+            .collect();
+        let outputs = vec![PortEntry {
+            name: "return".to_owned(),
+            structural: None,
+            ty: func.ret.value.clone(),
+            doc: None,
+        }];
+        let id = if func.generics.is_empty() {
+            func.name.value.clone()
+        } else {
+            let gs: Vec<&str> = func.generics.iter().map(|g| g.value.as_str()).collect();
+            format!("{}<{}>", func.name.value, gs.join(", "))
+        };
+        out.push(CatalogEntry {
+            kind: CatalogKind::Fn,
+            id,
+            package: package.clone(),
+            use_stmt: use_stmt.to_owned(),
+            path: path.to_path_buf(),
+            doc: doc_above(&text, func.name.span.line),
+            mode: None,
+            requires: Vec::new(),
+            inputs,
+            params: Vec::new(),
+            outputs,
+            internal: false,
+            default_domain: None,
         });
     }
 }
@@ -948,5 +1004,58 @@ mod tests {
             Some("rows<int,int,int,int>")
         );
         assert_eq!(paint.inputs[0].structural.as_deref(), Some("grid<vec4>"));
+    }
+
+    #[test]
+    fn indexes_package_functions_and_filters_packages_list() {
+        let mem = Memory::default();
+        mem.put(
+            Path::new("packages/random.entpkg/package.esn"),
+            b"//! Hash & noise helpers.\npackage random@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n".to_vec(),
+        );
+        mem.put(
+            Path::new("packages/random.entpkg/kernels/hash.ent"),
+            b"/// Deterministic integer hash.\nfn hash_int(x: Int, seed: Int) -> Int { return x ^ seed; }\n".to_vec(),
+        );
+        mem.put(
+            Path::new("packages/other.entpkg/package.esn"),
+            b"package other@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n".to_vec(),
+        );
+        mem.put(
+            Path::new("packages/other.entpkg/kernels/k.ent"),
+            b"kernel other.k@1 { requires { field.write; } output result: Image; compute { return vec4(0.0, 0.0, 0.0, 1.0); } }\n".to_vec(),
+        );
+
+        let res = query(
+            &mem,
+            Some(Path::new("packages")),
+            &CatalogQuery {
+                package: Some("random".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.packages.len(), 1);
+        assert_eq!(res.packages[0].name, "random");
+        assert_eq!(res.packages[0].functions, 1);
+        assert_eq!(res.total, 1);
+        assert_eq!(res.entries[0].kind, CatalogKind::Fn);
+        assert_eq!(res.entries[0].id, "hash_int");
+        assert_eq!(
+            res.entries[0].doc.as_deref(),
+            Some("Deterministic integer hash.")
+        );
+        assert_eq!(res.entries[0].inputs.len(), 2);
+        assert_eq!(res.entries[0].outputs[0].ty, "Int");
+
+        // `package: "local"` clears remote packages list.
+        let local = query(
+            &mem,
+            Some(Path::new("packages")),
+            &CatalogQuery {
+                package: Some("local".into()),
+                ..Default::default()
+            },
+        );
+        assert!(local.packages.is_empty());
     }
 }

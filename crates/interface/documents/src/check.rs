@@ -688,6 +688,43 @@ fn check_in(
     let bound = |source: &entelechy_graph::Source| -> Option<entelechy_graph::Bound> {
         bound_of(&lowered, &by_kernel, source, 0)
     };
+    let missing_output_port = |source: &entelechy_graph::Source,
+                               at: &str,
+                               context: &str|
+     -> Option<String> {
+        let entelechy_graph::Source::Node { node: prod, port } = source else {
+            return None;
+        };
+        if unpublished.iter().any(|(id, _, _)| id == prod) {
+            return None;
+        }
+        let prod_node = lowered.graph.node(prod)?;
+        if lowered.graph.adjoint(&prod_node.id).is_some() {
+            if entelechy_graph::Graph::adjoint_target(prod_node, port).is_none() {
+                return Some(format!(
+                    "{at}: {context}: grad node `{prod}` has no output `{port}`"
+                ));
+            }
+            return None;
+        }
+        let (manifest, _, _, _) = by_kernel.get(&prod_node.kernel)?;
+        if manifest.outputs.iter().any(|o| o.name == *port) {
+            return None;
+        }
+        let valid: Vec<&str> = manifest.outputs.iter().map(|o| o.name.as_str()).collect();
+        let valid_list = if valid.is_empty() {
+            "none".to_owned()
+        } else {
+            valid
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Some(format!(
+            "{at}: {context}: node `{prod}` has no output `{port}`; its outputs are {valid_list}"
+        ))
+    };
     for node in &lowered.graph.nodes {
         if let Some(adj) = lowered.graph.adjoint(&node.id) {
             let at = node.at.clone().unwrap_or_else(|| file.to_owned());
@@ -793,29 +830,94 @@ fn check_in(
         let Some((manifest, structs, counted, _)) = by_kernel.get(&node.kernel) else {
             continue;
         };
+        let node_at = node.at.clone().unwrap_or_else(|| file.to_owned());
+        for (input_name, binding) in &node.inputs {
+            match binding {
+                entelechy_graph::Binding::Now(src) => {
+                    if let Some(msg) = missing_output_port(
+                        src,
+                        &node_at,
+                        &format!("node `{}` input `{input_name}`", node.id),
+                    ) {
+                        say!(problem, "{msg}");
+                    }
+                }
+                entelechy_graph::Binding::Previous {
+                    source, initial, ..
+                } => {
+                    if let Some(msg) = missing_output_port(
+                        source,
+                        &node_at,
+                        &format!("node `{}` state `{input_name}`", node.id),
+                    ) {
+                        say!(problem, "{msg}");
+                    }
+                    if let Some(msg) = missing_output_port(
+                        initial,
+                        &node_at,
+                        &format!("node `{}` initial state `{input_name}`", node.id),
+                    ) {
+                        say!(problem, "{msg}");
+                    }
+                }
+            }
+        }
         if let Err(error) = entelechy_graph::binding_fault(&lowered.graph, node, manifest, structs)
         {
-            let at = node.at.clone().unwrap_or_else(|| file.to_owned());
-            say!(problem, "{at}: {error}");
+            say!(problem, "{node_at}: {error}");
         } else if let Err(error) =
             entelechy_graph::type_fault(&lowered.graph, node, manifest, structs, &bound)
         {
-            let at = node.at.clone().unwrap_or_else(|| file.to_owned());
-            say!(problem, "{at}: {error}");
+            say!(problem, "{node_at}: {error}");
         }
         if let Some(why) = defaulted_domain(node, manifest, *counted) {
-            let at = node.at.clone().unwrap_or_else(|| file.to_owned());
-            say!(note, "{at}: {why}");
+            say!(note, "{node_at}: {why}");
         }
         if let Some((port, output, first)) =
             entelechy_graph::borrowed_domain(&lowered.graph, node, manifest)
         {
-            let at = node.at.clone().unwrap_or_else(|| file.to_owned());
             say!(
                 note,
-                "{at}: node `{}` carries its own `{output}` back through `{port}` and has no `domain`: it runs over its first input `{first}`, so its state takes that input's size; write its `domain`, or make `{port}` its first input",
+                "{node_at}: node `{}` carries its own `{output}` back through `{port}` and has no `domain`: it runs over its first input `{first}`, so its state takes that input's size; write its `domain`, or make `{port}` its first input",
                 node.id
             );
+        }
+    }
+    // Every scene output, fallback, and file/font source naming a node output
+    // must reference an output port that producer's Kernel actually declares.
+    for (name, source) in &lowered.graph.outputs {
+        if let Some(msg) = missing_output_port(source, file, &format!("output `{name}`")) {
+            say!(problem, "{msg}");
+        }
+    }
+    for (name, source) in &lowered.graph.fallbacks {
+        if let Some(msg) =
+            missing_output_port(source, file, &format!("fallback for input `{name}`"))
+        {
+            say!(problem, "{msg}");
+        }
+    }
+    for font in &lowered.files.fonts {
+        if let Some(msg) =
+            missing_output_port(&font.codes, file, &format!("font `{}` codes", font.node))
+        {
+            say!(problem, "{msg}");
+        }
+    }
+    for fnode in &lowered.files.file_nodes {
+        if let Some(msg) =
+            missing_output_port(&fnode.paths, file, &format!("files `{}` paths", fnode.node))
+        {
+            say!(problem, "{msg}");
+        }
+    }
+    for fnode in &lowered.files.field_nodes {
+        if let Some(msg) = missing_output_port(
+            &fnode.paths,
+            file,
+            &format!("fields `{}` paths", fnode.node),
+        ) {
+            say!(problem, "{msg}");
         }
     }
     // Each output given to a device is one the Host's table knows, of the
@@ -1867,6 +1969,65 @@ output result <- shade.out;
         assert!(
             !notes.iter().any(|l| l.contains("input `albedo`")),
             "RGB Vec4 texture must not produce a false-positive channel warning:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn check_rejects_unknown_producer_output_port_on_outputs_and_bindings() {
+        let store = crate::store::Memory::default();
+        store.put(
+            Path::new("kernels/k.ent"),
+            br#"kernel test.src@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(1.0, 0.0, 0.0, 1.0); }
+}
+kernel test.dst@1 {
+    requires { field.read; field.write; }
+    input img: Image;
+    output out: Image;
+    compute { return sample(img); }
+}
+"#
+            .to_vec(),
+        );
+        store.put(
+            Path::new("scene_bad_out.esn"),
+            br#"use "kernels/k.ent";
+node a: test.src@1 { domain = vec2(8, 8); }
+output picture <- a.wrong_port;
+"#
+            .to_vec(),
+        );
+        let checked_out = check_document(&store, Path::new("scene_bad_out.esn"), false);
+        assert!(
+            checked_out.lines.iter().any(|(problem, line)| {
+                *problem
+                    && line.contains("node `a` has no output `wrong_port`")
+                    && line.contains("`result`")
+            }),
+            "expected missing output port diagnostic, got: {:?}",
+            checked_out.lines
+        );
+
+        store.put(
+            Path::new("scene_bad_edge.esn"),
+            br#"use "kernels/k.ent";
+node a: test.src@1 { domain = vec2(8, 8); }
+node b: test.dst@1 { img <- a.nope; domain = vec2(8, 8); }
+output picture <- b.out;
+"#
+            .to_vec(),
+        );
+        let checked_edge = check_document(&store, Path::new("scene_bad_edge.esn"), false);
+        assert!(
+            checked_edge.lines.iter().any(|(problem, line)| {
+                *problem
+                    && line.contains("node `a` has no output `nope`")
+                    && line.contains("`result`")
+            }),
+            "expected missing edge producer output port diagnostic, got: {:?}",
+            checked_edge.lines
         );
     }
 }

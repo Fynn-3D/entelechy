@@ -5,7 +5,7 @@
 /// The `///` lines directly above line `line` (from 1), skipping over any
 /// directly preceding `@...` annotation lines; `None` when there are none.
 /// Blank lines and `//` lines end the doc.
-fn doc_above(text: &str, line: u32) -> Option<String> {
+pub fn doc_above(text: &str, line: u32) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut at = (line as usize).checked_sub(1)?;
     // Skip any `@...` annotation lines directly above the declaration.
