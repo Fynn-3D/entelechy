@@ -127,13 +127,6 @@ impl Session {
     ) -> Result<crate::LoadedBundle, String> {
         let clamped = enforce_limits(policy, &mut verified, limits)?;
         let mut loaded = Self::open_bundle(verified.bundle, backend, clamped, wait, turns)?;
-        #[cfg(feature = "documents")]
-        {
-            // Keep the capsule's own Runtime clamped to `clamped` while letting
-            // trusted companion worlds (such as a self-hosted Studio Shell)
-            // mounted on `loaded.warm` use the host's full `limits`.
-            loaded.warm = loaded.warm.with_limits(limits);
-        }
         loaded.session.world.capsule_trust = Some(verified.trust);
         loaded.session.world.capsule_sources = verified.sources;
         loaded.session.world.sandbox_work = Some(clamped.work);

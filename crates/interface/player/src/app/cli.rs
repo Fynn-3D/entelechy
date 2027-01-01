@@ -23,7 +23,7 @@ usage:
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
               [--replay <file.replay>] [--show-while-building]
-              [--window <w>x<h>] [--fullscreen] [--shell <scene.esn|shell.entc|dir>]
+              [--window <w>x<h>] [--fullscreen]
               [--backend gpu|cpu|jit|best] [--memory <MB>] [--work <M>]
               [--allow file.read|file.write|file.delete=<dir>]...
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
@@ -100,13 +100,6 @@ usage:
       --allow-origin <origin> names (`null` for a page opened from a file).
       --fullscreen launches the window directly in borderless fullscreen
       (toggle anytime with F11 or Alt+Enter).
-      --shell <scene.esn|shell.entc|dir> mounts a self-hosted Entelechy Shell
-      scene or signed `.entc` World Capsule cartridge over the running world on
-      the same warm GPU device (toggle live with F12). Target world pictures
-      flow zero-copy into `= stage`, live world metadata projects directly into
-      `__world__/*`, `to stage` arbitrates pointer/keyboard/viewport routing,
-      and `to protocol` sends Creation Protocol commands; any Shell fault falls
-      back atomically to the world.
       --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
       connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`).
       Terminated cleanly on exit.";
@@ -123,7 +116,6 @@ pub(crate) struct Options {
     pub(crate) scale: u32,
     pub(crate) window: Option<(u32, u32)>,
     pub(crate) fullscreen: bool,
-    pub(crate) shell: Option<PathBuf>,
     pub(crate) serve: bool,
     pub(crate) listen: Option<String>,
     pub(crate) agent: Option<String>,
@@ -446,7 +438,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         scale: 2,
         window: None,
         fullscreen: false,
-        shell: None,
         serve: false,
         listen: None,
         agent: None,
@@ -485,17 +476,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
             "--fullscreen" => options.fullscreen = true,
-            "--shell" => {
-                let raw = PathBuf::from(value("--shell")?);
-                let resolved = if raw.is_dir() {
-                    resolve_scene_in_dir(&raw)?
-                } else if raw.is_file() {
-                    raw
-                } else {
-                    return Err(format!("--shell {}: path does not exist", raw.display()));
-                };
-                options.shell = Some(resolved);
-            }
             "--show-while-building" => options.show_while_building = true,
             "--hold-pointer" => options.pointer_mode = PointerMode::Hold,
             "--lock-pointer" => options.pointer_mode = PointerMode::Lock,

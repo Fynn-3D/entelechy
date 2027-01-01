@@ -244,8 +244,6 @@ impl<B: BootHooks<H>, H: WindowHooks> BootApp<B, H> {
                         .drop_path(path, &mut runner.session, &mut runner.play, view)
                     {
                         runner.after_scene_switch();
-                    } else if runner.hooks.take_shell_swapped() {
-                        runner.after_shell_swap();
                     } else {
                         runner.say();
                     }

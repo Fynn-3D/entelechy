@@ -509,21 +509,10 @@ class EntelechyPlayer {
         this.hands.push(() => this.typed(committed));
       }
     });
-    const isShellToggle = (event, key) =>
-      (event.key === "F12" || key === "F12") &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      !event.shiftKey &&
-      Boolean(this.entelechy?.hasShell?.());
-    const shellActive = () => Boolean(this.entelechy?.shellActive?.());
     on(window, "keydown", (event) => {
       const key = codeKey(event);
-      if (HELD.has(event.key) || HELD.has(key) || isShellToggle(event, key)) {
+      if (HELD.has(event.key) || HELD.has(key)) {
         event.preventDefault();
-      }
-      if (isShellToggle(event, key) && !event.repeat && document.pointerLockElement === this.canvas) {
-        try { document.exitPointerLock?.(); } catch {}
       }
       if (!key) return;
       if (event.code && !event.repeat) this.downByCode.set(event.code, key);
@@ -537,7 +526,7 @@ class EntelechyPlayer {
     on(window, "keyup", (event) => {
       const key = (event.code && this.downByCode.get(event.code)) || codeKey(event);
       if (event.code) this.downByCode.delete(event.code);
-      if (HELD.has(event.key) || HELD.has(key) || isShellToggle(event, key)) event.preventDefault();
+      if (HELD.has(event.key) || HELD.has(key)) event.preventDefault();
       if (!key) return;
       this.hands.push(() => this.modifiers(event));
       this.hands.push(() => this.key(key, false));
@@ -611,7 +600,7 @@ class EntelechyPlayer {
         }
         return;
       }
-      if (this.pointer === "lock" && !shellActive()) {
+      if (this.pointer === "lock") {
         if (event.buttons !== 0 && this.x.entelechy_play_pointer_moved) {
           const [dx, dy] = [event.movementX * s, event.movementY * s];
           this.hands.push(() => this.x.entelechy_play_pointer_moved(this.session, dx, dy));
@@ -668,8 +657,7 @@ class EntelechyPlayer {
       }
 
       const button = BUTTON[event.button] ?? 0;
-      const hasShell = shellActive();
-      if (!hasShell && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
+      if ((this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
           this.lockFailedOnce = true;
@@ -685,7 +673,7 @@ class EntelechyPlayer {
           this.canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
-      if (this.pointer !== "lock" || hasShell) {
+      if (this.pointer !== "lock") {
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
       }
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 1));
@@ -718,7 +706,7 @@ class EntelechyPlayer {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && (this.pointer !== "lock" || shellActive())) {
+      if (event.type === "pointerup" && this.pointer !== "lock") {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
@@ -908,25 +896,8 @@ class EntelechyPlayer {
         this.shownFrames++;
         await this.play();
         await this.show();
-        const shellCursor =
-          typeof this.x.entelechy_shell_cursor === "function"
-            ? this.x.entelechy_shell_cursor(this.session)
-            : 0;
-        if (shellCursor > 0) {
-          const SHELL_CURSORS = ["", "pointer", "grab", "grabbing", "ew-resize", "ns-resize", "text", "crosshair"];
-          const css = SHELL_CURSORS[shellCursor] || "";
-          if (this.lastShellCursor !== css) {
-            this.canvas.style.cursor = css;
-            this.lastShellCursor = css;
-          }
-        } else {
-          if (this.lastShellCursor) {
-            this.canvas.style.cursor = "";
-            this.lastShellCursor = "";
-          }
-          const look = this.entelechy.pointerLook();
-          wear(this.canvas, look);
-        }
+        const look = this.entelechy.pointerLook();
+        wear(this.canvas, look);
       } else if (framed < 0) {
         // The title holds what the page has room for; the console the whole.
         const error = this.entelechy.text(this.x.entelechy_error(this.session));

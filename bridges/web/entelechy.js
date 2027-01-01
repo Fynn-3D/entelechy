@@ -292,14 +292,7 @@ class EntelechyInPage {
     this.presenting = promising("entelechy_present");
     this.turn = promising("entelechy_play_turn");
     this.play_frame = promising("entelechy_play_frame");
-    this.shell_attach = promising("entelechy_shell_attach");
-    this.shell_attach_capsule =
-      typeof exports.entelechy_shell_attach_capsule === "function"
-        ? promising("entelechy_shell_attach_capsule")
-        : null;
     this.files = typeof exports.entelechy_files === "function" ? exports.entelechy_files() : 0;
-    this.shellFiles = 0;
-    this.shellAttached = false;
     this.session = 0;
     this.onclose = null;
     // One call at a time: a call waiting on the device has Entelechy
@@ -832,8 +825,6 @@ class EntelechyInPage {
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) {
         this.session = 0;
-        this.shellAttached = false;
-        this.shellFiles = 0;
         if (this.onclose) this.onclose();
       }
       throw error;
@@ -863,8 +854,6 @@ class EntelechyInPage {
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) {
         this.session = 0;
-        this.shellAttached = false;
-        this.shellFiles = 0;
         if (this.onclose) this.onclose();
       }
       let id = null;
@@ -912,134 +901,12 @@ class EntelechyInPage {
     }
   }
 
-  /// Mounts a self-hosted Entelechy Shell scene (`scene`) over the open
-  /// session on the same Warm backend (zero-copy `= stage` on WebGPU/JIT).
-  /// Pass `filesMap` (`{ path: string | Uint8Array }` or `Map`) to keep Shell
-  /// documents isolated from the target world's file store, or omit it to read
-  /// from `this.files`.
-  async attachShell(scene, filesMap = null, options = {}) {
-    return this.inTurn(async () => {
-      if (!this.session) throw new Error("no scene is open");
-      if (!this.shell_attach) throw new Error("this WebAssembly build lacks entelechy_shell_attach");
-      let store = this.files;
-      let ownedStore = 0;
-      if (filesMap) {
-        ownedStore = this.x.entelechy_files();
-        const entries = filesMap instanceof Map ? filesMap.entries() : Object.entries(filesMap);
-        for (const [path, value] of entries) {
-          const bytes = typeof value === "string" ? this.encoder.encode(value) : value;
-          this.withText(path, (name) =>
-            this.withBytes(bytes, (data, length) =>
-              this.x.entelechy_files_put(ownedStore, name, data, length),
-            ),
-          );
-        }
-        store = ownedStore;
-      }
-      const status = await this.withText(scene, (pathPtr) =>
-        this.shell_attach(this.session, store, pathPtr),
-      );
-      if (status < 0) {
-        if (ownedStore) {
-          try {
-            this.x.entelechy_files_free(ownedStore);
-          } catch {}
-        }
-        throw new Error(this.text(this.x.entelechy_error(this.session)) || "failed to attach shell");
-      }
-      if (this.shellFiles) {
-        try {
-          this.x.entelechy_files_free(this.shellFiles);
-        } catch {}
-      }
-      this.shellFiles = ownedStore;
-      this.shellAttached = true;
-      await this.loaded(options);
-    });
-  }
-
-  /// Mounts a signed Post-Quantum `.entc` World Capsule (`Uint8Array` or `ArrayBuffer`)
-  /// as a self-hosted Shell cartridge over the open session on the same Warm backend.
-  async attachShellCapsule(capsuleBytes, options = {}) {
-    return this.inTurn(async () => {
-      if (!this.session) throw new Error("no scene is open");
-      if (!this.shell_attach_capsule) {
-        throw new Error("this WebAssembly build lacks entelechy_shell_attach_capsule");
-      }
-      const bytes =
-        capsuleBytes instanceof Uint8Array
-          ? capsuleBytes
-          : new Uint8Array(capsuleBytes);
-      const status = await this.withBytes(bytes, (data, length) =>
-        this.shell_attach_capsule(this.session, data, length),
-      );
-      if (status < 0) {
-        throw new Error(
-          this.text(this.x.entelechy_error(this.session)) ||
-            "failed to attach shell capsule",
-        );
-      }
-      if (this.shellFiles) {
-        try {
-          this.x.entelechy_files_free(this.shellFiles);
-        } catch {}
-        this.shellFiles = 0;
-      }
-      this.shellAttached = true;
-      await this.loaded(options);
-    });
-  }
-
-  /// Detaches any mounted self-hosted Shell from the open session.
-  detachShell() {
-    this.shellAttached = false;
-    if (this.session && typeof this.x.entelechy_shell_detach === "function") {
-      this.x.entelechy_shell_detach(this.session);
-    }
-    if (this.shellFiles) {
-      try {
-        this.x.entelechy_files_free(this.shellFiles);
-      } catch {}
-      this.shellFiles = 0;
-    }
-  }
-
-  /// Whether a self-hosted Shell is mounted on the open session (even if hidden via `F12`).
-  hasShell() {
-    return Boolean(this.session && this.shellAttached);
-  }
-
-  /// Enables or disables the mounted Shell overlay (equivalent to `F12`).
-  setShellActive(active) {
-    if (!this.session || typeof this.x.entelechy_shell_set_active !== "function") return false;
-    return this.x.entelechy_shell_set_active(this.session, active ? 1 : 0) === 1;
-  }
-
-  /// Whether a self-hosted Shell is mounted and currently active.
-  shellActive() {
-    if (!this.session || typeof this.x.entelechy_shell_active !== "function") return false;
-    return this.x.entelechy_shell_active(this.session) === 1;
-  }
-
-  /// Active Shell's system cursor hint (`0..=7`), or `0` when inactive.
-  shellCursor() {
-    if (!this.session || typeof this.x.entelechy_shell_cursor !== "function") return 0;
-    return this.x.entelechy_shell_cursor(this.session);
-  }
-
   closeSession() {
     if (this.session) {
       try {
         this.x.entelechy_close(this.session);
       } catch {}
       this.session = 0;
-    }
-    this.shellAttached = false;
-    if (this.shellFiles) {
-      try {
-        this.x.entelechy_files_free(this.shellFiles);
-      } catch {}
-      this.shellFiles = 0;
     }
   }
 

@@ -20,19 +20,11 @@ pub(super) struct Asset {
     named: Vec<(PathBuf, Option<Stamp>)>,
 }
 
-/// Whether `path` sits inside a Host-projected virtual `__world__/` table
-/// directory (allowing scenes to declare only the subset of columns they read).
-fn is_virtual_world_table(path: &Path) -> bool {
-    path.components()
-        .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
-}
-
 /// A data table's rows as the element the Kernel reading input `name`
 /// lays out; refused when no Kernel reads it.
 fn read_table(
     bytes: &[u8],
     extension: &str,
-    path: &Path,
     name: &str,
     table: Option<&TableElement>,
     room: usize,
@@ -45,11 +37,7 @@ fn read_table(
         names: &table.names,
         schema: &table.schema,
     };
-    let data = if is_virtual_world_table(path) {
-        entelechy_formats::table::decode_subset(bytes, extension, &element, room, tables)?
-    } else {
-        entelechy_formats::table::decode(bytes, extension, &element, room, tables)?
-    };
+    let data = entelechy_formats::table::decode(bytes, extension, &element, room, tables)?;
     let detail = format!("{} row(s) of {}", data.domain().count(), data.schema());
     Ok((data, detail))
 }
@@ -449,7 +437,6 @@ impl Inputs {
                 read_table(
                     &found,
                     &extension,
-                    &path,
                     &name,
                     table.as_ref(),
                     current_room,

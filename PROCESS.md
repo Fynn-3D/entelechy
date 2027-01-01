@@ -18,7 +18,7 @@ helpers, implicit ownership.
 
 Every state has an owner, and every rule one. A rule found with a second owner
 is left with one, and held there by the compiler or by a row in
-`crates/interface/entelechy/tests/owners.rs`; see `docs/DECISIONS.md`, *A rule that
+`crates/interface/entelechy/tests/cli/owners.rs`; see `docs/DECISIONS.md`, *A rule that
 had two owners is held to one*. Prefer immutable values, explicit mutation,
 explicit lifetime, explicit dependencies.
 

@@ -16,32 +16,10 @@ pub(crate) const SOUND: &str = "sound";
 pub(crate) const POINTER: &str = "pointer";
 /// The pixel of the pointer's picture it points with.
 pub(crate) const POINTER_TIP: &str = "pointer_tip";
-/// The live target stage: picture input and input/viewport routing output.
-pub(crate) const STAGE: &str = "stage";
-/// The live Creation Protocol bridge: JSON reply input and JSON request output.
-pub(crate) const PROTOCOL: &str = "protocol";
-
-/// Input and sub-viewport routing emitted by a Shell scene via `to stage`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ShellRoute {
-    /// When true, pointer clicks, drags, and scroll events stay in the Shell
-    /// rather than passing through to the target world.
-    pub capture_pointer: bool,
-    /// When true, keyboard and IME events stay in the Shell rather than
-    /// passing through to the target world.
-    pub capture_keyboard: bool,
-    /// Optional target world viewport `[x, y, w, h]` in physical window pixels.
-    /// When `None`, the target world renders at full window size.
-    pub viewport: Option<[f32; 4]>,
-    /// Optional system cursor hint emitted by a Shell as slot 6 of `to stage`:
-    /// `0 = Default, 1 = Pointer, 2 = Grab, 3 = Grabbing, 4 = EwResize,
-    /// 5 = NsResize, 6 = Text, 7 = Crosshair`.
-    pub cursor: u8,
-}
 
 /// Whether `device` presents its output every frame alongside the picture.
 pub(crate) fn every_frame(device: &str) -> bool {
-    matches!(device, SOUND | POINTER | POINTER_TIP | STAGE)
+    matches!(device, SOUND | POINTER | POINTER_TIP)
 }
 
 /// Whether an output sent `to` `device` accepts a Field of `shape` and
@@ -49,10 +27,6 @@ pub(crate) fn every_frame(device: &str) -> bool {
 pub(crate) fn fits_output(device: &str, shape: Shape, schema: &Schema) -> bool {
     match device {
         CLIPBOARD => shape == Shape::Rows && schema.scalars() == [Scalar::Int],
-        PROTOCOL => {
-            shape == Shape::Rows
-                && (schema.scalars() == [Scalar::Int] || schema.scalars().len() >= 2)
-        }
         SOUND => {
             shape == Shape::Rows
                 && (1..=2).contains(&schema.scalars().len())
@@ -67,7 +41,6 @@ pub(crate) fn fits_output(device: &str, shape: Shape, schema: &Schema) -> bool {
                     .iter()
                     .all(|s| matches!(s, Scalar::Int | Scalar::Float))
         }
-        STAGE => shape == Shape::Rows && schema.scalars() == [Scalar::Float],
         _ => false,
     }
 }

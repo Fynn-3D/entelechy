@@ -5,8 +5,7 @@
 const HEADER: &str = include_str!("../include/entelechy.h");
 const SOURCE: &str = concat!(
     include_str!("../src/lib.rs"),
-    include_str!("../src/play.rs"),
-    include_str!("../src/shell.rs")
+    include_str!("../src/play.rs")
 );
 
 /// The header without its comments, which name functions in prose.

@@ -29,7 +29,6 @@ pub mod organ;
 mod prove;
 mod request;
 mod run;
-pub mod shell;
 mod solve;
 mod transport;
 mod trial;
@@ -103,8 +102,7 @@ pub fn handle_window_preview(
 
 /// Answers one request line with live [`entelechy_stage::Play`] window
 /// context so `attention` probes, `pause`, non-destructive `preview`, crops,
-/// and targeting reticles work uniformly across `entelechy-player`, self-hosted
-/// Shells, and browser WASM FFI.
+/// and targeting reticles work uniformly across `entelechy-player` and FFI.
 pub fn respond_line_with_play(
     session: &mut Session,
     play: &mut entelechy_stage::Play,

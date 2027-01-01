@@ -27,24 +27,6 @@ mod clocked;
 mod devices;
 mod memory;
 pub mod multiverse;
-pub use devices::ShellRoute;
-
-/// What a Shell emitted `to protocol` in a frame report: either UTF-8 JSON
-/// request text (`Rows<Int>`) or native structured request row(s) (`Rows<Struct>`)
-/// paired with their compiled field names.
-#[derive(Clone, Debug)]
-pub enum ProtocolOutput {
-    /// Raw UTF-8 JSON request line(s) encoded as `Rows<Int>` up to the first `0`.
-    Text(String),
-    /// Native structured request row(s) (`Rows<Struct>`), avoiding JSON
-    /// serialization inside `.ent` Kernels.
-    Table {
-        /// Materialized row storage.
-        data: entelechy_kernel::FieldData,
-        /// Flattened field names matching `data.schema()` in layout order.
-        names: Vec<String>,
-    },
-}
 pub use multiverse::stage as multiverse_stage;
 #[cfg(feature = "documents")]
 mod observe;
@@ -69,23 +51,7 @@ use entelechy_kernel::{Generation, KernelId, Validated};
 #[cfg(feature = "documents")]
 pub use entelechy_documents::history::{Attempt, Change, Origin, Record};
 #[cfg(feature = "documents")]
-pub use entelechy_documents::inputs::TableElement;
-#[cfg(feature = "documents")]
 pub use entelechy_documents::ir_cache;
-
-/// One declared `__world__/` Shell input together with its scene name and
-/// compiled [`TableElement`] layout for zero-JSON [`entelechy_kernel::FieldData`]
-/// projection.
-#[cfg(feature = "documents")]
-#[derive(Clone, Debug)]
-pub struct VirtualWorldInput {
-    /// Declared input name in the Shell `.esn` scene (e.g. `"nodes"`).
-    pub input_name: String,
-    /// Virtual asset file name under `__world__/` (e.g. `"nodes.json"` or `"thumbs.png"`).
-    pub file_name: String,
-    /// Compiled table element layout when read by a Kernel as structured `Rows<T>`.
-    pub table: Option<TableElement>,
-}
 #[cfg(feature = "documents")]
 pub use entelechy_documents::store::{Arrived, FetchFn, FetchLaterFn, Kept, Later, Memory, Parsed};
 pub use entelechy_documents::store::{Disk, Store};
@@ -470,9 +436,6 @@ pub struct PublishingBatch {
 pub struct Loaded {
     /// The session, its scene loaded.
     pub session: Session,
-    /// Shared backend pool so a self-hosted Shell can mount on the same device
-    /// with zero-copy resident sharing.
-    pub warm: Warm,
     /// The device's display, when the backend has one.
     pub display: Option<entelechy_gpu::present::Display>,
     /// What reading the scene said.
@@ -497,10 +460,6 @@ pub struct ShadowOpen {
 pub struct LoadedBundle {
     /// The session, its bundle loaded or preparing in turns.
     pub session: Session,
-    /// Shared backend pool so a self-hosted Shell can mount over a bundle or
-    /// signed `.entc` capsule on the same device with zero-copy resident sharing.
-    #[cfg(feature = "documents")]
-    pub warm: Warm,
     /// The device's display, when the backend has one.
     pub display: Option<entelechy_gpu::present::Display>,
     /// What opening the bundle said.

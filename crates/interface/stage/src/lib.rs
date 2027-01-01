@@ -463,7 +463,7 @@ pub struct Play {
     /// Passive human interaction state and active AI co-creation reticle.
     attention: attention::Attention,
     /// Keep asynchronous GPU hardware timestamp clocking active (for example
-    /// while a mounted Shell or live `--serve` AI telemetry is active).
+    /// while live `--serve` AI telemetry is active).
     keep_clocked: bool,
     /// Monotonic counter advanced whenever a rendered frame actually changes
     /// visually (new evaluation work, state commit, scene/kernel edit, or input).
@@ -747,7 +747,7 @@ impl Play {
     }
 
     /// Keeps asynchronous GPU hardware timestamp clocking enabled (for example
-    /// while a mounted Shell or live `--serve` AI telemetry is active).
+    /// while live `--serve` AI telemetry is active).
     pub fn set_always_clocked(&mut self, session: &mut Session, on: bool) {
         self.keep_clocked = on;
         session.set_clocked(self.keep_clocked);
@@ -889,7 +889,7 @@ impl Play {
     /// The modifier keys the system says are held: Shift, Control, Alt
     /// and Command (or Windows). Syncs both held and released state so
     /// shortcuts stay consistent even when a modifier was pressed before
-    /// focus moved into a Shell or window.
+    /// focus moved into the window.
     pub fn modifiers(&mut self, shift: bool, control: bool, alt: bool, command: bool) {
         for (code, held) in [(16, shift), (17, control), (18, alt), (91, command)] {
             if held {
@@ -1052,8 +1052,8 @@ impl Play {
         self.resting = false;
     }
 
-    /// Records a human pixel pin (e.g. from a self-hosted Shell's Pixel Atom
-    /// Pen), advancing `seq` and `visual_seq` so watching AI agents wake on it.
+    /// Records an explicit pixel pin, advancing `seq` and `visual_seq` so
+    /// watching AI agents wake on it.
     pub fn pin_attention_pixel(&mut self, point: attention::AttentionPoint) {
         self.attention.on_pin(point, (self.clock)());
         self.mark_visual_change("pin");
@@ -1208,22 +1208,6 @@ impl Play {
     /// Smoothed swapchain presentation duration in milliseconds.
     pub fn present_ms(&self) -> f32 {
         self.stats.present_ms()
-    }
-
-    /// Builds a [`Context`] for a Shell session on `view`, draining one-frame
-    /// typing, scroll wheel, and press-release impulses, and marking the Shell
-    /// input state resting until the next OS input arrives.
-    pub fn take_shell_context(&mut self, view: View) -> Context {
-        self.settle_pad();
-        let mut ctx = self.context(view);
-        self.typing = ctx.input.type_text(&self.typing).to_owned();
-        self.input.wheel = [0.0, 0.0];
-        self.pressed.clear();
-        for held in std::mem::take(&mut self.late) {
-            self.set(held, false);
-        }
-        self.resting = self.typing.is_empty();
-        ctx
     }
 
     /// Whether developer hotkeys (F2/F3/F5–F10) are turned off (standalone app).

@@ -299,19 +299,6 @@ impl Warm {
         self.runtime_through(limits, &|backend| backend)
     }
 
-    /// Returns a handle to the same shared backends and prepare memos using
-    /// `limits` as the default for new runtimes (used so a sandboxed capsule's
-    /// clamped limits never restrict a trusted Shell mounted on the same GPU).
-    pub fn with_limits(&self, limits: crate::Limits) -> Self {
-        Self {
-            main: Arc::clone(&self.main),
-            ordered: self.ordered.as_ref().map(Arc::clone),
-            main_memo: Arc::clone(&self.main_memo),
-            ordered_memo: Arc::clone(&self.ordered_memo),
-            limits,
-        }
-    }
-
     /// [`Warm::runtime`] with the Kernels [`crate::apart::chosen`] by
     /// `split` rounding apart ([`crate::apart`]): a module rounded apart
     /// is prepared once too, whichever runtime asks.

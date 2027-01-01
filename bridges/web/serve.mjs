@@ -12,8 +12,7 @@
 // drives the browser Player identically to Native Rust `entelechy-player --serve`.
 //
 //   node bridges/web/serve.mjs [port] [--capsules <dir>] [--mcp [tcpPort]]
-//                              [--shell <dir|scene.esn>] [--world <dir|scene.esn>]
-//                              [--packages <dir>]
+//                              [--world <dir|scene.esn>] [--packages <dir>]
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
@@ -135,8 +134,8 @@ function attachWsReader(socket, head, onMessage, onClose) {
   if (buf.length) pump();
 }
 
-/// Resolves a `--shell` or `--world` argument (either a directory containing
-/// `scene.esn` or an explicit `.esn` file) into `{ dir, entry }`.
+/// Resolves a `--world` argument (either a directory containing `scene.esn` or
+/// an explicit `.esn` file) into `{ dir, entry }`.
 function resolveProjectEntry(rawPath) {
   if (!rawPath) return null;
   const full = resolve(rawPath);
@@ -178,7 +177,6 @@ function resolveMountedFile(baseDir, prefix, pathname) {
 /// expose a TCP Creation Protocol door relayed to `/ws` on the live browser tab.
 export function serve(port = 0, options = {}) {
   const capsuleDir = options.capsuleDir ? resolve(options.capsuleDir) : null;
-  const shellMount = resolveProjectEntry(options.shellPath);
   const worldMount = resolveProjectEntry(options.worldPath);
   const extraPackageDirs = (options.packageDirs || [])
     .flatMap((entry) => String(entry).split(/[;,]/))
@@ -246,33 +244,6 @@ export function serve(port = 0, options = {}) {
     if (url.pathname === "/mcp-bridge") {
       response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       return response.end(JSON.stringify({ listen: mcpAddress }));
-    }
-    if (url.pathname === "/shell-manifest") {
-      const payload = shellMount
-        ? {
-            scene: `__shell__/${shellMount.entry}`,
-            files: listMounted(shellMount.dir, "__shell__"),
-          }
-        : { scene: null, files: [] };
-      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      return response.end(JSON.stringify(payload));
-    }
-    if (url.pathname === "/shell-stamps") {
-      const stamps = shellMount
-        ? Object.fromEntries(
-            listMounted(shellMount.dir, "__shell__").map((p) => [
-              p,
-              statSync(resolve(shellMount.dir, p.slice("__shell__/".length))).mtimeMs,
-            ]),
-          )
-        : {};
-      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      return response.end(JSON.stringify(stamps));
-    }
-    if (shellMount && url.pathname.startsWith("/__shell__/")) {
-      const target = resolveMountedFile(shellMount.dir, "__shell__", url.pathname);
-      if (!target) return response.writeHead(404).end();
-      return serveFile(response, target);
     }
     if (url.pathname === "/world-manifest") {
       const payload = worldMount
@@ -508,15 +479,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   let port = 7789;
   let capsuleDir = null;
-  let shellPath = null;
   let worldPath = null;
   const packageDirs = [];
   let mcpPort = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--capsules" && args[i + 1]) {
       capsuleDir = args[++i];
-    } else if (args[i] === "--shell" && args[i + 1]) {
-      shellPath = args[++i];
     } else if (args[i] === "--world" && args[i + 1]) {
       worldPath = args[++i];
     } else if (args[i] === "--packages" && args[i + 1]) {
@@ -528,9 +496,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       port = Number(args[i]);
     }
   }
-  const server = await serve(port, { capsuleDir, shellPath, worldPath, packageDirs, mcpPort });
+  const server = await serve(port, { capsuleDir, worldPath, packageDirs, mcpPort });
   console.log(`serving ${root} on http://127.0.0.1:${server.address().port}/bridges/web/play.html`);
-  if (shellPath) console.log(`shell mounted from ${resolve(shellPath)}`);
   if (worldPath) console.log(`world mounted from ${resolve(worldPath)}`);
   if (packageDirs.length) console.log(`extra packages: ${packageDirs.join(", ")}`);
   if (server.mcpAddress) {

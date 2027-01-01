@@ -157,15 +157,9 @@ pub(crate) fn compose_with(
     Ok(out)
 }
 
-/// Records whether a committed document mutation actually flushed to disk
-/// (`written: true`) or was staged into an active Shell working buffer
-/// (`written: false, buffered: true`) until explicit `save`.
-pub(crate) fn mark_write_persistence(session: &Session, out: &mut Json) {
-    let buffered = session.has_working_buffer();
-    out["written"] = json!(!buffered);
-    if buffered {
-        out["buffered"] = json!(true);
-    }
+/// Marks a committed document mutation as persisted to the session's store.
+pub(crate) fn mark_write_persistence(_session: &Session, out: &mut Json) {
+    out["written"] = json!(true);
 }
 
 fn attach_draft_error(session: &Session, refused: &mut Json, draft: &ComposeDraft) {

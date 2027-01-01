@@ -44,14 +44,8 @@ impl Bundle {
             .collect();
         let public_param_types: HashSet<String> =
             self.graph.params.iter().map(|p| p.ty.clone()).collect();
-        let has_struct_shell_io = self
-            .feeds
-            .iter()
-            .any(|(_, dev)| dev.starts_with("__world__/"))
-            || self.presented.iter().any(|(_, dev)| dev == "protocol");
-        let allow_struct_field_strip = self.graph.adjoints.is_empty()
-            && self.saves.iter().all(|s| s.columns.is_empty())
-            && !has_struct_shell_io;
+        let allow_struct_field_strip =
+            self.graph.adjoints.is_empty() && self.saves.iter().all(|s| s.columns.is_empty());
 
         // 1. Strip compiled IR modules and record KernelId + port + param mappings.
         let mut kernel_map: HashMap<KernelId, KernelId> =

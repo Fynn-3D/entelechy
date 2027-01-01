@@ -226,12 +226,6 @@ pub struct Session {
     /// Committed frame counter for multiverse timelines (incremented on every
     /// successful evaluation or causal state step, reset on `reset_state`).
     pub(super) eval_frames: u64,
-    /// Weak handle to the last device-resident picture shared into `= stage`,
-    /// avoiding redundant handle churn when the target world is resting.
-    last_stage_dev: Option<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
-    /// Latest JSON reply text held in `= protocol` inputs, avoiding redundant
-    /// allocations when unchanged.
-    last_protocol_reply: Option<String>,
     /// Bounded in-memory named snapshots keyed by slot name (`snapshot { slot }` / `restore { slot }`).
     #[cfg(feature = "documents")]
     snapshot_slots: BTreeMap<String, crate::Snapshot>,
@@ -319,10 +313,6 @@ pub(super) struct Docs {
     /// Candidate documents retained in memory after a refused `compose` until
     /// accepted, cleared, or replaced by another refusal.
     pub(super) compose_draft: Option<ComposeDraft>,
-    /// Optional in-memory [`Kept`] working buffer layered over the session's
-    /// underlying store so interactive Studio edits stay unsaved until explicit
-    /// `save_working_buffer` (or discarded cleanly by `revert_working_buffer`).
-    pub(super) working_buffer: Option<Arc<entelechy_documents::store::Kept>>,
 }
 
 /// A request's claim on the scene it wrote, from asked to landed.
@@ -608,8 +598,6 @@ impl Session {
             audio_boundary_cache: BTreeMap::new(),
             state_epoch: 0,
             eval_frames: 0,
-            last_stage_dev: None,
-            last_protocol_reply: None,
             #[cfg(feature = "documents")]
             snapshot_slots: BTreeMap::new(),
             #[cfg(feature = "documents")]
@@ -1648,8 +1636,8 @@ impl Session {
     }
 
     /// The latest clocked frame the device has done for this session, node by
-    /// node. On a warm device shared by multiple sessions (e.g. world + Shell),
-    /// matches only frames ended by this session.
+    /// node. On a warm device shared by multiple sessions (e.g. Multiverse
+    /// branches), matches only frames ended by this session.
     pub fn device_times(&self) -> Option<crate::DeviceTimes> {
         if !self.is_clocked() {
             return None;
@@ -2117,8 +2105,6 @@ impl Session {
         }
         let mut host_out_names = BTreeSet::new();
         for device in [
-            crate::devices::PROTOCOL,
-            crate::devices::STAGE,
             crate::devices::CLIPBOARD,
             crate::devices::SOUND,
             crate::devices::POINTER_TIP,
@@ -2377,107 +2363,6 @@ impl Session {
     /// Name of the output declared `to sound`, if any.
     pub fn sound_output_name(&self) -> Option<&str> {
         self.world.backing.presented_output(crate::devices::SOUND)
-    }
-
-    /// Names of inputs fed by Host device `device` (`= stage`, `= protocol`, ...).
-    pub fn fed_by_device(&self, device: &str) -> Vec<String> {
-        match &self.world.backing {
-            #[cfg(feature = "documents")]
-            Backing::Documents(docs) => docs.scene.files().fed_by(device),
-            Backing::Bundled(b) => b
-                .feeds
-                .iter()
-                .filter(|(_, dev)| dev == device)
-                .map(|(inp, _)| inp.clone())
-                .collect(),
-        }
-    }
-
-    /// Declared asset paths residing under a virtual `__world__/` directory,
-    /// returned as `(file_name, resolved_path)` pairs so a Shell bridge can
-    /// project only the world tables this scene actually reads.
-    #[cfg(feature = "documents")]
-    pub fn virtual_world_assets(&self) -> Vec<(String, PathBuf)> {
-        let Some(docs) = self.world.backing.try_docs() else {
-            return Vec::new();
-        };
-        docs.scene
-            .files()
-            .assets
-            .iter()
-            .filter(|asset| {
-                asset
-                    .path
-                    .components()
-                    .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
-            })
-            .filter_map(|asset| {
-                let file = asset.path.file_name()?.to_str()?.to_owned();
-                Some((file, asset.path.clone()))
-            })
-            .collect()
-    }
-
-    /// Declared `__world__/` inputs together with each input's scene name and
-    /// compiled [`entelechy_documents::inputs::TableElement`] layout, enabling
-    /// direct zero-JSON [`FieldData`] projection into both source-backed and
-    /// capsule-bundled Shell inputs.
-    #[cfg(feature = "documents")]
-    pub fn virtual_world_inputs(&self) -> Vec<crate::VirtualWorldInput> {
-        let tables = entelechy_documents::inputs::table_elements(self.graph(), &self.runtime);
-        match &self.world.backing {
-            Backing::Documents(docs) => docs
-                .scene
-                .files()
-                .assets
-                .iter()
-                .filter(|asset| {
-                    asset
-                        .path
-                        .components()
-                        .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
-                })
-                .filter_map(|asset| {
-                    let file_name = asset.path.file_name()?.to_str()?.to_owned();
-                    let table = tables.get(&asset.name).cloned();
-                    Some(crate::VirtualWorldInput {
-                        input_name: asset.name.clone(),
-                        file_name,
-                        table,
-                    })
-                })
-                .collect(),
-            Backing::Bundled(b) => b
-                .feeds
-                .iter()
-                .filter_map(|(input_name, device)| {
-                    let file_name = device.strip_prefix("__world__/")?.to_owned();
-                    let table = tables.get(input_name).cloned();
-                    Some(crate::VirtualWorldInput {
-                        input_name: input_name.clone(),
-                        file_name,
-                        table,
-                    })
-                })
-                .collect(),
-        }
-    }
-
-    /// Adopts a native [`entelechy_kernel::FieldData`] directly into external
-    /// input `name` without serializing through text files or triggering a
-    /// document reload.
-    pub fn feed_input_field(
-        &mut self,
-        name: &str,
-        data: entelechy_kernel::FieldData,
-    ) -> Result<(), String> {
-        let handle = self
-            .runtime
-            .host_mut()
-            .adopt(data)
-            .map_err(|e| e.to_string())?;
-        self.hold_device_input(name, handle);
-        Ok(())
     }
 
     /// Monotonic counter bumped whenever any transient port override changes.
@@ -2775,243 +2660,6 @@ impl Session {
             Backing::Documents(docs) => docs.inputs.hold(host, name, handle),
             Backing::Bundled(b) => bundled::hold_in(&mut b.handles, host, name, handle),
         }
-    }
-
-    /// Seeds neutral defaults for unheld `= stage` (1x1 black pixel) and
-    /// `= protocol` (`[0]` empty string) device inputs so Shell scenes check,
-    /// replay, and run cleanly standalone without a mounted target world.
-    pub(super) fn seed_shell_devices(&mut self) {
-        let stage_inputs = self.fed_by_device(crate::devices::STAGE);
-        for name in stage_inputs {
-            if self.world.backing.handles().contains_key(&name) {
-                continue;
-            }
-            if let Ok(img) = entelechy_kernel::Image::from_pixels(1, 1, vec![[0.0, 0.0, 0.0, 1.0]])
-                && let Ok(handle) = self.runtime.host_mut().adopt_image(img)
-            {
-                self.hold_device_input(&name, handle);
-            }
-        }
-        let proto_inputs = self.fed_by_device(crate::devices::PROTOCOL);
-        for name in proto_inputs {
-            if self.world.backing.handles().contains_key(&name) {
-                continue;
-            }
-            if let Ok(data) = entelechy_kernel::FieldData::from_storage(
-                entelechy_kernel::Schema::new(vec![entelechy_kernel::Scalar::Int]),
-                entelechy_kernel::Domain::Rows(1),
-                vec![0],
-            ) && let Ok(handle) = self.runtime.host_mut().adopt(data)
-            {
-                self.hold_device_input(&name, handle);
-            }
-        }
-    }
-
-    /// Feeds `source`'s rendered picture `handle` into every `= stage` input of
-    /// `self`. When both sessions share a device backend, adopts the resident
-    /// device object zero-copy without GPU copy or Host readback; otherwise
-    /// transfers Host pixel data. Returns `Ok(true)` when the input updated.
-    pub fn feed_stage_image(
-        &mut self,
-        source: &mut Session,
-        handle: Handle,
-    ) -> Result<bool, String> {
-        let names = self.fed_by_device(crate::devices::STAGE);
-        if names.is_empty() {
-            return Ok(false);
-        }
-        let same_device = self.runtime.has_device()
-            && source.runtime.has_device()
-            && self.runtime.backend_name() == source.runtime.backend_name();
-        if same_device
-            && let Some(shared) = source
-                .runtime
-                .host()
-                .resident_shared(handle)
-                .map_err(|e| e.to_string())?
-        {
-            let all_held = names
-                .iter()
-                .all(|n| self.world.backing.handles().contains_key(n));
-            if all_held
-                && self
-                    .last_stage_dev
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                    .is_some_and(|prev| Arc::ptr_eq(&prev, &shared.device))
-            {
-                return Ok(false);
-            }
-            for name in &names {
-                let adopted = self
-                    .runtime
-                    .host_mut()
-                    .adopt_resident_shared(
-                        shared.schema.clone(),
-                        shared.domain,
-                        shared.device_bytes,
-                        Arc::clone(&shared.device),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.hold_device_input(name, adopted);
-            }
-            self.last_stage_dev = Some(Arc::downgrade(&shared.device));
-            return Ok(true);
-        }
-        let data = match source.runtime.host().data(handle) {
-            Ok(data) => data.clone(),
-            Err(_) => entelechy_kernel::FieldData::from_image(
-                source.picture(handle).map_err(|e| e.to_string())?,
-            ),
-        };
-        for name in &names {
-            let adopted = self
-                .runtime
-                .host_mut()
-                .adopt(data.clone())
-                .map_err(|e| e.to_string())?;
-            self.hold_device_input(name, adopted);
-        }
-        self.last_stage_dev = None;
-        Ok(true)
-    }
-
-    /// Feeds `text` (a Creation Protocol JSON reply) into every `= protocol`
-    /// input of `self` as a null-terminated `Rows<Int>` of Unicode codepoints.
-    /// Returns `Ok(true)` when updated.
-    pub fn feed_protocol_reply(&mut self, text: &str) -> Result<bool, String> {
-        let names = self.fed_by_device(crate::devices::PROTOCOL);
-        if names.is_empty() {
-            return Ok(false);
-        }
-        let all_held = names
-            .iter()
-            .all(|n| self.world.backing.handles().contains_key(n));
-        if all_held && self.last_protocol_reply.as_deref() == Some(text) {
-            return Ok(false);
-        }
-        let mut words: Vec<u32> = text.chars().map(u32::from).collect();
-        words.push(0);
-        let schema = entelechy_kernel::Schema::new(vec![entelechy_kernel::Scalar::Int]);
-        let domain = entelechy_kernel::Domain::Rows(words.len() as u32);
-        for name in &names {
-            let data =
-                entelechy_kernel::FieldData::from_storage(schema.clone(), domain, words.clone())
-                    .map_err(|e| e.to_string())?;
-            let adopted = self
-                .runtime
-                .host_mut()
-                .adopt(data)
-                .map_err(|e| e.to_string())?;
-            self.hold_device_input(name, adopted);
-        }
-        self.last_protocol_reply = Some(text.to_owned());
-        Ok(true)
-    }
-
-    /// Reads the Shell's input and sub-viewport routing emitted `to stage` in
-    /// `report`, if declared.
-    pub fn stage_route_of(&mut self, report: &Report) -> Option<crate::ShellRoute> {
-        let handle = self.presented(report, crate::devices::STAGE)?;
-        let _ = self.runtime.materialize(handle);
-        let data = self.runtime.host().data(handle).ok()?;
-        let values = data.values();
-        let at = |i: usize| values.get(i).copied().map(f32::from_bits).unwrap_or(0.0);
-        let capture_pointer = at(0) > 0.5;
-        let capture_keyboard = at(1) > 0.5;
-        let viewport = if values.len() >= 6 {
-            let vp = [at(2), at(3), at(4), at(5)];
-            (vp.iter().all(|v| v.is_finite()) && vp[2] >= 1.0 && vp[3] >= 1.0).then_some(vp)
-        } else {
-            None
-        };
-        let cursor = if values.len() >= 7 {
-            let raw = at(6);
-            if raw.is_finite() {
-                raw.round().clamp(0.0, 7.0) as u8
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        Some(crate::ShellRoute {
-            capture_pointer,
-            capture_keyboard,
-            viewport,
-            cursor,
-        })
-    }
-
-    /// Reads the Shell's Creation Protocol request text emitted `to protocol`
-    /// in `report` (characters up to the first `0`), if declared as `Rows<Int>`.
-    pub fn protocol_request_of(&mut self, report: &Report) -> Option<String> {
-        match self.protocol_output_of(report)? {
-            crate::ProtocolOutput::Text(text) => Some(text),
-            crate::ProtocolOutput::Table { .. } => None,
-        }
-    }
-
-    /// Reads whatever a Shell emitted `to protocol` in `report`: either legacy
-    /// UTF-8 JSON text (`Rows<Int>`) or native structured request row(s)
-    /// (`Rows<Struct>`) together with their compiled column names.
-    pub fn protocol_output_of(&mut self, report: &Report) -> Option<crate::ProtocolOutput> {
-        let output_name = self
-            .world
-            .backing
-            .presented_output(crate::devices::PROTOCOL)?
-            .to_owned();
-        let handle = self.presented(report, crate::devices::PROTOCOL)?;
-        self.runtime.materialize(handle).ok()?;
-        let data = self.runtime.host().data(handle).ok()?.clone();
-        if data.schema().scalars() == [entelechy_kernel::Scalar::Int] {
-            let text: String = data
-                .values()
-                .iter()
-                .take_while(|&&word| word != 0)
-                .filter_map(|&word| char::from_u32(word))
-                .collect();
-            return Some(crate::ProtocolOutput::Text(text));
-        }
-        let graph = self.world.backing.graph()?;
-        let src = graph
-            .outputs
-            .iter()
-            .find(|(name, _)| name == &output_name)
-            .map(|(_, src)| src)?;
-        let names = match src {
-            entelechy_graph::Source::Node { node, port } => {
-                let gnode = graph.nodes.iter().find(|n| &n.id == node)?;
-                let version = self.runtime.kernel(&gnode.kernel)?;
-                let declared = version
-                    .manifest()
-                    .outputs
-                    .iter()
-                    .find(|p| &p.name == port)?;
-                let native;
-                let structs: &[entelechy_ir::StructDef] = match (version.module(), version.native())
-                {
-                    (Some(module), _) => &module.structs,
-                    (None, Some(op)) => {
-                        native = op.structs();
-                        &native
-                    }
-                    (None, None) => &[],
-                };
-                entelechy_ir::number_names(declared.element(), structs)?
-            }
-            #[cfg(feature = "documents")]
-            entelechy_graph::Source::External(inp) => {
-                crate::observe::input_element_names(Some(graph), &self.runtime, handle, inp).ok()?
-            }
-            #[cfg(not(feature = "documents"))]
-            entelechy_graph::Source::External(_) => return None,
-        };
-        if names.len() != data.schema().scalars().len() || names.iter().all(|n| n.is_empty()) {
-            return None;
-        }
-        Some(crate::ProtocolOutput::Table { data, names })
     }
 
     /// Shared handle to the currently loaded graph, for identity checks.

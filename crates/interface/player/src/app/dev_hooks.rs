@@ -8,10 +8,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use entelechy_player::window::{SystemClipboard, WindowHooks, WindowRunner};
-use entelechy_protocol::shell::{ShellBridge, ShellStepOutcome, TargetMeta};
-use entelechy_session::{Session, ShellRoute};
+use entelechy_session::Session;
 use entelechy_stage::hud::{StageCard, loading_card};
-use entelechy_stage::{Placement, Play, View};
+use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 use winit::event_loop::ActiveEventLoop;
 
@@ -35,11 +34,6 @@ pub(crate) struct PendingAttentionWatch {
     deadline: Instant,
 }
 
-pub(crate) struct ShellHost {
-    pub(crate) bridge: ShellBridge,
-    pub(crate) play: Play,
-}
-
 pub(crate) struct DevHooks {
     pub(crate) stage: StageEnv,
     pub(crate) empty_stage: bool,
@@ -52,8 +46,6 @@ pub(crate) struct DevHooks {
     pub(crate) answers: entelechy_protocol::Answers,
     pub(crate) folder: Vec<String>,
     pub(crate) folder_allow: Vec<String>,
-    pub(crate) shell: Option<ShellHost>,
-    pub(crate) shell_swapped: bool,
 }
 
 fn attention_is_mutating(req: &Json) -> bool {
@@ -112,18 +104,6 @@ fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
             ans
         });
         let envelope = entelechy_protocol::envelope(id, result);
-        if let Some(shell) = &mut runner.hooks.shell {
-            let req_str = serde_json::to_string(req).unwrap_or_default();
-            shell.bridge.record_protocol_event(
-                1,
-                &watch.incoming.from,
-                "attention",
-                &req_str,
-                &envelope,
-                0.0,
-            );
-            shell.play.wake();
-        }
         watch.incoming.reply.send(envelope);
     }
 }
@@ -218,68 +198,6 @@ impl DevHooks {
         self.switch_target_checked(target, Some(path.to_path_buf()), session, play, view)
     }
 
-    /// Detects a signed `.entc` Shell cartridge (`device.read.stage`) dropped
-    /// or opened over a running world and hot-swaps it in-place on the shared
-    /// `Warm` backend without interrupting the target world or its audio.
-    fn try_hot_swap_shell_capsule(
-        &mut self,
-        path: &Path,
-        play: &mut Play,
-        view: View,
-    ) -> Option<Result<(), String>> {
-        if self.empty_stage || !path.is_file() {
-            return None;
-        }
-        let bytes = std::fs::read(path).ok()?;
-        if !entelechy_session::capsule::is_capsule_bytes(&bytes) {
-            return None;
-        }
-        let verified = match entelechy_session::capsule::Capsule::verify(&bytes) {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        if !ShellBridge::is_shell_capsule(&verified) {
-            return None;
-        }
-        let title = verified.trust.title.clone();
-        let badge = format!(
-            "{} · ent://{}",
-            verified.trust.badge_label(),
-            verified.trust.world_hash_short()
-        );
-        let bridge = match ShellBridge::open_verified_capsule_on_warm(
-            &self.stage.warm,
-            verified,
-            &entelechy_session::capsule::SandboxPolicy::default(),
-        ) {
-            Ok(bridge) => bridge,
-            Err(err) => return Some(Err(err)),
-        };
-        let win_w = view.window[0].round().max(1.0) as u32;
-        let win_h = view.window[1].round().max(1.0) as u32;
-        let mut shell_play = Play::new(entelechy_player::window::clock);
-        shell_play.set_standalone(true);
-        shell_play.landed(
-            Some(Placement {
-                x: 0,
-                y: 0,
-                width: win_w,
-                height: win_h,
-            }),
-            (win_w, win_h),
-        );
-        shell_play.wake();
-        self.shell = Some(ShellHost {
-            bridge,
-            play: shell_play,
-        });
-        self.shell_swapped = true;
-        play.wake();
-        eprintln!("shell cartridge hot-swapped: {title} ({badge}, F12 to toggle)");
-        play.say(format!("shell cartridge: {title} (F12 to toggle)"));
-        Some(Ok(()))
-    }
-
     fn switch_to(
         &mut self,
         path: &Path,
@@ -287,12 +205,6 @@ impl DevHooks {
         play: &mut Play,
         view: View,
     ) -> bool {
-        if let Some(res) = self.try_hot_swap_shell_capsule(path, play, view) {
-            if let Err(why) = res {
-                play.say(format!("shell cartridge failed: {why}"));
-            }
-            return false;
-        }
         match self.switch_to_checked(path, session, play, view) {
             Ok(_) => true,
             Err(why) => {
@@ -349,17 +261,9 @@ impl WindowHooks for DevHooks {
             };
             return format!("Entelechy Player — {mode}{listen}");
         }
-        let shell_tag = if let Some(shell) = self.shell.as_ref().filter(|s| s.bridge.is_active()) {
-            match shell.bridge.session().capsule_trust() {
-                Some(t) => format!(" [{}]", t.title),
-                None => " [Shell]".to_owned(),
-            }
-        } else {
-            String::new()
-        };
         if let Some(trust) = session.capsule_trust() {
             return format!(
-                "Entelechy Player: {} {}{shell_tag}{listen}",
+                "Entelechy Player: {} {}{listen}",
                 trust.title,
                 trust.badge_label()
             );
@@ -383,7 +287,7 @@ impl WindowHooks for DevHooks {
             .and_then(|dir| dir.file_name())
             .map(|name| format!(" — {}", name.to_string_lossy()))
             .unwrap_or_default();
-        format!("Entelechy Player: {name}{fork_tag}{folder}{shell_tag}{listen}")
+        format!("Entelechy Player: {name}{fork_tag}{folder}{listen}")
     }
 
     fn poll_pending(runner: &mut WindowRunner<Self>, event_loop: &ActiveEventLoop) {
@@ -645,45 +549,6 @@ impl WindowHooks for DevHooks {
                     continue;
                 };
                 let view = runner.view();
-                if let Some(scene) = scene_req
-                    && runner.session.allowed_read(Path::new(scene)).is_ok()
-                    && let Some(res) = runner.hooks.try_hot_swap_shell_capsule(
-                        Path::new(scene),
-                        &mut runner.play,
-                        view,
-                    )
-                {
-                    match res {
-                        Ok(()) => {
-                            let title = runner
-                                .hooks
-                                .shell
-                                .as_ref()
-                                .and_then(|s| s.bridge.session().capsule_trust())
-                                .map(|t| t.title.clone())
-                                .unwrap_or_else(|| "shell".to_owned());
-                            runner.after_shell_swap();
-                            let _ = runner.hooks.take_shell_swapped();
-                            incoming.reply.send(entelechy_protocol::envelope(
-                                id,
-                                Ok(json!({
-                                    "opened": requested,
-                                    "title": title,
-                                    "kind": "shell-capsule",
-                                    "loaded": true,
-                                    "shell": true,
-                                })),
-                            ));
-                        }
-                        Err(why) => {
-                            incoming.reply.send(entelechy_protocol::envelope(
-                                id,
-                                Err(json!({ "message": &why })),
-                            ));
-                        }
-                    }
-                    continue;
-                }
                 let switched = target_res.and_then(|target| {
                     let label = Some(PathBuf::from(&requested));
                     runner.hooks.switch_target_checked(
@@ -811,163 +676,6 @@ impl WindowHooks for DevHooks {
         view: View,
     ) -> bool {
         self.switch_to(&path, session, play, view)
-    }
-
-    fn take_shell_swapped(&mut self) -> bool {
-        std::mem::take(&mut self.shell_swapped)
-    }
-
-    fn shell_active(&self) -> bool {
-        self.shell
-            .as_ref()
-            .is_some_and(|shell| shell.bridge.is_active())
-    }
-
-    fn shell_route(&self) -> ShellRoute {
-        self.shell
-            .as_ref()
-            .map_or_else(ShellRoute::default, |shell| shell.bridge.route())
-    }
-
-    fn shell_needs_frame(&self) -> bool {
-        self.shell
-            .as_ref()
-            .is_some_and(|shell| shell.bridge.is_active() && !shell.play.resting())
-    }
-
-    fn shell_toggle(&mut self) -> Option<bool> {
-        let shell = self.shell.as_mut()?;
-        let active = shell.bridge.toggle();
-        eprintln!(
-            "shell: {}",
-            if active {
-                "active (F12 to hide)"
-            } else {
-                "hidden (F12 to show)"
-            }
-        );
-        Some(active)
-    }
-
-    fn shell_pointer(&mut self, x: f32, y: f32) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.pointer(x, y);
-        }
-    }
-
-    fn shell_button(&mut self, which: u8, down: bool) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.button(which, down);
-        }
-    }
-
-    fn shell_wheel(&mut self, x: f32, y: f32) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.wheel(x, y);
-        }
-    }
-
-    fn shell_modifiers(&mut self, shift: bool, control: bool, alt: bool, command: bool) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.modifiers(shift, control, alt, command);
-        }
-    }
-
-    fn shell_key(&mut self, name: &str, down: bool) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.key(shell.bridge.session_mut(), name, down);
-        }
-    }
-
-    fn shell_typed(&mut self, text: &str) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.typed(text);
-        }
-    }
-
-    fn shell_release_all(&mut self) {
-        if let Some(shell) = &mut self.shell {
-            shell.play.release_all();
-        }
-    }
-
-    fn shell_on_scene_switch(&mut self) {
-        if let Some(shell) = &mut self.shell {
-            shell.bridge.invalidate_projection();
-            shell.play.wake();
-        }
-    }
-
-    fn shell_session(&self) -> Option<&Session> {
-        self.shell.as_ref().map(|shell| shell.bridge.session())
-    }
-
-    fn shell_session_mut(&mut self) -> Option<&mut Session> {
-        self.shell.as_mut().map(|shell| shell.bridge.session_mut())
-    }
-
-    fn shell_step(
-        &mut self,
-        target: &mut Session,
-        target_play: &mut Play,
-        full_view: View,
-        target_view: View,
-        target_picture: Option<entelechy_kernel::Handle>,
-        world_size: (u32, u32),
-    ) -> Option<entelechy_kernel::Handle> {
-        let shell = self.shell.as_mut()?;
-        if !shell.bridge.is_active() {
-            return None;
-        }
-        let win_w = full_view.window[0].round().max(1.0) as u32;
-        let win_h = full_view.window[1].round().max(1.0) as u32;
-        shell.play.landed(
-            Some(Placement {
-                x: 0,
-                y: 0,
-                width: win_w,
-                height: win_h,
-            }),
-            (win_w, win_h),
-        );
-        let shell_ctx = shell.play.take_shell_context(full_view);
-        let meta = TargetMeta {
-            paused: target_play.paused(),
-            time: target_play.time() as f32,
-            fps: target_play.fps(),
-            frame_ms: target_play.frame_ms(),
-            cpu_ms: target_play.cpu_ms(),
-            gpu_ms: target_play.gpu_ms(),
-            wait_ms: target_play.wait_ms(),
-            present_ms: target_play.present_ms(),
-            world_size,
-            status_line: target_play.status().to_owned(),
-        };
-        let prev_vp = shell.bridge.route().viewport;
-        match shell.bridge.step(
-            target,
-            Some(target_play),
-            target_view,
-            target_picture,
-            &shell_ctx,
-            meta,
-        ) {
-            ShellStepOutcome::Rendered {
-                picture, mutated, ..
-            } => {
-                if mutated || shell.bridge.route().viewport != prev_vp {
-                    target_play.wake();
-                }
-                Some(picture)
-            }
-            ShellStepOutcome::Fallback { new_error } => {
-                if let Some(err) = new_error {
-                    eprintln!("shell fallback: {err}");
-                }
-                None
-            }
-            ShellStepOutcome::Inactive => None,
-        }
     }
 }
 
@@ -1116,27 +824,6 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
         };
         Some((entelechy_protocol::envelope(id, result), false))
     }
-
-    fn on_answered(
-        &mut self,
-        from: &str,
-        op: &str,
-        request_json: &str,
-        response_json: &str,
-        elapsed_ms: f32,
-    ) {
-        if let Some(shell) = &mut self.0.hooks.shell {
-            shell.bridge.record_protocol_event(
-                1,
-                from,
-                op,
-                request_json,
-                response_json,
-                elapsed_ms,
-            );
-            shell.play.wake();
-        }
-    }
 }
 
 /// Yields the protocol drain loop once at least one request has been answered
@@ -1197,149 +884,5 @@ mod tests {
         assert!(!ignored.contains(&"time"));
         assert!(ignored.contains(&"keys"));
         assert!(ignored.contains(&"pointer"));
-    }
-
-    #[test]
-    fn shell_capsule_hot_swaps_in_place_and_ignores_world_capsules() {
-        use entelechy_session::capsule::CapsulePackOptions;
-        use entelechy_session::pq::{PqKeyPair, SuiteId};
-        use entelechy_session::{Limits, Memory, Session, SessionOptions, Warm};
-
-        let temp_dir = std::env::temp_dir().join(format!(
-            "entelechy-shell-hotswap-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&temp_dir).expect("mkdir");
-
-        let kp = PqKeyPair::generate(SuiteId::MlDsa65).expect("keygen");
-        let warm = Warm::open("cpu", Limits::default()).expect("warm cpu");
-
-        let pack_to = |title: &str, scene_src: &str, out_name: &str| -> PathBuf {
-            let mem = std::sync::Arc::new(Memory::default());
-            let root = PathBuf::from(format!("/{title}/scene.esn"));
-            mem.put(&root, scene_src.as_bytes().to_vec());
-            let mut s = Session::open_in(mem, &root, None, warm.runtime());
-            let _ = s.sync();
-            let cap = s
-                .pack_capsule_with_options(
-                    Some(title),
-                    None,
-                    CapsulePackOptions {
-                        include_sources: false,
-                        include_proofs: true,
-                        strip_symbols: true,
-                    },
-                    Vec::new(),
-                    &kp,
-                )
-                .expect("pack capsule");
-            let path = temp_dir.join(out_name);
-            std::fs::write(&path, cap.encode()).expect("write entc");
-            path
-        };
-
-        let world_src = r#"
-node fill: kernel {
-    requires { field.write; }
-    output result: Image;
-    domain = vec2(4, 4);
-    compute { return vec4(0.2, 0.3, 0.4, 1.0); }
-}
-output result <- fill.result;
-"#;
-        let shell_src = r#"
-input world: Image = stage;
-node view: kernel {
-    requires { field.read; field.write; }
-    input world: Image <- world;
-    output result: Image;
-    domain = vec2(4, 4);
-    compute { return sample(world); }
-}
-output result <- view.result;
-"#;
-        let world_entc = pack_to("plain-world", world_src, "world.entc");
-        let cart_a = pack_to("cart-a", shell_src, "cart_a.entc");
-        let cart_b = pack_to("cart-b", shell_src, "cart_b.entc");
-        let bad_entc = temp_dir.join("bad.entc");
-        let mut tampered = std::fs::read(&cart_a).expect("read cart_a");
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xff;
-        std::fs::write(&bad_entc, tampered).expect("write bad.entc");
-
-        let stage = StageEnv {
-            warm: std::sync::Arc::new(warm),
-            backend_name: "cpu",
-            base_options: SessionOptions::default(),
-            organ_dirs: Vec::new(),
-            serve: false,
-            listen_bound: None,
-            show_while_building: false,
-        };
-        let (session, mut play) = stage.open_empty().expect("empty session");
-        let mut hooks = DevHooks {
-            stage,
-            empty_stage: false,
-            loading: None,
-            pending_open: None,
-            requests: None,
-            pending_watches: Vec::new(),
-            agent_supervisor: None,
-            deferred: VecDeque::new(),
-            answers: entelechy_protocol::Answers::new(),
-            folder: Vec::new(),
-            folder_allow: Vec::new(),
-            shell: None,
-            shell_swapped: false,
-        };
-        let view = View {
-            window: [640.0, 360.0],
-            scale: 1.0,
-            rate: 0.0,
-            queued: 0,
-        };
-
-        // Plain world `.entc` (no `device.read.stage`) is NOT intercepted as a Shell cartridge.
-        assert!(
-            hooks
-                .try_hot_swap_shell_capsule(&world_entc, &mut play, view)
-                .is_none()
-        );
-        assert!(hooks.shell.is_none());
-
-        // Dropping `cart-a` hot-swaps it in-place without touching `session`.
-        assert!(
-            hooks
-                .try_hot_swap_shell_capsule(&cart_a, &mut play, view)
-                .expect("cart-a recognized")
-                .is_ok()
-        );
-        assert!(hooks.take_shell_swapped());
-        assert!(!hooks.take_shell_swapped());
-        assert!(hooks.title(&session).contains("[cart-a]"));
-
-        // Dropping `cart-b` hot-swaps seamlessly from `cart-a` to `cart-b`.
-        assert!(
-            hooks
-                .try_hot_swap_shell_capsule(&cart_b, &mut play, view)
-                .expect("cart-b recognized")
-                .is_ok()
-        );
-        assert!(hooks.take_shell_swapped());
-        assert!(hooks.title(&session).contains("[cart-b]"));
-
-        // Tampered `.entc` returns an error and preserves active `cart-b`.
-        assert!(
-            hooks
-                .try_hot_swap_shell_capsule(&bad_entc, &mut play, view)
-                .expect("tampered capsule caught")
-                .is_err()
-        );
-        assert!(hooks.title(&session).contains("[cart-b]"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

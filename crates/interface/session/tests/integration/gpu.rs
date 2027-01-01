@@ -626,10 +626,10 @@ kernel t.blur@1 { requires { field.read; field.write; } input picture: Image; ou
 
 #[test]
 fn two_sessions_on_one_warm_gpu_isolate_clocked_frame_timings() {
-    // Regression test: when a target world and an active Shell alternate frames
-    // on the same shared `Warm` GPU device, each session must report its own
-    // GPU frame time and per-node timestamps instead of being overwritten by
-    // the other session's most recent `end_frame()`.
+    // Regression test: when two sessions alternate frames on the same shared
+    // `Warm` GPU device, each session must report its own GPU frame time and
+    // per-node timestamps instead of being overwritten by the other session's
+    // most recent `end_frame()`.
     let Ok(warm) = entelechy_session::Warm::open("gpu", entelechy_session::Limits::default())
     else {
         return;
@@ -637,9 +637,9 @@ fn two_sessions_on_one_warm_gpu_isolate_clocked_frame_timings() {
     let dir = std::env::temp_dir().join(format!("entelechy-warm-clock-iso-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let world_dir = dir.join("world");
-    let shell_dir = dir.join("shell");
+    let peer_dir = dir.join("peer");
     std::fs::create_dir_all(&world_dir).unwrap();
-    std::fs::create_dir_all(&shell_dir).unwrap();
+    std::fs::create_dir_all(&peer_dir).unwrap();
     std::fs::write(
         world_dir.join("scene.esn"),
         "kernel w.heavy@1 { requires { field.write; time.read; } output result: Image; compute { let p = coord(); let t = time(); let acc = loop 64 with s = 0.0 { s + sin(p.x * 0.02 + float(index()) * 0.1 + t) * cos(p.y * 0.02) }; return vec4(acc * 0.01, 0.2, 0.4, 1.0); } }
@@ -648,7 +648,7 @@ output result <- heavy.result;\n",
     )
     .unwrap();
     std::fs::write(
-        shell_dir.join("scene.esn"),
+        peer_dir.join("scene.esn"),
         "kernel s.ui@1 { requires { field.write; time.read; } output result: Image; compute { return vec4(0.1, 0.2, fract(time()), 1.0); } }
 node ui_pass: s.ui@1 { domain = vec2(128, 128); }
 output result <- ui_pass.result;\n",
@@ -657,10 +657,10 @@ output result <- ui_pass.result;\n",
 
     let mut world =
         entelechy_session::Session::open_with(&world_dir.join("scene.esn"), None, warm.runtime());
-    let mut shell =
-        entelechy_session::Session::open_with(&shell_dir.join("scene.esn"), None, warm.runtime());
+    let mut peer =
+        entelechy_session::Session::open_with(&peer_dir.join("scene.esn"), None, warm.runtime());
     world.sync();
-    shell.sync();
+    peer.sync();
     world.set_clocked(true);
 
     let mut world_times = None;
@@ -671,8 +671,8 @@ output result <- ui_pass.result;\n",
             ..Context::default()
         };
         world.evaluate(&ctx).unwrap();
-        // Shell evaluates immediately after world on the same shared Warm GPU!
-        shell.evaluate(&ctx).unwrap();
+        // Peer session evaluates immediately after world on the same shared Warm GPU.
+        peer.evaluate(&ctx).unwrap();
         world_times = world.device_times();
         world_busy = world.frame_device_time();
         if world_times.is_some() && world_busy.is_some() {
@@ -688,7 +688,7 @@ output result <- ui_pass.result;\n",
     assert_eq!(
         names,
         ["heavy"],
-        "world must report its own GPU node, never the shell's `ui_pass`"
+        "world must report its own GPU node, never the peer session's `ui_pass`"
     );
     assert!(times.busy > std::time::Duration::ZERO, "{times:?}");
 }

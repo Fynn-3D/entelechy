@@ -106,31 +106,6 @@ pub fn decode(
     words: usize,
     tables: &dyn Fn(&str) -> Result<Vec<String>, String>,
 ) -> Result<FieldData, String> {
-    decode_with(bytes, extension, element, words, tables, false)
-}
-
-/// Like [`decode`], but ignores columns/keys not present in `element` and
-/// truncates text cells exceeding an `[Int; N]` field's width. Used for
-/// Host-projected virtual world tables (`__world__/*.json`) so scenes may
-/// declare only the subset of columns they care about.
-pub fn decode_subset(
-    bytes: &[u8],
-    extension: &str,
-    element: &Element,
-    words: usize,
-    tables: &dyn Fn(&str) -> Result<Vec<String>, String>,
-) -> Result<FieldData, String> {
-    decode_with(bytes, extension, element, words, tables, true)
-}
-
-fn decode_with(
-    bytes: &[u8],
-    extension: &str,
-    element: &Element,
-    words: usize,
-    tables: &dyn Fn(&str) -> Result<Vec<String>, String>,
-    allow_extra: bool,
-) -> Result<FieldData, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "the table is not UTF-8 text".to_owned())?;
     let records = match extension {
         "csv" => csv_records(text)?,
@@ -181,13 +156,11 @@ fn decode_with(
         })
         .collect();
     for record in &records {
-        // Every column or key names a number of the element (unless subset
-        // projection is explicitly enabled for virtual world tables).
-        if !allow_extra
-            && let Some((name, _)) = record
-                .cells
-                .iter()
-                .find(|(name, _)| !wanted.contains_key(name.as_str()))
+        // Every column or key names a number of the element.
+        if let Some((name, _)) = record
+            .cells
+            .iter()
+            .find(|(name, _)| !wanted.contains_key(name.as_str()))
         {
             return Err(format!(
                 "{}: `{name}` names no number of the element; it holds {}",
@@ -209,19 +182,15 @@ fn decode_with(
                         record.at, run.name
                     ));
                 }
-                let mut codes: Vec<u32> = text.chars().map(u32::from).collect();
+                let codes: Vec<u32> = text.chars().map(u32::from).collect();
                 if codes.len() > run.count {
-                    if allow_extra {
-                        codes.truncate(run.count);
-                    } else {
-                        return Err(format!(
-                            "{}: `{}` holds {} characters, and {text:?} is {}",
-                            record.at,
-                            run.name,
-                            run.count,
-                            codes.len()
-                        ));
-                    }
+                    return Err(format!(
+                        "{}: `{}` holds {} characters, and {text:?} is {}",
+                        record.at,
+                        run.name,
+                        run.count,
+                        codes.len()
+                    ));
                 }
                 values.extend_from_slice(&codes);
                 values.extend(std::iter::repeat_n(0, run.count - codes.len()));
@@ -1385,40 +1354,5 @@ mod tests {
         };
         let csv = decode(b"weight\n0.5\n0.25\n", "csv", &e, usize::MAX, &no_tables).unwrap();
         assert_eq!(f32::from_bits(csv.values()[1]), 0.25);
-    }
-
-    #[test]
-    fn decode_subset_ignores_extra_columns_and_truncates_long_text() {
-        let names = vec![
-            "name.0".into(),
-            "name.1".into(),
-            "name.2".into(),
-            "name.3".into(),
-            "value".into(),
-        ];
-        let schema = Schema::new(vec![
-            Scalar::Int,
-            Scalar::Int,
-            Scalar::Int,
-            Scalar::Int,
-            Scalar::Float,
-        ]);
-        let element = Element {
-            names: &names,
-            schema: &schema,
-        };
-        let json = br#"[{"name": "exposure_strength", "value": 1.5, "min": 0.0, "max": 5.0}]"#;
-
-        // Strict decode rejects extra keys.
-        assert!(decode(json, "json", &element, usize::MAX, &no_tables).is_err());
-
-        // Subset decode projects only declared columns and truncates long text cleanly.
-        let data = decode_subset(json, "json", &element, usize::MAX, &no_tables).unwrap();
-        let vals = data.values();
-        assert_eq!(
-            &vals[..4],
-            &['e' as u32, 'x' as u32, 'p' as u32, 'o' as u32]
-        );
-        assert_eq!(f32::from_bits(vals[4]), 1.5);
     }
 }

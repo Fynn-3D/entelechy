@@ -41,14 +41,6 @@ Before JIT, WebAssembly, or GPU lowering, `derive_safety_facts` runs in **strict
 * **`.entpkg` Capability Package**: `"clean": true` requires both content-hash integrity and a valid post-quantum author signature. Unsigned packages report `"verified": true, "clean": false` with an explicit trust note.
 * **`.entattest` Execution Attestation**: `"clean": true` requires both signature verification and deterministic `--replay` re-execution confirming bit-identical output state hash.
 
-### D. Self-Hosted Shell Cartridge Containment (`--shell` / `ShellBridge`)
-
-A mounted Shell scene or signed `.entc` Shell cartridge (`= stage` / `to stage` / `to protocol`) executes in a separate sandboxed session over the target world:
-
-1. **No ambient host or multiverse escape**: a Shell's `to protocol` output is rejected for privileged host operations (`open`, `organ`, `capsule` pack/unfold/keygen, and `universe` spawn/switch/merge/adopt/remove/stage); it may only inspect and edit the currently mounted target world through explicit, validated protocol operations.
-2. **Scoped world mutations & per-world isolation**: `write { override: true, values }` is restricted to declared node outputs and stored per-world/per-universe so overrides never bleed across scene reloads or multiverse branches; in-memory `snapshot { slot }` / `restore { slot }` slots are bounded to the active session.
-3. **Fail-safe atomic fallback**: any compilation, validation, or runtime fault inside a Shell cartridge isolates to the Shell and leaves the underlying target world and audio stream alive.
-
 ---
 
 ## 3. Trusted Computing Base (TCB)

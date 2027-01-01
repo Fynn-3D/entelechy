@@ -152,10 +152,6 @@ pub unsafe extern "C" fn entelechy_play_key(
     };
     let name = name.to_owned();
     guarded(&mut s, |s| {
-        #[cfg(feature = "full")]
-        if s.shell_route_key(&name, down != 0) {
-            return 0;
-        }
         s.play.key(&mut s.session, &name, down != 0);
         0
     })
@@ -178,10 +174,6 @@ pub unsafe extern "C" fn entelechy_play_typed(
     };
     let typed = typed.to_owned();
     guarded(&mut s, |s| {
-        #[cfg(feature = "full")]
-        if s.shell_route_typed(&typed) {
-            return 0;
-        }
         s.play.typed(&typed);
         0
     })
@@ -197,9 +189,7 @@ pub unsafe extern "C" fn entelechy_play_pointer(session: *mut EntelechySession, 
         #[cfg(feature = "full")]
         {
             s.last_pointer = (x, y);
-            s.shell_route_pointer(x, y);
         }
-        #[cfg(not(feature = "full"))]
         s.play.pointer(x, y);
     }
 }
@@ -229,8 +219,6 @@ pub unsafe extern "C" fn entelechy_play_pointer_moved(
 pub unsafe extern "C" fn entelechy_play_release(session: *mut EntelechySession) {
     if let Some(mut s) = unsafe { enter(session) } {
         s.play.release_all();
-        #[cfg(feature = "full")]
-        s.shell_release_all();
     }
 }
 
@@ -245,10 +233,6 @@ pub unsafe extern "C" fn entelechy_play_button(
     down: c_int,
 ) {
     if let (Some(mut s), Ok(which)) = (unsafe { enter(session) }, u8::try_from(which)) {
-        #[cfg(feature = "full")]
-        if s.shell_route_button(which, down != 0) {
-            return;
-        }
         #[cfg(feature = "full")]
         if which == 0
             && down != 0
@@ -285,10 +269,6 @@ pub unsafe extern "C" fn entelechy_play_button(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_wheel(session: *mut EntelechySession, x: f32, y: f32) {
     if let Some(mut s) = unsafe { enter(session) } {
-        #[cfg(feature = "full")]
-        if s.shell_route_wheel(x, y) {
-            return;
-        }
         s.play.wheel(x, y);
     }
 }
@@ -405,7 +385,6 @@ pub unsafe extern "C" fn entelechy_play_modifiers(
 ) {
     if let Some(mut s) = unsafe { enter(session) } {
         s.play.modifiers(shift != 0, ctrl != 0, alt != 0, meta != 0);
-        s.shell_sync_modifiers(shift != 0, ctrl != 0, alt != 0, meta != 0);
     }
 }
 
@@ -447,16 +426,8 @@ pub unsafe extern "C" fn entelechy_play_frame(
     guarded(&mut s, |s| {
         s.clear();
         #[cfg(feature = "full")]
-        let resized = {
-            let resized = s.last_view != (width, height, scale);
-            s.last_view = (width, height, scale);
-            if resized && let Some(shell) = s.shell.as_mut() {
-                shell.play.wake();
-            }
-            resized
-        };
-        #[cfg(feature = "full")]
         {
+            s.last_view = (width, height, scale);
             if s.session.stage_is_active() {
                 let win_w = width.round().max(1.0) as u32;
                 let win_h = height.round().max(1.0) as u32;
@@ -494,58 +465,9 @@ pub unsafe extern "C" fn entelechy_play_frame(
             }
             s.stage_frame = None;
         }
-        #[cfg(feature = "full")]
-        let target_view = s
-            .shell
-            .as_ref()
-            .filter(|sh| sh.is_active())
-            .map_or(view, |sh| sh.bridge.target_view(view));
-        #[cfg(not(feature = "full"))]
-        let target_view = view;
         s.sound_fresh = false;
-        #[cfg(feature = "full")]
-        if !resized
-            && s.play.resting()
-            && s.shell
-                .as_ref()
-                .is_some_and(crate::shell::ShellHost::is_active)
-            && !s.play.poll_idle_sync(&mut s.session)
-        {
-            if s.shell
-                .as_ref()
-                .is_some_and(crate::shell::ShellHost::needs_frame)
-            {
-                let target_pic = s.shown.map(|(pic, _)| pic);
-                let world_size = target_pic
-                    .and_then(|h| s.session.runtime().host().image_size(h).ok())
-                    .unwrap_or(s.picture.1);
-                if s.step_shell(view, target_view, target_pic, world_size)
-                    .is_some()
-                {
-                    s.blank_stage_sig = None;
-                    return 0;
-                }
-            }
-            return 1;
-        }
-        match s.play.frame(&mut s.session, target_view) {
+        match s.play.frame(&mut s.session, view) {
             Frame::Wait => {
-                #[cfg(feature = "full")]
-                if s.shell
-                    .as_ref()
-                    .is_some_and(crate::shell::ShellHost::needs_frame)
-                {
-                    let target_pic = s.shown.map(|(pic, _)| pic);
-                    let world_size = target_pic
-                        .and_then(|h| s.session.runtime().host().image_size(h).ok())
-                        .unwrap_or(s.picture.1);
-                    if s.step_shell(view, target_view, target_pic, world_size)
-                        .is_some()
-                    {
-                        s.blank_stage_sig = None;
-                        return 0;
-                    }
-                }
                 #[cfg(feature = "full")]
                 if let Some(panel) = s.play.panel() {
                     let hud_sig = panel_sig(&panel.pixels);
@@ -574,53 +496,12 @@ pub unsafe extern "C" fn entelechy_play_frame(
                 }
                 s.shown = Some((display_handle, shown.sound));
                 s.sound_fresh = shown.sound.is_some();
-                #[cfg(feature = "full")]
-                let shell_cursor = {
-                    if s.shell
-                        .as_ref()
-                        .is_some_and(crate::shell::ShellHost::is_active)
-                    {
-                        let world_size = s
-                            .session
-                            .runtime()
-                            .host()
-                            .image_size(display_handle)
-                            .unwrap_or(s.picture.1);
-                        let _ = s.step_shell(view, target_view, Some(display_handle), world_size);
-                        s.shell.as_ref().map_or(0, |sh| sh.cursor_kind)
-                    } else {
-                        if let Some(shell) = s.shell.as_mut() {
-                            shell.shown = None;
-                            shell.cursor_kind = 0;
-                        }
-                        0
-                    }
-                };
-                #[cfg(not(feature = "full"))]
-                let shell_cursor = 0u8;
-                if shell_cursor == 0
-                    && let Some(look) = s.play.pointer_look(&mut s.session, &shown.report)
-                {
+                if let Some(look) = s.play.pointer_look(&mut s.session, &shown.report) {
                     s.pointer_look = Some(look);
                 }
                 0
             }
             Frame::Failed => {
-                #[cfg(feature = "full")]
-                if s.shell
-                    .as_ref()
-                    .is_some_and(crate::shell::ShellHost::is_active)
-                {
-                    let target_pic = s.shown.map(|(pic, _)| pic);
-                    let world_size = target_pic
-                        .and_then(|h| s.session.runtime().host().image_size(h).ok())
-                        .unwrap_or(s.picture.1);
-                    if s.step_shell(view, target_view, target_pic, world_size)
-                        .is_some()
-                    {
-                        return 0;
-                    }
-                }
                 let status = s.play.status().to_owned();
                 s.fail(status)
             }
@@ -661,34 +542,6 @@ pub unsafe extern "C" fn entelechy_play_present(
                 Ok(None) => return 1,
                 Err(message) => return s.fail(message),
             }
-        }
-        #[cfg(feature = "full")]
-        if let Some(shell_pic) = s
-            .shell
-            .as_ref()
-            .filter(|sh| sh.is_active())
-            .and_then(|sh| sh.shown)
-        {
-            let started = clock();
-            return match s.present_shell_on(&canvas, shell_pic) {
-                Ok(Some((shell_placement, shell_size))) => {
-                    let world_size = s
-                        .shown
-                        .and_then(|(h, _)| s.session.runtime().host().image_size(h).ok())
-                        .unwrap_or(shell_size);
-                    let target_placement = s.shell_target_placement(world_size, shell_placement);
-                    let path = if shell_placement.is_some() {
-                        "presented on the device"
-                    } else {
-                        "window not ready"
-                    };
-                    s.play
-                        .placed(target_placement, world_size, path, false, clock() - started);
-                    0
-                }
-                Ok(None) => 1,
-                Err(message) => s.fail(message),
-            };
         }
         let panel = s.play.panel().cloned();
         let reticle = s
@@ -824,47 +677,6 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                     .unwrap_or((0, 0));
                 let placed = placements.get(stage_frame.focused_index).copied();
                 s.play.landed(placed, focused_size);
-            }
-            return 0;
-        }
-        #[cfg(feature = "full")]
-        if let Some(shell_pic) = s
-            .shell
-            .as_ref()
-            .filter(|sh| sh.is_active())
-            .and_then(|sh| sh.shown)
-        {
-            let mut downloaded = false;
-            if let Some(shell) = s.shell.as_mut()
-                && let Ok(image) = shell.bridge.session_mut().picture(shell_pic)
-            {
-                s.picture = (image.pixels().to_vec(), (image.width(), image.height()));
-                downloaded = true;
-            }
-            let (pixels, (shown_width, shown_height)) = &s.picture;
-            s.pixels.clear();
-            s.pixels.resize(width as usize * height as usize, 0);
-            let shell_placement = entelechy_stage::present(
-                pixels,
-                *shown_width,
-                *shown_height,
-                width,
-                height,
-                &mut s.pixels,
-            );
-            if is_live_size {
-                let world_size = s
-                    .shown
-                    .and_then(|(h, _)| s.session.runtime().host().image_size(h).ok())
-                    .unwrap_or((*shown_width, *shown_height));
-                let target_placement = s.shell_target_placement(world_size, Some(shell_placement));
-                s.play.placed(
-                    target_placement,
-                    world_size,
-                    "downloaded and blitted",
-                    downloaded,
-                    clock() - started,
-                );
             }
             return 0;
         }
@@ -1063,17 +875,7 @@ pub unsafe extern "C" fn entelechy_play_replaying(session: *const EntelechySessi
 /// `session` is NULL or a live session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_resting(session: *const EntelechySession) -> c_int {
-    unsafe { enter(session) }.is_some_and(|s| {
-        let target_resting = s.play.resting();
-        #[cfg(feature = "full")]
-        let shell_resting = s
-            .shell
-            .as_ref()
-            .is_none_or(|sh| !sh.needs_frame() && sh.bridge.preparing_left() == 0);
-        #[cfg(not(feature = "full"))]
-        let shell_resting = true;
-        target_resting && shell_resting
-    }) as c_int
+    unsafe { enter(session) }.is_some_and(|s| s.play.resting()) as c_int
 }
 
 /// Whether the loaded scene needs a compute GPU (`wgpu`) rather than WebGL2 or
@@ -1153,13 +955,7 @@ pub unsafe extern "C" fn entelechy_play_loading(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_preparing(session: *const EntelechySession) -> c_int {
     unsafe { enter(session) }.map_or(0, |s| {
-        let left = s.session.preparing_left();
-        #[cfg(feature = "full")]
-        let left = match s.shell.as_ref() {
-            Some(shell) => left.saturating_add(shell.bridge.preparing_left()),
-            None => left,
-        };
-        c_int::try_from(left).unwrap_or(c_int::MAX)
+        c_int::try_from(s.session.preparing_left()).unwrap_or(c_int::MAX)
     })
 }
 
@@ -1177,33 +973,14 @@ pub unsafe extern "C" fn entelechy_play_turn(session: *mut EntelechySession) -> 
     };
     guarded(&mut s, |s| {
         s.clear();
-        let target_left = match s.session.sync_turn_checked() {
+        match s.session.sync_turn_checked() {
             Ok(lines) => {
                 for line in lines {
                     s.play.say(line);
                 }
-                s.session.preparing_left()
+                c_int::try_from(s.session.preparing_left()).unwrap_or(c_int::MAX)
             }
-            Err(why) => return s.fail(why),
-        };
-        #[cfg(feature = "full")]
-        let shell_left = if let Some(shell) = s.shell.as_mut()
-            && shell.bridge.preparing_left() > 0
-        {
-            match shell.bridge.sync_turn() {
-                Ok(lines) => {
-                    for line in lines {
-                        s.play.say(line);
-                    }
-                    shell.bridge.preparing_left()
-                }
-                Err(why) => return s.fail(why),
-            }
-        } else {
-            0
-        };
-        #[cfg(not(feature = "full"))]
-        let shell_left = 0usize;
-        c_int::try_from(target_left.saturating_add(shell_left)).unwrap_or(c_int::MAX)
+            Err(why) => s.fail(why),
+        }
     })
 }

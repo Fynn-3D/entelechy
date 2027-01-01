@@ -64,7 +64,6 @@ impl Session {
             accepted: BTreeMap::new(),
             organ: None,
             compose_draft: None,
-            working_buffer: None,
         }))
     }
 
@@ -109,16 +108,15 @@ impl Session {
         let mut passed_over = Vec::new();
         let mut last = String::new();
         for name in named {
-            let (main, ordered, display) = match Self::opened(name, wait) {
-                Ok(opened) => opened,
+            let built = match Self::build(name, limits, wait) {
+                Ok(built) => built,
                 Err(why) if named.len() > 1 => {
                     passed_over.push(format!("{name}: {why}"));
                     continue;
                 }
                 Err(why) => return Err(why),
             };
-            let warm = crate::Warm::over(main, ordered, limits);
-            let mut session = Self::open_in(Arc::clone(&store), scene, library, warm.runtime());
+            let mut session = Self::open_in(Arc::clone(&store), scene, library, built.runtime);
             if hold_reads {
                 session.restrict_reads()?;
             }
@@ -136,8 +134,7 @@ impl Session {
             if session.graph().is_some() || (turns && session.scene_waiting() && !refused) {
                 return Ok(crate::Loaded {
                     session,
-                    warm,
-                    display,
+                    display: built.display,
                     events,
                     passed_over,
                 });
@@ -453,7 +450,6 @@ impl Session {
                 error: crate::Diagnostic::new(why),
             }));
         }
-        self.seed_shell_devices();
         self.finish_used();
         if self.runtime.prepares_in_turns() && entelechy_kernel::clock::since(began) < TURN {
             self.finish_turn();

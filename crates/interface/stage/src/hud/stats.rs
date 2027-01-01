@@ -1,4 +1,4 @@
-//! Smoothed frame timing telemetry for live sessions and mounted Shells.
+//! Smoothed frame timing telemetry for live sessions.
 
 use std::time::Duration;
 

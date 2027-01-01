@@ -948,3 +948,23 @@ generated native and GPU code without sacrificing safety.
 [Cranelift/Wasm elision](../crates/backends/jit/src/codegen.rs), and
 [WGSL elision](../crates/backends/gpu/src/wgsl/emitter.rs).
 
+## One world per session; tools compose in `.ent` / `.esn` or over the Creation Protocol
+
+Interactive editors, paintable canvases, node graphs, and HUDs execute as
+ordinary `.ent` Kernels and `.esn` Scenes inside one session (with typed
+`<~` state, `window()`, `pointer()`, `key()`, and `ui` packages), while
+external tools, IDEs, bridges, and AI agents inspect and mutate a live session
+through the Creation Protocol (`entelechy serve`, `entelechy player --serve`,
+`entelechy mcp`, `entelechy_request`).
+
+**Why.** Mounting a second scene inside the Host to intercept another world's
+inputs, synthesize virtual files, or translate Kernel outputs back into
+protocol calls leaks product UI arbitration into the Host and duplicates the
+Creation Protocol boundary. Keeping one world per session leaves the Host
+small, deterministic, and pure: **Host is the world, Kernel is the law, Graph
+is the structure, AI is the creator.**
+
+**Where.** Host devices in [documents](../crates/interface/documents/src/devices.rs),
+session execution in [session](../crates/interface/session/src/session.rs),
+and wire contracts in [PROTOCOL](PROTOCOL.md).
+

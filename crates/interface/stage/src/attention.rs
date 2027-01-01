@@ -694,9 +694,8 @@ impl Attention {
         self.mark = None;
     }
 
-    /// Records an explicit pixel pin (e.g. from a self-hosted Shell's Pixel
-    /// Atom Pen) as a human click event so watching AI partners wake immediately
-    /// on the exact output pixel.
+    /// Records an explicit pixel pin as a human click event so watching AI
+    /// partners wake immediately on the exact output pixel.
     pub fn on_pin(&mut self, point: AttentionPoint, now: f64) {
         self.pointer = point;
         self.pointer_moved_at = now;

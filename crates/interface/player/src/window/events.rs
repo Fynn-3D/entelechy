@@ -15,7 +15,7 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Fullscreen, Theme, Window, WindowId};
 
-use super::{DEFAULT_WINDOW, PointerMode, PointerOwner, WindowHooks, WindowRunner};
+use super::{DEFAULT_WINDOW, PointerMode, WindowHooks, WindowRunner};
 
 impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -58,32 +58,16 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
-                let (x, y) = (position.x as f32, position.y as f32);
-                if self.hooks.shell_active() {
-                    if self.pointer_owner != Some(PointerOwner::Target) {
-                        self.hooks.shell_pointer(x, y);
-                    }
-                    let route = self.hooks.shell_route();
-                    if self.held.is_none()
-                        && self.pointer_mode != PointerMode::Lock
-                        && (!route.capture_pointer
-                            || self.pointer_owner == Some(PointerOwner::Target))
-                    {
-                        self.play.pointer(x, y);
-                    }
-                } else if self.held.is_none() && self.pointer_mode != PointerMode::Lock {
-                    self.play.pointer(x, y);
+                if self.held.is_none() && self.pointer_mode != PointerMode::Lock {
+                    self.play.pointer(position.x as f32, position.y as f32);
                 }
             }
             WindowEvent::Focused(focused) => {
                 self.play.focused(focused);
                 if !focused {
                     self.swallowed_button = None;
-                    self.pointer_owner = None;
-                    self.buttons_down = 0;
                     self.let_go();
                     self.play.release_all();
-                    self.hooks.shell_release_all();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -94,41 +78,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     MouseButton::Middle => Some(2u8),
                     _ => None,
                 };
-                if self.hooks.shell_active() && !self.session.stage_is_active() {
-                    let route = self.hooks.shell_route();
-                    if held {
-                        if self.buttons_down == 0 {
-                            self.pointer_owner = Some(if route.capture_pointer {
-                                PointerOwner::Shell
-                            } else {
-                                PointerOwner::Target
-                            });
-                        }
-                        if let Some(bit) = which {
-                            self.buttons_down |= 1 << bit;
-                        }
-                    } else if let Some(bit) = which {
-                        self.buttons_down &= !(1 << bit);
-                    }
-                    let owner = self.pointer_owner.unwrap_or(if route.capture_pointer {
-                        PointerOwner::Shell
-                    } else {
-                        PointerOwner::Target
-                    });
-                    if self.buttons_down == 0 {
-                        self.pointer_owner = None;
-                    }
-                    if owner == PointerOwner::Shell {
-                        if let Some(b) = which {
-                            self.hooks.shell_button(b, held);
-                        }
-                        if !held && let Some(b) = which {
-                            // Never leave target world stuck with a held button.
-                            self.play.button(b, false);
-                        }
-                        return;
-                    }
-                }
                 if held
                     && button == MouseButton::Left
                     && self.held.is_none()
@@ -173,13 +122,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
                 };
-                if self.hooks.shell_active() {
-                    let route = self.hooks.shell_route();
-                    if route.capture_pointer {
-                        self.hooks.shell_wheel(x, y);
-                        return;
-                    }
-                }
                 self.play.wheel(x, y);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -187,12 +129,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 let m = self.modifiers;
                 self.play
                     .modifiers(m.shift_key(), m.control_key(), m.alt_key(), m.super_key());
-                self.hooks.shell_modifiers(
-                    m.shift_key(),
-                    m.control_key(),
-                    m.alt_key(),
-                    m.super_key(),
-                );
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(window) = &self.window {
@@ -207,8 +143,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     .drop_path(path, &mut self.session, &mut self.play, view)
                 {
                     self.after_scene_switch();
-                } else if self.hooks.take_shell_swapped() {
-                    self.after_shell_swap();
                 } else {
                     self.say();
                 }
@@ -216,11 +150,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.composing = !text.is_empty(),
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.composing = false;
-                if self.hooks.shell_active() && self.hooks.shell_route().capture_keyboard {
-                    self.hooks.shell_typed(&text);
-                } else {
-                    self.play.typed(&text);
-                }
+                self.play.typed(&text);
             }
             WindowEvent::Ime(Ime::Disabled) => self.composing = false,
             WindowEvent::KeyboardInput { event, .. } => {
@@ -257,24 +187,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         && !self.modifiers.super_key();
                     if is_f11 || is_alt_enter {
                         let _ = self.toggle_fullscreen();
-                        return;
-                    }
-                    let is_f12 = matches!(key_name.as_deref(), Some("F12"))
-                        && !self.modifiers.shift_key()
-                        && !self.modifiers.control_key()
-                        && !self.modifiers.alt_key()
-                        && !self.modifiers.super_key();
-                    if is_f12 && let Some(active) = self.hooks.shell_toggle() {
-                        if !active && !self.hooks.is_serving() {
-                            self.play.set_always_clocked(&mut self.session, false);
-                        }
-                        self.pointer_owner = None;
-                        self.buttons_down = 0;
-                        self.play.release_all();
-                        self.hooks.shell_release_all();
-                        self.sync_shell_cursor();
-                        self.play.wake();
-                        self.update_title();
                         return;
                     }
                 }
@@ -360,8 +272,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                 .open_shortcut(&mut self.session, &mut self.play, view)
                             {
                                 self.after_scene_switch();
-                            } else if self.hooks.take_shell_swapped() {
-                                self.after_shell_swap();
                             } else {
                                 self.say();
                             }
@@ -369,21 +279,12 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     }
                     return;
                 }
-                let shell_global_shortcut =
-                    self.hooks.shell_active() && shortcut && !self.modifiers.alt_key();
-                let shell_captures_kb = (self.hooks.shell_active()
-                    && self.hooks.shell_route().capture_keyboard)
-                    || shell_global_shortcut;
                 if down
                     && !self.composing
                     && !shortcut
                     && let Some(text) = &text
                 {
-                    if shell_captures_kb {
-                        self.hooks.shell_typed(text);
-                    } else {
-                        self.play.typed(text);
-                    }
+                    self.play.typed(text);
                 }
                 if repeat {
                     return;
@@ -391,13 +292,6 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 let Some(name) = key_name else {
                     return;
                 };
-                if shell_captures_kb {
-                    self.hooks.shell_key(&name, down);
-                    if !down {
-                        self.play.key(&mut self.session, &name, false);
-                    }
-                    return;
-                }
                 if down
                     && name == "Escape"
                     && self.pointer_mode == PointerMode::Lock
@@ -475,11 +369,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             ));
             return;
         }
-        if self.play.resting()
-            && !self.hooks.shell_needs_frame()
-            && !self.hooks.has_deferred()
-            && !has_pad
-        {
+        if self.play.resting() && !self.hooks.has_deferred() && !has_pad {
             if self.starting_audio.is_some() {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(16));
                 return;

@@ -95,8 +95,8 @@ impl NodeClock {
     }
 
     /// Matches the newest completed frame in `done` belonging to this session,
-    /// retaining the last matched result while clocked (for example, while the
-    /// target world is paused and an active Shell keeps rendering UI frames).
+    /// retaining the last matched result while clocked (for example, while this
+    /// world is paused and another session on the shared device keeps rendering).
     pub(crate) fn latest_times(&self, done: &[ClockedFrame]) -> Option<DeviceTimes> {
         if let Some(matched) = done.iter().rev().find_map(|frame| self.times(frame)) {
             *self
@@ -154,9 +154,9 @@ mod tests {
     #[test]
     fn interleaved_sessions_match_only_their_own_frames_and_retain_when_paused() {
         let mut world = NodeClock::default();
-        let mut shell = NodeClock::default();
+        let mut peer = NodeClock::default();
         world.ended(10, vec![(NodeId("lighting".into()), 0..2)]);
-        shell.ended(11, vec![(NodeId("view".into()), 0..1)]);
+        peer.ended(11, vec![(NodeId("view".into()), 0..1)]);
         let done = vec![
             ClockedFrame {
                 frame: 10,
@@ -172,25 +172,25 @@ mod tests {
         assert_eq!(w.busy, ms(11));
         assert_eq!(w.nodes, vec![(NodeId("lighting".into()), ms(11))]);
 
-        let s = shell.latest_times(&done).expect("shell matched frame 11");
-        assert_eq!(s.frame, 11);
-        assert_eq!(s.busy, ms(1));
-        assert_eq!(s.nodes, vec![(NodeId("view".into()), ms(1))]);
+        let p = peer.latest_times(&done).expect("peer matched frame 11");
+        assert_eq!(p.frame, 11);
+        assert_eq!(p.busy, ms(1));
+        assert_eq!(p.nodes, vec![(NodeId("view".into()), ms(1))]);
 
-        // Even if the shell produces newer frames while the world is paused,
+        // Even if the peer session produces newer frames while the world is paused,
         // the world retains its last matched device timings instead of dropping
-        // to `None` or picking up the shell's runs.
-        let shell_only = vec![ClockedFrame {
+        // to `None` or picking up the peer's runs.
+        let peer_only = vec![ClockedFrame {
             frame: 99,
             runs: vec![ms(1)],
         }];
         let held = world
-            .latest_times(&shell_only)
+            .latest_times(&peer_only)
             .expect("retained while paused");
         assert_eq!(held.frame, 10);
         assert_eq!(held.busy, ms(11));
 
         world.clear();
-        assert_eq!(world.latest_times(&shell_only), None);
+        assert_eq!(world.latest_times(&peer_only), None);
     }
 }

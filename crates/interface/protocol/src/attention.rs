@@ -402,8 +402,8 @@ pub fn handle_window(
             (None, false)
         };
 
-    // Apply optional human pixel pin (e.g. from a self-hosted Shell's Pixel
-    // Atom Pen) before reading state so watching AI agents wake immediately.
+    // Apply optional explicit pixel pin before reading state so watching AI
+    // agents wake immediately.
     let pin = request.get("pin").and_then(Json::as_bool).unwrap_or(false);
     let mut pinned_point = None;
     if pin {

@@ -139,32 +139,15 @@ impl Session {
         let mut passed_over = Vec::new();
         let mut last = String::new();
         for name in named {
-            #[cfg(feature = "documents")]
-            let (warm, mut runtime, display) = {
-                let (main, ordered, display) = match Self::opened(name, wait) {
-                    Ok(opened) => opened,
-                    Err(why) if named.len() > 1 => {
-                        passed_over.push(format!("{name}: {why}"));
-                        continue;
-                    }
-                    Err(why) => return Err(why),
-                };
-                let warm = crate::Warm::over(main, ordered, limits);
-                let runtime = warm.runtime();
-                (warm, runtime, display)
+            let built = match Self::build(name, limits, wait) {
+                Ok(built) => built,
+                Err(why) if named.len() > 1 => {
+                    passed_over.push(format!("{name}: {why}"));
+                    continue;
+                }
+                Err(why) => return Err(why),
             };
-            #[cfg(not(feature = "documents"))]
-            let (mut runtime, display) = {
-                let built = match Self::build(name, limits, wait) {
-                    Ok(built) => built,
-                    Err(why) if named.len() > 1 => {
-                        passed_over.push(format!("{name}: {why}"));
-                        continue;
-                    }
-                    Err(why) => return Err(why),
-                };
-                (built.runtime, built.display)
-            };
+            let (mut runtime, display) = (built.runtime, built.display);
             if let Err(why) = validated
                 .iter()
                 .try_for_each(|m| runtime.granted(m).map_err(|e| e.to_string()))
@@ -207,8 +190,6 @@ impl Session {
             let said = session.take_bundle_said();
             return Ok(crate::LoadedBundle {
                 session,
-                #[cfg(feature = "documents")]
-                warm,
                 display,
                 said,
                 passed_over,
@@ -565,7 +546,6 @@ impl Session {
             b.said.push("scene loaded".to_owned());
         }
         self.sync_bundled_clipboard();
-        self.seed_shell_devices();
         self.finish_used();
         Ok(())
     }
@@ -995,21 +975,11 @@ impl Session {
             .iter()
             .map(|p| (p.output.clone(), p.device.clone()))
             .collect();
-        let mut feeds: Vec<(String, String)> = files
+        let feeds: Vec<(String, String)> = files
             .feeds
             .iter()
             .map(|f| (f.input.clone(), f.device.clone()))
             .collect();
-        for asset in &files.assets {
-            if asset
-                .path
-                .components()
-                .any(|c| c.as_os_str() == std::ffi::OsStr::new("__world__"))
-                && let Some(file_name) = asset.path.file_name().and_then(|n| n.to_str())
-            {
-                feeds.push((asset.name.clone(), format!("__world__/{file_name}")));
-            }
-        }
         let params = self.world.backing.docs().scene.params().clone();
 
         Ok(Bundle {

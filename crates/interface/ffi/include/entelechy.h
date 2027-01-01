@@ -389,30 +389,6 @@ int entelechy_allow(EntelechySession *session, const char *allowance);
  * (a page, which has no thread, prepares it in place). */
 const char *entelechy_request(EntelechySession *session, const char *line);
 
-/* Mounts a self-hosted Entelechy Shell scene (`scene`, resolved inside `files`
- * when non-NULL or from the environment/disk when NULL) over `session`, sharing
- * the session's Warm backend for zero-copy `= stage` frame handoff.
- * Returns 0 on success, or -1 with entelechy_error() set on failure. */
-int entelechy_shell_attach(EntelechySession *session, EntelechyFiles *files, const char *scene);
-/* Mounts a signed Post-Quantum `.entc` World Capsule (`data[..len]`) as a
- * self-hosted Shell cartridge over `session`, verifying its signature and
- * enforcing the zero-trust sandbox policy while sharing the session's Warm
- * backend for zero-copy `= stage` frame handoff. Returns 0, or -1 on error. */
-int entelechy_shell_attach_capsule(EntelechySession *session, const uint8_t *data, size_t len);
-/* Detaches any mounted Shell from `session`, returning full viewport and input
- * ownership to the target world. Returns 0, or -1 for a NULL session. */
-int entelechy_shell_detach(EntelechySession *session);
-/* Enables (`active != 0`) or disables (`active == 0`) the mounted Shell
- * overlay without unloading it (matching F12 on desktop Player). Returns the
- * new active flag (0 or 1), or -1 when NULL or no Shell is attached. */
-int entelechy_shell_set_active(EntelechySession *session, int active);
-/* Whether a self-hosted Shell is attached and active on `session`: 1 or 0. */
-int entelechy_shell_active(const EntelechySession *session);
-/* System cursor hint emitted by an active Shell's `to stage` slot 6
- * (0=Default, 1=Pointer, 2=Grab, 3=Grabbing, 4=EW, 5=NS, 6=Text, 7=Crosshair),
- * or 0 when no Shell is active. */
-int entelechy_shell_cursor(const EntelechySession *session);
-
 /* Registers a statically linked ahead-of-time (AOT) kernel table symbol
  * (`entelechy_aot_registry`, emitted by `entelechy-export --aot` / `.o`) so
  * W^X-restricted hosts such as iOS execute precompiled native + SIMD Kernels

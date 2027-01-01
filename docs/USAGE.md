@@ -214,22 +214,13 @@ place over the same warm backend. Opening a `.entc` file, `ent://<world_hash>`,
 or `http(s)://.../*.entc` URL verifies its NIST Post-Quantum signature and
 enforces the zero-trust sandbox (provenance inspection, unfolding into an
 editable directory, and child capsule re-signing are available via
-`entelechy verify` / `unfold` / `capsule`, MCP, or a mounted Shell). It takes `run`'s `--library`,
+`entelechy verify` / `unfold` / `capsule` and MCP). It takes `run`'s `--library`,
 `--input`, `--output`, `--backend`, `--memory`, `--work`, `--small`,
 `--allow` and `--grant`, and:
 
 - `--scale <n>`, `--window <w>x<h>`, `--fullscreen`: the initial magnification,
   logical window size, or native borderless fullscreen launch (`F11` /
   `Alt+Enter` toggles fullscreen at any time).
-- `--shell <scene.esn|shell.entc|dir>`: mounts a self-hosted Entelechy Shell
-  scene or signed `.entc` World Capsule cartridge over the running world on
-  the same warm GPU device (`F12` toggles it on/off). Target world pictures
-  flow zero-copy into `= stage`, live metadata projects directly into
-  `__world__/*`, `to stage` arbitrates input/viewport routing, and `to protocol`
-  sends Creation Protocol commands; any Shell fault falls back atomically to
-  the target world. Dragging or opening a signed `.entc` Shell cartridge
-  (declaring `= stage`) over a running window hot-swaps the cartridge in-place
-  without restarting the world or interrupting audio.
 - `--no-audio` leaves the sound card closed.
 - `--show-while-building` opens the window before the device has built
   what only shows, drawing it on the processor meanwhile.
@@ -250,9 +241,7 @@ keys too: the D-pad and left stick are the arrows, South Z, East X,
 Start Enter, Select Escape. F11 (or Alt+Enter) toggles native borderless
 fullscreen. Hotkeys F2/F3 (Multiverse stage),
 F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
-available directly on the keyboard; F12 toggles a mounted `--shell` overlay
-(Cmd/Ctrl+Z/Y/S/P route to an active Shell, e.g. toggling `proto`'s Pixel Atom
-Pen). Every other key is the scene's.
+available directly on the keyboard. Every other key is the scene's.
 
 ## Post-Quantum World Capsules and Attestations
 
