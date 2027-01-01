@@ -17,6 +17,15 @@ mod mem;
 pub(crate) mod object;
 #[cfg(all(
     not(target_arch = "wasm32"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        feature = "aot-compile"
+    )
+))]
+pub(crate) mod simd_common;
+#[cfg(all(
+    not(target_arch = "wasm32"),
     any(target_arch = "x86_64", feature = "aot-compile")
 ))]
 pub(crate) mod x86_64;
