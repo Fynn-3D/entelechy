@@ -33,32 +33,119 @@ pub(crate) fn execute_native_op(
     }
 }
 
+const INLINE_VIEWS: usize = 8;
+const INLINE_PARAMS: usize = 32;
+
+const EMPTY_VIEW: View = View {
+    words: std::ptr::null(),
+    width: 0,
+    height: 0,
+    depth: 0,
+    count: 0,
+    stride: 0,
+    bytes: 0,
+    len: 0,
+    schema: std::ptr::null(),
+    changed: std::ptr::null_mut(),
+    changed_bits: std::ptr::null_mut(),
+    pyramid: std::ptr::null(),
+    shape: 0,
+};
+
+#[allow(clippy::large_enum_variant)]
+enum InlineViews {
+    Inline([View; INLINE_VIEWS]),
+    Heap(Vec<View>),
+}
+
+impl InlineViews {
+    fn as_ptr(&self) -> *const View {
+        match self {
+            Self::Inline(buf) => buf.as_ptr(),
+            Self::Heap(v) => v.as_ptr(),
+        }
+    }
+}
+
+enum InlineParams {
+    Inline([u32; INLINE_PARAMS]),
+    Heap(Vec<u32>),
+}
+
+impl InlineParams {
+    fn as_ptr(&self) -> *const u32 {
+        match self {
+            Self::Inline(buf) => buf.as_ptr(),
+            Self::Heap(v) => v.as_ptr(),
+        }
+    }
+}
+
 /// Read-only data the threads' contexts point into, and the context
-/// they start from. The vectors live here to outlive the run and are
-/// read through the context's pointers.
+/// fields they start from. Kept stationary on the caller's stack while
+/// worker threads read through pointers returned by [`Shared::fresh_ctx`].
 #[allow(dead_code)]
 pub(crate) struct Shared {
-    views: Vec<View>,
-    params: Vec<u32>,
+    views: InlineViews,
+    params: InlineParams,
     /// The memories' working copies and what the run changed of them, by
     /// input index; views point here. Boxed so a view's pointer stays good.
     #[allow(clippy::type_complexity)]
     memories: Vec<(usize, Vec<u32>, Box<Changed>)>,
     /// The layouts of the inputs kept narrow; the views point at them. The
-    /// vector holds room for every input from the start, so it never moves
-    /// what it holds.
+    /// vector holds room for every narrow input from the start, so it never
+    /// moves what it holds.
     schemas: Vec<entelechy_abi::Schema>,
     template: Ctx,
     /// The loop iterations an element may run, for naming a failure.
     pub(crate) budget: u32,
-    /// The run's total; boxed so the contexts' pointer to it stays good.
-    pub(crate) run: Box<entelechy_rules::Run>,
-    /// The run's hold beyond its Fields against the Host's room; boxed
-    /// for the same reason.
-    pub(crate) held: Box<entelechy_rules::Held>,
+    /// The run's total, stored inline to avoid per-invocation heap allocation.
+    pub(crate) run: entelechy_rules::Run,
+    /// The run's hold beyond its Fields against the Host's room, stored inline.
+    pub(crate) held: entelechy_rules::Held,
     /// Per-thread mutable scratch size required by WebAssembly compiled code.
     #[cfg(target_arch = "wasm32")]
     scratch_bytes: usize,
+}
+
+impl Shared {
+    /// A context for a thread's run bound to this stationary [`Shared`]:
+    /// nothing failed, nothing counted, nothing emitted.
+    #[inline]
+    fn fresh_ctx(&self) -> Ctx {
+        let t = &self.template;
+        Ctx {
+            views: self.views.as_ptr(),
+            params: self.params.as_ptr(),
+            clock: t.clock,
+            time: t.time,
+            rate: t.rate,
+            queued: t.queued,
+            pointer: t.pointer,
+            wheel: t.wheel,
+            sticks: t.sticks,
+            pads: t.pads,
+            window: t.window,
+            scale: t.scale,
+            buttons: t.buttons,
+            keys: t.keys,
+            typed: t.typed,
+            width: t.width,
+            height: t.height,
+            depth: t.depth,
+            error: 0,
+            work: 0,
+            looked: 0,
+            run_blocks: self.run.blocks(),
+            run_limit: self.run.limit(),
+            left: 0,
+            error_at: 0,
+            emitted: std::ptr::null_mut(),
+            held: &self.held,
+            #[cfg(target_arch = "wasm32")]
+            scratch: std::ptr::null_mut(),
+        }
+    }
 }
 
 // The views point into the scope's Fields, borrowed for the run, and the
@@ -117,14 +204,16 @@ fn shared(
     domain: Domain,
     #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
 ) -> Result<Shared, ExecutionError> {
-    let mut views = Vec::with_capacity(invocation.inputs.len());
+    let input_count = invocation.inputs.len();
+    let mut views_inline = [EMPTY_VIEW; INLINE_VIEWS];
+    let mut views_heap = if input_count > INLINE_VIEWS {
+        Vec::with_capacity(input_count)
+    } else {
+        Vec::new()
+    };
     let mut memories = Vec::new();
-    let narrow_count = invocation
-        .inputs
-        .iter()
-        .filter(|h| !scope.schema(**h).map_or(true, |s| s.is_wide()))
-        .count();
-    let mut schemas = Vec::with_capacity(narrow_count);
+    let mut schemas = Vec::new();
+    let mut narrow_indices: Vec<usize> = Vec::new();
     for (index, handle) in invocation.inputs.iter().enumerate() {
         let port = &module.manifest.inputs[index];
         let extent = scope.size(*handle)?;
@@ -181,18 +270,14 @@ fn shared(
             entelechy_abi::Shape::Grid => 1,
             entelechy_abi::Shape::Volume => 2,
         };
-        // The vector has room for every input: what it holds stays put.
-        let schema = if layout.is_wide() {
-            std::ptr::null()
-        } else {
+        if !layout.is_wide() {
             schemas.push(layout);
-            let pointer: *const entelechy_abi::Schema = schemas.last().expect("just pushed");
-            pointer
-        };
+            narrow_indices.push(index);
+        }
         let width = extent.width();
         let height = extent.height();
         let depth = extent.depth();
-        views.push(View {
+        let view = View {
             words,
             width,
             height,
@@ -201,24 +286,119 @@ fn shared(
             stride,
             bytes,
             len,
-            schema,
+            schema: std::ptr::null(),
             changed,
             changed_bits,
             pyramid,
             shape,
-        });
+        };
+        if input_count <= INLINE_VIEWS {
+            views_inline[index] = view;
+        } else {
+            views_heap.push(view);
+        }
     }
-    let mut params: Vec<u32> = Vec::new();
+    // Fix up narrow-schema pointers once `schemas` has reached its final address.
+    for (slot, &view_idx) in narrow_indices.iter().enumerate() {
+        let ptr: *const entelechy_abi::Schema = &schemas[slot];
+        if input_count <= INLINE_VIEWS {
+            views_inline[view_idx].schema = ptr;
+        } else {
+            views_heap[view_idx].schema = ptr;
+        }
+    }
+    let views = if input_count <= INLINE_VIEWS {
+        InlineViews::Inline(views_inline)
+    } else {
+        InlineViews::Heap(views_heap)
+    };
+    let mut param_inline = [0u32; INLINE_PARAMS];
+    let mut param_len = 0usize;
+    let mut param_heap: Option<Vec<u32>> = None;
     for value in &invocation.params {
-        value.push_words(&mut params);
+        if let Some(vec) = &mut param_heap {
+            value.push_words(vec);
+            continue;
+        }
+        let mut tmp = [0u32; 16];
+        let mut tmp_vec;
+        let words: &[u32] = match value {
+            entelechy_abi::Value::Float(f) => {
+                tmp[0] = f.to_bits();
+                &tmp[..1]
+            }
+            entelechy_abi::Value::Int(i) => {
+                tmp[0] = *i as u32;
+                &tmp[..1]
+            }
+            entelechy_abi::Value::Bool(b) => {
+                tmp[0] = u32::from(*b);
+                &tmp[..1]
+            }
+            entelechy_abi::Value::Vec2(a) => {
+                tmp[0] = a[0].to_bits();
+                tmp[1] = a[1].to_bits();
+                &tmp[..2]
+            }
+            entelechy_abi::Value::Vec3(a) => {
+                tmp[0] = a[0].to_bits();
+                tmp[1] = a[1].to_bits();
+                tmp[2] = a[2].to_bits();
+                &tmp[..3]
+            }
+            entelechy_abi::Value::Vec4(a) => {
+                tmp[0] = a[0].to_bits();
+                tmp[1] = a[1].to_bits();
+                tmp[2] = a[2].to_bits();
+                tmp[3] = a[3].to_bits();
+                &tmp[..4]
+            }
+            entelechy_abi::Value::IVec2(a) => {
+                tmp[0] = a[0] as u32;
+                tmp[1] = a[1] as u32;
+                &tmp[..2]
+            }
+            entelechy_abi::Value::IVec3(a) => {
+                tmp[0] = a[0] as u32;
+                tmp[1] = a[1] as u32;
+                tmp[2] = a[2] as u32;
+                &tmp[..3]
+            }
+            entelechy_abi::Value::IVec4(a) => {
+                tmp[0] = a[0] as u32;
+                tmp[1] = a[1] as u32;
+                tmp[2] = a[2] as u32;
+                tmp[3] = a[3] as u32;
+                &tmp[..4]
+            }
+            _ => {
+                tmp_vec = Vec::with_capacity(16);
+                value.push_words(&mut tmp_vec);
+                tmp_vec.as_slice()
+            }
+        };
+        if param_len + words.len() <= INLINE_PARAMS {
+            param_inline[param_len..param_len + words.len()].copy_from_slice(words);
+            param_len += words.len();
+        } else {
+            let mut vec = Vec::with_capacity(param_len + words.len() + 16);
+            vec.extend_from_slice(&param_inline[..param_len]);
+            vec.extend_from_slice(words);
+            param_heap = Some(vec);
+        }
     }
+    let params = match param_heap {
+        Some(v) => InlineParams::Heap(v),
+        None => InlineParams::Inline(param_inline),
+    };
     let input = &invocation.context.input;
-    let run = Box::new(entelechy_rules::Run::new(scope.work()));
-    let held = Box::new(entelechy_rules::Held::new(scope.room()));
-    // The vectors' heap buffers stay put when the vectors move into `Shared`.
+    let run = entelechy_rules::Run::new(scope.work());
+    let held = entelechy_rules::Held::new(scope.room());
+    // Pointer fields (`views`, `params`, `run_blocks`, `held`) are bound in
+    // `Shared::fresh_ctx` once `Shared` sits stationary on the caller's stack.
     let template = Ctx {
-        views: views.as_ptr(),
-        params: params.as_ptr(),
+        views: std::ptr::null(),
+        params: std::ptr::null(),
         clock: invocation.context.time,
         time: invocation.context.float_time(),
         rate: invocation.context.rate,
@@ -238,12 +418,12 @@ fn shared(
         error: 0,
         work: 0,
         looked: 0,
-        run_blocks: run.blocks(),
+        run_blocks: std::ptr::null(),
         run_limit: run.limit(),
         left: 0,
         error_at: 0,
         emitted: std::ptr::null_mut(),
-        held: &*held,
+        held: std::ptr::null(),
         #[cfg(target_arch = "wasm32")]
         scratch: std::ptr::null_mut(),
     };
@@ -334,42 +514,6 @@ impl Pieces {
     }
 }
 
-/// A context for a thread's run, from the run's template: nothing failed,
-/// nothing counted, nothing emitted.
-fn fresh(t: &Ctx) -> Ctx {
-    Ctx {
-        views: t.views,
-        params: t.params,
-        clock: t.clock,
-        time: t.time,
-        rate: t.rate,
-        queued: t.queued,
-        pointer: t.pointer,
-        wheel: t.wheel,
-        sticks: t.sticks,
-        pads: t.pads,
-        window: t.window,
-        scale: t.scale,
-        buttons: t.buttons,
-        keys: t.keys,
-        typed: t.typed,
-        width: t.width,
-        height: t.height,
-        depth: t.depth,
-        error: 0,
-        work: 0,
-        looked: 0,
-        run_blocks: t.run_blocks,
-        run_limit: t.run_limit,
-        left: 0,
-        error_at: 0,
-        emitted: std::ptr::null_mut(),
-        held: t.held,
-        #[cfg(target_arch = "wasm32")]
-        scratch: std::ptr::null_mut(),
-    }
-}
-
 /// Allocates a thread-local 16-byte-aligned scratch buffer and binds it to
 /// `ctx.scratch` for the duration of a worker's execution on WebAssembly.
 #[cfg(target_arch = "wasm32")]
@@ -411,7 +555,7 @@ fn compute_group_into(
     let threads = pool::jit_workers(count, 512);
     let per_thread = groups.div_ceil(threads).max(1);
     let run_groups = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
-        let mut ctx = fresh(&shared.template);
+        let mut ctx = shared.fresh_ctx();
         #[cfg(target_arch = "wasm32")]
         let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let mut lanes = vec![0u32; size * stride.max(1)];
@@ -487,7 +631,7 @@ fn compute_map_into(
     let element_count = width * rows;
     let threads = pool::jit_workers(element_count, 512);
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<(), ExecutionError> {
-        let mut ctx = fresh(&shared.template);
+        let mut ctx = shared.fresh_ctx();
         #[cfg(target_arch = "wasm32")]
         let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let elements = chunk.len() / stride.max(1);
@@ -581,7 +725,7 @@ fn compute_into(
     let threads = pool::jit_workers(element_count, 512);
     // One call per run of elements sharing a row.
     let run_elements = |first: usize, chunk: &mut [u32]| -> Result<Emitted, ExecutionError> {
-        let mut ctx = fresh(&shared.template);
+        let mut ctx = shared.fresh_ctx();
         #[cfg(target_arch = "wasm32")]
         let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
         let mut emitted = Pieces::default();
@@ -799,7 +943,7 @@ pub(crate) fn run_reduce(
         let mut next = vec![0u32; count.div_ceil(2) * stride];
         let per = pairs.div_ceil(entelechy_rules::workers(pairs)).max(1);
         let merge_run = |first: usize, outs: &mut [u32]| -> Result<(), (usize, ExecutionError)> {
-            let mut ctx = Ctx { ..shared.template };
+            let mut ctx = shared.fresh_ctx();
             #[cfg(target_arch = "wasm32")]
             let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
             for (k, out) in outs.chunks_exact_mut(stride).enumerate() {
@@ -1252,7 +1396,7 @@ pub(crate) fn run_scan(
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
     let count = domain.count();
-    let mut ctx = Ctx { ..shared.template };
+    let mut ctx = shared.fresh_ctx();
     #[cfg(target_arch = "wasm32")]
     let _scratch = bind_wasm_scratch(&mut ctx, shared.scratch_bytes);
     let mut carried = vec![0u32; stride];
