@@ -28,15 +28,9 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
-You are connected to a self-contained native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-First-Time Quickstart (3 steps): (1) Call `player({})` for an instant zero-disk 60 FPS live desktop stage, OR `new({ dir, kind: \"picture\"|\"game\"|\"sound\" })` for a disk project, OR `open({ scene })` for an existing `.esn`. (2) Read `entelechy://quickstart` or call `help({ name: \"quickstart\" })` for copy-paste `.ent`/`.esn` skeletons, and `catalog({})` to discover reusable `.entpkg` packages (`random`, `controls`, `neural`, etc.) before writing primitives from scratch. (3) Iterate with `compose` + `frame` (native `image/png` + `visual_diff`) and `param`, then persist with `save` or ship with `export`.\n\
-Essential `.ent` / `.esn` Laws: (a) Immutable `let x = ...;` (optional `: Type`, destructuring `let { a, b }` / `let (a, b)`) AND pure-SSA local `var x = ...;` with `=`, `+=`, `-=`, `*=`, `/=` on names, nested fields, swizzles, and array indices (no `mut`, no global `const`—use `let`, `param`, or `const N` generics). (b) Bounded iteration via functional `loop count with acc = init [until cond] { next }`, multi-carry `loop count with (a = 0, b = 1.0) { ... }`, or statement `loop count [until cond] { var_updates; if done { break; } }` (no `for`/`while`; read `0..count-1` with `index()`). (c) Tuples `(A, B)` (`t.0`, `t.1`), nested struct updates (`S { ..s, a.b: v }`), fixed-size payloaded enums (`type Hit = enum { Miss, Circle(Float), Node { id: Int; dist: Float; } };`) with exhaustive `match` destructuring, monomorphized generic `struct<T, const N>` / `enum<T, const N>` / `fn<T, const N>`, and compile-time higher-order `fn(T) -> U` parameters with non-escaping capturing lambdas `|x| expr`. (d) Compile-time verified `fn ... requires ... ensures ...` and kernel `require ...; ensure ...;` contracts backed by Octagon relational analysis, intervals, and E-Graphs (zero runtime overhead). (e) Strict `Int` vs `Float` (`float(i)`/`int(x)`); vector constructors take all components (`vec3(0.0, 0.0, 0.0)`), scalars broadcast beside vectors; integer `+`/`-`/`*` trap on overflow—use `add_wrap`/`sub_wrap`/`mul_wrap` for hashes and PRNGs; declare capabilities in `requires { field.write; ... }`; state feedback uses `<~`; audio outputs `Rows<Float>` routed `to sound`.\n\
-End-to-End Lifecycle (zero terminal needed): `new` scaffolds projects; `player({ scene? })` launches/reuses a live 60 FPS desktop window; `open({ scene })` opens or switches warm GPU sessions (including forkable `.entc` World Capsules); `save({ dir? })` flushes RAM stages or live `publish`ed Kernels to disk; `attach` / `detach` bridges a running Player; `import` converts `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf`/`.ply`/`.safetensors`; `replay` runs deterministic tests; `export` ships `.html`/`.bundle`/`.app`/`.exe`/`.glb`/`.wav`/`.png`.\n\
-Atomic Hot-Swap (zero transient port mismatches): When changing interfaces across multiple Kernels or scene wiring at once, ALWAYS use EITHER `publish({ sources: [srcA, srcB, ...] })` (atomic in-memory multi-Kernel swap) OR `compose({ documents: [{ path, text/edits }, ...] })` / `trial({ documents: [...], commit: true })` (atomic multi-file validation & write). In `edits`, omit the target key (`{ text: \"use ...; fn ...\" }`) to declaratively upsert 1..N top-level statements by their own kind and name without rewriting the whole file. If a `compose` is refused, the error returns a staged `draft` id holding all valid candidate files in memory—pass `draft` back with only the patched file(s) to retry atomically.\n\
-Zero-Stall GPU Observability: Served/MCP GPU sessions automatically record asynchronous hardware `TIMESTAMP_QUERY` per-node timings with zero frame stalls. Call `status` anytime to inspect `last_frame.bottleneck`, `last_frame.device` (`source: \"gpu_timestamp\"`, `busy_ms`), per-node `last_frame.nodes[].gpu_millis` & `share_pct`, fusion `refused` reasons, `uploaded_bytes`/`downloaded_bytes`, and `memory.top` (Top-20 VRAM Field owners). Pass `measure: true` to `evaluate`/`frame` only when you need synchronous isolated device waits.\n\
-Change-Aware Visual Perception: Call `attention({ since, since_visual, watch_ms: 2500, include_frame: \"if_changed\", probe: true })` to wait reactively until viewport interactions (clicks, drags, keys) or scene frames change — returning gestures, pixel/Field probes, and a native `image/png` ONLY when something changed. `frame({ params?, steps?, if_changed?, universe? })` automatically computes quantitative `visual_diff` (`changed`, `mean_abs_diff`, `max_diff`, `changed_ratio`, `luma_mean`) against the prior capture and skips redundant PNG output when `if_changed: true`.\n\
-Differentiable IR, Neural Compute & Multiverse: Combine `grad` (exact single-frame or checkpointed multi-frame BPTT reverse-mode AD over `.ent` IR with `stop_grad`), `solve` (Multiverse × Adjoint global-local constraint & inverse-rendering solver), `prove` (compile-time interval/finiteness/equivalence proofs & E-Graph optimization), `universe` (CoW parallel universes & live split-screen Multiverse Stage), and `neural.entpkg` (HashGrid, Vec4/tiled linear layers, LoRA/attention, online GPU Adam, SIREN, and 100K+ tiled 3DGS splatting).\n\
-Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to preserve `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help({ name: \"quickstart\" })`, `help({ name: \"...\" })`, or `catalog` first.";
+Entelechy native MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
+First-Time Quickstart (3 steps): (1) Call `player({})` for an instant 60 FPS desktop stage, `new({ dir?, kind: \"picture\"|\"game\"|\"sound\" })` for a project, or `open({ scene })` for an existing `.esn`/`.entc`. (2) Read `entelechy://quickstart` (or `help({ name: \"quickstart\" })`) and call `catalog({})` to discover built-in `.entpkg` packages (`random`, `ui`, `controls`, `physics`, `neural`, etc.) before writing primitives from scratch. (3) Iterate with atomic `compose` / `publish` + `frame` (native PNG + `visual_diff`) + `param`, then `save` or `export`.\n\
+Core `.ent`/`.esn` Contracts: (1) `let` is immutable; local mutable SSA uses `var x = ...;` (`=`, `+=`, `-=`, `*=`, `/=`; no `let mut`, no global `const`). (2) Bounded loops only (no `for`/`while`): functional `loop n with acc = init [until cond] { next }` or statement `loop n [until cond] { var_updates; }` with `index()` and `break`. (3) Strict `Int`/`Float` (`float(i)`/`int(x)`); vector constructors take all components (`vec3(0.0, 0.0, 0.0)`), scalars broadcast; integer `+`/`-`/`*` trap on overflow—use `add_wrap`/`sub_wrap`/`mul_wrap` for hashes/PRNGs. (4) Declare capabilities in `requires { field.write; ... }`; state feedback uses `<~` (keep `@1` unchanged on `publish` to preserve state); `Image` outputs are sRGB in [0..1]—apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly; audio outputs `Rows<Float>` routed `to sound`. (5) Multi-file interface changes must go through atomic `compose({ documents })` or `publish({ sources })` (failed `compose` returns a staged `draft` id for single-file retry). (6) Never guess syntax or tool fields—call `help({ name })` or `catalog`.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -125,28 +119,138 @@ pub fn protocol_tools() -> Vec<ToolSpec> {
         .map(|op| ToolSpec {
             name: op.name,
             title: op.name,
-            description: compact_tool_description(op.name, op.summary, op.answer),
+            description: compact_tool_description(op.summary),
             input_schema: op.input_schema(),
         })
         .collect()
 }
 
-fn compact_tool_description(name: &str, summary: &str, answer: &str) -> String {
-    const MAX_ANSWER_BYTES: usize = 240;
-    if answer.len() <= MAX_ANSWER_BYTES {
-        return format!("{summary} Returns: {answer}.");
+fn compact_tool_description(text: &str) -> String {
+    const MAX_DESC_BYTES: usize = 180;
+    let first = text
+        .split_once(". ")
+        .map_or(text, |(sentence, _)| sentence)
+        .trim_end_matches('.');
+    if first.len() <= MAX_DESC_BYTES {
+        return format!("{first}.");
     }
-    let mut cut = MAX_ANSWER_BYTES;
-    while cut > 0 && !answer.is_char_boundary(cut) {
+    let mut cut = MAX_DESC_BYTES;
+    while cut > 0 && !first.is_char_boundary(cut) {
         cut -= 1;
     }
-    let prefix = &answer[..cut];
+    let prefix = &first[..cut];
     let trimmed = prefix
         .rfind(", ")
         .or_else(|| prefix.rfind(' '))
         .map_or(prefix, |i| &prefix[..i])
+        .trim_end_matches([',', ';', '(', ' ', '—', '-']);
+    format!("{trimmed}…")
+}
+
+/// Compacts a tool's JSON Schema for MCP `tools/list` wire efficiency while
+/// keeping every top-level property name, type, enum, and required list intact.
+/// Server-side `ops::check` still enforces every nested constraint strictly.
+fn compact_mcp_schema(schema: &mut Json, depth: usize) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if depth >= 2 {
+        obj.remove("description");
+        obj.remove("additionalProperties");
+    } else if depth == 1
+        && let Some(desc) = obj
+            .get("description")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+    {
+        let compact = compact_prop_description(&desc);
+        obj.insert("description".to_owned(), Json::String(compact));
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Json::as_object_mut) {
+        for (key, value) in props.iter_mut() {
+            // Avoid repeating the 12-field `edit` / `document_change` object schema
+            // 2-4 times inside `documents[]` and `branches[]` when the tool already
+            // declares `edits` / `documents` at top level.
+            if depth >= 2 && matches!(key.as_str(), "edits" | "documents") {
+                *value = json!({ "type": "array", "items": { "type": "object" } });
+                continue;
+            }
+            if depth == 0 && is_self_explanatory_context_key(key) {
+                if let Some(prop_obj) = value.as_object_mut() {
+                    prop_obj.remove("description");
+                }
+                compact_mcp_schema(value, depth + 2);
+                continue;
+            }
+            compact_mcp_schema(value, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        compact_mcp_schema(items, depth + 1);
+    }
+    if let Some(addl) = obj.get_mut("additionalProperties")
+        && addl.is_object()
+    {
+        compact_mcp_schema(addl, depth + 1);
+    }
+    if let Some(any_of) = obj.get_mut("anyOf").and_then(Json::as_array_mut) {
+        for item in any_of {
+            compact_mcp_schema(item, depth + 1);
+        }
+    }
+}
+
+fn is_self_explanatory_context_key(key: &str) -> bool {
+    matches!(
+        key,
+        "time"
+            | "rate"
+            | "queued"
+            | "pointer"
+            | "down"
+            | "buttons"
+            | "keys"
+            | "typed"
+            | "wheel"
+            | "window"
+            | "scale"
+            | "pads"
+            | "dt"
+            | "steps"
+            | "settle"
+            | "clock"
+            | "measure"
+            | "until"
+            | "nodes"
+            | "universe"
+    )
+}
+
+fn compact_prop_description(desc: &str) -> String {
+    const MAX_PROP_BYTES: usize = 48;
+    let trimmed = desc.trim();
+    if trimmed.len() <= MAX_PROP_BYTES {
+        return trimmed.to_owned();
+    }
+    let first = trimmed
+        .split_once(". ")
+        .or_else(|| trimmed.split_once("; "))
+        .or_else(|| trimmed.split_once(" ("))
+        .map_or(trimmed, |(head, _)| head);
+    if first.len() <= MAX_PROP_BYTES {
+        return first.to_owned();
+    }
+    let mut cut = MAX_PROP_BYTES;
+    while cut > 0 && !first.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = &first[..cut];
+    let head = prefix
+        .rfind(", ")
+        .or_else(|| prefix.rfind(' '))
+        .map_or(prefix, |i| &prefix[..i])
         .trim_end_matches([',', ';', '(', ' ']);
-    format!("{summary} Returns: {trimmed}… (see `help({{ name: \"{name}\" }})` for all fields).")
+    format!("{head}…")
 }
 
 /// Default built-in workflow prompts for Entelechy creation, debugging, and
@@ -469,13 +573,19 @@ fn handle_single(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
             );
             let tools: Vec<Json> = all
                 .into_iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "title": t.title,
-                        "description": t.description,
-                        "inputSchema": t.input_schema,
-                    })
+                .map(|mut t| {
+                    compact_mcp_schema(&mut t.input_schema, 0);
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("name".into(), Json::String(t.name.to_owned()));
+                    if t.title != t.name {
+                        entry.insert("title".into(), Json::String(t.title.to_owned()));
+                    }
+                    entry.insert(
+                        "description".into(),
+                        Json::String(compact_tool_description(&t.description)),
+                    );
+                    entry.insert("inputSchema".into(), t.input_schema);
+                    Json::Object(entry)
                 })
                 .collect();
             Ok(json!({ "tools": tools }))

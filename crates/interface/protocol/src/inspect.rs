@@ -414,20 +414,29 @@ pub fn catalog_result_json_with_mode(
         .map(|p| {
             let mut obj = serde_json::Map::new();
             obj.insert("name".into(), json!(p.name));
-            obj.insert("id".into(), json!(p.id));
-            if let Some(doc) = &p.doc {
-                obj.insert("doc".into(), json!(doc));
-            }
             obj.insert("use_path".into(), json!(p.use_path));
-            obj.insert("path".into(), json!(p.path.display().to_string()));
+            if let Some(doc) = &p.doc {
+                let shown_doc = if overview_only {
+                    doc.lines().next().unwrap_or(doc).trim()
+                } else {
+                    doc.as_str()
+                };
+                if !shown_doc.is_empty() {
+                    obj.insert("doc".into(), json!(shown_doc));
+                }
+            }
             obj.insert("kernels".into(), json!(p.kernels));
             obj.insert("graphs".into(), json!(p.graphs));
             obj.insert("functions".into(), json!(p.functions));
-            if let Some(hash) = &p.pkg_hash {
-                obj.insert("pkg_hash".into(), json!(hash));
-            }
-            if let Some(fp) = &p.author_fingerprint {
-                obj.insert("author_fingerprint".into(), json!(fp));
+            if !overview_only {
+                obj.insert("id".into(), json!(p.id));
+                obj.insert("path".into(), json!(p.path.display().to_string()));
+                if let Some(hash) = &p.pkg_hash {
+                    obj.insert("pkg_hash".into(), json!(hash));
+                }
+                if let Some(fp) = &p.author_fingerprint {
+                    obj.insert("author_fingerprint".into(), json!(fp));
+                }
             }
             Json::Object(obj)
         })
@@ -441,6 +450,23 @@ pub fn catalog_result_json_with_mode(
                 obj.insert("package".into(), json!(pkg));
             }
             obj.insert("use".into(), json!(e.use_stmt));
+            if e.kind == entelechy_session::catalog::CatalogKind::Fn {
+                let args = e
+                    .inputs
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ret = e.outputs.first().map_or("Void", |p| p.ty.as_str());
+                obj.insert("sig".into(), json!(format!("fn {}({args}) -> {ret}", e.id)));
+                if let Some(doc) = &e.doc {
+                    let first = doc.lines().next().unwrap_or(doc).trim();
+                    if !first.is_empty() {
+                        obj.insert("doc".into(), json!(first));
+                    }
+                }
+                return Json::Object(obj);
+            }
             obj.insert("path".into(), json!(e.path.display().to_string()));
             if let Some(doc) = &e.doc {
                 obj.insert("doc".into(), json!(doc));
