@@ -2528,3 +2528,140 @@ fn pause_seek_projects_time_and_coalesces_reads() {
         Some(FieldVal::Float(t)) if (*t - 3.75).abs() < 1e-5
     ));
 }
+
+#[test]
+fn handle_reflection_port_override_and_snapshot_slot_roundtrip() {
+    let scene_src = r#"
+kernel test.src@1 {
+    requires { field.write; }
+    @handle(point3d)
+    param pos: Vec3 = vec3(1.0, 2.0, 3.0);
+    @handle(radius, at = "pos")
+    @range(0.1, 5.0, 0.05)
+    param rad: Float = 1.25;
+    output result: Rows<Float>;
+    compute { return pos.x + rad; }
+}
+kernel test.view@1 {
+    requires { field.read; field.write; }
+    input src: Rows<Float>;
+    output result: Image;
+    compute {
+        let v = at(src, 0);
+        return vec4(v * 0.1, 0.2, 0.3, 1.0);
+    }
+}
+node s: test.src@1 { pos = vec3(1.0, 2.0, 3.0); rad = 1.25; domain = 1; }
+node v: test.view@1 { src <- s.result; domain = vec2(2, 2); }
+output result <- v.result;
+"#;
+    let warm = Warm::open("cpu", Limits::default()).expect("open cpu warm");
+    let store = make_memory_scene("/refl/scene.esn", scene_src);
+    let mut target = Session::open_in(store, Path::new("/refl/scene.esn"), None, warm.runtime());
+    let _ = target.sync();
+    let ctx = Context {
+        window: [2.0, 2.0],
+        scale: 1.0,
+        ..Default::default()
+    };
+    let r0 = target.evaluate(&ctx).expect("initial eval");
+    let p0 = target
+        .picture(target.picture_of(&r0).unwrap())
+        .unwrap()
+        .pixels()[0][0];
+    assert!(
+        (p0 - 0.225).abs() < 1e-4,
+        "expected (1.0+1.25)*0.1, got {p0}"
+    );
+
+    // 1. `@handle(...)` + `at = "pos"` projects cleanly into `__world__/params.json`.
+    let mut gm = CachedGraphMeta::default();
+    gm.rebuild(&target);
+    let rows = build_params_rows(&target, &gm);
+    let pos_row = rows
+        .iter()
+        .find(|r| matches!(r.get("name"), Some(FieldVal::Str(n)) if n == "pos"))
+        .expect("pos row");
+    let rad_row = rows
+        .iter()
+        .find(|r| matches!(r.get("name"), Some(FieldVal::Str(n)) if n == "rad"))
+        .expect("rad row");
+    let pos_idx = match pos_row.get("index") {
+        Some(FieldVal::Int(i)) => *i,
+        _ => panic!("pos index"),
+    };
+    assert!(matches!(
+        pos_row.get("handle"),
+        Some(FieldVal::Str(h)) if h == "point3d"
+    ));
+    assert!(matches!(
+        rad_row.get("handle"),
+        Some(FieldVal::Str(h)) if h == "radius"
+    ));
+    assert!(matches!(
+        rad_row.get("handle_anchor"),
+        Some(FieldVal::Int(a)) if *a == pos_idx
+    ));
+
+    // 2. Transient `write { override: true, values }` injects into `s.result` without mutating scene!
+    let view = View {
+        window: [2.0, 2.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let rep_ov = execute_protocol_line(
+        &mut target,
+        None,
+        view,
+        None,
+        r#"{"id":1,"op":"write","node":"s","override":true,"values":[8.0]}"#,
+    );
+    assert!(rep_ov.contains(r#""override":true"#), "rep_ov = {rep_ov}");
+    let r1 = target.evaluate(&ctx).expect("overridden eval");
+    let p1 = target
+        .picture(target.picture_of(&r1).unwrap())
+        .unwrap()
+        .pixels()[0][0];
+    assert!((p1 - 0.8).abs() < 1e-4, "expected 8.0*0.1, got {p1}");
+
+    // Clearing the override immediately restores normal DAG evaluation.
+    let rep_clr = execute_protocol_line(
+        &mut target,
+        None,
+        view,
+        None,
+        r#"{"id":2,"op":"write","node":"s","override":false}"#,
+    );
+    assert!(rep_clr.contains(r#""cleared":true"#), "rep_clr = {rep_clr}");
+    let r2 = target.evaluate(&ctx).expect("restored eval");
+    let p2 = target
+        .picture(target.picture_of(&r2).unwrap())
+        .unwrap()
+        .pixels()[0][0];
+    assert!(
+        (p2 - 0.225).abs() < 1e-4,
+        "expected restored 0.225, got {p2}"
+    );
+
+    // 3. Named in-memory snapshot slot roundtrips without disk IO.
+    let rep_snap = execute_protocol_line(
+        &mut target,
+        None,
+        view,
+        None,
+        r#"{"id":3,"op":"snapshot","slot":"edit"}"#,
+    );
+    assert!(
+        rep_snap.contains(r#""slot":"edit""#),
+        "rep_snap = {rep_snap}"
+    );
+    let rep_rest = execute_protocol_line(
+        &mut target,
+        None,
+        view,
+        None,
+        r#"{"id":4,"op":"restore","slot":"edit","laws":"current","structure":"current"}"#,
+    );
+    assert!(rep_rest.contains(r#""ok""#), "rep_rest = {rep_rest}");
+}

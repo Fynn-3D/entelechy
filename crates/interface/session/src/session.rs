@@ -217,14 +217,32 @@ pub struct Session {
     /// Latest JSON reply text held in `= protocol` inputs, avoiding redundant
     /// allocations when unchanged.
     last_protocol_reply: Option<String>,
+    /// Transient non-destructive node-port output overrides (`(node, port) -> Handle`),
+    /// injected via synthetic external bindings without mutating `.esn` source or committed state.
+    port_overrides: BTreeMap<(entelechy_graph::NodeId, String), Handle>,
+    /// Cached overridden graph view keyed by `(base_graph_weak, override_keys)` so
+    /// value-only updates preserve `Arc<Graph>` identity and avoid replanning.
+    override_graph_cache: Option<OverrideGraphCache>,
+    /// Monotonic counter bumped whenever any port override value or set changes.
+    override_epoch: u64,
+    /// In-memory named snapshots keyed by slot name (`snapshot { slot }` / `restore { slot }`).
+    #[cfg(feature = "documents")]
+    snapshot_slots: BTreeMap<String, crate::Snapshot>,
     /// Content-addressed multiverse DAG retaining zero-copy universe snapshots.
     pub(super) multiverse: crate::multiverse::Multiverse,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.clear_port_overrides();
         self.multiverse_clear();
     }
+}
+
+struct OverrideGraphCache {
+    base: std::sync::Weak<Graph>,
+    keys: Vec<(entelechy_graph::NodeId, String)>,
+    graph: Arc<Graph>,
 }
 
 pub(super) enum Backing {
@@ -578,6 +596,11 @@ impl Session {
             eval_frames: 0,
             last_stage_dev: None,
             last_protocol_reply: None,
+            port_overrides: BTreeMap::new(),
+            override_graph_cache: None,
+            override_epoch: 0,
+            #[cfg(feature = "documents")]
+            snapshot_slots: BTreeMap::new(),
             multiverse: crate::multiverse::Multiverse::default(),
         }
     }
@@ -1702,10 +1725,14 @@ impl Session {
             }
             _ => current,
         };
+        let (graph, merged_externals) = self.apply_port_overrides(graph);
+        let handles = merged_externals
+            .as_ref()
+            .unwrap_or_else(|| self.world.backing.handles());
         let evaluated = self.world.evaluator.evaluate(
             &graph,
             &mut self.runtime,
-            self.world.backing.handles(),
+            handles,
             context,
             self.world.backing.params(),
         );
@@ -2437,6 +2464,234 @@ impl Session {
             .map_err(|e| e.to_string())?;
         self.hold_device_input(name, handle);
         Ok(())
+    }
+
+    /// Monotonic counter bumped whenever any transient port override changes.
+    pub fn override_epoch(&self) -> u64 {
+        self.override_epoch
+    }
+
+    /// Installs or updates a transient non-destructive output override for
+    /// `(node, port)` from flat numeric values matching the port's schema and
+    /// domain without modifying scene documents or committed `<~` state.
+    pub fn override_port_values(
+        &mut self,
+        node: &entelechy_graph::NodeId,
+        port: &str,
+        values: &[f32],
+    ) -> Result<usize, String> {
+        let key = (node.clone(), port.to_owned());
+        let (schema, domain) = if let Some(&existing) = self.port_overrides.get(&key) {
+            let host = self.runtime.host();
+            (
+                host.schema(existing).map_err(|e| e.to_string())?.clone(),
+                host.domain(existing).map_err(|e| e.to_string())?,
+            )
+        } else if let Some(cached) = self.cached(node, port) {
+            let host = self.runtime.host();
+            (
+                host.schema(cached).map_err(|e| e.to_string())?.clone(),
+                host.domain(cached).map_err(|e| e.to_string())?,
+            )
+        } else {
+            let graph = self
+                .graph()
+                .ok_or_else(|| "no scene is loaded".to_owned())?;
+            let gnode = graph
+                .nodes
+                .iter()
+                .find(|n| n.id == *node)
+                .ok_or_else(|| format!("unknown node `{node}`"))?;
+            let kv = self
+                .runtime
+                .kernel(&gnode.kernel)
+                .ok_or_else(|| format!("unknown kernel `{}`", gnode.kernel))?;
+            let out_port = kv
+                .manifest()
+                .outputs
+                .iter()
+                .find(|o| o.name == port)
+                .ok_or_else(|| format!("node `{node}` has no output port `{port}`"))?;
+            let schema = out_port.ty.schema.clone();
+            let stride = schema.scalars().len().max(1);
+            if values.is_empty() || !values.len().is_multiple_of(stride) {
+                return Err(format!(
+                    "`{node}.{port}` expects a non-empty multiple of {stride} value(s), got {}",
+                    values.len()
+                ));
+            }
+            let count = (values.len() / stride) as u32;
+            (schema, entelechy_graph::Domain::Rows(count))
+        };
+
+        let scalars = schema.scalars();
+        let expected_vals = domain.count() * scalars.len();
+        if values.len() != expected_vals {
+            return Err(format!(
+                "`{node}.{port}` expects {expected_vals} value(s) ({} x {}), got {}",
+                domain.count(),
+                scalars.len(),
+                values.len()
+            ));
+        }
+
+        let mut words = Vec::with_capacity(domain.count() * schema.value_words());
+        for elem in 0..domain.count() {
+            let base = elem * scalars.len();
+            for (i, scalar) in scalars.iter().enumerate() {
+                let v = values[base + i];
+                match scalar {
+                    entelechy_kernel::Scalar::Float => words.push(v.to_bits()),
+                    entelechy_kernel::Scalar::Int => words.push((v as i32) as u32),
+                    entelechy_kernel::Scalar::Bool => words.push(u32::from(v != 0.0)),
+                    entelechy_kernel::Scalar::Double => {
+                        let bits = f64::from(v).to_bits();
+                        words.push(bits as u32);
+                        words.push((bits >> 32) as u32);
+                    }
+                    entelechy_kernel::Scalar::Long => {
+                        let bits = (v as i64) as u64;
+                        words.push(bits as u32);
+                        words.push((bits >> 32) as u32);
+                    }
+                }
+            }
+        }
+
+        let word_count = words.len();
+        let data = entelechy_kernel::FieldData::from_values(schema, domain, &words)
+            .map_err(|e| e.to_string())?;
+        let _ = self.world.evaluator.confirm(&mut self.runtime);
+        let handle = self
+            .runtime
+            .host_mut()
+            .adopt(data)
+            .map_err(|e| e.to_string())?;
+        let is_new_key = !self.port_overrides.contains_key(&key);
+        if let Some(old) = self.port_overrides.insert(key, handle)
+            && old != handle
+        {
+            let _ = self.runtime.host_mut().release(old);
+        }
+        if is_new_key {
+            self.override_graph_cache = None;
+        }
+        self.override_epoch = self.override_epoch.wrapping_add(1);
+        Ok(word_count)
+    }
+
+    /// Removes a transient port override for `(node, port)`, restoring the
+    /// node's normal DAG evaluation on the next frame.
+    pub fn clear_port_override(&mut self, node: &entelechy_graph::NodeId, port: &str) -> bool {
+        let key = (node.clone(), port.to_owned());
+        let Some(old) = self.port_overrides.remove(&key) else {
+            return false;
+        };
+        let _ = self.world.evaluator.confirm(&mut self.runtime);
+        let _ = self.runtime.host_mut().release(old);
+        self.override_graph_cache = None;
+        self.override_epoch = self.override_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Removes all active transient port overrides.
+    pub fn clear_port_overrides(&mut self) -> bool {
+        if self.port_overrides.is_empty() {
+            return false;
+        }
+        let _ = self.world.evaluator.confirm(&mut self.runtime);
+        let removed = std::mem::take(&mut self.port_overrides);
+        let host = self.runtime.host_mut();
+        for (_, h) in removed {
+            let _ = host.release(h);
+        }
+        self.override_graph_cache = None;
+        self.override_epoch = self.override_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Applies any active transient port overrides onto `graph` via synthetic
+    /// external bindings, reusing the cached `Arc<Graph>` across value-only
+    /// updates so the evaluator never replans or recompiles pipelines.
+    pub(super) fn apply_port_overrides(
+        &mut self,
+        graph: Arc<Graph>,
+    ) -> (Arc<Graph>, Option<BTreeMap<String, Handle>>) {
+        if self.port_overrides.is_empty() {
+            return (graph, None);
+        }
+        let keys: Vec<(entelechy_graph::NodeId, String)> =
+            self.port_overrides.keys().cloned().collect();
+        let overridden_graph = match &self.override_graph_cache {
+            Some(cached)
+                if cached
+                    .base
+                    .upgrade()
+                    .is_some_and(|w| Arc::ptr_eq(&w, &graph))
+                    && cached.keys == keys =>
+            {
+                Arc::clone(&cached.graph)
+            }
+            _ => {
+                let mut g = (*graph).clone();
+                for (n, p) in &keys {
+                    let ext = format!("__override__::{n}::{p}");
+                    if !g.externals.contains(&ext) {
+                        g.externals.push(ext.clone());
+                    }
+                    for gnode in &mut g.nodes {
+                        for binding in gnode.inputs.values_mut() {
+                            if let entelechy_graph::Binding::Now(entelechy_graph::Source::Node {
+                                node,
+                                port,
+                            }) = binding
+                                && node == n
+                                && port == p
+                            {
+                                *binding = entelechy_graph::Binding::Now(
+                                    entelechy_graph::Source::External(ext.clone()),
+                                );
+                            }
+                        }
+                    }
+                    for (_, out_src) in &mut g.outputs {
+                        if let entelechy_graph::Source::Node { node, port } = out_src
+                            && node == n
+                            && port == p
+                        {
+                            *out_src = entelechy_graph::Source::External(ext.clone());
+                        }
+                    }
+                }
+                let built = Arc::new(g);
+                self.override_graph_cache = Some(OverrideGraphCache {
+                    base: Arc::downgrade(&graph),
+                    keys,
+                    graph: Arc::clone(&built),
+                });
+                built
+            }
+        };
+        let mut merged = self.world.backing.handles().clone();
+        for ((n, p), &h) in &self.port_overrides {
+            merged.insert(format!("__override__::{n}::{p}"), h);
+        }
+        (overridden_graph, Some(merged))
+    }
+
+    /// Stores a snapshot in memory under `slot` for zero-IO Play/Edit rollback.
+    #[cfg(feature = "documents")]
+    pub fn save_snapshot_slot(&mut self, slot: String) -> Result<(u64, u64), String> {
+        let snap = self.snapshot()?;
+        let pos = (snap.revision, snap.frame);
+        self.snapshot_slots.insert(slot, snap);
+        Ok(pos)
+    }
+
+    /// Clones a previously saved in-memory snapshot slot.
+    #[cfg(feature = "documents")]
+    pub fn snapshot_slot(&self, slot: &str) -> Option<crate::Snapshot> {
+        self.snapshot_slots.get(slot).cloned()
     }
 
     /// Adopts a native [`entelechy_kernel::Image`] directly into external input

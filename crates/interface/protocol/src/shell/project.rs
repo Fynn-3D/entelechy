@@ -148,7 +148,9 @@ impl WorldTable {
                 .float("min", 0.0)
                 .float("max", 0.0)
                 .float("step", 0.0)
-                .bool("overridden", false),
+                .bool("overridden", false)
+                .str("handle", "")
+                .int("handle_anchor", -1),
             Self::Nodes => Row::new()
                 .int("index", -1)
                 .bool("valid", false)
@@ -317,6 +319,8 @@ fn pack_param_row(
     default_value: f32,
     bounds: (f32, f32, f32),
     overridden: bool,
+    handle: String,
+    handle_anchor: i32,
 ) -> Row {
     Row::new()
         .int("index", index)
@@ -336,6 +340,8 @@ fn pack_param_row(
         .float("max", bounds.1)
         .float("step", bounds.2)
         .bool("overridden", overridden)
+        .str("handle", handle)
+        .int("handle_anchor", handle_anchor)
 }
 
 /// Projects all scene-level parameters (`node = -1`, rows `0..param_count`)
@@ -409,6 +415,8 @@ pub(super) fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) 
             def_val,
             bounds,
             overridden,
+            String::new(),
+            -1,
         ));
     }
 
@@ -425,6 +433,9 @@ pub(super) fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) 
             continue;
         };
         let ui = graph_meta.ui(&node.kernel).unwrap_or(&empty_ui);
+        let node_start_row = rows.len();
+        let mut node_param_indices: HashMap<&str, i32> = HashMap::new();
+        let mut pending_anchors: Vec<(usize, String)> = Vec::new();
         for decl in &kv.manifest().params {
             let (current, sp_idx) = match node.params.get(&decl.name) {
                 Some(ParamValue::Literal(v)) => (v.clone(), -1),
@@ -447,11 +458,19 @@ pub(super) fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) 
             let mut hi: Option<f32> = None;
             let mut step: Option<f32> = None;
             let mut widget: i32 = 0;
+            let mut handle = String::new();
             if let Some(pm) = ui.params.get(&decl.name) {
                 apply_param_ui_meta(pm, &mut lo, &mut hi, &mut step, &mut widget);
+                if let Some(h) = &pm.handle {
+                    handle = h.clone();
+                }
+                if let Some(anchor) = &pm.handle_anchor {
+                    pending_anchors.push((rows.len(), anchor.clone()));
+                }
             }
             let bounds = finalize_declared_bounds(kind, lo, hi, step);
             let idx = rows.len() as i32;
+            node_param_indices.insert(decl.name.as_str(), idx);
             rows.push(pack_param_row(
                 idx,
                 node_idx as i32,
@@ -464,7 +483,17 @@ pub(super) fn build_params_rows(target: &Session, graph_meta: &CachedGraphMeta) 
                 def_val,
                 bounds,
                 false,
+                handle,
+                -1,
             ));
+        }
+        // Resolve `@handle(..., at = "<sibling_param>")` to exact `params` row index on this node.
+        for (row_pos, anchor_name) in pending_anchors {
+            if row_pos >= node_start_row
+                && let Some(&anchor_idx) = node_param_indices.get(anchor_name.as_str())
+            {
+                rows[row_pos].set_int("handle_anchor", anchor_idx);
+            }
         }
     }
 

@@ -212,8 +212,13 @@ pub struct KernelUiMeta {
 /// `@color`, `@range(...)`, `@ui(...)`, `@group(...)`, and `enum` types).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParamUiMeta {
-    /// Explicit widget hint (`"icons"`, `"pills"`, `"color"`, `"slider"`, ...).
+    /// Optional widget hint (`"icons"`, `"pills"`, `"color"`, `"slider"`, ...).
     pub widget: Option<String>,
+    /// Optional viewport interaction handle hint declared by `@handle(...)`
+    /// (e.g. `"point3d"`, `"radius"`, `"height"`, `"scale"`, `"dir3d"`, `"point2d"`).
+    pub handle: Option<String>,
+    /// Optional sibling anchor parameter name declared by `@handle(..., at = "...")`.
+    pub handle_anchor: Option<String>,
     /// Optional semantic icon name (`@param(icon = "...")`).
     pub icon: Option<String>,
     /// Optional parameter group label (`@param(group = "...")` or `@group("...")`).

@@ -71,6 +71,14 @@ impl Row {
         self
     }
 
+    pub(crate) fn set_int(&mut self, name: &'static str, v: i32) {
+        if let Some((_, val)) = self.fields.iter_mut().find(|(k, _)| *k == name) {
+            *val = FieldVal::Int(v);
+        } else {
+            self.fields.push((name, FieldVal::Int(v)));
+        }
+    }
+
     pub(crate) fn float(mut self, name: &'static str, v: f32) -> Self {
         self.fields
             .push((name, FieldVal::Float(if v.is_finite() { v } else { 0.0 })));

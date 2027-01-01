@@ -473,10 +473,10 @@ pub struct Play {
     /// Set by [`Self::step`] so a paused scene evaluates exactly one stepped
     /// frame before freezing again.
     step_pending: bool,
-    /// Signature `(revision, params_digest, window_bits, scale_bits)` of the
-    /// latest evaluated frame so paused scenes stay truly frozen until stepped,
-    /// mutated, or resized.
-    last_eval_sig: Option<(u64, u64, [u32; 2], u32)>,
+    /// Signature `(revision, params_digest, override_epoch, clock_bits, window_bits, scale_bits)`
+    /// of the latest evaluated frame so paused scenes stay truly frozen at 0 Hz
+    /// until stepped, sought, overridden, mutated, or resized.
+    last_eval_sig: Option<(u64, u64, u64, u64, [u32; 2], u32)>,
     /// Base scene picture produced by the latest evaluated frame (before any
     /// `F6` / Studio preview-node override).
     last_eval_picture: Option<Handle>,
@@ -1332,6 +1332,8 @@ impl Play {
         let eval_sig = (
             scene_rev,
             params_digest(session.params()),
+            session.override_epoch(),
+            self.time().to_bits(),
             [view.window[0].to_bits(), view.window[1].to_bits()],
             view.scale.to_bits(),
         );

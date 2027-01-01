@@ -975,43 +975,61 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "write",
-            "Replaces a node's committed state.",
+            "Replaces a node's committed state, or sets/clears a transient non-destructive output override.",
             vec![
                 needs("node", Ty::Str, "the node"),
+                may("port", Ty::Str, "its port; `result` when not given"),
                 may(
-                    "port",
-                    Ty::Str,
-                    "its port, read by a `<~` binding; `result` when not given",
-                ),
-                needs(
                     "data",
                     Ty::Str,
-                    "base64 words, or a `field` file with `format`",
+                    "base64 words, or a `field` file with `format` (for committed state)",
                 ),
                 may(
                     "format",
                     Ty::Words(&["words", "field"]),
                     "how `data` is written; words when not given",
                 ),
+                may(
+                    "override",
+                    Ty::Bool,
+                    "true to set a transient port override from `values`; false to clear it",
+                ),
+                may(
+                    "values",
+                    Ty::List(Box::new(Ty::Num)),
+                    "flat numeric values for `override: true`, matching the port's schema and extent",
+                ),
             ],
-            "the state replaced",
+            "the state replaced or transient override updated",
         ),
         op(
             "snapshot",
             "The whole world: its Kernels, its scene and local documents, and every committed state.",
-            vec![may(
-                "to",
-                Ty::Str,
-                "a file to write it to, where `--allow file.write` allows",
-            )],
-            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file written",
+            vec![
+                may(
+                    "to",
+                    Ty::Str,
+                    "a file to write it to, where `--allow file.write` allows",
+                ),
+                may(
+                    "slot",
+                    Ty::Str,
+                    "an in-memory slot name to keep the snapshot in without disk IO",
+                ),
+            ],
+            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file/slot written",
         ),
         op(
             "restore",
             "Puts a snapshot's world back, after a trial frame that commits nothing: the state is the snapshot's, which the next frame reads; until then `read` shows the trial frame's outputs.",
             with_context(vec![
-                may("snapshot", Ty::Object, "as `snapshot` gave it; or `from`"),
+                may(
+                    "snapshot",
+                    Ty::Object,
+                    "as `snapshot` gave it; or `from` / `slot`",
+                ),
                 may("from", Ty::Str, "a file `snapshot` wrote"),
+                may("slot", Ty::Str, "an in-memory slot `snapshot` saved"),
                 needs(
                     "laws",
                     Ty::Words(&["current", "snapshot"]),

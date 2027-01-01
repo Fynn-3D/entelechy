@@ -198,13 +198,17 @@ impl Session {
             .shared_graph()
             .cloned()
             .ok_or_else(no_scene)?;
+        let (graph, merged_externals) = self.apply_port_overrides(graph);
+        let handles = merged_externals
+            .as_ref()
+            .unwrap_or_else(|| self.world.backing.handles());
         let report = self
             .world
             .evaluator
             .evaluate_for(
                 &graph,
                 &mut self.runtime,
-                self.world.backing.handles(),
+                handles,
                 context,
                 self.world.backing.params(),
                 demand,
@@ -1002,6 +1006,20 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
                         pmeta.group = Some(g);
                     }
                 }
+                "handle" | "gizmo" => {
+                    for arg in &ann.args {
+                        match arg.key.as_ref().map(|k| k.value.as_str()) {
+                            Some("kind") | Some("type") => pmeta.handle = ann_str(&arg.value),
+                            Some("at") | Some("origin") | Some("anchor") => {
+                                pmeta.handle_anchor = ann_str(&arg.value);
+                            }
+                            None if pmeta.handle.is_none() => {
+                                pmeta.handle = ann_str(&arg.value);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 "param" | "ui" | "tool" => {
                     for arg in &ann.args {
                         match arg.key.as_ref().map(|k| k.value.as_str()) {
@@ -1030,6 +1048,8 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
             }
         }
         let has_any = pmeta.widget.is_some()
+            || pmeta.handle.is_some()
+            || pmeta.handle_anchor.is_some()
             || pmeta.icon.is_some()
             || pmeta.group.is_some()
             || pmeta.min.is_some()

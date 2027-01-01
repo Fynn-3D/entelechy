@@ -487,7 +487,7 @@ impl ShellBridge {
                 "param" => crate::parse_request(request)
                     .ok()
                     .and_then(|(_, req)| req.get("name").and_then(Json::as_str).map(str::to_owned)),
-                "read" => crate::parse_request(request).ok().and_then(|(_, req)| {
+                "read" | "write" => crate::parse_request(request).ok().and_then(|(_, req)| {
                     req.get("node")
                         .or_else(|| req.get("output"))
                         .or_else(|| req.get("input"))
@@ -681,17 +681,23 @@ impl ShellBridge {
                     self.last_cmd = Some(joined);
                     let mut last_reply = String::new();
                     for line in &lines {
-                        let op_name = crate::parse_request(line)
-                            .ok()
+                        let parsed_req = crate::parse_request(line).ok();
+                        let op_name = parsed_req
+                            .as_ref()
                             .and_then(|(_, req)| {
                                 req.get("op").and_then(Json::as_str).map(str::to_owned)
                             })
                             .unwrap_or_else(|| "raw".to_owned());
                         let is_read_only = op_name == "read";
-                        if !is_read_only {
+                        let is_port_override = op_name == "write"
+                            && parsed_req
+                                .as_ref()
+                                .and_then(|(_, req)| req.get("override"))
+                                .is_some();
+                        if !is_read_only && !is_port_override {
                             any_write = true;
                         }
-                        if op_name != "param" && !is_read_only {
+                        if op_name != "param" && !is_read_only && !is_port_override {
                             fast_param_only = false;
                         }
                         let t0 = clock::now();
