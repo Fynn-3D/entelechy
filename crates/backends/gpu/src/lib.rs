@@ -822,8 +822,7 @@ impl WgpuBackend {
             make_sampler("entelechy aniso clamp", wgpu::AddressMode::ClampToEdge, 16);
         let sampler_aniso_repeat =
             make_sampler("entelechy aniso repeat", wgpu::AddressMode::Repeat, 16);
-        static NEXT_DEVICE_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
+        static NEXT_DEVICE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
             device_id: NEXT_DEVICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             wait,

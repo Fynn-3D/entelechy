@@ -445,64 +445,63 @@ pub fn prove_equivalent(a: &Validated, b: &Validated, limits: SaturateLimits) ->
         Vec::new()
     };
 
-    let merge_pairs: Vec<(Id, Id)> =
-        if let (Some(fa), Some(fb)) = (&ma.merge, &mb.merge) {
-            if fa.args.len() != fb.args.len() {
-                return EquivalenceResult {
-                    verdict: ProofVerdict::Disproved {
-                        reason: format!(
-                            "merge arg counts differ: {} vs {}",
-                            fa.args.len(),
-                            fb.args.len()
-                        ),
-                    },
-                    alpha_identical: false,
-                    per_output: Vec::new(),
-                };
-            }
-            let sym_args: Vec<Id> = fa
-                .args
-                .iter()
-                .enumerate()
-                .map(|(i, &ty)| eg.add(ty, ENode::Arg(i as u32)))
-                .collect();
-            let la = lift_function_with_opaques(
-                &mut eg,
-                fa,
-                &ma.structs,
-                &ma.functions,
-                &ma.manifest.inputs,
-                Some(&sym_args),
-                next_opaque,
-                Some(&mut shared_opaques),
-            );
-            let lb = lift_function_with_opaques(
-                &mut eg,
-                fb,
-                &mb.structs,
-                &mb.functions,
-                &mb.manifest.inputs,
-                Some(&sym_args),
-                la.next_opaque,
-                Some(&mut shared_opaques),
-            );
-            if la.results.len() != lb.results.len() {
-                return EquivalenceResult {
-                    verdict: ProofVerdict::Disproved {
-                        reason: format!(
-                            "merge result counts differ: {} vs {}",
-                            la.results.len(),
-                            lb.results.len()
-                        ),
-                    },
-                    alpha_identical: false,
-                    per_output: Vec::new(),
-                };
-            }
-            la.results.into_iter().zip(lb.results).collect()
-        } else {
-            Vec::new()
-        };
+    let merge_pairs: Vec<(Id, Id)> = if let (Some(fa), Some(fb)) = (&ma.merge, &mb.merge) {
+        if fa.args.len() != fb.args.len() {
+            return EquivalenceResult {
+                verdict: ProofVerdict::Disproved {
+                    reason: format!(
+                        "merge arg counts differ: {} vs {}",
+                        fa.args.len(),
+                        fb.args.len()
+                    ),
+                },
+                alpha_identical: false,
+                per_output: Vec::new(),
+            };
+        }
+        let sym_args: Vec<Id> = fa
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| eg.add(ty, ENode::Arg(i as u32)))
+            .collect();
+        let la = lift_function_with_opaques(
+            &mut eg,
+            fa,
+            &ma.structs,
+            &ma.functions,
+            &ma.manifest.inputs,
+            Some(&sym_args),
+            next_opaque,
+            Some(&mut shared_opaques),
+        );
+        let lb = lift_function_with_opaques(
+            &mut eg,
+            fb,
+            &mb.structs,
+            &mb.functions,
+            &mb.manifest.inputs,
+            Some(&sym_args),
+            la.next_opaque,
+            Some(&mut shared_opaques),
+        );
+        if la.results.len() != lb.results.len() {
+            return EquivalenceResult {
+                verdict: ProofVerdict::Disproved {
+                    reason: format!(
+                        "merge result counts differ: {} vs {}",
+                        la.results.len(),
+                        lb.results.len()
+                    ),
+                },
+                alpha_identical: false,
+                per_output: Vec::new(),
+            };
+        }
+        la.results.into_iter().zip(lb.results).collect()
+    } else {
+        Vec::new()
+    };
 
     let report = saturate_until(&mut eg, RewriteMode::Algebraic, limits, |g| {
         lifted_a

@@ -4310,7 +4310,8 @@ fn prover_soundness_additive_init_merge_f16_pow_and_contracts_fixed_point() {
                     ty: PortType {
                         element: Type::Float,
                         shape: Shape::Rows,
-                        schema: Schema::encoded(vec![Scalar::Float], vec![Encoding::Unorm8]).unwrap(),
+                        schema: Schema::encoded(vec![Scalar::Float], vec![Encoding::Unorm8])
+                            .unwrap(),
                     },
                 }],
                 params: vec![],
@@ -4556,4 +4557,3 @@ fn prover_soundness_additive_init_merge_f16_pow_and_contracts_fixed_point() {
         "x > 0.0 must NOT prove result >= 1e-13 via fabricated epsilon"
     );
 }
-

@@ -1206,10 +1206,7 @@ output result <- g.result;
 
 #[test]
 fn restricted_session_blocks_universe_spawn_traversal_and_verify_bypass() {
-    let root = std::env::temp_dir().join(format!(
-        "entelechy-protocol-sec-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("entelechy-protocol-sec-{}", std::process::id()));
     let scene_dir = root.join("scene");
     let secret_dir = root.join("secret");
     let _ = std::fs::remove_dir_all(&root);
@@ -1243,7 +1240,10 @@ output result <- paint.result;\n";
             "documents": [{ "path": secret_dir.join("pwn.ent").display().to_string(), "text": "//" }],
         }),
     );
-    assert!(abs_err.is_err(), "absolute doc path in spawn must be refused");
+    assert!(
+        abs_err.is_err(),
+        "absolute doc path in spawn must be refused"
+    );
 
     let dotdot_err = handle(
         &mut session,
@@ -1254,7 +1254,10 @@ output result <- paint.result;\n";
             "documents": [{ "path": "../secret/pwn.ent", "text": "//" }],
         }),
     );
-    assert!(dotdot_err.is_err(), "`..` doc path in spawn must be refused");
+    assert!(
+        dotdot_err.is_err(),
+        "`..` doc path in spawn must be refused"
+    );
 
     // 2. `universe spawn` with an ungranted external `dir` must be refused.
     let dir_err = handle(
@@ -1273,14 +1276,19 @@ output result <- paint.result;\n";
         &mut session,
         &json!({ "op": "verify", "target": secret_path.display().to_string() }),
     );
-    assert!(local_verify.is_err(), "ungranted local path in verify must be refused");
+    assert!(
+        local_verify.is_err(),
+        "ungranted local path in verify must be refused"
+    );
 
     let ssrf_verify = handle(
         &mut session,
         &json!({ "op": "verify", "target": "http://127.0.0.1:1/secret.entc" }),
     );
-    assert!(ssrf_verify.is_err(), "remote HTTP URL in restricted verify must be refused");
+    assert!(
+        ssrf_verify.is_err(),
+        "remote HTTP URL in restricted verify must be refused"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
-

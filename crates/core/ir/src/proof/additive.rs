@@ -446,8 +446,7 @@ fn build_additive_tree(
                         }
                     }
                     Type::Long => {
-                        if strict_wrapping
-                            && (raw.lo < i64::MIN as f64 || raw.hi > i64::MAX as f64)
+                        if strict_wrapping && (raw.lo < i64::MIN as f64 || raw.hi > i64::MAX as f64)
                         {
                             Interval::i64_range()
                         } else {

@@ -1827,8 +1827,20 @@ fn soft_lod_in{index}(c: vec2<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
                 }
             }
             for (needed, name, samp, repeat_lit, is_rep) in [
-                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false", false),
-                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true", true),
+                (
+                    need_clamp_grad,
+                    "grad_clamp",
+                    "samp_aniso_clamp",
+                    "false",
+                    false,
+                ),
+                (
+                    need_repeat_grad,
+                    "grad_repeat",
+                    "samp_aniso_repeat",
+                    "true",
+                    true,
+                ),
             ] {
                 if !needed {
                     continue;
@@ -1961,8 +1973,20 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
                 }
             }
             for (needed, name, samp, repeat_lit, is_rep) in [
-                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false", false),
-                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true", true),
+                (
+                    need_clamp_grad,
+                    "grad_clamp",
+                    "samp_aniso_clamp",
+                    "false",
+                    false,
+                ),
+                (
+                    need_repeat_grad,
+                    "grad_repeat",
+                    "samp_aniso_repeat",
+                    "true",
+                    true,
+                ),
             ] {
                 if !needed {
                     continue;

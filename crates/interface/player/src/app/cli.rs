@@ -488,9 +488,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             .to_str()
             .is_some_and(entelechy_session::capsule::transport::WorldUri::is_capsule_target)
             || given.is_dir()
-            || given.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("replay") || e.eq_ignore_ascii_case("ent")
-            }))
+            || given
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("replay") || e.eq_ignore_ascii_case("ent")))
     {
         let resolved = given
             .to_str()

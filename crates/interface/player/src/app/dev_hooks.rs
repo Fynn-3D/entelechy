@@ -420,8 +420,8 @@ impl WindowHooks for DevHooks {
                 let cur_seq = runner.play.attention().seq();
                 let since = req.get("since").and_then(Json::as_u64).unwrap_or(cur_seq);
                 let since_visual = req.get("since_visual").and_then(Json::as_u64);
-                let already_ready = cur_seq > since
-                    || since_visual.is_some_and(|v| runner.play.visual_seq() > v);
+                let already_ready =
+                    cur_seq > since || since_visual.is_some_and(|v| runner.play.visual_seq() > v);
                 if !already_ready {
                     let cap_ms = watch_ms.min(30_000);
                     runner.hooks.pending_watches.push(PendingAttentionWatch {

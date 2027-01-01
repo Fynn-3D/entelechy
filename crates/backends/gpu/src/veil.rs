@@ -491,42 +491,41 @@ pub(crate) fn veil(
 
     // Resolve optional `sprite` texture through the cached 2D hardware texture mirror
     // (zero-copy for compressed BC textures and cached across frames for Word/F16/Unorm8).
-    let (sprite_view, sprite_extent, mut mirror_plan, sprite_src_buf) =
-        if let Some(sprite_h) = inp.sprite {
-            let spr_size = scope.size(sprite_h)?;
-            if drawing && spr_size.width() > 0 && spr_size.height() > 0 {
-                if let Some(ct_view) = gpu.upload_compressed(scope, sprite_h)? {
-                    (Some(ct_view), spr_size, None, None)
-                } else {
-                    let src_buf = gpu.bind_input(scope, sprite_h)?;
-                    let spr_schema = scope.schema(sprite_h)?;
-                    let spr_port = Port {
-                        name: "sprite".into(),
-                        ty: PortType {
-                            element: Type::Vec4,
-                            shape: Shape::Grid,
-                            schema: spr_schema,
-                        },
-                    };
-                    let image = scope
-                        .resident(sprite_h)?
-                        .and_then(|dev| gpu.resident_image(dev))
-                        .ok_or_else(|| {
-                            ExecutionError::Device(
-                                "veil sprite not resident on this GPU device".into(),
-                            )
-                        })?;
-                    let (view, plan) = gpu.plan_texture_mirror(
-                        image, sprite_h, &spr_port, spr_size, 0, false, false, None,
-                    )?;
-                    (Some(view), spr_size, plan, Some(src_buf))
-                }
+    let (sprite_view, sprite_extent, mut mirror_plan, sprite_src_buf) = if let Some(sprite_h) =
+        inp.sprite
+    {
+        let spr_size = scope.size(sprite_h)?;
+        if drawing && spr_size.width() > 0 && spr_size.height() > 0 {
+            if let Some(ct_view) = gpu.upload_compressed(scope, sprite_h)? {
+                (Some(ct_view), spr_size, None, None)
             } else {
-                (None, spr_size, None, None)
+                let src_buf = gpu.bind_input(scope, sprite_h)?;
+                let spr_schema = scope.schema(sprite_h)?;
+                let spr_port = Port {
+                    name: "sprite".into(),
+                    ty: PortType {
+                        element: Type::Vec4,
+                        shape: Shape::Grid,
+                        schema: spr_schema,
+                    },
+                };
+                let image = scope
+                    .resident(sprite_h)?
+                    .and_then(|dev| gpu.resident_image(dev))
+                    .ok_or_else(|| {
+                        ExecutionError::Device("veil sprite not resident on this GPU device".into())
+                    })?;
+                let (view, plan) = gpu.plan_texture_mirror(
+                    image, sprite_h, &spr_port, spr_size, 0, false, false, None,
+                )?;
+                (Some(view), spr_size, plan, Some(src_buf))
             }
         } else {
-            (None, Domain::Grid(1, 1), None, None)
-        };
+            (None, spr_size, None, None)
+        }
+    } else {
+        (None, Domain::Grid(1, 1), None, None)
+    };
 
     let pixels = u64::from(width) * u64::from(height);
     let est_ops = u64::from(triangle_count)

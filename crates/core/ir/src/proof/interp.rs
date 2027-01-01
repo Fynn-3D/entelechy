@@ -2180,7 +2180,9 @@ impl<'a> IntervalInterp<'a> {
                     Interval::top()
                 });
                 if domain_fault {
-                    self.record_domain_fault(format!("{id}: pow base/exponent domain may yield NaN or Inf"));
+                    self.record_domain_fault(format!(
+                        "{id}: pow base/exponent domain may yield NaN or Inf"
+                    ));
                 }
                 out
             }
@@ -2821,7 +2823,11 @@ fn refine_for_condition(
             };
             let both_int = is_integer_value(lhs, types) && is_integer_value(rhs, types);
             let step = if both_int { 1.0 } else { 0.0 };
-            let update_scalar = |prev: AbsScalar, iv: Interval, force_nonzero: bool, min_abs_floor: f64| -> AbsVal {
+            let update_scalar = |prev: AbsScalar,
+                                 iv: Interval,
+                                 force_nonzero: bool,
+                                 min_abs_floor: f64|
+             -> AbsVal {
                 let mut next = AbsScalar::from_interval(iv);
                 if prev.nonzero || force_nonzero {
                     next.nonzero = true;
@@ -2838,11 +2844,21 @@ fn refine_for_condition(
                     let r_nz = li.eff_hi() <= 0.0;
                     env.insert(
                         lhs,
-                        update_scalar(ls, new_l, l_nz, if ri.eff_lo() > 0.0 { ri.eff_lo() } else { 0.0 }),
+                        update_scalar(
+                            ls,
+                            new_l,
+                            l_nz,
+                            if ri.eff_lo() > 0.0 { ri.eff_lo() } else { 0.0 },
+                        ),
                     );
                     env.insert(
                         rhs,
-                        update_scalar(rs, new_r, r_nz, if li.eff_hi() < 0.0 { -li.eff_hi() } else { 0.0 }),
+                        update_scalar(
+                            rs,
+                            new_r,
+                            r_nz,
+                            if li.eff_hi() < 0.0 { -li.eff_hi() } else { 0.0 },
+                        ),
                     );
                     refine_abs_operand(lhs, BinaryOp::Greater, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Less, li, ops, env);
@@ -2863,11 +2879,21 @@ fn refine_for_condition(
                     let r_nz = li.eff_lo() >= 0.0;
                     env.insert(
                         lhs,
-                        update_scalar(ls, new_l, l_nz, if ri.eff_hi() < 0.0 { -ri.eff_hi() } else { 0.0 }),
+                        update_scalar(
+                            ls,
+                            new_l,
+                            l_nz,
+                            if ri.eff_hi() < 0.0 { -ri.eff_hi() } else { 0.0 },
+                        ),
                     );
                     env.insert(
                         rhs,
-                        update_scalar(rs, new_r, r_nz, if li.eff_lo() > 0.0 { li.eff_lo() } else { 0.0 }),
+                        update_scalar(
+                            rs,
+                            new_r,
+                            r_nz,
+                            if li.eff_lo() > 0.0 { li.eff_lo() } else { 0.0 },
+                        ),
                     );
                     refine_abs_operand(lhs, BinaryOp::Less, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Greater, li, ops, env);
