@@ -1001,7 +1001,7 @@ fn emit_linear(out: &mut String, module: &Module, index: usize, port: &entelechy
     float t = mix(c - 0.5, -1.0, is_nan(c));
     uint lower = min(uint(max(floor(t), 0.0)), w - 1u);
     uint upper = min(lower + 1u, w - 1u);
-    float f = mix(clamp(t - floor(t), 0.0, 1.0), 0.0, t < 0.0);
+    float f = mix(clamp(t - floor(t), 0.0, 1.0), 0.0, t < 0.0 || lower == (w - 1u));
     return {};
 }}",
                 mix(load("lower", "0u", "0u"), load("upper", "0u", "0u"), "f")
@@ -1014,9 +1014,11 @@ fn emit_linear(out: &mut String, module: &Module, index: usize, port: &entelechy
     uint w = u_ctx[{slot}].x;
     uint h = u_ctx[{slot}].y;
     vec2 t = mix(c - vec2(0.5, 0.5), vec2(-1.0, -1.0), is_nan2(c));
-    uvec2 lower = min(uvec2(max(floor(t), vec2(0.0, 0.0))), uvec2(w - 1u, h - 1u));
-    uvec2 upper = min(lower + uvec2(1u, 1u), uvec2(w - 1u, h - 1u));
-    vec2 f = mix(clamp(t - floor(t), vec2(0.0, 0.0), vec2(1.0, 1.0)), vec2(0.0, 0.0), lessThan(t, vec2(0.0, 0.0)));
+    uvec2 last = uvec2(w - 1u, h - 1u);
+    uvec2 lower = min(uvec2(max(floor(t), vec2(0.0, 0.0))), last);
+    uvec2 upper = min(lower + uvec2(1u, 1u), last);
+    bvec2 edge = bvec2(t.x < 0.0 || lower.x == last.x, t.y < 0.0 || lower.y == last.y);
+    vec2 f = mix(clamp(t - floor(t), vec2(0.0, 0.0), vec2(1.0, 1.0)), vec2(0.0, 0.0), edge);
     uint x0 = lower.x; uint x1 = upper.x; uint y0 = lower.y; uint y1 = upper.y;
     {ty} top = {};
     {ty} bottom = {};
@@ -1035,9 +1037,11 @@ fn emit_linear(out: &mut String, module: &Module, index: usize, port: &entelechy
     uint h = u_ctx[{slot}].y;
     uint d = u_ctx[{slot}].z;
     vec3 t = mix(c - vec3(0.5, 0.5, 0.5), vec3(-1.0, -1.0, -1.0), is_nan3(c));
-    uvec3 lower = min(uvec3(max(floor(t), vec3(0.0, 0.0, 0.0))), uvec3(w - 1u, h - 1u, d - 1u));
-    uvec3 upper = min(lower + uvec3(1u, 1u, 1u), uvec3(w - 1u, h - 1u, d - 1u));
-    vec3 f = mix(clamp(t - floor(t), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(0.0, 0.0, 0.0), lessThan(t, vec3(0.0, 0.0, 0.0)));
+    uvec3 last = uvec3(w - 1u, h - 1u, d - 1u);
+    uvec3 lower = min(uvec3(max(floor(t), vec3(0.0, 0.0, 0.0))), last);
+    uvec3 upper = min(lower + uvec3(1u, 1u, 1u), last);
+    bvec3 edge = bvec3(t.x < 0.0 || lower.x == last.x, t.y < 0.0 || lower.y == last.y, t.z < 0.0 || lower.z == last.z);
+    vec3 f = mix(clamp(t - floor(t), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(0.0, 0.0, 0.0), edge);
     uint x0 = lower.x; uint x1 = upper.x; uint y0 = lower.y; uint y1 = upper.y; uint z0 = lower.z; uint z1 = upper.z;
     {ty} near_top = {};
     {ty} near_bottom = {};

@@ -940,6 +940,8 @@ impl Sfx<'_> {
         let clamped = self.v_bin(ge_zero, one_f, F32X4_MIN);
         let lt_zero = self.v_bin(t, self.zero_v, F32X4_LT);
         let weight = self.v_bitselect(self.zero_v, clamped, lt_zero);
+        let lt_last = self.v_bin(lower, last_v, I32X4_LT_U);
+        let weight = self.v_bin(weight, lt_last, V128_AND);
         (lower, upper, weight)
     }
 

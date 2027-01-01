@@ -111,6 +111,11 @@ pub unsafe extern "C" fn entelechy_jit_sample(
     out: *mut u32,
 ) {
     let view = unsafe { view(ctx, input) };
+    if view.width == 0 || view.height == 0 || view.depth == 0 {
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, view.stride as usize) };
+        out_slice.fill(0);
+        return;
+    }
     let (cx, cy, cz) = (
         x.min(view.width - 1),
         y.min(view.height - 1),
@@ -132,6 +137,12 @@ pub unsafe extern "C" fn entelechy_jit_linear(
     out: *mut u32,
 ) {
     let view = unsafe { view(ctx, input) };
+    let stride = view.stride as usize;
+    if view.width == 0 || view.height == 0 || view.depth == 0 || stride == 0 {
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, stride) };
+        out_slice.fill(0);
+        return;
+    }
     let axis = |v: f32, limit: u32| -> (usize, usize, f32) {
         let (lower, upper, weight) = entelechy_rules::linear_axis(v, limit);
         (lower as usize, upper as usize, weight)
@@ -139,7 +150,6 @@ pub unsafe extern "C" fn entelechy_jit_linear(
     let (x0, x1, fx) = axis(x, view.width);
     let (y0, y1, fy) = axis(y, view.height);
     let (z0, z1, fz) = axis(z, view.depth);
-    let stride = view.stride as usize;
     let (width, height) = (view.width as usize, view.height as usize);
     // An element of up to 64 words blends on the stack, a wider one on
     // the heap.
@@ -217,10 +227,9 @@ pub unsafe extern "C" fn entelechy_jit_filtered(
     if mode == 0 {
         let storage = unsafe { std::slice::from_raw_parts(view.words, view.len) };
         if view.schema.is_null() {
-            let wide = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; stride]);
-            entelechy_abi::mip::sample_mip0_raw(
-                &wide,
+            entelechy_abi::mip::sample_mip0_wide(
                 storage,
+                stride,
                 domain,
                 [x, y, z],
                 repeat,
@@ -331,7 +340,10 @@ pub unsafe extern "C" fn entelechy_jit_put_rows(
     value: *const u32,
 ) {
     let view = unsafe { view(ctx, input) };
-    let count = view.width * view.height * view.depth;
+    let count = view
+        .width
+        .saturating_mul(view.height)
+        .saturating_mul(view.depth);
     if i < 0 || i as u32 >= count {
         return;
     }

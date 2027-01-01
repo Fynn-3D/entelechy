@@ -1408,9 +1408,9 @@ pub(crate) fn emit_linear(
     let w = bitcast<u32>(ctx[{slot}].x);
     let h = 1u;
     let t = select(c - 0.5, -1.0, is_nan(c));
-    let lower = min(u32(floor(t)), w - 1u);
+    let lower = min(u32(max(floor(t), 0.0)), w - 1u);
     let upper = min(lower + 1u, w - 1u);
-    let f = select(clamp(t - floor(t), 0.0, 1.0), 0.0, t < 0.0);
+    let f = select(clamp(t - floor(t), 0.0, 1.0), 0.0, (t < 0.0) || (lower == (w - 1u)));
     return {};
 }}",
                 mix(load("lower", "0u", "0u"), load("upper", "0u", "0u"), "f")
@@ -1423,9 +1423,10 @@ pub(crate) fn emit_linear(
     let w = bitcast<u32>(ctx[{slot}].x);
     let h = bitcast<u32>(ctx[{slot}].y);
     let t = select(c - vec2<f32>(0.5, 0.5), vec2<f32>(-1.0, -1.0), is_nan2(c));
-    let lower = min(vec2<u32>(floor(t)), vec2<u32>(w - 1u, h - 1u));
-    let upper = min(lower + vec2<u32>(1u, 1u), vec2<u32>(w - 1u, h - 1u));
-    let f = select(clamp(t - floor(t), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), t < vec2<f32>(0.0, 0.0));
+    let last = vec2<u32>(w - 1u, h - 1u);
+    let lower = min(vec2<u32>(max(floor(t), vec2<f32>(0.0, 0.0))), last);
+    let upper = min(lower + vec2<u32>(1u, 1u), last);
+    let f = select(clamp(t - floor(t), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), (t < vec2<f32>(0.0, 0.0)) | (lower == last));
     let x0 = lower.x; let x1 = upper.x; let y0 = lower.y; let y1 = upper.y;
     let top = {};
     let bottom = {};
@@ -1444,9 +1445,10 @@ pub(crate) fn emit_linear(
     let h = bitcast<u32>(ctx[{slot}].y);
     let d = bitcast<u32>(ctx[{slot}].z);
     let t = select(c - vec3<f32>(0.5, 0.5, 0.5), vec3<f32>(-1.0, -1.0, -1.0), is_nan3(c));
-    let lower = min(vec3<u32>(floor(t)), vec3<u32>(w - 1u, h - 1u, d - 1u));
-    let upper = min(lower + vec3<u32>(1u, 1u, 1u), vec3<u32>(w - 1u, h - 1u, d - 1u));
-    let f = select(clamp(t - floor(t), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0)), vec3<f32>(0.0, 0.0, 0.0), t < vec3<f32>(0.0, 0.0, 0.0));
+    let last = vec3<u32>(w - 1u, h - 1u, d - 1u);
+    let lower = min(vec3<u32>(max(floor(t), vec3<f32>(0.0, 0.0, 0.0))), last);
+    let upper = min(lower + vec3<u32>(1u, 1u, 1u), last);
+    let f = select(clamp(t - floor(t), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0)), vec3<f32>(0.0, 0.0, 0.0), (t < vec3<f32>(0.0, 0.0, 0.0)) | (lower == last));
     let x0 = lower.x; let x1 = upper.x; let y0 = lower.y; let y1 = upper.y; let z0 = lower.z; let z1 = upper.z;
     let near_top = {};
     let near_bottom = {};
@@ -1479,9 +1481,12 @@ fn filter_axis(c: f32, n: u32, repeat: bool) -> AxisTap {{
     }}
     let t = c - 0.5;
     if (repeat) {{
+        if ((bitcast<u32>(c) & 0x7FFFFFFFu) >= 0x7F800000u) {{
+            return AxisTap(0u, 0u, 0.0);
+        }}
         let nf = f32(n);
         let raw = t - floor(t / nf) * nf;
-        let w = select(raw, 0.0, raw >= nf || raw < 0.0);
+        let w = select(0.0, raw, raw >= 0.0 && raw < nf);
         let lo = min(u32(floor(w)), n - 1u);
         let hi = select(lo + 1u, 0u, lo + 1u >= n);
         let f = clamp(w - floor(w), 0.0, 1.0);
@@ -1498,6 +1503,14 @@ fn filter_axis(c: f32, n: u32, repeat: bool) -> AxisTap {{
 fn clean_grad(g: vec2<f32>) -> vec2<f32> {{
     let bad = (bitcast<vec2<u32>>(g) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);
     return select(g, vec2<f32>(0.0, 0.0), bad);
+}}
+fn clean_repeat2(c: vec2<f32>) -> vec2<f32> {{
+    let bad = (bitcast<vec2<u32>>(c) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);
+    return select(c, vec2<f32>(0.5, 0.5), bad);
+}}
+fn clean_repeat3(c: vec3<f32>) -> vec3<f32> {{
+    let bad = (bitcast<vec2<u32>>(c.xy) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);
+    return vec3<f32>(select(c.xy, vec2<f32>(0.5, 0.5), bad), select(c.z, 0.0, is_nan(c.z)));
 }}"
     );
 }
@@ -1617,7 +1630,7 @@ fn emit_filtered(
                     format!(
                         "    let dims = textureDimensions(in{index});
     if (dims.x == w && dims.y == h) {{
-        let cc = select(c, vec2<f32>(0.0, 0.0), is_nan2(c));
+        let cc = clean_repeat2(c);
         let uv = cc / vec2<f32>(f32(w), f32(h));
         return textureSampleLevel(in{index}, samp_repeat, uv, 0.0){swizzle};
     }}\n"
@@ -1654,7 +1667,7 @@ fn emit_filtered(
                     format!(
                         "    let dims = textureDimensions(in{index});
     if (dims.x == w && dims.y == h) {{
-        let cc = select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy));
+        let cc = clean_repeat2(c.xy);
         let uv = cc / vec2<f32>(f32(w), f32(h));
         let az = filter_axis(c.z, d, false);
         let a = textureSampleLevel(in{index}, samp_repeat, uv, i32(az.lo), 0.0){swizzle};
@@ -1665,7 +1678,7 @@ fn emit_filtered(
                     )
                 } else if filterable {
                     format!(
-                        "    let cc = select(c, vec3<f32>(0.0, 0.0, 0.0), is_nan3(c));
+                        "    let cc = clean_repeat3(c);
     let uv = cc / vec3<f32>(f32(w), f32(h), f32(d));
     return textureSampleLevel(in{index}, samp_repeat, uv, 0.0){swizzle};\n"
                     )
@@ -1762,8 +1775,7 @@ fn soft_lod_in{index}(c: vec2<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let l0 = min(u32(floor(clod)), max_l);
     let l1 = min(l0 + 1u, max_l);
     let frac = clod - f32(l0);
-    let cc = select(c, vec2<f32>(0.0, 0.0), is_nan2(c));
-    let uv = cc / vec2<f32>(f32(w0), f32(h0));
+    let uv = c / vec2<f32>(f32(w0), f32(h0));
     let a = soft_level_in{index}(uv, l0, repeat_xy);
     if (l0 == l1 || frac <= 0.0) {{ return a; }}
     return mix(a, soft_level_in{index}(uv, l1, repeat_xy), frac);
@@ -1772,22 +1784,32 @@ fn soft_lod_in{index}(c: vec2<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
             if need_clamp_grad || need_repeat_grad {
                 emit_soft_aniso(out, index, &ty, false);
             }
-            for (needed, name, samp, repeat_lit) in [
-                (need_clamp_lod, "lod_clamp", "samp_clamp", "false"),
-                (need_repeat_lod, "lod_repeat", "samp_repeat", "true"),
+            for (needed, name, samp, repeat_lit, is_rep) in [
+                (need_clamp_lod, "lod_clamp", "samp_clamp", "false", false),
+                (need_repeat_lod, "lod_repeat", "samp_repeat", "true", true),
             ] {
                 if !needed {
                     continue;
                 }
                 if filterable {
+                    let guard_cond = if is_rep {
+                        "let bad = (bitcast<vec2<u32>>(c) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);\n    if (dims.x == w && dims.y == h && !any(bad)) {"
+                    } else {
+                        "if (dims.x == w && dims.y == h) {"
+                    };
+                    let cc_expr = if is_rep {
+                        "c"
+                    } else {
+                        "select(c, vec2<f32>(0.0, 0.0), is_nan2(c))"
+                    };
                     let _ = writeln!(
                         out,
                         "fn {name}_in{index}(c: vec2<f32>, lod: f32) -> {ty} {{
     let w = bitcast<u32>(ctx[{slot}].x);
     let h = bitcast<u32>(ctx[{slot}].y);
     let dims = textureDimensions(in{index});
-    if (dims.x == w && dims.y == h) {{
-        let cc = select(c, vec2<f32>(0.0, 0.0), is_nan2(c));
+    {guard_cond}
+        let cc = {cc_expr};
         let uv = cc / vec2<f32>(f32(w), f32(h));
         let clod = select(max(lod, 0.0), 0.0, is_nan(lod));
         return textureSampleLevel(in{index}, {samp}, uv, clod){swizzle};
@@ -1804,23 +1826,33 @@ fn soft_lod_in{index}(c: vec2<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
                     );
                 }
             }
-            for (needed, name, samp, repeat_lit) in [
-                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false"),
-                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true"),
+            for (needed, name, samp, repeat_lit, is_rep) in [
+                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false", false),
+                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true", true),
             ] {
                 if !needed {
                     continue;
                 }
                 if filterable {
+                    let guard_cond = if is_rep {
+                        "let bad = (bitcast<vec2<u32>>(c) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);\n    if (dims.x == w && dims.y == h && !any(bad)) {"
+                    } else {
+                        "if (dims.x == w && dims.y == h) {"
+                    };
+                    let cc_expr = if is_rep {
+                        "c"
+                    } else {
+                        "select(c, vec2<f32>(0.0, 0.0), is_nan2(c))"
+                    };
                     let _ = writeln!(
                         out,
                         "fn {name}_in{index}(c: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> {ty} {{
     let w = bitcast<u32>(ctx[{slot}].x);
     let h = bitcast<u32>(ctx[{slot}].y);
     let dims = textureDimensions(in{index});
-    if (dims.x == w && dims.y == h) {{
+    {guard_cond}
         let inv = vec2<f32>(1.0 / f32(w), 1.0 / f32(h));
-        let cc = select(c, vec2<f32>(0.0, 0.0), is_nan2(c));
+        let cc = {cc_expr};
         return textureSampleGrad(in{index}, {samp}, cc * inv, clean_grad(ddx) * inv, clean_grad(ddy) * inv){swizzle};
     }}
     return soft_aniso_in{index}(c, ddx, ddy, {repeat_lit});
@@ -1871,8 +1903,7 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let l0 = min(u32(floor(clod)), max_l);
     let l1 = min(l0 + 1u, max_l);
     let frac = clod - f32(l0);
-    let cc = select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy));
-    let uv = cc / vec2<f32>(f32(w0), f32(h0));
+    let uv = c.xy / vec2<f32>(f32(w0), f32(h0));
     let az = filter_axis(c.z, d0, false);
     let a = soft_level_in{index}(uv, az.lo, az.hi, az.f, l0, repeat_xy);
     if (l0 == l1 || frac <= 0.0) {{ return a; }}
@@ -1882,14 +1913,24 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
             if need_clamp_grad || need_repeat_grad {
                 emit_soft_aniso(out, index, &ty, true);
             }
-            for (needed, name, samp, repeat_lit) in [
-                (need_clamp_lod, "lod_clamp", "samp_clamp", "false"),
-                (need_repeat_lod, "lod_repeat", "samp_repeat", "true"),
+            for (needed, name, samp, repeat_lit, is_rep) in [
+                (need_clamp_lod, "lod_clamp", "samp_clamp", "false", false),
+                (need_repeat_lod, "lod_repeat", "samp_repeat", "true", true),
             ] {
                 if !needed {
                     continue;
                 }
                 if filterable {
+                    let guard_cond = if is_rep {
+                        "let bad = (bitcast<vec2<u32>>(c.xy) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);\n    if (dims.x == w && dims.y == h && !any(bad)) {"
+                    } else {
+                        "if (dims.x == w && dims.y == h) {"
+                    };
+                    let cc_expr = if is_rep {
+                        "c.xy"
+                    } else {
+                        "select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy))"
+                    };
                     let _ = writeln!(
                         out,
                         "fn {name}_in{index}(c: vec3<f32>, lod: f32) -> {ty} {{
@@ -1897,8 +1938,8 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let h = bitcast<u32>(ctx[{slot}].y);
     let d = bitcast<u32>(ctx[{slot}].z);
     let dims = textureDimensions(in{index});
-    if (dims.x == w && dims.y == h) {{
-        let cc = select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy));
+    {guard_cond}
+        let cc = {cc_expr};
         let uv = cc / vec2<f32>(f32(w), f32(h));
         let clod = select(max(lod, 0.0), 0.0, is_nan(lod));
         let az = filter_axis(c.z, d, false);
@@ -1919,14 +1960,24 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
                     );
                 }
             }
-            for (needed, name, samp, repeat_lit) in [
-                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false"),
-                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true"),
+            for (needed, name, samp, repeat_lit, is_rep) in [
+                (need_clamp_grad, "grad_clamp", "samp_aniso_clamp", "false", false),
+                (need_repeat_grad, "grad_repeat", "samp_aniso_repeat", "true", true),
             ] {
                 if !needed {
                     continue;
                 }
                 if filterable {
+                    let guard_cond = if is_rep {
+                        "let bad = (bitcast<vec2<u32>>(c.xy) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);\n    if (dims.x == w && dims.y == h && !any(bad)) {"
+                    } else {
+                        "if (dims.x == w && dims.y == h) {"
+                    };
+                    let cc_expr = if is_rep {
+                        "c.xy"
+                    } else {
+                        "select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy))"
+                    };
                     let _ = writeln!(
                         out,
                         "fn {name}_in{index}(c: vec3<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> {ty} {{
@@ -1934,9 +1985,9 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let h = bitcast<u32>(ctx[{slot}].y);
     let d = bitcast<u32>(ctx[{slot}].z);
     let dims = textureDimensions(in{index});
-    if (dims.x == w && dims.y == h) {{
+    {guard_cond}
         let inv = vec2<f32>(1.0 / f32(w), 1.0 / f32(h));
-        let cc = select(c.xy, vec2<f32>(0.0, 0.0), is_nan2(c.xy));
+        let cc = {cc_expr};
         let gdx = clean_grad(ddx) * inv;
         let gdy = clean_grad(ddy) * inv;
         let az = filter_axis(c.z, d, false);
@@ -1960,7 +2011,7 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
         }
         Shape::Volume => {
             // True 3D `texture_3d<f32>` mipmap chain (`lod` only; `grad` volumes are always `D2Array`).
-            if !filterable {
+            if !filterable || need_repeat_lod {
                 let _ = writeln!(
                     out,
                     "fn soft_level_in{index}(uv: vec3<f32>, level: u32, repeat_xy: bool) -> {ty} {{
@@ -1996,25 +2047,42 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let l0 = min(u32(floor(clod)), max_l);
     let l1 = min(l0 + 1u, max_l);
     let frac = clod - f32(l0);
-    let cc = select(c, vec3<f32>(0.0, 0.0, 0.0), is_nan3(c));
-    let uv = cc / vec3<f32>(f32(w0), f32(h0), f32(d0));
+    let uv = c / vec3<f32>(f32(w0), f32(h0), f32(d0));
     let a = soft_level_in{index}(uv, l0, repeat_xy);
     if (l0 == l1 || frac <= 0.0) {{ return a; }}
     return mix(a, soft_level_in{index}(uv, l1, repeat_xy), frac);
 }}"
                 );
             }
-            for (needed, name, samp, repeat_lit) in [
-                (need_clamp_lod, "lod_clamp", "samp_clamp", "false"),
-                (need_repeat_lod, "lod_repeat", "samp_repeat", "true"),
+            for (needed, name, samp, repeat_lit, is_rep) in [
+                (need_clamp_lod, "lod_clamp", "samp_clamp", "false", false),
+                (need_repeat_lod, "lod_repeat", "samp_repeat", "true", true),
             ] {
                 if !needed {
                     continue;
                 }
                 if filterable {
-                    let _ = writeln!(
-                        out,
-                        "fn {name}_in{index}(c: vec3<f32>, lod: f32) -> {ty} {{
+                    if is_rep {
+                        let _ = writeln!(
+                            out,
+                            "fn {name}_in{index}(c: vec3<f32>, lod: f32) -> {ty} {{
+    let bad = (bitcast<vec2<u32>>(c.xy) & vec2<u32>(0x7FFFFFFFu)) >= vec2<u32>(0x7F800000u);
+    if (any(bad)) {{
+        return soft_lod_in{index}(c, lod, true);
+    }}
+    let w = bitcast<u32>(ctx[{slot}].x);
+    let h = bitcast<u32>(ctx[{slot}].y);
+    let d = bitcast<u32>(ctx[{slot}].z);
+    let cc = vec3<f32>(c.xy, select(c.z, 0.0, is_nan(c.z)));
+    let uv = cc / vec3<f32>(f32(w), f32(h), f32(d));
+    let clod = select(max(lod, 0.0), 0.0, is_nan(lod));
+    return textureSampleLevel(in{index}, {samp}, uv, clod){swizzle};
+}}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "fn {name}_in{index}(c: vec3<f32>, lod: f32) -> {ty} {{
     let w = bitcast<u32>(ctx[{slot}].x);
     let h = bitcast<u32>(ctx[{slot}].y);
     let d = bitcast<u32>(ctx[{slot}].z);
@@ -2023,7 +2091,8 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
     let clod = select(max(lod, 0.0), 0.0, is_nan(lod));
     return textureSampleLevel(in{index}, {samp}, uv, clod){swizzle};
 }}"
-                    );
+                        );
+                    }
                 } else {
                     let _ = writeln!(
                         out,

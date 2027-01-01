@@ -477,7 +477,8 @@ impl Sfx<'_> {
         self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V31);
         self.asm.str_q(VReg::V29, Reg::SP, out_off + 16);
 
-        // `diff = t - fl`; clamp to `[0.0, 1.0]` preserving NaN semantics, then `if t < 0 { 0 } else { c1 }`.
+        // `diff = t - fl`; clamp to `[0.0, 1.0]`, then zero when `t < 0` or `lower == last`
+        // (`upper > lower` holds iff `lower < last`, also clearing NaN from `+inf - +inf`).
         self.asm.vfsub_4s(VReg::V28, VReg::V30, VReg::V28); // diff
         self.splat_u32(VReg::V31, 0); // 0.0
         self.asm.vfcmgt_4s(VReg::V29, VReg::V31, VReg::V28); // lt0 = (0 > diff)
@@ -488,6 +489,10 @@ impl Sfx<'_> {
         self.splat_u32(VReg::V28, 0); // 0.0
         self.asm.vfcmgt_4s(VReg::V29, VReg::V28, VReg::V30); // neg = (0 > t)
         self.asm.vbsl_16b(VReg::V29, VReg::V28, VReg::V31); // weight
+        self.asm.ldr_q(VReg::V28, Reg::SP, out_off); // lower
+        self.asm.ldr_q(VReg::V30, Reg::SP, out_off + 16); // upper
+        self.asm.vcmhi_4s(VReg::V30, VReg::V30, VReg::V28); // upper > lower
+        self.asm.vand_16b(VReg::V29, VReg::V29, VReg::V30);
         self.asm.str_q(VReg::V29, Reg::SP, out_off + 32);
     }
 

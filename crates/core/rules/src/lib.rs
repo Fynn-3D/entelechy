@@ -414,14 +414,17 @@ pub fn clamp_axis(value: f32, limit: u32) -> u32 {
 /// One axis of a linear read at `value`: element centers sit at
 /// half-integers, so the position less a half gives the lower neighbor,
 /// the upper one, each clamped as [`clamp_axis`] clamps, and the upper
-/// one's weight, none before the first element.
+/// one's weight, none outside the clamped span (`t < 0` or `lower == last`).
 pub fn linear_axis(value: f32, limit: u32) -> (u32, u32, f32) {
     let t = if value.is_nan() { 0.0 } else { value - 0.5 };
     let last = limit.saturating_sub(1);
     let lower = (t.floor() as u32).min(last);
     let upper = lower.saturating_add(1).min(last);
-    let weight = (t - t.floor()).clamp(0.0, 1.0);
-    let weight = if t < 0.0 { 0.0 } else { weight };
+    let weight = if t < 0.0 || lower == last {
+        0.0
+    } else {
+        (t - t.floor()).clamp(0.0, 1.0)
+    };
     (lower, upper, weight)
 }
 
@@ -929,5 +932,17 @@ mod tests {
         let mut sums = Sums::new(&scalars, &words);
         sums.add(&mut words, 1, &element(0.0, 1, 0, 0.0));
         assert_eq!(sums.finish(&mut words), Err((1, ArithmeticError::Overflow)));
+    }
+
+    #[test]
+    fn linear_axis_handles_nonfinite_and_edge_clamping() {
+        assert_eq!(linear_axis(f32::INFINITY, 4), (3, 3, 0.0));
+        assert_eq!(linear_axis(f32::NEG_INFINITY, 4), (0, 1, 0.0));
+        assert_eq!(linear_axis(f32::NAN, 4), (0, 1, 0.0));
+        assert_eq!(linear_axis(3.7, 4), (3, 3, 0.0));
+        assert_eq!(linear_axis(0.25, 4), (0, 1, 0.0));
+        assert_eq!(linear_axis(1.75, 4), (1, 2, 0.25));
+        assert_eq!(linear_axis(f32::INFINITY, 1), (0, 0, 0.0));
+        assert_eq!(linear_axis(0.75, 1), (0, 0, 0.0));
     }
 }

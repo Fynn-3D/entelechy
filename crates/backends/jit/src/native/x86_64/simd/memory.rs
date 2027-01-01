@@ -830,6 +830,11 @@ impl Sfx<'_> {
         self.v_zero(Xmm::XMM15);
         self.v_cmp_f(Xmm::XMM0, Xmm::XMM15, cmp_ps::LT); // t < 0
         self.v_blendv(Xmm::XMM14, Xmm::XMM15); // weight
+        // Zero weight (and any NaN from `+inf - +inf`) when `lower == last` (`upper == lower`).
+        self.v_load_m(Xmm::XMM15, Reg::RSP, out_off + vb); // upper
+        self.v_load_m(Xmm::XMM0, Reg::RSP, out_off); // lower
+        self.v_cmpgt_i(Xmm::XMM15, Xmm::XMM0); // upper > lower
+        self.v_and(Xmm::XMM14, Xmm::XMM15);
         self.v_store_m(Reg::RSP, out_off + 2 * vb, Xmm::XMM14);
     }
 

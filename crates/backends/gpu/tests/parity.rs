@@ -12036,3 +12036,125 @@ fn gpu_phase_g2_vectorized_structs_and_float_fast_paths_match_cpu() {
         }
     }
 }
+
+#[test]
+fn linear_and_repeat_nonfinite_coords_match_cpu() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let source = "kernel test.lin_rep_edges@1 {
+        requires { field.read; field.write; }
+        input coords: Rows<Vec3>;
+        input rows: Rows<Float>;
+        input grid: Grid<Vec4>;
+        output out: Rows<Vec4>;
+        compute {
+            let p = sample(coords);
+            let r = at_linear(rows, p.x);
+            let g = at_linear(grid, p.xy);
+            let rep = at_repeat(grid, p.xy);
+            let lod = at_repeat(grid, p.xy, 1.0);
+            return vec4(r + g.x, g.y + rep.y, rep.z + lod.z, g.w + lod.w);
+        }
+    }";
+    let module = compile(source).unwrap();
+    let prep = gpu.prepare(&module).unwrap();
+
+    let test_coords: &[[f32; 3]] = &[
+        [f32::INFINITY, 0.5, 0.5],
+        [f32::NEG_INFINITY, f32::INFINITY, 0.5],
+        [f32::NAN, f32::NAN, 0.5],
+        [0.5 - 1e-9, 0.5 - 1e-9, 0.5],
+        [3.7, 4.2, 0.5],
+        [1.25, 2.75, 0.5],
+    ];
+    let coord_words: Vec<u32> = test_coords
+        .iter()
+        .flat_map(|c| c.map(f32::to_bits))
+        .collect();
+    let coords_field = FieldData::from_values(
+        Schema::new(vec![Scalar::Float; 3]),
+        Domain::Rows(test_coords.len() as u32),
+        &coord_words,
+    )
+    .unwrap();
+    let rows_field = FieldData::from_values(
+        Schema::new(vec![Scalar::Float]),
+        Domain::Rows(4),
+        &[1.0f32, 2.0, 4.0, 8.0].map(f32::to_bits),
+    )
+    .unwrap();
+    let mut grid_words = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            grid_words.extend_from_slice(
+                &[
+                    (x + 1) as f32,
+                    (y + 1) as f32 * 10.0,
+                    (x * 4 + y) as f32,
+                    1.0,
+                ]
+                .map(f32::to_bits),
+            );
+        }
+    }
+    let grid_field =
+        FieldData::from_values(Schema::pixel(), Domain::Grid(4, 4), &grid_words).unwrap();
+
+    let run = |on_gpu: bool| {
+        let mut host = Host::new(8 << 20);
+        let inputs = vec![
+            host.adopt(coords_field.clone()).unwrap(),
+            host.adopt(rows_field.clone()).unwrap(),
+            host.adopt(grid_field.clone()).unwrap(),
+        ];
+        let inv = Invocation {
+            inputs,
+            params: vec![],
+            domain: Domain::Rows(test_coords.len() as u32),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let out = if on_gpu {
+            Backend::execute(&gpu, prep.as_ref(), &module, &inv, &mut scope).unwrap()[0]
+        } else {
+            CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+        };
+        if on_gpu {
+            let byte_len = host
+                .schema(out)
+                .unwrap()
+                .storage_words(host.domain(out).unwrap().count())
+                * 4;
+            let device = host.resident(out).unwrap().expect("gpu output is resident");
+            let words = Backend::download(&gpu, device, byte_len).unwrap();
+            host.materialize(out, words).unwrap();
+        }
+        host.data(out)
+            .unwrap()
+            .storage()
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect::<Vec<_>>()
+    };
+
+    let gpu_vals = run(true);
+    let cpu_vals = run(false);
+    assert_eq!(gpu_vals.len(), cpu_vals.len());
+    for (i, (&g, &c)) in gpu_vals.iter().zip(&cpu_vals).enumerate() {
+        assert!(g.is_finite() && c.is_finite(), "slot {i}: gpu={g} cpu={c}");
+        // Non-finite and exact/tiny-wrap boundary cases (elems 0..4) land on
+        // texel centers with near-exact parity; fractional hardware bilinear
+        // coordinates (elems 4..6) have 8-bit GPU sub-texel filter quantization
+        // (`<= 1/256` of the `[0, 40]` texel value range).
+        let tol = if i / 4 < 4 { 1e-4 } else { 0.1 };
+        assert!(
+            (g - c).abs() <= tol,
+            "slot {i} (elem {}, lane {}): mismatch gpu={g} cpu={c}",
+            i / 4,
+            i % 4
+        );
+    }
+}

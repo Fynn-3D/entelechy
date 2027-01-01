@@ -2118,3 +2118,162 @@ fn generic_types_const_n_higher_order_lambdas_and_contracts_match_cpu_jit_and_di
     let adj = adjoint(&module, AdjointTarget::Input(0)).expect("Step 6 kernel differentiates");
     assert!(!adj.vjp.entry.body.is_empty());
 }
+
+#[test]
+fn linear_and_repeat_nonfinite_and_boundary_coords_match_cpu_bit_for_bit() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+
+    // Exercises inline 4-wide SIMD `at_linear` (Rows, Grid, Volume) plus
+    // helper `at_repeat` / `at_linear(lod)` on NaN, +inf, -inf, tiny negative
+    // wrap `-1e-9`, past-end clamping, and 1-texel degenerate domains.
+    let source_linear = "kernel test.lin_edges@1 {
+        requires { field.read; field.write; }
+        input coords: Rows<Vec3>;
+        input rows: Rows<Float>;
+        input grid: Grid<Vec4>;
+        input vol: Volume<Float>;
+        input deg: Grid<Vec4>;
+        output out: Rows<Vec4>;
+        compute {
+            let p = sample(coords);
+            let r = at_linear(rows, p.x);
+            let g = at_linear(grid, p.xy);
+            let v = at_linear(vol, p);
+            let d = at_linear(deg, p.xy);
+            return vec4(r + g.x, g.y + v, g.z + d.x, g.w + d.w);
+        }
+    }";
+    let source_repeat = "kernel test.rep_edges@1 {
+        requires { field.read; field.write; }
+        input coords: Rows<Vec3>;
+        input rows: Rows<Float>;
+        input grid: Grid<Vec4>;
+        input vol: Volume<Vec4>;
+        output out: Rows<Vec4>;
+        compute {
+            let p = sample(coords);
+            let r = at_repeat(rows, p.x);
+            let g0 = at_repeat(grid, p.xy);
+            let gl = at_repeat(grid, p.xy, 1.0);
+            let vl = at_linear(vol, p, 0.5);
+            return vec4(r + g0.x, g0.y + gl.y, vl.z + gl.z, g0.w + vl.w);
+        }
+    }";
+
+    let test_coords: &[[f32; 3]] = &[
+        [f32::INFINITY, 0.5, 0.5],
+        [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY],
+        [f32::NAN, f32::NAN, f32::NAN],
+        [0.5 - 1e-9, 0.5 - 1e-9, 0.5],
+        [0.0, 0.0, 0.0],
+        [3.7, 4.2, 2.9],
+        [-0.0, 1e30, -1e30],
+        [1.25, 2.75, 0.75],
+    ];
+    let coord_words: Vec<u32> = test_coords
+        .iter()
+        .flat_map(|c| c.map(f32::to_bits))
+        .collect();
+    let coords_field = FieldData::from_values(
+        Schema::new(vec![Scalar::Float; 3]),
+        Domain::Rows(test_coords.len() as u32),
+        &coord_words,
+    )
+    .unwrap();
+    let rows_field = FieldData::from_values(
+        Schema::new(vec![Scalar::Float]),
+        Domain::Rows(4),
+        &[1.0f32, 2.0, 4.0, 8.0].map(f32::to_bits),
+    )
+    .unwrap();
+    let mut grid_words = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            grid_words.extend_from_slice(
+                &[
+                    (x + 1) as f32,
+                    (y + 1) as f32 * 10.0,
+                    (x * 4 + y) as f32,
+                    1.0,
+                ]
+                .map(f32::to_bits),
+            );
+        }
+    }
+    let grid_field =
+        FieldData::from_values(Schema::pixel(), Domain::Grid(4, 4), &grid_words).unwrap();
+    let vol1_words: Vec<u32> = (0..16u32).map(|i| ((i + 1) as f32).to_bits()).collect();
+    let vol1_field = FieldData::from_values(
+        Schema::new(vec![Scalar::Float]),
+        Domain::Volume(2, 2, 4),
+        &vol1_words,
+    )
+    .unwrap();
+    let mut vol4_words = Vec::with_capacity(4 * 4 * 2 * 4);
+    for z in 0..2u32 {
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                vol4_words.extend_from_slice(
+                    &[x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0, 2.0].map(f32::to_bits),
+                );
+            }
+        }
+    }
+    let vol4_field =
+        FieldData::from_values(Schema::pixel(), Domain::Volume(4, 4, 2), &vol4_words).unwrap();
+    let deg_field = FieldData::from_values(
+        Schema::pixel(),
+        Domain::Grid(1, 1),
+        &[3.0f32, 5.0, 7.0, 11.0].map(f32::to_bits),
+    )
+    .unwrap();
+
+    let jit = JitBackend::new().unwrap();
+    for (src, extra) in [(source_linear, true), (source_repeat, false)] {
+        let module = compile(src).unwrap();
+        let prep = jit.prepare(&module).unwrap();
+        let run = |on_jit: bool| {
+            let mut host = Host::new(8 << 20);
+            let inputs = if extra {
+                vec![
+                    host.adopt(coords_field.clone()).unwrap(),
+                    host.adopt(rows_field.clone()).unwrap(),
+                    host.adopt(grid_field.clone()).unwrap(),
+                    host.adopt(vol1_field.clone()).unwrap(),
+                    host.adopt(deg_field.clone()).unwrap(),
+                ]
+            } else {
+                vec![
+                    host.adopt(coords_field.clone()).unwrap(),
+                    host.adopt(rows_field.clone()).unwrap(),
+                    host.adopt(grid_field.clone()).unwrap(),
+                    host.adopt(vol4_field.clone()).unwrap(),
+                ]
+            };
+            let inv = Invocation {
+                inputs,
+                params: vec![],
+                domain: Domain::Rows(test_coords.len() as u32),
+                context: Context::default(),
+            };
+            let mut scope = Scope::new(&mut host, all());
+            let out = if on_jit {
+                jit.execute(prep.as_ref(), &module, &inv, &mut scope)
+                    .unwrap()[0]
+            } else {
+                CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0]
+            };
+            host.data(out).unwrap().storage().to_vec()
+        };
+        let cpu = run(false);
+        let jit_out = run(true);
+        assert_eq!(cpu, jit_out, "CPU vs JIT bit-exact mismatch");
+        for (i, &w) in cpu.iter().enumerate() {
+            assert!(
+                f32::from_bits(w).is_finite(),
+                "word {i} must be finite, got {}",
+                f32::from_bits(w)
+            );
+        }
+    }
+}

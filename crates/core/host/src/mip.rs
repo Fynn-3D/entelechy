@@ -11,6 +11,10 @@ use crate::{Encoding, FieldData, Scalar, Shape};
 /// Maximum hardware-matching anisotropic tap ratio (`16x`).
 pub const MAX_ANISOTROPY: f32 = 16.0;
 
+/// Stack scratch capacity in scalars covering `Float`, `Vec2`..`Vec4`, and
+/// `Mat2`..`Mat4` without per-texel heap allocation.
+const STACK_STRIDE: usize = 16;
+
 /// One mip level stored as unpacked `f32` scalars (`w * h * d * stride`).
 #[derive(Clone, Debug)]
 pub struct MipLevel {
@@ -135,16 +139,8 @@ impl MipPyramid {
         let l0 = clamped_lod.floor() as usize;
         let l1 = (l0 + 1).min(self.levels_2d.len() - 1);
         let frac = clamped_lod - l0 as f32;
-        let u = if pos[0].is_nan() {
-            0.0
-        } else {
-            pos[0] / self.base_w
-        };
-        let v = if pos[1].is_nan() {
-            0.0
-        } else {
-            pos[1] / self.base_h
-        };
+        let u = pos[0] / self.base_w;
+        let v = pos[1] / self.base_h;
         let (z0, z1, fz) = z_blend(pos[2], self.levels_2d[0].depth);
 
         if l0 == l1 || frac <= 0.0 {
@@ -160,8 +156,15 @@ impl MipPyramid {
                 out,
             );
         } else {
-            let mut a = vec![0.0f32; self.stride];
-            let mut b = vec![0.0f32; self.stride];
+            let (mut a_stack, mut b_stack) = ([0.0f32; STACK_STRIDE], [0.0f32; STACK_STRIDE]);
+            let (mut a_heap, mut b_heap);
+            let (a, b): (&mut [f32], &mut [f32]) = if self.stride <= STACK_STRIDE {
+                (&mut a_stack[..self.stride], &mut b_stack[..self.stride])
+            } else {
+                a_heap = vec![0.0f32; self.stride];
+                b_heap = vec![0.0f32; self.stride];
+                (&mut a_heap, &mut b_heap)
+            };
             sample_level_2d_z(
                 &self.levels_2d[l0],
                 self.stride,
@@ -171,7 +174,7 @@ impl MipPyramid {
                 z1,
                 fz,
                 repeat_xy,
-                &mut a,
+                a,
             );
             sample_level_2d_z(
                 &self.levels_2d[l1],
@@ -182,7 +185,7 @@ impl MipPyramid {
                 z1,
                 fz,
                 repeat_xy,
-                &mut b,
+                b,
             );
             for i in 0..self.stride {
                 out[i] = a[i] + (b[i] - a[i]) * frac;
@@ -206,29 +209,24 @@ impl MipPyramid {
         let l0 = clamped_lod.floor() as usize;
         let l1 = (l0 + 1).min(chain.len() - 1);
         let frac = clamped_lod - l0 as f32;
-        let u = if pos[0].is_nan() {
-            0.0
-        } else {
-            pos[0] / self.base_w
-        };
-        let v = if pos[1].is_nan() {
-            0.0
-        } else {
-            pos[1] / self.base_h
-        };
-        let w = if pos[2].is_nan() {
-            0.0
-        } else {
-            pos[2] / self.base_d
-        };
+        let u = pos[0] / self.base_w;
+        let v = pos[1] / self.base_h;
+        let w = pos[2] / self.base_d;
 
         if l0 == l1 || frac <= 0.0 {
             sample_level_3d(&chain[l0], self.stride, u, v, w, repeat_xy, out);
         } else {
-            let mut a = vec![0.0f32; self.stride];
-            let mut b = vec![0.0f32; self.stride];
-            sample_level_3d(&chain[l0], self.stride, u, v, w, repeat_xy, &mut a);
-            sample_level_3d(&chain[l1], self.stride, u, v, w, repeat_xy, &mut b);
+            let (mut a_stack, mut b_stack) = ([0.0f32; STACK_STRIDE], [0.0f32; STACK_STRIDE]);
+            let (mut a_heap, mut b_heap);
+            let (a, b): (&mut [f32], &mut [f32]) = if self.stride <= STACK_STRIDE {
+                (&mut a_stack[..self.stride], &mut b_stack[..self.stride])
+            } else {
+                a_heap = vec![0.0f32; self.stride];
+                b_heap = vec![0.0f32; self.stride];
+                (&mut a_heap, &mut b_heap)
+            };
+            sample_level_3d(&chain[l0], self.stride, u, v, w, repeat_xy, a);
+            sample_level_3d(&chain[l1], self.stride, u, v, w, repeat_xy, b);
             for i in 0..self.stride {
                 out[i] = a[i] + (b[i] - a[i]) * frac;
             }
@@ -278,18 +276,109 @@ impl MipPyramid {
             return;
         }
         out.fill(0.0);
-        let mut tap = vec![0.0f32; self.stride];
+        let mut tap_stack = [0.0f32; STACK_STRIDE];
+        let mut tap_heap;
+        let tap: &mut [f32] = if self.stride <= STACK_STRIDE {
+            &mut tap_stack[..self.stride]
+        } else {
+            tap_heap = vec![0.0f32; self.stride];
+            &mut tap_heap
+        };
         let inv_n = 1.0 / (n_taps as f32);
         for i in 0..n_taps {
             let t = (i as f32 + 0.5) * inv_n - 0.5;
             let tap_pos = [pos[0] + major[0] * t, pos[1] + major[1] * t, pos[2]];
-            self.sample_trilinear_2d(tap_pos, repeat_xy, lod, &mut tap);
+            self.sample_trilinear_2d(tap_pos, repeat_xy, lod, tap);
             for c in 0..self.stride {
                 out[c] += tap[c];
             }
         }
         for v in out.iter_mut().take(self.stride) {
             *v *= inv_n;
+        }
+    }
+}
+
+/// Mip-0 bilinear/trilinear filtered sample directly from wide (`Encoding::Word`)
+/// all-float `storage` words with zero allocation and direct word indexing.
+pub fn sample_mip0_wide(
+    storage: &[u32],
+    stride: usize,
+    domain: crate::Domain,
+    pos: [f32; 3],
+    repeat_xy: bool,
+    out_words: &mut [u32],
+) {
+    debug_assert_eq!(out_words.len(), stride);
+    if domain.is_empty() || stride == 0 {
+        out_words.fill(0);
+        return;
+    }
+    let w = domain.width();
+    let h = domain.height();
+    let d = domain.depth();
+    match domain.shape() {
+        Shape::Rows => {
+            let (x0, x1, fx) = axis_blend(pos[0], w, repeat_xy);
+            let b0 = x0 as usize * stride;
+            let b1 = x1 as usize * stride;
+            for (s, slot) in out_words.iter_mut().enumerate().take(stride) {
+                let a = f32::from_bits(storage[b0 + s]);
+                let b = f32::from_bits(storage[b1 + s]);
+                *slot = (a + (b - a) * fx).to_bits();
+            }
+        }
+        Shape::Grid => {
+            let (x0, x1, fx) = axis_blend(pos[0], w, repeat_xy);
+            let (y0, y1, fy) = axis_blend(pos[1], h, repeat_xy);
+            let b00 = (y0 * w + x0) as usize * stride;
+            let b10 = (y0 * w + x1) as usize * stride;
+            let b01 = (y1 * w + x0) as usize * stride;
+            let b11 = (y1 * w + x1) as usize * stride;
+            for (s, slot) in out_words.iter_mut().enumerate().take(stride) {
+                let v00 = f32::from_bits(storage[b00 + s]);
+                let v10 = f32::from_bits(storage[b10 + s]);
+                let v01 = f32::from_bits(storage[b01 + s]);
+                let v11 = f32::from_bits(storage[b11 + s]);
+                let top = v00 + (v10 - v00) * fx;
+                let bot = v01 + (v11 - v01) * fx;
+                *slot = (top + (bot - top) * fy).to_bits();
+            }
+        }
+        Shape::Volume => {
+            let (x0, x1, fx) = axis_blend(pos[0], w, repeat_xy);
+            let (y0, y1, fy) = axis_blend(pos[1], h, repeat_xy);
+            let (z0, z1, fz) = z_blend(pos[2], d);
+            let at = |x: u32, y: u32, z: u32| ((z * h + y) * w + x) as usize * stride;
+            let n00 = at(x0, y0, z0);
+            let n10 = at(x1, y0, z0);
+            let n01 = at(x0, y1, z0);
+            let n11 = at(x1, y1, z0);
+            if z0 == z1 || fz == 0.0 {
+                for (s, slot) in out_words.iter_mut().enumerate().take(stride) {
+                    let v00 = f32::from_bits(storage[n00 + s]);
+                    let v10 = f32::from_bits(storage[n10 + s]);
+                    let v01 = f32::from_bits(storage[n01 + s]);
+                    let v11 = f32::from_bits(storage[n11 + s]);
+                    let top = v00 + (v10 - v00) * fx;
+                    let bot = v01 + (v11 - v01) * fx;
+                    *slot = (top + (bot - top) * fy).to_bits();
+                }
+            } else {
+                let f00 = at(x0, y0, z1);
+                let f10 = at(x1, y0, z1);
+                let f01 = at(x0, y1, z1);
+                let f11 = at(x1, y1, z1);
+                for (s, slot) in out_words.iter_mut().enumerate().take(stride) {
+                    let near_top = lerp_wide(storage, n00 + s, n10 + s, fx);
+                    let near_bot = lerp_wide(storage, n01 + s, n11 + s, fx);
+                    let far_top = lerp_wide(storage, f00 + s, f10 + s, fx);
+                    let far_bot = lerp_wide(storage, f01 + s, f11 + s, fx);
+                    let near = near_top + (near_bot - near_top) * fy;
+                    let far = far_top + (far_bot - far_top) * fy;
+                    *slot = (near + (far - near) * fz).to_bits();
+                }
+            }
         }
     }
 }
@@ -306,6 +395,14 @@ pub fn sample_mip0_raw(
 ) {
     let stride = schema.value_words();
     debug_assert_eq!(out_words.len(), stride);
+    if domain.is_empty() || stride == 0 {
+        out_words.fill(0);
+        return;
+    }
+    if schema.is_wide() {
+        sample_mip0_wide(storage, stride, domain, pos, repeat_xy, out_words);
+        return;
+    }
     let w = domain.width();
     let h = domain.height();
     let d = domain.depth();
@@ -384,17 +481,24 @@ pub fn sample_pyramid_words(
     grad: Option<([f32; 2], [f32; 2])>,
     out_words: &mut [u32],
 ) {
-    let mut floats = vec![0.0f32; pyramid.stride];
+    let mut floats_stack = [0.0f32; STACK_STRIDE];
+    let mut floats_heap;
+    let floats: &mut [f32] = if pyramid.stride <= STACK_STRIDE {
+        &mut floats_stack[..pyramid.stride]
+    } else {
+        floats_heap = vec![0.0f32; pyramid.stride];
+        &mut floats_heap
+    };
     if let Some((ddx, ddy)) = grad {
-        pyramid.sample_aniso_2d(pos, repeat_xy, ddx, ddy, &mut floats);
+        pyramid.sample_aniso_2d(pos, repeat_xy, ddx, ddy, floats);
     } else if let Some(lod) = lod {
         if shape == Shape::Volume {
-            pyramid.sample_trilinear_3d(pos, repeat_xy, lod, &mut floats);
+            pyramid.sample_trilinear_3d(pos, repeat_xy, lod, floats);
         } else {
-            pyramid.sample_trilinear_2d(pos, repeat_xy, lod, &mut floats);
+            pyramid.sample_trilinear_2d(pos, repeat_xy, lod, floats);
         }
     }
-    for (dst, &v) in out_words.iter_mut().zip(&floats) {
+    for (dst, &v) in out_words.iter_mut().zip(floats.iter()) {
         *dst = v.to_bits();
     }
 }
@@ -435,6 +539,13 @@ pub fn sample_filtered(
 }
 
 #[inline]
+fn lerp_wide(storage: &[u32], a: usize, b: usize, t: f32) -> f32 {
+    let va = f32::from_bits(storage[a]);
+    let vb = f32::from_bits(storage[b]);
+    va + (vb - va) * t
+}
+
+#[inline]
 fn lerp_load(schema: &crate::Schema, storage: &[u32], a: usize, b: usize, s: usize, t: f32) -> f32 {
     let va = f32::from_bits(schema.load(storage, a, s));
     let vb = f32::from_bits(schema.load(storage, b, s));
@@ -446,15 +557,24 @@ fn axis_blend(c: f32, n: u32, repeat: bool) -> (u32, u32, f32) {
     if n <= 1 || c.is_nan() {
         return (0, 0, 0.0);
     }
-    let t = c - 0.5;
     if repeat {
+        if !c.is_finite() {
+            return (0, 0, 0.0);
+        }
+        let t = c - 0.5;
         let nf = n as f32;
-        let wrapped = t.rem_euclid(nf);
+        let raw = t.rem_euclid(nf);
+        let wrapped = if !raw.is_finite() || raw >= nf || raw < 0.0 {
+            0.0
+        } else {
+            raw
+        };
         let lo = (wrapped.floor() as u32).min(n - 1);
         let hi = if lo + 1 >= n { 0 } else { lo + 1 };
         let f = (wrapped - wrapped.floor()).clamp(0.0, 1.0);
         (lo, hi, f)
     } else {
+        let t = c - 0.5;
         let max_i = (n - 1) as f32;
         if t <= 0.0 {
             (0, 0, 0.0)
@@ -515,10 +635,17 @@ fn sample_level_2d_z(
     if z0 == z1 || fz <= 0.0 {
         sample_level_2d(level, stride, u, v, z0, repeat_xy, out);
     } else {
-        let mut a = vec![0.0f32; stride];
-        let mut b = vec![0.0f32; stride];
-        sample_level_2d(level, stride, u, v, z0, repeat_xy, &mut a);
-        sample_level_2d(level, stride, u, v, z1, repeat_xy, &mut b);
+        let (mut a_stack, mut b_stack) = ([0.0f32; STACK_STRIDE], [0.0f32; STACK_STRIDE]);
+        let (mut a_heap, mut b_heap);
+        let (a, b): (&mut [f32], &mut [f32]) = if stride <= STACK_STRIDE {
+            (&mut a_stack[..stride], &mut b_stack[..stride])
+        } else {
+            a_heap = vec![0.0f32; stride];
+            b_heap = vec![0.0f32; stride];
+            (&mut a_heap, &mut b_heap)
+        };
+        sample_level_2d(level, stride, u, v, z0, repeat_xy, a);
+        sample_level_2d(level, stride, u, v, z1, repeat_xy, b);
         for s in 0..stride {
             out[s] = a[s] + (b[s] - a[s]) * fz;
         }
@@ -612,5 +739,23 @@ fn downsample_3d(prev: &MipLevel, stride: usize) -> MipLevel {
         height: dh as u32,
         depth: dd as u32,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_blend_handles_nonfinite_and_tiny_negative_wrap() {
+        assert_eq!(axis_blend(f32::INFINITY, 4, true), (0, 0, 0.0));
+        assert_eq!(axis_blend(f32::NEG_INFINITY, 4, true), (0, 0, 0.0));
+        assert_eq!(axis_blend(f32::NAN, 4, true), (0, 0, 0.0));
+        assert_eq!(axis_blend(f32::INFINITY, 4, false), (3, 3, 0.0));
+        assert_eq!(axis_blend(f32::NEG_INFINITY, 4, false), (0, 0, 0.0));
+        assert_eq!(axis_blend(f32::NAN, 4, false), (0, 0, 0.0));
+        // `c = 0.5 - 1e-9` has `t = -1e-9`, whose f32 rem_euclid(4.0) rounds to 4.0;
+        // wrapping must land at texel 0 (`(0, 1, 0.0)`), not texel 3.
+        assert_eq!(axis_blend(0.5 - 1e-9, 4, true), (0, 1, 0.0));
     }
 }

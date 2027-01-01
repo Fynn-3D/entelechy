@@ -2081,6 +2081,9 @@ impl Host {
     /// the same words on the pages either changed. `None` where either is
     /// on a device only.
     pub fn same(&self, a: Handle, b: Handle) -> Option<bool> {
+        if a == b {
+            return self.data(a).ok().map(|_| true);
+        }
         let (first, second) = (self.data(a).ok()?, self.data(b).ok()?);
         if first.schema != second.schema || first.domain != second.domain {
             return Some(false);

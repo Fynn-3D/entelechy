@@ -1711,11 +1711,10 @@ impl<'a> RevEnv<'a> {
                 let upper = b.intr(out, Intrinsic::Min, vec![upper_raw, last]);
                 let frac = b.bin(out, BinaryOp::Sub, t, fl);
                 let frac_c = b.intr(out, Intrinsic::Clamp, vec![frac, zero_f, one_f]);
-                let neg_t = b.bin(out, BinaryOp::Less, t, zero_f);
-                let w = b.select(out, neg_t, zero_f, frac_c);
                 let ge_zero = b.bin(out, BinaryOp::GreaterEqual, t, zero_f);
                 let lt_last = b.bin(out, BinaryOp::Less, lower, last);
                 let active = b.bin(out, BinaryOp::And, ge_zero, lt_last);
+                let w = b.select(out, active, frac_c, zero_f);
                 (lower, upper, w, active)
             };
 
