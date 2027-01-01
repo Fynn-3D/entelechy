@@ -95,16 +95,36 @@ pub(crate) fn format_capsule_trust_json(
 }
 
 thread_local! {
-    static PQ_TEXT: RefCell<CString> = RefCell::new(CString::default());
+    static PQ_TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static PREPARE_META: RefCell<CString> = RefCell::new(CString::default());
     static CAPSULE_WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn store_pq_text(s: String) -> *const c_char {
+fn store_pq_text(mut s: String) -> *const c_char {
+    let mut bytes = std::mem::take(&mut s).into_bytes();
+    for b in &mut bytes {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    bytes.push(0);
     PQ_TEXT.with(|slot| {
-        *slot.borrow_mut() = c_string(&s);
-        slot.borrow().as_ptr()
+        let mut prev = slot.borrow_mut();
+        entelechy_session::pq::zeroize_bytes(&mut prev);
+        *prev = bytes;
+        prev.as_ptr() as *const c_char
     })
+}
+
+/// Securely wipes the thread-local PQ text buffer (such as an exported `.pqkey`
+/// containing secret key material) so plaintext secrets do not linger in memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn entelechy_pq_clear_sensitive_buffers() {
+    PQ_TEXT.with(|slot| {
+        let mut prev = slot.borrow_mut();
+        entelechy_session::pq::zeroize_bytes(&mut prev);
+        prev.clear();
+    });
 }
 
 fn fail_pq_null(msg: String) -> *const c_char {
@@ -120,26 +140,48 @@ fn parse_pq_suite(suite: *const c_char) -> Result<entelechy_session::pq::SuiteId
     entelechy_session::pq::SuiteId::parse(raw).ok_or_else(|| format!("unknown PQ suite `{raw}`"))
 }
 
-fn parse_pq_seed(
+fn derive_pq_keypair_from_seed(
     suite: entelechy_session::pq::SuiteId,
     seed: *const u8,
     seed_len: usize,
-) -> Result<[u8; 48], String> {
-    if seed.is_null() || seed_len < 32 {
-        return Err("PQ seed must be at least 32 bytes".to_owned());
+) -> Result<entelechy_session::pq::PqKeyPair, String> {
+    if seed.is_null() {
+        return Err("PQ seed pointer is NULL".to_owned());
     }
-    if suite != entelechy_session::pq::SuiteId::MlDsa65 && seed_len < 48 {
-        return Err(format!("{suite} requires a 48-byte deterministic seed"));
+    match suite {
+        entelechy_session::pq::SuiteId::MlDsa65 => {
+            if seed_len != 32 && seed_len != 48 {
+                return Err(format!(
+                    "{suite} requires a 32-byte or 48-byte deterministic seed, got {seed_len}"
+                ));
+            }
+            let slice = unsafe { std::slice::from_raw_parts(seed, seed_len) };
+            if seed_len == 32 {
+                entelechy_session::pq::PqKeyPair::from_seed_slice(suite, slice)
+            } else {
+                let mut seed48 = [0u8; 48];
+                seed48.copy_from_slice(slice);
+                let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+                entelechy_session::pq::zeroize_bytes(&mut seed48);
+                Ok(kp)
+            }
+        }
+        entelechy_session::pq::SuiteId::SlhDsaSha2_128s
+        | entelechy_session::pq::SuiteId::SlhDsaSha2_128f => {
+            if seed_len != 48 {
+                return Err(format!(
+                    "{suite} requires an exact 48-byte deterministic seed, got {seed_len}"
+                ));
+            }
+            let slice = unsafe { std::slice::from_raw_parts(seed, seed_len) };
+            entelechy_session::pq::PqKeyPair::from_seed_slice(suite, slice)
+        }
     }
-    let slice = unsafe { std::slice::from_raw_parts(seed, seed_len) };
-    let mut out = [0u8; 48];
-    let take = seed_len.min(48);
-    out[..take].copy_from_slice(&slice[..take]);
-    Ok(out)
 }
 
 /// Deterministically derives a Post-Quantum public key and creator fingerprint
-/// from a 32-to-48-byte root seed (e.g. derived from a BIP-39 sovereign root).
+/// from an exact deterministic seed (`32` or `48` bytes for `ml-dsa-65`; `48`
+/// bytes for `slh-dsa-sha2-128s/f`).
 /// Returns a thread-local JSON string (`suite`, `standard`, `pubkey`,
 /// `fingerprint`), or NULL with `entelechy_open_error()` set on failure.
 ///
@@ -153,8 +195,7 @@ pub unsafe extern "C" fn entelechy_pq_derive_pubkey(
 ) -> *const c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let suite = parse_pq_suite(suite)?;
-        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
-        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let kp = derive_pq_keypair_from_seed(suite, seed, seed_len)?;
         let mut out = String::with_capacity(4096);
         out.push_str("{\"suite\":");
         push_json_str(&mut out, kp.suite.name());
@@ -194,7 +235,6 @@ pub unsafe extern "C" fn entelechy_pq_sign_message(
 ) -> *const c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let suite = parse_pq_suite(suite)?;
-        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
         let msg_bytes = if msg_len == 0 {
             &[][..]
         } else if msg.is_null() {
@@ -209,7 +249,7 @@ pub unsafe extern "C" fn entelechy_pq_sign_message(
         } else {
             unsafe { std::slice::from_raw_parts(ctx, ctx_len) }
         };
-        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let kp = derive_pq_keypair_from_seed(suite, seed, seed_len)?;
         let sig = kp.sign(msg_bytes, ctx_bytes)?;
         let mut out = String::with_capacity(sig.len() * 2 + kp.public.bytes.len() * 2 + 256);
         out.push_str("{\"suite\":");
@@ -299,8 +339,7 @@ pub unsafe extern "C" fn entelechy_pq_export_keyfile(
 ) -> *const c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let suite = parse_pq_suite(suite)?;
-        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
-        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let kp = derive_pq_keypair_from_seed(suite, seed, seed_len)?;
         Ok(kp.encode_keyfile())
     }));
     match res {
@@ -570,8 +609,7 @@ pub unsafe extern "C" fn entelechy_pack_capsule(
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
         let suite = parse_pq_suite(suite)?;
-        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
-        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let kp = derive_pq_keypair_from_seed(suite, seed, seed_len)?;
         let title_opt = unsafe { text(title) }
             .map(str::trim)
             .filter(|t| !t.is_empty());

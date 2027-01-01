@@ -702,26 +702,30 @@ class EntelechyInPage {
     const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
     const ctxBytes = this.encoder.encode(ctx);
     return this.withText(suite, (suitePtr) =>
-      this.withBytes(seed, (seedPtr, seedLen) =>
-        this.withBytes(digestBytes, (msgPtr, msgLen) =>
-          this.withBytes(ctxBytes, (ctxPtr, ctxLen) => {
-            const outPtr = this.x.entelechy_pq_sign_message(
-              suitePtr,
-              seedPtr,
-              seedLen,
-              msgPtr,
-              msgLen,
-              ctxPtr,
-              ctxLen,
-            );
-            if (!outPtr) {
-              throw new Error(this.text(this.x.entelechy_open_error()) || "signCapsuleDigest failed");
-            }
-            const report = JSON.parse(this.text(outPtr));
-            return { ...report, signatureBytes: hexToBytes(report.signature_hex) };
-          }),
-        ),
-      ),
+      this.withBytes(seed, (seedPtr, seedLen) => {
+        try {
+          return this.withBytes(digestBytes, (msgPtr, msgLen) =>
+            this.withBytes(ctxBytes, (ctxPtr, ctxLen) => {
+              const outPtr = this.x.entelechy_pq_sign_message(
+                suitePtr,
+                seedPtr,
+                seedLen,
+                msgPtr,
+                msgLen,
+                ctxPtr,
+                ctxLen,
+              );
+              if (!outPtr) {
+                throw new Error(this.text(this.x.entelechy_open_error()) || "signCapsuleDigest failed");
+              }
+              const report = JSON.parse(this.text(outPtr));
+              return { ...report, signatureBytes: hexToBytes(report.signature_hex) };
+            }),
+          );
+        } finally {
+          this.memory().fill(0, seedPtr, seedPtr + seedLen);
+        }
+      }),
     );
   }
 

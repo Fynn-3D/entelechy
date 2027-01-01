@@ -143,13 +143,16 @@ pub fn keygen(args: &[String]) -> Result<(), String> {
     }
 
     let kp = PqKeyPair::generate(suite)?;
-    let encoded = kp.encode_keyfile();
-    if let Some(path) = out {
-        write_secret_bytes_atomic(&path, encoded.as_bytes())?;
-        println!("suite:       {} ({})", kp.suite.name(), kp.suite.standard());
-        println!("fingerprint: {}", kp.public.fingerprint());
-        println!("public-key:  {}", kp.public.encode_text());
-        println!("wrote:       {}", path.display());
+    let mut encoded = kp.encode_keyfile().into_bytes();
+    let write_res = if let Some(path) = out {
+        let r = write_secret_bytes_atomic(&path, &encoded);
+        if r.is_ok() {
+            println!("suite:       {} ({})", kp.suite.name(), kp.suite.standard());
+            println!("fingerprint: {}", kp.public.fingerprint());
+            println!("public-key:  {}", kp.public.encode_text());
+            println!("wrote:       {}", path.display());
+        }
+        r
     } else {
         eprintln!(
             "generated {} ({}) keypair · fingerprint {}",
@@ -157,9 +160,12 @@ pub fn keygen(args: &[String]) -> Result<(), String> {
             kp.suite.standard(),
             kp.public.fingerprint()
         );
-        print!("{encoded}");
-    }
-    Ok(())
+        let text = std::str::from_utf8(&encoded).expect("keyfile is valid UTF-8");
+        print!("{text}");
+        Ok(())
+    };
+    entelechy_session::pq::zeroize_bytes(&mut encoded);
+    write_res
 }
 
 /// Runs `entelechy capsule <scene.esn> --key <file.pqkey> [--out <world.entc>] ...`.

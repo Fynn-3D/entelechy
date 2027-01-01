@@ -106,8 +106,14 @@ impl Shake {
     }
 
     /// Absorbs `data` into the sponge.
+    ///
+    /// # Panics
+    /// Panics if called after [`Self::squeeze`] or [`Self::squeeze_byte`] has begun.
     pub fn update(&mut self, mut data: &[u8]) {
-        debug_assert!(!self.squeezing);
+        assert!(
+            !self.squeezing,
+            "cannot absorb into a Shake sponge after squeezing has begun"
+        );
         while !data.is_empty() {
             let take = data.len().min(self.rate - self.pos);
             for &byte in &data[..take] {
@@ -165,6 +171,13 @@ impl Shake {
     }
 }
 
+impl Drop for Shake {
+    fn drop(&mut self) {
+        super::wipe_u64(&mut self.state);
+        self.pos = 0;
+    }
+}
+
 /// One-shot `SHAKE256(parts...)` into `out`.
 pub fn shake256_into(parts: &[&[u8]], out: &mut [u8]) {
     let mut xof = Shake::shake256();
@@ -218,5 +231,14 @@ mod tests {
                 0xe7, 0x8b, 0x57, 0x39
             ]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot absorb into a Shake sponge after squeezing")]
+    fn shake_panics_on_update_after_squeeze() {
+        let mut xof = Shake::shake256();
+        xof.update(b"abc");
+        let _ = xof.squeeze_byte();
+        xof.update(b"late");
     }
 }

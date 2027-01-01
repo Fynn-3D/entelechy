@@ -28,6 +28,8 @@ pub struct Params {
 
 /// Security parameter `n` in bytes for Category-1 SHA2 sets.
 pub const N: usize = 16;
+/// Deterministic seed length `3 * n` (`SK.seed || SK.prf || PK.seed`).
+pub const SEED_BYTES: usize = 3 * N;
 /// Public key length `2 * n` (`pk_seed || pk_root`).
 pub const PK_BYTES: usize = 2 * N;
 /// Secret key length `4 * n` (`sk_seed || sk_prf || pk_seed || pk_root`).
@@ -181,18 +183,28 @@ impl Sha2Ctx {
     }
 
     /// `PRF_msg(SK.prf, opt_rand, M) = Trunc_n(HMAC-SHA-256(SK.prf, opt_rand || M))`.
-    fn prf_msg(&self, sk_prf: &[u8; N], opt_rand: &[u8; N], msg: &[u8]) -> [u8; N] {
-        let digest = hmac_sha256(sk_prf, &[opt_rand, msg]);
-        trunc_n(&digest)
+    fn prf_msg_parts(&self, sk_prf: &[u8; N], opt_rand: &[u8; N], msg_parts: &[&[u8]]) -> [u8; N] {
+        let mut digest = hmac_sha256(sk_prf, opt_rand, msg_parts);
+        let out = trunc_n(&digest);
+        super::zeroize_bytes(&mut digest);
+        out
     }
 
     /// `H_msg(R, PK.seed, PK.root, M) = MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || M), m)`.
-    fn h_msg(&self, r: &[u8; N], pk_root: &[u8; N], msg: &[u8], m: usize) -> Vec<u8> {
+    fn h_msg_parts(
+        &self,
+        r: &[u8; N],
+        pk_root: &[u8; N],
+        msg_parts: &[&[u8]],
+        m: usize,
+    ) -> Vec<u8> {
         let mut inner = Sha256::new();
         inner.update(r);
         inner.update(&self.pk_seed);
         inner.update(pk_root);
-        inner.update(msg);
+        for part in msg_parts {
+            inner.update(part);
+        }
         let digest = inner.finalize();
         let mut seed = [0u8; 2 * N + 32];
         seed[..N].copy_from_slice(r);
@@ -208,11 +220,12 @@ fn trunc_n(digest: &[u8; 32]) -> [u8; N] {
     out
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+fn hmac_sha256(key: &[u8], prefix: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let kh = super::sha256(key);
+        let mut kh = super::sha256(key);
         k_block[..32].copy_from_slice(&kh);
+        super::zeroize_bytes(&mut kh);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -224,14 +237,20 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(&ipad);
+    inner.update(prefix);
     for p in parts {
         inner.update(p);
     }
-    let inner_hash = inner.finalize();
+    let mut inner_hash = inner.finalize();
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_hash);
-    outer.finalize()
+    let out = outer.finalize();
+    super::zeroize_bytes(&mut k_block);
+    super::zeroize_bytes(&mut ipad);
+    super::zeroize_bytes(&mut opad);
+    super::zeroize_bytes(&mut inner_hash);
+    out
 }
 
 fn mgf1_sha256(seed: &[u8], out_len: usize) -> Vec<u8> {
@@ -291,9 +310,10 @@ fn wots_pk_gen(ctx: &Sha2Ctx, sk_seed: &[u8; N], adrs: &Adrs) -> [u8; N] {
     let mut tmp = [[0u8; N]; WOTS_LEN];
     for (i, slot) in tmp.iter_mut().enumerate() {
         sk_adrs.set_chain(i as u32);
-        let sk = ctx.prf(sk_seed, &sk_adrs);
+        let mut sk = ctx.prf(sk_seed, &sk_adrs);
         chain_adrs.set_chain(i as u32);
         *slot = wots_chain(ctx, sk, 0, WOTS_W - 1, &mut chain_adrs);
+        super::zeroize_bytes(&mut sk);
     }
     let mut pk_adrs = *adrs;
     pk_adrs.set_type_and_clear(TYPE_WOTS_PK);
@@ -311,9 +331,10 @@ fn wots_sign(ctx: &Sha2Ctx, msg: &[u8; N], sk_seed: &[u8; N], adrs: &Adrs, out: 
     let mut chain_adrs = *adrs;
     for (i, &steps) in msg_digits.iter().enumerate() {
         sk_adrs.set_chain(i as u32);
-        let sk = ctx.prf(sk_seed, &sk_adrs);
+        let mut sk = ctx.prf(sk_seed, &sk_adrs);
         chain_adrs.set_chain(i as u32);
         let sig_i = wots_chain(ctx, sk, 0, steps, &mut chain_adrs);
+        super::zeroize_bytes(&mut sk);
         out.extend_from_slice(&sig_i);
     }
 }
@@ -514,10 +535,11 @@ fn fors_sign_and_pk(
         let mut stack: Vec<([u8; N], usize)> = Vec::with_capacity(params.a + 1);
         for offset in 0..tree_leaves {
             let leaf_global = base_idx + offset;
-            let sk = fors_sk_gen(ctx, sk_seed, adrs, leaf_global);
+            let mut sk = fors_sk_gen(ctx, sk_seed, adrs, leaf_global);
             tree_adrs.set_tree_height(0);
             tree_adrs.set_tree_index(leaf_global);
             let mut node = ctx.f(&tree_adrs, &sk);
+            super::zeroize_bytes(&mut sk);
             let mut h = 0usize;
             let mut cur_idx = leaf_global;
             if (target_offset ^ 1) == offset && params.a > 0 {
@@ -645,10 +667,45 @@ pub fn keygen_internal(
     (sk, pk)
 }
 
+/// Validates that an `SLH-DSA` secret key and public key are cryptographically consistent.
+pub fn validate_keypair(
+    params: Params,
+    sk: &[u8; SK_BYTES],
+    pk: &[u8; PK_BYTES],
+) -> Result<(), String> {
+    if !super::ct_eq_bytes(&sk[2 * N..4 * N], pk) {
+        return Err(
+            "SLH-DSA secret key does not match public key (PK.seed / PK.root mismatch)".into(),
+        );
+    }
+    let mut sk_seed = [0u8; N];
+    let mut pk_seed = [0u8; N];
+    sk_seed.copy_from_slice(&sk[..N]);
+    pk_seed.copy_from_slice(&sk[2 * N..3 * N]);
+    let ctx = Sha2Ctx::new(pk_seed);
+    let mut adrs = Adrs::default();
+    adrs.set_layer((params.d - 1) as u32);
+    let expected_root = xmss_node(&ctx, &sk_seed, 0, params.hp, &adrs);
+    super::zeroize_bytes(&mut sk_seed);
+    if !super::ct_eq_bytes(&expected_root, &pk[N..]) {
+        return Err("SLH-DSA secret key SK.seed does not derive PK.root".into());
+    }
+    Ok(())
+}
+
 /// FIPS 205 Algorithm 19: `slh_sign_internal(M, SK, addrnd)` (deterministic when `addrnd` is `None`).
 pub fn sign_internal(
     params: Params,
     msg: &[u8],
+    sk: &[u8; SK_BYTES],
+    addrnd: Option<[u8; N]>,
+) -> Vec<u8> {
+    sign_parts(params, &[msg], sk, addrnd)
+}
+
+fn sign_parts(
+    params: Params,
+    msg_parts: &[&[u8]],
     sk: &[u8; SK_BYTES],
     addrnd: Option<[u8; N]>,
 ) -> Vec<u8> {
@@ -662,13 +719,15 @@ pub fn sign_internal(
     pk_root.copy_from_slice(&sk[3 * N..4 * N]);
 
     let ctx = Sha2Ctx::new(pk_seed);
-    let opt_rand = addrnd.unwrap_or(pk_seed);
-    let r = ctx.prf_msg(&sk_prf, &opt_rand, msg);
+    let mut opt_rand = addrnd.unwrap_or(pk_seed);
+    let r = ctx.prf_msg_parts(&sk_prf, &opt_rand, msg_parts);
+    super::zeroize_bytes(&mut sk_prf);
+    super::zeroize_bytes(&mut opt_rand);
 
     let mut sig = Vec::with_capacity(params.sig_bytes);
     sig.extend_from_slice(&r);
 
-    let digest = ctx.h_msg(&r, &pk_root, msg, params.m);
+    let digest = ctx.h_msg_parts(&r, &pk_root, msg_parts, params.m);
     let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest, params);
 
     let mut adrs = Adrs::default();
@@ -689,12 +748,17 @@ pub fn sign_internal(
         idx_leaf = (idx_tree & leaf_mask) as u32;
         idx_tree >>= params.hp;
     }
+    super::zeroize_bytes(&mut sk_seed);
     debug_assert_eq!(sig.len(), params.sig_bytes);
     sig
 }
 
 /// FIPS 205 Algorithm 20: `slh_verify_internal(M, SIG, PK)`.
 pub fn verify_internal(params: Params, msg: &[u8], sig: &[u8], pk: &[u8; PK_BYTES]) -> bool {
+    verify_parts(params, &[msg], sig, pk)
+}
+
+fn verify_parts(params: Params, msg_parts: &[&[u8]], sig: &[u8], pk: &[u8; PK_BYTES]) -> bool {
     if sig.len() != params.sig_bytes {
         return false;
     }
@@ -706,7 +770,7 @@ pub fn verify_internal(params: Params, msg: &[u8], sig: &[u8], pk: &[u8; PK_BYTE
     let ctx = Sha2Ctx::new(pk_seed);
     let mut r = [0u8; N];
     r.copy_from_slice(&sig[..N]);
-    let digest = ctx.h_msg(&r, &pk_root, msg, params.m);
+    let digest = ctx.h_msg_parts(&r, &pk_root, msg_parts, params.m);
     let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest, params);
 
     let fors_bytes = params.k * (1 + params.a) * N;
@@ -737,7 +801,7 @@ pub fn verify_internal(params: Params, msg: &[u8], sig: &[u8], pk: &[u8; PK_BYTE
         idx_leaf = (idx_tree & leaf_mask) as u32;
         idx_tree >>= params.hp;
     }
-    cur_node == pk_root
+    super::ct_eq_bytes(&cur_node, &pk_root)
 }
 
 /// FIPS 205 Algorithm 22 (`slh_sign` pure external interface with domain context `ctx`, `len <= 255`).
@@ -751,12 +815,8 @@ pub fn sign(
     if ctx.len() > 255 {
         return Err("SLH-DSA context length exceeds 255 bytes".into());
     }
-    let mut m_prime = Vec::with_capacity(2 + ctx.len() + msg.len());
-    m_prime.push(0);
-    m_prime.push(ctx.len() as u8);
-    m_prime.extend_from_slice(ctx);
-    m_prime.extend_from_slice(msg);
-    Ok(sign_internal(params, &m_prime, sk, addrnd))
+    let header = [0u8, ctx.len() as u8];
+    Ok(sign_parts(params, &[&header, ctx, msg], sk, addrnd))
 }
 
 /// FIPS 205 Algorithm 24 (`slh_verify` pure external interface with domain context `ctx`, `len <= 255`).
@@ -764,12 +824,8 @@ pub fn verify(params: Params, msg: &[u8], sig: &[u8], ctx: &[u8], pk: &[u8; PK_B
     if ctx.len() > 255 {
         return false;
     }
-    let mut m_prime = Vec::with_capacity(2 + ctx.len() + msg.len());
-    m_prime.push(0);
-    m_prime.push(ctx.len() as u8);
-    m_prime.extend_from_slice(ctx);
-    m_prime.extend_from_slice(msg);
-    verify_internal(params, &m_prime, sig, pk)
+    let header = [0u8, ctx.len() as u8];
+    verify_parts(params, &[&header, ctx, msg], sig, pk)
 }
 
 #[cfg(test)]
@@ -871,5 +927,56 @@ mod tests {
             "174d85454652fac6a43517dbc38012de37acf14ff603291ba754d46c4a0cc83a"
         );
         assert!(verify(SHA2_128S, &msg, &sig, &ctx_bytes, &sig_pk));
+    }
+
+    #[test]
+    fn slh_dsa_negative_boundary_hedged_and_keypair_validation() {
+        let (sk, pk) = keygen_internal(SHA2_128F, [0x11; N], [0x22; N], [0x33; N]);
+        assert!(validate_keypair(SHA2_128F, &sk, &pk).is_ok());
+
+        // Context boundary: 255 allowed, 256 rejected.
+        let ctx255 = [0xCDu8; 255];
+        let ctx256 = [0xCDu8; 256];
+        let msg = b"slh-boundary-test";
+        let sig255 = sign(SHA2_128F, msg, &ctx255, &sk, None).expect("ctx len 255 succeeds");
+        assert!(verify(SHA2_128F, msg, &sig255, &ctx255, &pk));
+        assert!(sign(SHA2_128F, msg, &ctx256, &sk, None).is_err());
+        assert!(!verify(SHA2_128F, msg, &sig255, &ctx256, &pk));
+
+        // Hedged signing differs from deterministic and verifies cleanly.
+        let sig_det = sign(SHA2_128F, msg, b"ctx", &sk, None).unwrap();
+        let sig_hedged = sign(SHA2_128F, msg, b"ctx", &sk, Some([0x99; N])).unwrap();
+        assert_ne!(sig_det, sig_hedged);
+        assert!(verify(SHA2_128F, msg, &sig_hedged, b"ctx", &pk));
+
+        // Truncated, extended, and tampered signatures rejected.
+        assert!(!verify(
+            SHA2_128F,
+            msg,
+            &sig_det[..sig_det.len() - 1],
+            b"ctx",
+            &pk
+        ));
+        let mut long_sig = sig_det.clone();
+        long_sig.push(0);
+        assert!(!verify(SHA2_128F, msg, &long_sig, b"ctx", &pk));
+        for idx in [0usize, N, sig_det.len() - 1] {
+            let mut tampered = sig_det.clone();
+            tampered[idx] ^= 0x01;
+            assert!(!verify(SHA2_128F, msg, &tampered, b"ctx", &pk));
+        }
+
+        // Keypair consistency checks catch PK.seed, PK.root, and SK.seed mismatches.
+        let mut bad_sk_seed = sk;
+        bad_sk_seed[0] ^= 1;
+        assert!(validate_keypair(SHA2_128F, &bad_sk_seed, &pk).is_err());
+
+        let mut bad_pk_seed = sk;
+        bad_pk_seed[2 * N] ^= 1;
+        assert!(validate_keypair(SHA2_128F, &bad_pk_seed, &pk).is_err());
+
+        let mut bad_pk_root = sk;
+        bad_pk_root[3 * N] ^= 1;
+        assert!(validate_keypair(SHA2_128F, &bad_pk_root, &pk).is_err());
     }
 }

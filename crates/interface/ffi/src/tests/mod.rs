@@ -369,7 +369,37 @@ fn pq_identity_signing_keyfile_and_pack_verify_roundtrip_through_c_abi() {
         .to_owned();
     let decoded_kp = entelechy_session::pq::PqKeyPair::decode_keyfile(&kf_text).unwrap();
     assert_eq!(decoded_kp.public, expected_kp.public);
-    assert_eq!(decoded_kp.secret, expected_kp.secret);
+    assert_eq!(decoded_kp.secret_bytes(), expected_kp.secret_bytes());
+    entelechy_pq_clear_sensitive_buffers();
+
+    // Oversized or non-standard seed lengths must be rejected instead of silently truncated.
+    let seed64 = [0x5Au8; 64];
+    let bad_pub =
+        unsafe { entelechy_pq_derive_pubkey(suite.as_ptr(), seed64.as_ptr(), seed64.len()) };
+    assert!(bad_pub.is_null());
+    let seed40 = [0x5Au8; 40];
+    let bad_pub2 =
+        unsafe { entelechy_pq_derive_pubkey(suite.as_ptr(), seed40.as_ptr(), seed40.len()) };
+    assert!(bad_pub2.is_null());
+    let slh_suite = CString::new("slh-dsa-sha2-128f").unwrap();
+    let seed32 = [0x5Au8; 32];
+    let bad_slh =
+        unsafe { entelechy_pq_derive_pubkey(slh_suite.as_ptr(), seed32.as_ptr(), seed32.len()) };
+    assert!(bad_slh.is_null());
+    // Exact 32-byte seed for ML-DSA-65 must match `from_seed_slice`.
+    let exact32_ptr =
+        unsafe { entelechy_pq_derive_pubkey(suite.as_ptr(), seed32.as_ptr(), seed32.len()) };
+    assert!(!exact32_ptr.is_null());
+    let exact32_json = unsafe { CStr::from_ptr(exact32_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let expected32 = entelechy_session::pq::PqKeyPair::from_seed_slice(
+        entelechy_session::pq::SuiteId::MlDsa65,
+        &seed32,
+    )
+    .unwrap();
+    assert!(exact32_json.contains(&expected32.public.encode_text()));
 
     // 3. Challenge signing and verification (plus tamper rejection).
     let msg = b"entelechy:pq-auth:v1|zkc_test123|login|fynn";
