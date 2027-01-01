@@ -106,6 +106,25 @@ pub fn parse_parent_world_hash(raw: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+/// Generates a fresh Post-Quantum keypair using the host OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` via `getrandom` on Windows) and
+/// wipes any temporary seed buffer immediately after derivation.
+pub fn generate_os_keypair(suite: SuiteId) -> Result<PqKeyPair, String> {
+    #[cfg(windows)]
+    {
+        let mut seed = vec![0u8; suite.seed_bytes()];
+        getrandom::fill(&mut seed)
+            .map_err(|e| format!("failed to obtain Windows OS cryptographic entropy: {e}"))?;
+        let res = PqKeyPair::from_seed_slice(suite, &seed);
+        entelechy_session::pq::zeroize_bytes(&mut seed);
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        PqKeyPair::generate(suite)
+    }
+}
+
 /// Runs `entelechy keygen [--suite <name>] [--out <file.pqkey>]`.
 pub fn keygen(args: &[String]) -> Result<(), String> {
     let mut suite = SuiteId::MlDsa65;
@@ -142,7 +161,7 @@ pub fn keygen(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let kp = PqKeyPair::generate(suite)?;
+    let kp = generate_os_keypair(suite)?;
     let mut encoded = kp.encode_keyfile().into_bytes();
     let write_res = if let Some(path) = out {
         let r = write_secret_bytes_atomic(&path, &encoded);
@@ -1652,5 +1671,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generate_os_keypair_produces_distinct_valid_keypairs() {
+        for suite in [SuiteId::MlDsa65, SuiteId::SlhDsaSha2_128f] {
+            let a = generate_os_keypair(suite).expect("keygen a");
+            let b = generate_os_keypair(suite).expect("keygen b");
+            assert_ne!(a.public, b.public);
+            let encoded = a.encode_keyfile();
+            let decoded = PqKeyPair::decode_keyfile(&encoded).expect("valid keyfile");
+            assert_eq!(decoded.public, a.public);
+            let sig = decoded.sign(b"hello", b"ctx").expect("sign");
+            assert!(decoded.public.verify(b"hello", b"ctx", &sig));
+        }
     }
 }

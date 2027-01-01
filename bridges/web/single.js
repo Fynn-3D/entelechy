@@ -617,12 +617,11 @@ class SinglePlayer {
       new Uint8Array(exports.memory.buffer, seedPtr, seed.length).set(seed);
       const outPtr = exports.entelechy_pq_export_keyfile(suitePtr, seedPtr, seed.length);
       if (!outPtr) throw new Error(readText(exports, exports.entelechy_open_error()) || "PQ keyfile export failed");
-      const keyfile = readText(exports, outPtr);
+      return readText(exports, outPtr);
+    } finally {
       if (typeof exports.entelechy_pq_clear_sensitive_buffers === "function") {
         exports.entelechy_pq_clear_sensitive_buffers();
       }
-      return keyfile;
-    } finally {
       new Uint8Array(exports.memory.buffer, seedPtr, seed.length).fill(0);
       exports.entelechy_free(suitePtr, suiteBytes.length);
       exports.entelechy_free(seedPtr, seed.length);

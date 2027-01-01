@@ -774,6 +774,7 @@ dependencies = [
  "entelechy-protocol",
  "entelechy-scene",
  "entelechy-session",
+ "getrandom 0.4.3",
  "serde_json",
 ]
 

@@ -20,8 +20,8 @@ use entelechy_session::{Event, Kept, Limits, Session, Store, Wait};
 
 use crate::mcp::{ActiveCapsuleOrigin, LocalMcpHost, Target};
 use crate::pq_cmd::{
-    parse_parent_world_hash, sign_detached_digest, unfold_capsule, write_bytes_atomic,
-    write_secret_bytes_atomic,
+    generate_os_keypair, parse_parent_world_hash, sign_detached_digest, unfold_capsule,
+    write_bytes_atomic, write_secret_bytes_atomic,
 };
 
 /// MCP tool specification for the `capsule` lifecycle tool.
@@ -237,10 +237,12 @@ impl LocalMcpHost {
             })
         })?;
 
-        let kp = PqKeyPair::generate(suite).map_err(|m| json!({ "message": m }))?;
-        let encoded = kp.encode_keyfile();
-        write_secret_bytes_atomic(&out_path, encoded.as_bytes())
-            .map_err(|m| json!({ "message": m }))?;
+        let kp = generate_os_keypair(suite).map_err(|m| json!({ "message": m }))?;
+        let mut encoded = kp.encode_keyfile().into_bytes();
+        let write_res =
+            write_secret_bytes_atomic(&out_path, &encoded).map_err(|m| json!({ "message": m }));
+        entelechy_session::pq::zeroize_bytes(&mut encoded);
+        write_res?;
 
         Ok(json!({
             "ok": true,

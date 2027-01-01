@@ -726,12 +726,14 @@ pub fn validate_keypair(sk: &[u8; SK_BYTES], pk: &[u8; PK_BYTES]) -> Result<(), 
             let prod = poly_mul_ntt_mont(&a_hat[i][j], &s1_hat[j]);
             acc = poly_add(&acc, &prod);
         }
-        let ti = poly_add(&inv_ntt_from_mont(&acc), &dsk.s2[i]);
+        let mut ti = poly_add(&inv_ntt_from_mont(&acc), &dsk.s2[i]);
+        super::wipe_i32(&mut acc);
         for coeff in 0..N {
             let (hi, lo) = power2round(ti[coeff]);
             t1_exp[i][coeff] = hi;
             t0_diff |= (lo ^ dsk.t0[i][coeff]) as u32;
         }
+        super::wipe_i32(&mut ti);
     }
     for p in &mut s1_hat {
         super::wipe_i32(p);
@@ -768,12 +770,14 @@ pub fn keygen_internal(xi: &[u8; 32]) -> ([u8; SK_BYTES], [u8; PK_BYTES]) {
             let prod = poly_mul_ntt_mont(&a_hat[i][j], &s1_hat[j]);
             acc = poly_add(&acc, &prod);
         }
-        let ti = poly_add(&inv_ntt_from_mont(&acc), &s2[i]);
+        let mut ti = poly_add(&inv_ntt_from_mont(&acc), &s2[i]);
+        super::wipe_i32(&mut acc);
         for coeff in 0..N {
             let (hi, lo) = power2round(ti[coeff]);
             t1[i][coeff] = hi;
             t0[i][coeff] = lo;
         }
+        super::wipe_i32(&mut ti);
     }
 
     let pk = encode_pk(&rho, &t1);
@@ -850,6 +854,7 @@ fn try_sign_parts(
                 acc = poly_add(&acc, &prod);
             }
             w[i] = inv_ntt_from_mont(&acc);
+            super::wipe_i32(&mut acc);
             for coeff in 0..N {
                 w1[i][coeff] = high_bits(w[i][coeff]);
             }
@@ -877,6 +882,9 @@ fn try_sign_parts(
             super::wipe_i32(p);
         }
         if z_bad != 0 {
+            for p in &mut w {
+                super::wipe_i32(p);
+            }
             for p in &mut z {
                 super::wipe_i32(p);
             }
@@ -895,6 +903,9 @@ fn try_sign_parts(
                 r0_bad |= ((GAMMA2 - BETA - 1 - v) >> 31) as u32;
             }
         }
+        for p in &mut w {
+            super::wipe_i32(p);
+        }
         if r0_bad != 0 {
             for p in &mut z {
                 super::wipe_i32(p);
@@ -912,12 +923,13 @@ fn try_sign_parts(
         for i in 0..K {
             let mut ct0 = inv_ntt_from_mont(&poly_mul_ntt_mont(&c_hat, &t0_hat[i]));
             ct0_bad |= poly_check_norm_ct(&ct0, GAMMA2);
-            let r_plus_ct0 = poly_add(&w_minus_cs2[i], &ct0);
+            let mut r_plus_ct0 = poly_add(&w_minus_cs2[i], &ct0);
             for coeff in 0..N {
                 let is_hint = make_hint(-ct0[coeff], r_plus_ct0[coeff]);
                 h[i][coeff] = is_hint;
                 hint_ones += usize::from(is_hint);
             }
+            super::wipe_i32(&mut r_plus_ct0);
             super::wipe_i32(&mut ct0);
         }
         for p in &mut w_minus_cs2 {

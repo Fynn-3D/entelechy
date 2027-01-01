@@ -37,6 +37,9 @@ entelechy-formats = { version = "0.2.0", path = "../../interface/formats" }
 entelechy-protocol = { version = "0.2.0", path = "../../interface/protocol" }
 serde_json = "1"
 
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+
 [lints]
 workspace = true
 
