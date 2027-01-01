@@ -30,4 +30,4 @@ use "audio.entpkg";
 `clock.replay`, `delay.replay`, `filters.replay`, `glide.replay`. Every Kernel of the
 package is reached by one of them.
 
-Used by the [slg](../../examples/slg/README.md), [sound](../../examples/sound/README.md), [spells](../../examples/spells/README.md) examples.
+Used by the [slg](../../examples/slg/README.md), [sound](../../examples/sound/README.md) examples.

@@ -85,7 +85,7 @@ Packages built from existing modes, with no engine feature of their own.
   and layout ([bind](crates/core/graph/src/evaluate/bind.rs)).
 - `Double` and `Long`: two words, low first
   ([schema](crates/core/host/src/lib.rs), [word code](crates/backends/cpu/src/eval/code.rs),
-  [JIT](crates/backends/jit/src/codegen.rs)); an unwidthed number adapted
+  [JIT](crates/backends/jit/src/native/mod.rs)); an unwidthed number adapted
   by [`adapt`](crates/frontend/compiler/src/lower/mod.rs), an outside value
   by `Number::as_kind` ([abi](crates/core/abi/src/lib.rs)). Held by
   [values against Rust's](crates/backends/cpu/tests/wide.rs), the matrix,

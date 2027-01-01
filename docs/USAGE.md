@@ -471,31 +471,44 @@ person is watching. The operations are in [PROTOCOL](PROTOCOL.md).
 ## Model Context Protocol (`entelechy mcp`)
 
 ```sh
-entelechy mcp                                           # idle: open or attach on demand
+entelechy mcp                                           # idle: stage a session or Player on demand
 entelechy mcp examples/life/scene.esn --backend gpu     # warm local session
 entelechy mcp --attach 127.0.0.1:7788                   # live co-creation with entelechy-player
+entelechy mcp --all-tools                               # advertise all raw protocol & host tools
 ```
 
-`entelechy mcp` exposes the entire creation, verification, and delivery
-lifecycle over standard MCP stdio (JSON-RPC 2.0, newline-delimited or
-`Content-Length` framed) so any MCP client can build and ship projects
-without needing a separate shell: scaffold and open a new project with
-`new`, launch and auto-attach a live 60 FPS desktop window with `player`
-(or connect/switch via `attach`, `open`, and `detach`), bring external
-assets in with `import`, hot-swap `.ent` Kernels with `publish`, atomically
-validate and write `.esn`/`.ent`/`.replay` documents with `compose`, set
-one or several params atomically via `param({ values: { ... } })`, apply
-optional `params` + evaluate a fresh frame + receive a native `image/png`
-block in one call via `frame`, hear sound outputs as native `audio/wav`
-blocks (with peak/RMS/clipping) via `read({ format: "wav" })`, inspect
-asset files with `inspect`, check documents with `check`, run `.replay`
-regression suites in-process with `replay`, export standalone `.html`,
-`.bundle`, `.app`, `.exe`, `.glb`, `.wav`, or `.png` deliverables with
-`export`, and read live resources (`entelechy://status`,
-`entelechy://graph`, `entelechy://kernels`, `entelechy://scene`,
-`entelechy://reference`). `open` and `attach` return a compact `summary`
-with live `params` and `outputs`, and calling `open` while attached
-switches the live desktop Player window in place over its warm backend.
+`entelechy mcp` speaks standard MCP stdio (JSON-RPC 2.0, newline-delimited
+or `Content-Length` framed) so any MCP client can create, verify, and ship
+projects without a separate shell. By default `tools/list` advertises 18
+orthogonal tools (while `tools/call` also accepts every raw Creation
+Protocol and legacy host tool name, and `--all-tools` lists them all);
+image and sound captures return native `image/png` and `audio/wav` blocks
+alongside read-only resources (`entelechy://quickstart`,
+`entelechy://status`, `entelechy://graph`, `entelechy://kernels`,
+`entelechy://scene`, `entelechy://reference`).
+
+<!-- rendered: mcp -->
+| tool | summary |
+| --- | --- |
+| `stage` | Manage live sessions and desktop Player windows: `player` (60 FPS window), `new` (scaffold/RAM project), `open` (`.esn`/`.entc`), `save`, `attach`, `detach`, `sync`, `snapshot`, or `restore`. |
+| `compose` | Atomically edit/write `.ent`/`.esn` documents (with staged `draft` retry), hot-swap live in-memory Kernels (`source`/`sources`), check files (`check`), prepare, or retire a Kernel. |
+| `frame` | Apply optional `params`, advance frames, and return native PNG + `visual_diff`; pass `headless: true` to evaluate without PNG, `paused` to pause/seek, or `reset: true` to reset `<~` state. |
+| `param` | Sets one parameter (`name` and `value`) or several atomically (`values`) that the scene declares. |
+| `inspect` | Inspect live outputs (`read`: summary/WAV/JSON), trace one element (`trace` / `at`), view scene topology (`graph`), inspect asset files (`file` / `paths`), or list `kernels`/`kernel`/`history`. |
+| `status` | The session at a glance. |
+| `document` | The scene document's text, another document of the scene, or a project listing/snapshot. |
+| `catalog` | Searches available packages, Kernels, preset graphs, and exported `.ent` functions reachable from the session's store without loading them. |
+| `help` | Entelechy's syntax and API, layer by layer: all of it, `quickstart` for a compact starter guide, or one name in full. |
+| `attention` | Inspects live Player viewport focus (pointer, clicks, drags, scroll, keys, preview, pause, and recent events)… |
+| `trial` | Tests candidate document/param changes — or up to 16 parallel `branches` forked from the same live snapshot — in isolated in-memory shadow sessions against automated gates… |
+| `universe` | Spawns, forks, stages, steps, diffs, merges, adopts, saves, and drops content-addressed parallel universes over the live session, sharing one Host, GPU device… |
+| `solve` | Compute exact reverse-mode AD / BPTT gradients (`action: "grad"` or `wrt`) or solve bidirectional constraints & inverse objectives across Multiverse × Adjoint (`constraints` / `minimize`). |
+| `prove` | Proves compile-time safety and symbolic conservation laws on a Kernel, checks E-Graph equivalence against another Kernel or candidate source… |
+| `replay` | Execute one or more declarative `.replay` verification tests in-process over a shared warm backend without disturbing the active live session. Returns structured pass/fail counts, frame/check totals, `show` values, saved outputs, and failure diagnostics. |
+| `capsule` | Post-Quantum `.entc`/`.entpkg` World Capsule lifecycle: `pack`, `unfold`, `keygen`, `sign_digest`, or `verify`. |
+| `import` | Convert external assets into Host files via `entelechy-import`: glTF/GLB meshes & rigged animations, `.safetensors` neural weights (`Rows<Float>` or compact `f16` + tensor manifest), `.ply` 3D Gaussian Splats (`Rows<Gaussian3D>`), PNG/PPM/PGM/KTX2/DDS textures (into hardware BC7/BC5/BC4/BC1 `.ktx2`/`.dds` or compact `dct+zlib` `.field`), MP3/OGG/FLAC/AAC/M4A/WAV audio, MIDI scores, SVG vectors, and TTF/OTF fonts. |
+| `export` | Export the active scene (or explicit Host `.field`/`.png` inputs) via `entelechy-export` to a standalone web page (`.html`), binary bundle (`.bundle`), desktop app (`.app`, `.exe`, `.bin`, `.entapp`), mobile project (`.ios`, `.android`), or external asset (`.glb`, `.wav`, `.png`, `.mid`, `.ttf`, `.otf`, `.woff`). |
+<!-- end -->
 
 ## In your own process
 

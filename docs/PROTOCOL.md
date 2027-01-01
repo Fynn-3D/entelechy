@@ -139,13 +139,15 @@ through:
 - **Model Context Protocol (MCP).** `entelechy mcp [<scene.esn|world.entc|ent://hash>]` (or
   `entelechy mcp --attach <host:port>` to bridge a running
   `entelechy-player --serve --listen` window) speaks MCP JSON-RPC 2.0
-  over stdio (`2025-06-18`, `2025-03-26`, `2024-11-05`). Tool schemas
-  are derived directly from the Creation Protocol operations table,
-  `read`/`frame` PNG payloads are promoted to native `image/png` content
-  blocks, and `open`/`attach`/`detach`/`frame`/`check`/`inspect`/`capsule` plus
-  read-only resources (`entelechy://quickstart`, `entelechy://status`,
+  over stdio (`2025-06-18`, `2025-03-26`, `2024-11-05`). By default it
+  advertises 18 orthogonal tools covering the full Creation Protocol and
+  host lifecycle (with `tools/call` remaining backward-compatible with
+  every raw operation name, and `--all-tools` exposing the full raw list),
+  promotes PNG/WAV reads to native `image/png` and `audio/wav` blocks, and
+  exposes read-only resources (`entelechy://quickstart`, `entelechy://status`,
   `entelechy://graph`, `entelechy://kernels`, `entelechy://scene`,
-  `entelechy://reference`) and prompts are provided alongside them.
+  `entelechy://reference`) and prompts; see
+  [USAGE.md](USAGE.md#model-context-protocol-entelechy-mcp).
 - A socket request (a line or a WebSocket message) is at most 256 MiB; a
   longer one is answered with an error and its connection closed; the
   session serves the rest. A connection is read no further while 64 of

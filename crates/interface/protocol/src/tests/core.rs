@@ -272,6 +272,10 @@ fn the_documents_render_what_they_show() {
                     }
                     out.push_str(&rendered);
                 }
+                None if what == "mcp" => {
+                    // Owned by `crates/interface/entelechy/tests/cli/docs.rs`.
+                    out.push_str(&rest[body_start..close]);
+                }
                 None => {
                     wrong.push(format!("{name}: nothing renders `{what}`"));
                     out.push_str(&rest[body_start..close]);

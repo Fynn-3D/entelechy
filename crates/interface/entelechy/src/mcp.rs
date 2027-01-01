@@ -34,6 +34,11 @@ pub struct Config {
     pub all_tools: bool,
 }
 
+/// Renders the default converged MCP tool surface as a Markdown table.
+pub fn tools_table() -> String {
+    crate::mcp_surface::markdown_table()
+}
+
 /// Runs the native `entelechy mcp` stdio server until stdin reaches EOF.
 pub fn run(config: Config) -> Result<(), String> {
     if config.options.scene.is_some() && config.attach.is_some() {

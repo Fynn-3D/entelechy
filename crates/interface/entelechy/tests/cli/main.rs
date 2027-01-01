@@ -8,6 +8,7 @@ mod common;
 
 mod agent;
 mod commands;
+mod docs;
 mod findings;
 mod hostile;
 mod layers;

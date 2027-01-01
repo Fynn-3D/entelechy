@@ -69,6 +69,16 @@ pub(crate) fn converged_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// Renders the converged default MCP tool table as Markdown for `docs/USAGE.md`.
+pub(crate) fn markdown_table() -> String {
+    let mut out = String::from("| tool | summary |\n| --- | --- |\n");
+    for tool in converged_tools() {
+        let summary = tool.description.replace('\n', " ").replace('|', "\\|");
+        out.push_str(&format!("| `{}` | {summary} |\n", tool.name));
+    }
+    out
+}
+
 fn stage_tool() -> ToolSpec {
     ToolSpec {
         name: "stage",

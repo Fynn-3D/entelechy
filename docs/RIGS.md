@@ -64,7 +64,7 @@ texture).
 
 ## What holds it
 
-[`crates/interface/entelechy/tests/rigs.rs`](../crates/interface/entelechy/tests/rigs.rs) is the
+[`crates/interface/entelechy/tests/cli/rigs.rs`](../crates/interface/entelechy/tests/cli/rigs.rs) is the
 contract as a test: one table of layouts, checked against what `entelechy
 import` writes of a rig `entelechy export` wrote, and by a scene posing the
 fresh rows and evaluating. The `animation` package reads the same rows in

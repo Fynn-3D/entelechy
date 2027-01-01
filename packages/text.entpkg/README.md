@@ -57,4 +57,4 @@ use "text.entpkg";
 `face.replay`, `glyphs.replay`, `rows.replay`, `template.replay`, `wide.replay`, `write.replay`. Every
 Kernel of the package is reached by one of them.
 
-Used by the [collapse](../../examples/collapse/README.md), [cube-puzzle](../../examples/cube-puzzle/README.md), [level](../../examples/level/README.md), [sound](../../examples/sound/README.md), [spells](../../examples/spells/README.md), [text](../../examples/text/README.md), [ui](../../examples/ui/README.md), [voxel](../../examples/voxel/README.md) examples.
+Used by the [collapse](../../examples/collapse/README.md), [cube-puzzle](../../examples/cube-puzzle/README.md), [level](../../examples/level/README.md), [sound](../../examples/sound/README.md), [text](../../examples/text/README.md), [ui](../../examples/ui/README.md), [voxel](../../examples/voxel/README.md) examples.
