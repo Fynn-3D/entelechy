@@ -149,83 +149,6 @@ pub struct InMemoryKernel {
     pub source: String,
 }
 
-/// Declarative UI and tool metadata extracted from a Kernel's `@tool` / `@param`
-/// annotations and `enum` parameter types (stripped before IR lowering; empty in
-/// stripped builds without `documents`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct KernelUiMeta {
-    /// True when the Kernel carries an explicit `@tool` annotation.
-    pub is_tool: bool,
-    /// True when the Kernel carries `@internal` / `@hidden` (plumbing helper).
-    pub is_internal: bool,
-    /// Optional `@tool(category = "...")` label.
-    pub tool_category: Option<String>,
-    /// Optional `@tool(icon = "...")` semantic icon name.
-    pub tool_icon: Option<String>,
-    /// Optional `@palette` / `@palette(param = "...")` input port binding:
-    /// `(input_port_name, target_param_name)` for live color swatch decks.
-    pub palette_input: Option<(String, String)>,
-    /// Optional `@toolbox` / `@toolbox(param = "...")` input port binding:
-    /// `(input_port_name, target_param_name)` for live dynamic tool arrays.
-    pub toolbox_input: Option<(String, String)>,
-    /// Optional `@domain(...)` default `.esn` domain expression for visual node spawning.
-    pub default_domain: Option<String>,
-    /// Per-parameter UI metadata keyed by parameter name.
-    pub params: std::collections::BTreeMap<String, ParamUiMeta>,
-}
-
-/// Declarative UI metadata for one Kernel parameter (from `@param(...)`,
-/// `@color`, `@range(...)`, `@ui(...)`, `@group(...)`, and `enum` types).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParamUiMeta {
-    /// Optional widget hint (`"icons"`, `"pills"`, `"color"`, `"slider"`, ...).
-    pub widget: Option<String>,
-    /// Optional viewport interaction handle hint declared by `@handle(...)`
-    /// (e.g. `"point3d"`, `"radius"`, `"height"`, `"scale"`, `"dir3d"`, `"point2d"`).
-    pub handle: Option<String>,
-    /// Optional sibling anchor parameter name declared by `@handle(..., at = "...")`.
-    pub handle_anchor: Option<String>,
-    /// Optional semantic icon name (`@param(icon = "...")`).
-    pub icon: Option<String>,
-    /// Optional parameter group label (`@param(group = "...")` or `@group("...")`).
-    pub group: Option<String>,
-    /// Optional lower numeric bound (`min = ...` or `@range(min, max)`).
-    pub min: Option<f64>,
-    /// Optional upper numeric bound (`max = ...` or `@range(min, max)`).
-    pub max: Option<f64>,
-    /// Optional step increment (`step = ...`).
-    pub step: Option<f64>,
-    /// Declared `enum` variant `(name, int_value)` pairs in declaration order.
-    pub enum_variants: Vec<(String, i32)>,
-    /// Declared `struct` type name when the parameter is a named struct (`None` for arrays).
-    pub struct_name: Option<String>,
-    /// Declared `struct` field names in layout order (empty for arrays and scalars).
-    pub struct_fields: Vec<String>,
-}
-
-/// Metadata for a mounted read-only Creation Organ base paired with a
-/// differential editable overlay (`Kept`).
-#[cfg(feature = "documents")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrganInfo {
-    /// Organ identifier (e.g. `"mesh_stage"` or directory stem).
-    pub id: String,
-    /// Human-friendly organ title.
-    pub title: String,
-    /// Path the read-only organ base was loaded from (archive `.json` or directory).
-    pub source: PathBuf,
-    /// Number of files in the read-only organ base (0 when backed directly by a directory).
-    pub base_files_count: usize,
-    /// Relative paths seeded into the editable overlay by default (e.g. `["recipe.txt"]`).
-    pub editable_defaults: Vec<String>,
-    /// Optional creator/AI quick-start guide bundled with the organ (`guide`
-    /// field in manifest/archive or sibling `ORGAN.md` / `GUIDE.md`).
-    pub guide: Option<String>,
-    /// Count of pre-linked validated IR modules seeded into the shared IR cache
-    /// when this organ was mounted.
-    pub seeded_ir_modules: usize,
-}
-
 /// One declared scene-local Typed Field (`.field`) input discovered by
 /// [`Session::project_documents`].
 #[cfg(feature = "documents")]
@@ -252,8 +175,6 @@ pub struct ProjectSnapshot {
     /// Whether the scene root lives in memory (`Kept` / `Memory`) rather than
     /// directly on disk.
     pub memory_backed: bool,
-    /// Mounted read-only organ metadata, when this session runs over an organ overlay.
-    pub organ: Option<OrganInfo>,
     /// Relative paths currently written in the topmost writable `Kept` overlay.
     pub overlay_files: Vec<String>,
     /// All project `.esn`, `.ent`, and `.replay` documents, root scene first.
@@ -322,7 +243,6 @@ pub use session::{Session, StepError, StepOutcome, StepStop};
     any(
         feature = "jit",
         feature = "native-jit",
-        feature = "cranelift",
         feature = "cpu",
         feature = "aot",
         target_os = "ios"
@@ -339,7 +259,6 @@ pub fn register_aot_library(path: &std::path::Path) -> Result<usize, String> {
     any(
         feature = "jit",
         feature = "native-jit",
-        feature = "cranelift",
         feature = "cpu",
         feature = "aot",
         target_os = "ios"

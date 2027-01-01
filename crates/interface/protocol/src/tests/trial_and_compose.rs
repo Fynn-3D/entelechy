@@ -896,7 +896,7 @@ fn read_png_alpha_false_produces_opaque_rgb() {
     handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
 
     let transparent = handle(&mut session, &json!({ "op": "read", "format": "png" })).unwrap();
-    let raw_t = crate::organ::decode_base64(transparent["data"].as_str().unwrap()).unwrap();
+    let raw_t = entelechy_formats::base64::unbase64(transparent["data"].as_str().unwrap()).unwrap();
     let dec_t = entelechy_formats::png::decode(&raw_t).unwrap();
     assert_eq!(dec_t.channels, 4);
     assert_eq!(dec_t.samples[3], 0.0);
@@ -906,7 +906,7 @@ fn read_png_alpha_false_produces_opaque_rgb() {
         &json!({ "op": "read", "format": "png", "alpha": false }),
     )
     .unwrap();
-    let raw_o = crate::organ::decode_base64(opaque["data"].as_str().unwrap()).unwrap();
+    let raw_o = entelechy_formats::base64::unbase64(opaque["data"].as_str().unwrap()).unwrap();
     let dec_o = entelechy_formats::png::decode(&raw_o).unwrap();
     assert_eq!(dec_o.channels, 4);
     assert!((dec_o.samples[0] - 1.0).abs() < 0.02);

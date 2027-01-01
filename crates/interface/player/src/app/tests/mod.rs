@@ -34,7 +34,6 @@ fn empty_stage_renders_centered_logo_card_and_rests() {
         warm: Arc::new(warm),
         backend_name: "jit",
         base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
         serve: true,
         listen_bound: Some("127.0.0.1:7788".into()),
         show_while_building: false,
@@ -155,20 +154,6 @@ fn parses_pq_capsule_uri_and_url_targets() {
 }
 
 #[test]
-fn parses_agent_flag_and_enables_serve() {
-    let options = parse(&[
-        "--agent".to_owned(),
-        "node bridges/ai/cli.mjs --watch --provider gemini".to_owned(),
-    ])
-    .expect("--agent parses cleanly");
-    assert!(options.serve);
-    assert_eq!(
-        options.agent.as_deref(),
-        Some("node bridges/ai/cli.mjs --watch --provider gemini")
-    );
-}
-
-#[test]
 fn player_usage_documents_multiverse_stage_and_entc_capsules() {
     let usage = crate::USAGE;
     assert!(usage.contains("Multiverse Stage"));
@@ -246,16 +231,6 @@ fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
         "demo"
     );
 
-    let err = parse(&[
-        "--organ".to_owned(),
-        "dummy".to_owned(),
-        logo,
-        cap_a.display().to_string(),
-    ])
-    .err()
-    .expect("multiple worlds + --organ must fail");
-    assert!(err.contains("--organ"), "unexpected error: {err}");
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -315,7 +290,6 @@ fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
         warm: Arc::new(warm),
         backend_name: "jit",
         base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
         serve: false,
         listen_bound: None,
         show_while_building: false,
@@ -383,7 +357,6 @@ fn placeholder_stage_renders_loading_card_without_compiling_empty_stage() {
         warm: Arc::new(warm),
         backend_name: "jit",
         base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
         serve: false,
         listen_bound: None,
         show_while_building: false,
@@ -425,7 +398,6 @@ fn standalone_empty_stage_skips_compiling_void_kernel_and_rests() {
         warm: Arc::new(warm),
         backend_name: "jit",
         base_options: entelechy_session::SessionOptions::default(),
-        organ_dirs: Vec::new(),
         serve: false,
         listen_bound: None,
         show_while_building: false,

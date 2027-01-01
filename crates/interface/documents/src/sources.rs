@@ -1175,8 +1175,8 @@ pub(crate) fn trim_and_key(store: &dyn Store, kernel: &Kernel) -> (Kernel, Strin
 }
 
 /// Path-independent hash of the declarations `kernel` reaches (omitting
-/// filesystem `Origin` paths) so persistent IR caches and pre-linked `organ.ir`
-/// packs stay portable across working directories and machines.
+/// filesystem `Origin` paths) so persistent IR caches stay portable across
+/// working directories and machines.
 pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> String {
     use std::fmt::Write;
     let reached = kernel.reached();

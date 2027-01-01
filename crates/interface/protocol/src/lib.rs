@@ -25,7 +25,6 @@ pub mod help;
 mod inspect;
 pub mod mcp;
 pub mod ops;
-pub mod organ;
 mod prove;
 mod request;
 mod run;

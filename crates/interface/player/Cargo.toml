@@ -39,7 +39,6 @@ documents = [
 dialogs = ["dep:rfd"]
 jit = ["entelechy-session/jit"]
 native-jit = ["entelechy-session/native-jit"]
-cranelift = ["entelechy-session/cranelift"]
 cpu = ["entelechy-session/cpu"]
 gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
 gpu-dx12 = ["entelechy-gpu/dx12", "entelechy-session/gpu-dx12"]

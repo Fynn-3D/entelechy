@@ -477,42 +477,6 @@ output cam <- cam.result;
     assert!(cleared.get("mark").is_none());
     assert!(play.active_reticle().is_none());
 
-    // Self-hosted Pixel Atom Pen (`pin: true`): clicking a pixel via `attention`
-    // advances `seq` / `visual_seq`, records `last_click`, probes exact pixel
-    // RGBA/hex, and places a persistent labeled Solar-Gold reticle mark.
-    let seq_before = play.attention().seq();
-    let vis_before = play.visual_seq();
-    let pin_req = json!({
-        "op": "attention",
-        "at": [32, 16],
-        "probe": true,
-        "pin": true,
-    });
-    assert!(ops::check(&pin_req).is_ok());
-    let pin_ans = crate::attention::handle_window(
-        &mut session,
-        &mut play,
-        view,
-        Some(shown.picture),
-        &pin_req,
-    )
-    .expect("pixel pin attention op succeeds");
-    assert_eq!(pin_ans["probe"]["source"], "at");
-    assert_eq!(pin_ans["probe"]["pixel"], json!([32, 16]));
-    assert!(play.attention().seq() > seq_before);
-    assert!(play.visual_seq() > vis_before);
-    assert_eq!(play.visual_reason(), "pin");
-    assert_eq!(pin_ans["last_click"]["at"], json!([32.0, 16.0]));
-    assert!(
-        pin_ans["mark"]["label"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("(32,16) #")),
-        "auto-labeled pin mark: {}",
-        pin_ans["mark"]
-    );
-    assert!(play.active_reticle().is_some());
-    play.clear_attention_mark();
-
     // Verify MCP tool schema exposes `attention` AND promotes `crop.data` to native `image/png`.
     struct LocalAttentionHost(Session);
     impl crate::mcp::McpHost for LocalAttentionHost {

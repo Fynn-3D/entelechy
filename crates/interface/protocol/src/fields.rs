@@ -81,41 +81,6 @@ pub(crate) fn write(session: &mut Session, request: &Request) -> Result<Json, Js
         .and_then(Json::as_str)
         .unwrap_or("result")
         .to_owned();
-    if let Some(ov) = request.get("override").and_then(Json::as_bool) {
-        let node_id = entelechy_graph::NodeId(node.clone().into());
-        if !ov {
-            let cleared = session.clear_port_override(&node_id, &port);
-            return Ok(json!({
-                "node": node,
-                "port": port,
-                "override": false,
-                "cleared": cleared,
-            }));
-        }
-        let raw_vals = request
-            .get("values")
-            .and_then(Json::as_array)
-            .ok_or_else(|| failure("`write` with `override: true` requires `values`"))?;
-        let mut vals = Vec::with_capacity(raw_vals.len());
-        for v in raw_vals {
-            let n = v
-                .as_f64()
-                .ok_or_else(|| failure("`values` must contain finite numbers"))?;
-            if !n.is_finite() {
-                return Err(failure("`values` must contain finite numbers"));
-            }
-            vals.push(n);
-        }
-        let words = session
-            .override_port_values(&node_id, &port, &vals)
-            .map_err(failure)?;
-        return Ok(json!({
-            "node": node,
-            "port": port,
-            "override": true,
-            "words": words,
-        }));
-    }
     let data = request.text("data")?;
     let bytes = unbase64(&data).map_err(failure)?;
     let words: Vec<u32> = if request.get("format").and_then(Json::as_str) == Some("field") {
@@ -671,26 +636,6 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 /// words. Returned, or written to `to` where `--allow file.write` allows;
 /// the session keeps no copy.
 pub(crate) fn snapshot(session: &mut Session, request: &Request) -> Result<Json, Json> {
-    if request.get("slot").is_some() && request.get("to").is_some() {
-        return Err(failure("`snapshot` takes either `slot` or `to`, not both"));
-    }
-    if let Some(slot) = request.get("slot").and_then(Json::as_str) {
-        if request.get("clear").and_then(Json::as_bool) == Some(true) {
-            let cleared = session.clear_snapshot_slot(slot);
-            return Ok(json!({
-                "slot": slot,
-                "cleared": cleared,
-            }));
-        }
-        let (revision, frame) = session
-            .save_snapshot_slot(slot.to_owned())
-            .map_err(failure)?;
-        return Ok(json!({
-            "slot": slot,
-            "revision": revision,
-            "frame": frame,
-        }));
-    }
     let snapshot = session.snapshot().map_err(failure)?;
     let laws: Vec<Json> = snapshot
         .laws
@@ -779,13 +724,9 @@ pub(crate) fn restore(session: &mut Session, request: &Request) -> Result<Json, 
             ));
         }
     };
-    let snapshot = match (
-        request.get("snapshot"),
-        request.get("from"),
-        request.get("slot"),
-    ) {
-        (Some(json), None, None) => snapshot_from(json)?,
-        (None, Some(Json::String(from)), None) => {
+    let snapshot = match (request.get("snapshot"), request.get("from")) {
+        (Some(json), None) => snapshot_from(json)?,
+        (None, Some(Json::String(from))) => {
             let path = std::path::Path::new(from);
             let path = if path.is_absolute() {
                 path.to_path_buf()
@@ -803,13 +744,8 @@ pub(crate) fn restore(session: &mut Session, request: &Request) -> Result<Json, 
                 .map_err(|e| failure(format!("{}: not a snapshot: {e}", path.display())))?;
             snapshot_from(&parsed)?
         }
-        (None, None, Some(Json::String(slot))) => session
-            .snapshot_slot(slot)
-            .ok_or_else(|| failure(format!("no snapshot saved in slot `{slot}`")))?,
         _ => {
-            return Err(failure(
-                "`restore` takes one of `snapshot`, `from`, or `slot`",
-            ));
+            return Err(failure("`restore` takes `snapshot` or `from`"));
         }
     };
     // The structure defaults to the current scene.

@@ -473,10 +473,10 @@ pub struct Play {
     /// Set by [`Self::step`] so a paused scene evaluates exactly one stepped
     /// frame before freezing again.
     step_pending: bool,
-    /// Signature `(revision, params_digest, override_epoch, clock_bits, window_bits, scale_bits)`
+    /// Signature `(revision, params_digest, clock_bits, window_bits, scale_bits)`
     /// of the latest evaluated frame so paused scenes stay truly frozen at 0 Hz
-    /// until stepped, sought, overridden, mutated, or resized.
-    last_eval_sig: Option<(u64, u64, u64, u64, [u32; 2], u32)>,
+    /// until stepped, sought, mutated, or resized.
+    last_eval_sig: Option<(u64, u64, u64, [u32; 2], u32)>,
     /// Base scene picture produced by the latest evaluated frame (before any
     /// `F6` / Studio preview-node override).
     last_eval_picture: Option<Handle>,
@@ -956,76 +956,9 @@ impl Play {
         &self.attention
     }
 
-    /// Mutable access to passive attention, Atom Pen, and shared `@agent` memory.
+    /// Mutable access to passive viewport attention state.
     pub fn attention_mut(&mut self) -> &mut attention::Attention {
         &mut self.attention
-    }
-
-    /// Mirrors an inspector's selected graph node into shared attention.
-    pub fn set_selected_node(&mut self, node: Option<String>) {
-        self.attention.set_selected_node(node);
-    }
-
-    /// Pushes a human `@agent` mention into shared session memory with automatic
-    /// context capture (selected Graph node, active preview node, and timestamp).
-    pub fn push_human_mention(
-        &mut self,
-        target: &str,
-        text: &str,
-        universe: Option<String>,
-    ) -> attention::MentionRecord {
-        let now = (self.clock)();
-        let selected = self.attention.selected_node().map(str::to_owned);
-        let preview = self.preview.as_ref().map(ToString::to_string);
-        let record = self
-            .attention
-            .push_human_mention(target, text, selected, preview, universe, now);
-        self.resting = false;
-        record
-    }
-
-    /// Monotonic revision bumped when `@agent` mentions, statuses, or online
-    /// agent presence changes.
-    pub fn mentions_revision(&self) -> u64 {
-        self.attention.mentions_revision()
-    }
-
-    /// Cancels active (`Pending` or `Working`) human `@agent` mentions across
-    /// all universes, waking waiting protocol listeners immediately so in-flight
-    /// AI turns abort.
-    pub fn cancel_active_mentions(&mut self, target_filter: Option<&str>) -> Vec<u64> {
-        self.cancel_active_mentions_in_universe(target_filter, None)
-    }
-
-    /// Cancels active (`Pending` or `Working`) human `@agent` mentions filtered
-    /// by optional agent target and optional universe branch.
-    pub fn cancel_active_mentions_in_universe(
-        &mut self,
-        target_filter: Option<&str>,
-        universe_filter: Option<&str>,
-    ) -> Vec<u64> {
-        let ids = self.attention.cancel_active_mentions_in_universe(
-            target_filter,
-            universe_filter,
-            (self.clock)(),
-        );
-        if !ids.is_empty() {
-            self.resting = false;
-        }
-        ids
-    }
-
-    /// Cancels any active mentions on dropped universe `branch` and wakes
-    /// waiting protocol listeners so resident workers reclaim its session.
-    pub fn note_universe_dropped(&mut self, branch: &str) -> Vec<u64> {
-        let ids = self.attention.note_universe_dropped(branch, (self.clock)());
-        self.resting = false;
-        ids
-    }
-
-    /// Connected AI partners seen within [`attention::AGENT_ONLINE_TTL_S`].
-    pub fn online_agents(&self) -> Vec<&attention::AgentPresence> {
-        self.attention.online_agents((self.clock)())
     }
 
     /// Active AI reticle geometry mapped to physical window pixels, if any.
@@ -1049,14 +982,6 @@ impl Play {
     /// Clears any active visual AI attention reticle.
     pub fn clear_attention_mark(&mut self) {
         self.attention.clear_mark();
-        self.resting = false;
-    }
-
-    /// Records an explicit pixel pin, advancing `seq` and `visual_seq` so
-    /// watching AI agents wake on it.
-    pub fn pin_attention_pixel(&mut self, point: attention::AttentionPoint) {
-        self.attention.on_pin(point, (self.clock)());
-        self.mark_visual_change("pin");
         self.resting = false;
     }
 
@@ -1316,7 +1241,6 @@ impl Play {
         let eval_sig = (
             scene_rev,
             params_digest(session.params()),
-            session.override_epoch(),
             self.time().to_bits(),
             [view.window[0].to_bits(), view.window[1].to_bits()],
             view.scale.to_bits(),

@@ -14,7 +14,6 @@ use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 use winit::event_loop::ActiveEventLoop;
 
-use super::agent::AgentSupervisor;
 use super::cli::{Target, resolve_path_target, resolve_spec_target};
 use super::stage::{LoadedScene, OpenedCapsuleInfo, PendingLoad, StageEnv};
 
@@ -30,7 +29,6 @@ pub(crate) struct PendingAttentionWatch {
     incoming: entelechy_protocol::Incoming,
     since: u64,
     since_visual: Option<u64>,
-    agent: Option<String>,
     deadline: Instant,
 }
 
@@ -41,7 +39,6 @@ pub(crate) struct DevHooks {
     pub(crate) pending_open: Option<PendingOpen>,
     pub(crate) requests: Option<Receiver<entelechy_protocol::Incoming>>,
     pub(crate) pending_watches: Vec<PendingAttentionWatch>,
-    pub(crate) agent_supervisor: Option<AgentSupervisor>,
     pub(crate) deferred: VecDeque<entelechy_protocol::Incoming>,
     pub(crate) answers: entelechy_protocol::Answers,
     pub(crate) folder: Vec<String>,
@@ -50,10 +47,6 @@ pub(crate) struct DevHooks {
 
 fn attention_is_mutating(req: &Json) -> bool {
     req.get("mark").is_some()
-        || req.get("pin").and_then(Json::as_bool) == Some(true)
-        || req.get("reply").is_some()
-        || req.get("progress").is_some()
-        || req.get("intent_status").is_some()
 }
 
 fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
@@ -67,12 +60,7 @@ fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
     let mut i = 0;
     while i < runner.hooks.pending_watches.len() {
         let w = &runner.hooks.pending_watches[i];
-        let woke = cur_seq > w.since
-            || w.since_visual.is_some_and(|v| cur_vis > v)
-            || runner
-                .play
-                .attention()
-                .has_pending_mention_for(w.agent.as_deref(), w.since);
+        let woke = cur_seq > w.since || w.since_visual.is_some_and(|v| cur_vis > v);
         if woke || now_inst >= w.deadline {
             ready.push((runner.hooks.pending_watches.remove(i), woke));
         } else {
@@ -122,11 +110,6 @@ impl DevHooks {
         if let Some(path) = &loaded.label {
             loaded.play.say(format!("opened {}", path.display()));
         }
-        let now_s = loaded.play.now();
-        loaded
-            .play
-            .attention_mut()
-            .carry_agents_from(runner.play.attention(), now_s);
         for w in &mut runner.hooks.pending_watches {
             w.since = 0;
         }
@@ -156,7 +139,6 @@ impl DevHooks {
     ) -> Result<(String, &'static str), String> {
         let kind = match &target {
             Target::Replay(_) => "replay",
-            Target::Organ(_) | Target::OverlayScene(_) => "organ",
             Target::Capsule { .. } => "capsule",
             Target::Scene(_) | Target::EmptyStage => "scene",
         };
@@ -269,9 +251,8 @@ impl WindowHooks for DevHooks {
             );
         }
         let name = session
-            .organ_info()
-            .map(|organ| organ.title.clone())
-            .or_else(|| session.graph().map(|graph| graph.name.clone()))
+            .graph()
+            .map(|graph| graph.name.clone())
             .unwrap_or_else(|| "no scene".into());
         let fork_tag = session
             .forked_from()
@@ -350,13 +331,6 @@ impl WindowHooks for DevHooks {
                                 "sandboxed": trust.sandboxed,
                             });
                         }
-                        if let Some(organ) = runner.session.organ_info() {
-                            answer["title"] = json!(organ.title);
-                            answer["organ"] = entelechy_protocol::organ::organ_info_json(
-                                organ,
-                                &runner.session.overlay_relative_paths(),
-                            );
-                        }
                         opened
                             .reply
                             .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
@@ -400,9 +374,6 @@ impl WindowHooks for DevHooks {
             }
         }
 
-        if let Some(sup) = &mut runner.hooks.agent_supervisor {
-            sup.poll();
-        }
         drain_pending_watches(runner);
 
         let mut pending = std::mem::take(&mut runner.hooks.deferred);
@@ -446,32 +417,17 @@ impl WindowHooks for DevHooks {
                         .send(entelechy_protocol::envelope(id, Err(error)));
                     continue;
                 }
-                let now_s = runner.play.now();
-                let agent = req
-                    .get("agent")
-                    .and_then(Json::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if let Some(ref name) = agent {
-                    runner.play.attention_mut().heartbeat_agent(name, now_s);
-                }
                 let cur_seq = runner.play.attention().seq();
                 let since = req.get("since").and_then(Json::as_u64).unwrap_or(cur_seq);
                 let since_visual = req.get("since_visual").and_then(Json::as_u64);
                 let already_ready = cur_seq > since
-                    || since_visual.is_some_and(|v| runner.play.visual_seq() > v)
-                    || runner
-                        .play
-                        .attention()
-                        .has_pending_mention_for(agent.as_deref(), since);
+                    || since_visual.is_some_and(|v| runner.play.visual_seq() > v);
                 if !already_ready {
                     let cap_ms = watch_ms.min(30_000);
                     runner.hooks.pending_watches.push(PendingAttentionWatch {
                         incoming,
                         since,
                         since_visual,
-                        agent,
                         deadline: Instant::now() + Duration::from_millis(cap_ms),
                     });
                     continue;
@@ -492,20 +448,11 @@ impl WindowHooks for DevHooks {
                         .send(entelechy_protocol::envelope(id, Err(error)));
                     continue;
                 }
-                let organ_req = request
-                    .get("organ")
-                    .and_then(Json::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
                 let scene_req = request
                     .get("scene")
                     .and_then(Json::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let overlay_req = request
-                    .get("overlay")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false);
                 let fork_req = request.get("fork").and_then(Json::as_bool).map(|want| {
                     if want {
                         entelechy_session::capsule::CapsuleForkMode::RequireFork
@@ -513,9 +460,7 @@ impl WindowHooks for DevHooks {
                         entelechy_session::capsule::CapsuleForkMode::BundleOnly
                     }
                 });
-                let (requested, target_res) = if let Some(organ) = organ_req {
-                    (organ.to_owned(), Ok(Target::Organ(organ.to_owned())))
-                } else if let Some(scene) = scene_req {
+                let (requested, target_res) = if let Some(scene) = scene_req {
                     let target =
                         if entelechy_session::capsule::transport::WorldUri::is_capsule_target(scene)
                         {
@@ -526,17 +471,6 @@ impl WindowHooks for DevHooks {
                                 },
                                 other => other,
                             })
-                        } else if overlay_req {
-                            let p = Path::new(scene);
-                            if p.is_dir()
-                                || p.extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                            {
-                                Ok(Target::Organ(scene.to_owned()))
-                            } else {
-                                Ok(Target::OverlayScene(p.to_path_buf()))
-                            }
                         } else {
                             resolve_spec_target(scene)
                         };
@@ -544,7 +478,7 @@ impl WindowHooks for DevHooks {
                 } else {
                     incoming.reply.send(entelechy_protocol::envelope(
                         id,
-                        Err(json!({ "message": "`open` needs `scene` or `organ`" })),
+                        Err(json!({ "message": "`open` needs `scene`" })),
                     ));
                     continue;
                 };
@@ -717,13 +651,7 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
                 displayed,
                 request,
             );
-            if (request.get("mark").is_some()
-                || request.get("pin").and_then(Json::as_bool) == Some(true)
-                || request.get("reply").is_some()
-                || request.get("progress").is_some()
-                || request.get("intent_status").is_some())
-                && result.is_ok()
-            {
+            if request.get("mark").is_some() && result.is_ok() {
                 self.0.play.wake();
             }
             return Some((entelechy_protocol::envelope(id, result), false));

@@ -1386,14 +1386,7 @@ kernel test.world@1 {
     // 6.0 * 5.0 + 6.0 = 36.0.
     assert!((r1["values"][0].as_f64().unwrap() - 36.0).abs() < 1e-4);
 
-    // 2. `kernel_ui_meta` and `trace` still resolve sibling `use` after hot-publish.
-    let world_id: entelechy_kernel::KernelId = "test.world@1".parse().unwrap();
-    let meta = s.kernel_ui_meta(&world_id);
-    let boost_meta = meta
-        .params
-        .get("boost")
-        .expect("kernel_ui_meta should preserve @range after hot-publishing a subdirectory kernel");
-    assert_eq!((boost_meta.min, boost_meta.max), (Some(0.0), Some(10.0)));
+    // 2. `trace` still resolves sibling `use` after hot-publish.
     let traced = handle(
         &mut s,
         &json!({ "op": "trace", "node": "world", "at": [0] }),
@@ -1642,11 +1635,7 @@ output result <- secondary.result;
         "expected 28.0 after bare kernel publish, got {r1}"
     );
 
-    // `kernel_ui_meta` and `trace` keep working after bare multi-kernel publish.
-    let primary_id: entelechy_kernel::KernelId = "lib.primary@1".parse().unwrap();
-    let meta = s.kernel_ui_meta(&primary_id);
-    let k_meta = meta.params.get("k").expect("k param @range metadata");
-    assert_eq!((k_meta.min, k_meta.max), (Some(0.0), Some(20.0)));
+    // `trace` keeps working after bare multi-kernel publish.
     let traced = handle(
         &mut s,
         &json!({ "op": "trace", "node": "primary", "at": [0] }),

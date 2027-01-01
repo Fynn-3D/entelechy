@@ -38,7 +38,7 @@ pub(super) fn composable_within(
 impl Session {
     /// Where `path`, spelled from the scene's directory or whole, lands as
     /// a document a compose may write: a `.ent`, `.esn`, `.replay`, or a
-    /// declared scene-local text input (such as an organ's `recipe.txt` or
+    /// declared scene-local text input (such as `recipe.txt` or
     /// `data/*.csv`) under the scene's directory, judged where it lands after
     /// its links, and in no package directory. A package is the person's, kept
     /// as found.

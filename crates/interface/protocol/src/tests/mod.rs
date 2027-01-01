@@ -6,7 +6,6 @@ mod attention_and_multiverse;
 mod core;
 mod data_and_capsule;
 mod grad_and_solve;
-mod organ;
 mod trial_and_compose;
 
 /// A picture of 8 by 8 texels, the whole scene a request is put to.

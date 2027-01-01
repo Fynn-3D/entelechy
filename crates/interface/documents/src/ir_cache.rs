@@ -1,18 +1,17 @@
-//! Content-addressed two-tier Kernel IR cache (process memory + persistent disk)
-//! and pre-linked Creation Organ IR pack loader.
+//! Content-addressed two-tier Kernel IR cache (process memory + persistent disk).
 //!
 //! Each compiled [`entelechy_ir::Validated`] module is keyed strictly by the
 //! SHA-256 digest of `(IR_VERSION, ABI_VERSION, LANGUAGE_VERSION, kernel_id,
 //! kernel_text, declarations_key)` — independent of file paths, so repeated
-//! runs, Creation Organ mounts, `.replay` suites, and multi-branch `trial`
-//! shadows reuse validated IR with zero re-lowering or re-optimization.
+//! runs, `.replay` suites, and multi-branch `trial` shadows reuse validated IR
+//! with zero re-lowering or re-optimization.
 //!
 //! Persistent disk caching follows the same convention as
 //! `ENTELECHY_PIPELINE_CACHE`: stored in the OS user cache directory under
 //! `entelechy/ir-cache/`, overridable with `ENTELECHY_IR_CACHE=<dir>`, and
-//! disabled with `ENTELECHY_IR_CACHE=0`. Every disk or organ-pack payload is
-//! re-validated by [`entelechy_ir::binary::decode_module`] before entering a
-//! runtime, so stale or corrupt bytes safely fall back to fresh compilation.
+//! disabled with `ENTELECHY_IR_CACHE=0`. Every disk payload is re-validated by
+//! [`entelechy_ir::binary::decode_module`] before entering a runtime, so stale
+//! or corrupt bytes safely fall back to fresh compilation.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,14 +42,11 @@ pub struct IrCacheStats {
     pub disk_hits: u64,
     /// Lookups that missed both tiers and ran full compilation.
     pub misses: u64,
-    /// Modules pre-seeded from pre-linked organ IR packs.
-    pub pack_seeded: u64,
 }
 
 static MEMORY_HITS: AtomicU64 = AtomicU64::new(0);
 static DISK_HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
-static PACK_SEEDED: AtomicU64 = AtomicU64::new(0);
 
 fn memory_store() -> &'static RwLock<HashMap<[u8; 32], Validated>> {
     static STORE: OnceLock<RwLock<HashMap<[u8; 32], Validated>>> = OnceLock::new();
@@ -63,7 +59,6 @@ pub fn stats() -> IrCacheStats {
         memory_hits: MEMORY_HITS.load(Ordering::Relaxed),
         disk_hits: DISK_HITS.load(Ordering::Relaxed),
         misses: MISSES.load(Ordering::Relaxed),
-        pack_seeded: PACK_SEEDED.load(Ordering::Relaxed),
     }
 }
 
@@ -114,61 +109,6 @@ pub fn put(digest: [u8; 32], module: &Validated) {
     insert_memory(digest, module.clone());
     #[cfg(not(target_arch = "wasm32"))]
     write_disk(&digest, module);
-}
-
-/// Pre-seeds the L1 memory cache from a pre-linked binary IR pack produced by
-/// [`entelechy_ir::binary::encode_pack`] (for example embedded in a Creation
-/// Organ archive or sibling `organ.ir` file). Returns the number of modules
-/// validated and seeded.
-pub fn seed_pack(bytes: &[u8]) -> Result<usize, String> {
-    let entries = entelechy_ir::binary::decode_pack(bytes)?;
-    let count = entries.len();
-    if count > 0 {
-        let mut map = memory_store()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() + count > MAX_MEMORY_ENTRIES {
-            map.clear();
-        }
-        for (digest, module) in entries {
-            map.insert(digest, module);
-        }
-        PACK_SEEDED.fetch_add(count as u64, Ordering::Relaxed);
-    }
-    Ok(count)
-}
-
-/// Encodes every currently cached module matching `digests` into one compact
-/// pre-linked binary IR pack.
-pub fn export_pack(digests: &[[u8; 32]]) -> Vec<u8> {
-    let map = memory_store()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut entries: Vec<([u8; 32], &Validated)> = Vec::with_capacity(digests.len());
-    for digest in digests {
-        if let Some(module) = map.get(digest) {
-            entries.push((*digest, module));
-        }
-    }
-    entelechy_ir::binary::encode_pack(&entries)
-}
-
-/// Encodes every currently memory-cached module whose [`KernelId`] appears in
-/// `ids` (or all memory-cached modules when `ids` is `None`) into one
-/// deterministic pre-linked binary IR pack, returning `(bytes, module_count)`.
-pub fn export_pack_for_ids(ids: Option<&std::collections::BTreeSet<KernelId>>) -> (Vec<u8>, usize) {
-    let map = memory_store()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut entries: Vec<([u8; 32], &Validated)> = map
-        .iter()
-        .filter(|(_, module)| ids.is_none_or(|wanted| wanted.contains(&module.manifest.id)))
-        .map(|(digest, module)| (*digest, module))
-        .collect();
-    entries.sort_by_key(|(a, _)| *a);
-    let count = entries.len();
-    let bytes = entelechy_ir::binary::encode_pack(&entries);
-    (bytes, count)
 }
 
 /// Number of validated IR modules currently held in the process-wide L1 memory
@@ -562,12 +502,5 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
-
-        // Pre-linked pack round-trip seeds L1 memory directly.
-        let pack = entelechy_ir::binary::encode_pack(&[(digest, &module)]);
-        let seeded = seed_pack(&pack).unwrap();
-        assert_eq!(seeded, 1);
-        let hit = get(&digest).expect("seeded module hits L1 memory");
-        assert_eq!(*hit, *module);
     }
 }

@@ -400,21 +400,8 @@ impl Session {
         let assets: Vec<String> = assets_set.into_iter().collect();
 
         // Collect declared scene-local editable text inputs (e.g. `recipe.txt`,
-        // `data/themes.csv`, organ `editable_defaults`) for inspection & export.
+        // `data/themes.csv`) for inspection & export.
         let mut editable_paths: BTreeSet<PathBuf> = BTreeSet::new();
-        if let Some(organ) = &docs.organ {
-            for rel in &organ.editable_defaults {
-                let cand = store.whole(&home.join(rel));
-                let canon = store.canonical(&cand).unwrap_or(cand);
-                if canon.starts_with(&home)
-                    && !package_dirs.iter().any(|pkg| canon.starts_with(pkg))
-                    && !is_code_document(&canon)
-                    && !is_binary_asset_extension(&canon)
-                {
-                    editable_paths.insert(canon);
-                }
-            }
-        }
         for asset in &files.assets {
             let canon = store
                 .canonical(&asset.path)
@@ -504,13 +491,11 @@ impl Session {
         }
 
         let overlay_files = self.overlay_relative_paths();
-        let organ = docs.organ.clone();
 
         Ok(crate::ProjectSnapshot {
             root: root.to_path_buf(),
             root_relative,
             memory_backed,
-            organ,
             overlay_files,
             documents,
             editable_inputs,
@@ -644,14 +629,12 @@ impl Session {
     }
 
     /// Backing storage mode of the active session: `"capsule"`, `"fork"`,
-    /// `"organ"`, `"memory"`, `"bundle"`, or `"disk"`.
+    /// `"memory"`, `"bundle"`, or `"disk"`.
     pub fn storage_mode(&self) -> &'static str {
         if self.world.capsule_trust.is_some() {
             "capsule"
         } else if self.world.forked_from.is_some() {
             "fork"
-        } else if self.organ_info().is_some() {
-            "organ"
         } else if self.virtual_memory_prefix().is_some() {
             "memory"
         } else if self.world.backing.try_docs().is_none() {

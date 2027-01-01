@@ -623,7 +623,7 @@ fn seek_moves_paused_and_running_clock() {
 }
 
 #[test]
-fn paused_play_stays_idle_until_override_or_seek() {
+fn paused_play_stays_idle_until_seek() {
     let dir = scratch("paused_reactive");
     let mut session = open(&dir);
     set_now(1.0);
@@ -637,27 +637,16 @@ fn paused_play_stays_idle_until_override_or_seek() {
         "paused idle must execute 0 nodes"
     );
 
-    // Transient port override bumps override_epoch -> triggers exactly 1 reactive evaluation!
-    let zero_id = entelechy_graph::NodeId("zero".into());
-    session
-        .override_port_values(&zero_id, "result", &[0.5])
-        .expect("override");
+    play.seek(2.5);
     let react = shown(&mut play, &mut session);
     assert!(
         !react.report.executed.is_empty(),
-        "override must trigger 1 reactive eval"
+        "seek must trigger 1 reactive eval"
     );
     let idle2 = shown(&mut play, &mut session);
     assert!(
         idle2.report.executed.is_empty(),
         "returns to 0-eval idle immediately"
-    );
-
-    session.clear_port_override(&zero_id, "result");
-    let restored = shown(&mut play, &mut session);
-    assert!(
-        !restored.report.executed.is_empty(),
-        "clearing override triggers 1 reactive eval"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,6 @@
 //! Warm stage environment, background scene/capsule loading, and reload helpers.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -53,7 +53,6 @@ pub(crate) struct StageEnv {
     pub(crate) warm: Arc<Warm>,
     pub(crate) backend_name: &'static str,
     pub(crate) base_options: entelechy_session::SessionOptions,
-    pub(crate) organ_dirs: Vec<PathBuf>,
     pub(crate) serve: bool,
     pub(crate) listen_bound: Option<String>,
     pub(crate) show_while_building: bool,
@@ -151,7 +150,6 @@ impl StageEnv {
             session_options.params.clear();
         }
         let mut replay_to_run = None;
-        let mut organ_info = None;
         let store: Arc<dyn Store> = match target {
             Target::EmptyStage => unreachable!("empty stage uses open_empty"),
             Target::Capsule { .. } => unreachable!("capsule uses spawn_capsule_load"),
@@ -160,28 +158,6 @@ impl StageEnv {
                     discover_packages(&session_options.packages, Some(&path));
                 session_options.scene = Some(path);
                 session_options.store()
-            }
-            Target::OverlayScene(path) => {
-                session_options.packages =
-                    discover_packages(&session_options.packages, Some(&path));
-                let prepared =
-                    entelechy_protocol::organ::mount_scene_overlay(&path, session_options.store())?;
-                session_options.scene = Some(prepared.scene);
-                organ_info = Some(prepared.info);
-                prepared.store
-            }
-            Target::Organ(spec) => {
-                let hint = Path::new(&spec);
-                let hint_path = hint.exists().then_some(hint);
-                session_options.packages = discover_packages(&session_options.packages, hint_path);
-                let prepared = entelechy_protocol::organ::prepare_organ(
-                    &spec,
-                    &self.organ_dirs,
-                    session_options.store(),
-                )?;
-                session_options.scene = Some(prepared.scene);
-                organ_info = Some(prepared.info);
-                prepared.store
             }
             Target::Replay(replay) => {
                 if !from_cli || session_options.scene.is_none() {
@@ -198,9 +174,6 @@ impl StageEnv {
             }
         };
         let mut session = session_options.open_over_in(self.warm.runtime(), store)?;
-        if let Some(info) = organ_info {
-            session.set_organ_info(Some(info));
-        }
         if let Some(replay) = &replay_to_run {
             entelechy_session::replay::allow_on(replay, &mut session)?;
         }

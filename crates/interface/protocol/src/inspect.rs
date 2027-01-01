@@ -35,7 +35,6 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "memory_hits": cache.memory_hits,
             "disk_hits": cache.disk_hits,
             "misses": cache.misses,
-            "pack_seeded": cache.pack_seeded,
         },
         "prepared_cache": {
             "hits": prepared.hits,
@@ -74,9 +73,6 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             universe["stage"] = crate::universe::stage_json(&session.stage_status());
         }
         out["universe"] = universe;
-    }
-    if let Some(organ) = session.organ_info() {
-        out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
     }
     if let Some(trust) = session.capsule_trust() {
         let packages: Vec<Json> = trust.packages.iter().map(package_lineage_json).collect();
@@ -553,11 +549,9 @@ pub(crate) fn document(session: &mut Session, request: &Request) -> Result<Json,
         let snap = session
             .project_documents(include_published)
             .map_err(failure)?;
-        let filter_to_overlay = list && !all && snap.organ.is_some();
         let docs: Vec<Json> = snap
             .documents
             .iter()
-            .filter(|doc| !filter_to_overlay || snap.overlay_files.contains(&doc.relative))
             .map(|doc| {
                 let version = crate::create::document_version(&doc.text);
                 if all {
@@ -662,9 +656,6 @@ pub(crate) fn document(session: &mut Session, request: &Request) -> Result<Json,
             "assets": snap.assets,
             "in_memory_kernels": in_memory,
         });
-        if let Some(organ) = &snap.organ {
-            out["organ"] = crate::organ::organ_info_json(organ, &snap.overlay_files);
-        }
         if all {
             out["folded_kernels"] = json!(snap.folded_kernels);
         }

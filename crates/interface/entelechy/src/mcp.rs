@@ -25,8 +25,6 @@ use entelechy_session::{Origin, Session, SessionOptions};
 pub struct Config {
     /// Base session options inherited from CLI flags and `ENTELECHY_PACKAGES`.
     pub options: SessionOptions,
-    /// Directories searched for Creation Organs (from `ENTELECHY_ORGANS` and `--organs`).
-    pub organ_dirs: Vec<PathBuf>,
     /// Optional default window `(size, scale)` passed via `--window`.
     pub window: Option<([f32; 2], f32)>,
     /// Optional remote Creation Protocol TCP address passed via `--attach`.
@@ -44,7 +42,6 @@ pub fn run(config: Config) -> Result<(), String> {
 
     let mut host = LocalMcpHost {
         base_options: config.options.clone(),
-        organ_dirs: config.organ_dirs.clone(),
         default_window: config.window,
         target: Target::Idle,
         last_frame: None,
@@ -57,8 +54,7 @@ pub fn run(config: Config) -> Result<(), String> {
         let (client, _) = RemoteClient::connect(&address)?;
         host.target = Target::Attached(client);
     } else if let Some(scene) = &config.options.scene {
-        let (session, origin) =
-            open_local_session(&config.options, &config.organ_dirs, scene, config.window)?;
+        let (session, origin) = open_local_session(&config.options, scene, config.window)?;
         host.target = Target::Local(Box::new(session));
         host.active_capsule = origin;
     }
@@ -79,7 +75,6 @@ pub(crate) fn validate_backend(backend: &str) -> Result<(), String> {
 
 fn open_local_session(
     options: &SessionOptions,
-    organ_dirs: &[PathBuf],
     scene: &Path,
     window: Option<([f32; 2], f32)>,
 ) -> Result<(Session, Option<ActiveCapsuleOrigin>), String> {
@@ -104,28 +99,8 @@ fn open_local_session(
         };
         return Ok((session, Some(origin)));
     }
-    let is_json_organ = scene
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let (mut session, resolved_window) = if is_json_organ {
-        let prepared = entelechy_protocol::organ::prepare_organ(
-            &scene.display().to_string(),
-            organ_dirs,
-            options.store(),
-        )?;
-        let mut opts = options.clone();
-        opts.scene = Some(prepared.scene);
-        let backend_name = opts.backend.as_deref().unwrap_or("jit");
-        let runtime = Session::runtime_for(backend_name, opts.limits)?;
-        let mut s = opts.open_over_in(runtime, prepared.store)?;
-        s.set_organ_info(Some(prepared.info));
-        let win = window.or_else(|| prepared.window.map(|(w, h)| ([w as f32, h as f32], 1.0)));
-        (s, win)
-    } else {
-        (options.open("jit")?, window)
-    };
-    session.set_window(resolved_window);
+    let mut session = options.open("jit")?;
+    session.set_window(window);
     session.restrict_reads()?;
     let _ = session.sync();
     if session.runtime().has_device() {
@@ -265,7 +240,6 @@ pub(crate) struct ActiveCapsuleOrigin {
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
 pub struct LocalMcpHost {
     pub(crate) base_options: SessionOptions,
-    pub(crate) organ_dirs: Vec<PathBuf>,
     pub(crate) default_window: Option<([f32; 2], f32)>,
     pub(crate) target: Target,
     pub(crate) last_frame: Option<PerceptualFrame>,
@@ -279,7 +253,6 @@ impl LocalMcpHost {
     pub fn idle(options: SessionOptions, window: Option<([f32; 2], f32)>) -> Self {
         Self {
             base_options: options,
-            organ_dirs: entelechy_protocol::organ::environment_organs(),
             default_window: window,
             target: Target::Idle,
             last_frame: None,
@@ -332,12 +305,7 @@ impl LocalMcpHost {
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
-                "organ_dirs": self
-                    .organ_dirs
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>(),
-                "hint": "Call `player({})` for an instant live 60 FPS stage, `new({ dir, kind })` to scaffold a project, `open({ scene })` for an existing `.esn`, `organ({ list: true })` to mount a Creation Organ, or `attach` for a running Player. First time? Call `help({ name: \"quickstart\" })` or read `entelechy://quickstart`.",
+                "hint": "Call `player({})` for an instant live 60 FPS stage, `new({ dir, kind })` to scaffold a project, `open({ scene })` for an existing `.esn` or `.entc` capsule, or `attach` for a running Player. First time? Call `help({ name: \"quickstart\" })` or read `entelechy://quickstart`.",
             })),
             Target::Local(_) => {
                 let mut ans = self.dispatch_protocol("status", &status_payload)?;
@@ -433,9 +401,6 @@ impl LocalMcpHost {
         if let Some(refused) = status.get("refused").filter(|v| !v.is_null()) {
             summary.insert("refused".to_owned(), refused.clone());
         }
-        if let Some(organ) = status.get("organ").filter(|v| !v.is_null()) {
-            summary.insert("organ".to_owned(), organ.clone());
-        }
         if let Some(capsule) = status.get("capsule").filter(|v| !v.is_null()) {
             summary.insert("capsule".to_owned(), capsule.clone());
         }
@@ -489,7 +454,6 @@ impl LocalMcpHost {
             return Err(json!({ "message": "`open` requires string `scene` path" }));
         };
         let force_local = args.get("local").and_then(Json::as_bool).unwrap_or(false);
-        let overlay = args.get("overlay").and_then(Json::as_bool).unwrap_or(false);
 
         if !force_local && let Target::Attached(remote) = &mut self.target {
             let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion"]
@@ -506,9 +470,6 @@ impl LocalMcpHost {
             }
             let addr = remote.address.clone();
             let mut open_payload = json!({ "scene": scene });
-            if overlay {
-                open_payload["overlay"] = json!(true);
-            }
             if let Some(fork) = args.get("fork").and_then(Json::as_bool) {
                 open_payload["fork"] = json!(fork);
             }
@@ -560,9 +521,6 @@ impl LocalMcpHost {
             }
             if let Some(warnings) = remote_ans.get("warnings") {
                 out.insert("warnings".to_owned(), warnings.clone());
-            }
-            if let Some(organ) = remote_ans.get("organ") {
-                out.insert("organ".to_owned(), organ.clone());
             }
             out.insert("summary".to_owned(), summary);
             return Ok(Json::Object(out));
@@ -642,31 +600,8 @@ impl LocalMcpHost {
             return Ok(Json::Object(out));
         }
 
-        let is_json_organ = Path::new(scene)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-        let (mut session, resolved_window) = if overlay || is_json_organ {
-            let prepared =
-                entelechy_protocol::organ::prepare_organ(scene, &self.organ_dirs, opts.store())
-                    .map_err(|m| json!({ "message": m }))?;
-            opts.scene = Some(prepared.scene);
-            let backend_name = opts.backend.as_deref().unwrap_or("jit");
-            let runtime = Session::runtime_for(backend_name, opts.limits)
-                .map_err(|m| json!({ "message": m }))?;
-            let mut s = opts
-                .open_over_in(runtime, prepared.store)
-                .map_err(|m| json!({ "message": m }))?;
-            s.set_organ_info(Some(prepared.info));
-            let win = window.or_else(|| prepared.window.map(|(w, h)| ([w as f32, h as f32], 1.0)));
-            (s, win)
-        } else {
-            (
-                opts.open("jit").map_err(|m| json!({ "message": m }))?,
-                window,
-            )
-        };
-        session.set_window(resolved_window);
+        let mut session = opts.open("jit").map_err(|m| json!({ "message": m }))?;
+        session.set_window(window);
         session
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
@@ -962,12 +897,7 @@ impl LocalMcpHost {
         poll_args.remove("crop");
         poll_args.remove("probe");
         poll_args.remove("nodes");
-        poll_args.remove("pin");
         poll_args.remove("mark");
-        poll_args.remove("intent_id");
-        poll_args.remove("intent_status");
-        poll_args.remove("progress");
-        poll_args.remove("reply");
         poll_args.remove("watch_ms");
         let poll_payload = Json::Object(poll_args);
 
@@ -978,10 +908,6 @@ impl LocalMcpHost {
             let peek = self.dispatch_protocol("attention", &poll_payload)?;
             let cur_ev = peek.get("seq").and_then(Json::as_u64).unwrap_or(0);
             let cur_vis = peek.get("visual_seq").and_then(Json::as_u64).unwrap_or(0);
-            let has_pending = peek
-                .get("pending_mentions")
-                .and_then(Json::as_array)
-                .is_some_and(|arr| !arr.is_empty());
             let ev_moved = match baseline_ev {
                 Some(prev) => cur_ev > prev,
                 None => {
@@ -996,7 +922,7 @@ impl LocalMcpHost {
                     false
                 }
             };
-            if ev_moved || vis_moved || has_pending || std::time::Instant::now() >= deadline {
+            if ev_moved || vis_moved || std::time::Instant::now() >= deadline {
                 let mut final_args = args.as_object().cloned().unwrap_or_default();
                 final_args.remove("watch_ms");
                 if since_ev.is_none()
@@ -1014,7 +940,7 @@ impl LocalMcpHost {
                     obj.insert("watched".to_owned(), json!(true));
                     obj.insert(
                         "woke_on_change".to_owned(),
-                        json!(ev_moved || vis_moved || has_pending),
+                        json!(ev_moved || vis_moved),
                     );
                 }
                 return Ok(ans);
@@ -1141,9 +1067,8 @@ impl McpHost for LocalMcpHost {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "scene": { "type": "string", "description": "Path to a `.esn` scene, `.entc` capsule, `ent://<world_hash>`, `http(s)://...` capsule URL, `.replay`, `.ent`, `.json` organ, or project folder." },
+                        "scene": { "type": "string", "description": "Path to a `.esn` scene, `.entc` capsule, `ent://<world_hash>`, `http(s)://...` capsule URL, `.replay`, `.ent`, or project folder." },
                         "fork": { "type": "boolean", "description": "For `.entc` / `ent://` capsules: omit for automatic mode (forks signed sources into a live writable overlay, falling back to read-only bundle for `--no-source` capsules); pass `true` to require a live fork or `false` to run the compiled bundle read-only." },
-                        "overlay": { "type": "boolean", "description": "Mount a `.esn` scene read-only under a writable in-memory overlay so disk files stay untouched." },
                         "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to open a separate local headless session instead of switching the Player window." },
                         "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height] for a local session." },
@@ -1259,7 +1184,6 @@ impl McpHost for LocalMcpHost {
             "inspect" => self.call_inspect(arguments),
             "new" => self.call_new(arguments),
             "save" => self.call_save(arguments),
-            "organ" => self.call_organ(arguments),
             "player" => self.call_player(arguments),
             "replay" => self.call_replay(arguments),
             "import" => self.call_import(arguments),

@@ -15,26 +15,14 @@ use crate::Limits;
 
 impl Session {
     /// Whether `landed` is a declared scene-local text data input (e.g.
-    /// `input pasted = bytes "recipe.txt"`, a `.csv`/`.json`/`.cad` input, or
-    /// an organ's `editable_defaults`), never a binary asset.
+    /// `input pasted = bytes "recipe.txt"` or a `.csv`/`.json` input), never a
+    /// binary asset.
     pub fn is_declared_text_input(&self, landed: &Path) -> bool {
         if is_code_document(landed) || is_binary_asset_extension(landed) {
             return false;
         }
         let docs = self.world.backing.docs();
         let store = self.store();
-        let root = docs.scene.root();
-        let dir = root.parent().unwrap_or_else(|| Path::new("."));
-        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
-        if let Some(organ) = &docs.organ {
-            for rel in &organ.editable_defaults {
-                let cand = store.whole(&home.join(rel));
-                let cand_canon = store.canonical(&cand).unwrap_or(cand);
-                if cand_canon == landed {
-                    return true;
-                }
-            }
-        }
         for asset in &docs.scene.files().assets {
             let cand_canon = store
                 .canonical(&asset.path)

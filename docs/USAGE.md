@@ -180,8 +180,7 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
   `ENTELECHY_PIPELINE_CACHE=<dir>`, or disable with `0`). Validated Kernel
   IR modules likewise persist content-addressed across runs under the
   platform cache directory (override with `ENTELECHY_IR_CACHE=<dir>`, or
-  disable with `0`), and Creation Organs may ship a pre-linked `organ.ir`
-  pack or embedded `ir_cache` payload for zero-compile mounts.
+  disable with `0`).
 - `best` is the GPU where there is a device, else the JIT; the Player's
   default.
 
@@ -522,7 +521,7 @@ own input, reads an output in place, and sends protocol lines through
 entelechy player --serve --listen 127.0.0.1:7788 examples/mesh/scene.esn
 ```
 
-`bridges/blender`, `bridges/web`, `bridges/godot` and `bridges/ai` speak
+`bridges/blender`, `bridges/web`, and `bridges/godot` speak
 the protocol over `--listen` (or stdio); each README says how to open it.
 `cargo test -p entelechy --test bridges` runs them where their tools are
 installed.

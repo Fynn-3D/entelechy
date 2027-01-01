@@ -29,17 +29,15 @@ documents = [
     "entelechy-documents/documents",
     "entelechy-graph/specialize",
 ]
-# First-party zero-Cranelift native machine-code JIT on desktop (`aarch64` / `x86_64`),
+# First-party zero-dependency native machine-code JIT on desktop (`aarch64` / `x86_64`),
 # or WebAssembly JIT on `wasm32`. Omit beside `cpu` for a minimal GPU + interpreter
-# (+ zero-Cranelift AOT) standalone runner.
+# (+ AOT) standalone runner.
 jit = ["dep:entelechy-jit", "entelechy-jit/native"]
-# Zero-Cranelift first-party native JIT alias.
+# First-party native JIT alias.
 native-jit = ["dep:entelechy-jit", "entelechy-jit/native"]
-# Optional third-party Cranelift JIT backend (`--backend cranelift`).
-cranelift = ["dep:entelechy-jit", "entelechy-jit/cranelift"]
-# Reference CPU interpreter backend (`entelechy-cpu`) and zero-Cranelift AOT runtime.
+# Reference CPU interpreter backend (`entelechy-cpu`) and AOT runtime.
 cpu = ["dep:entelechy-cpu", "aot"]
-# Zero-Cranelift AOT native runtime executor (`entelechy-jit` without `cranelift`).
+# AOT native runtime executor (`entelechy-jit` without runtime JIT emission).
 aot = ["dep:entelechy-jit"]
 # Native GPU driver backends forwarded to `entelechy-gpu`.
 gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]

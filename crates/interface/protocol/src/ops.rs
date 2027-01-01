@@ -510,7 +510,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, storage (`\"disk\"` | `\"memory\"` | `\"fork\"` | `\"capsule\"` | `\"organ\"` | `\"bundle\"`), watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `preview`, `selected_node`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pending_mentions`, `agents_online`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, storage (`\"disk\"` | `\"memory\"` | `\"fork\"` | `\"capsule\"` | `\"bundle\"`), watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -979,62 +979,35 @@ pub fn operations() -> Vec<Operation> {
             vec![
                 needs("node", Ty::Str, "the node"),
                 may("port", Ty::Str, "its port; `result` when not given"),
-                may(
+                needs(
                     "data",
                     Ty::Str,
-                    "base64 words, or a `field` file with `format` (for committed state)",
+                    "base64 words, or a `field` file with `format`",
                 ),
                 may(
                     "format",
                     Ty::Words(&["words", "field"]),
                     "how `data` is written; words when not given",
                 ),
-                may(
-                    "override",
-                    Ty::Bool,
-                    "true to set a transient port override from `values`; false to clear it",
-                ),
-                may(
-                    "values",
-                    Ty::List(Box::new(Ty::Num)),
-                    "flat numeric values for `override: true`, matching the port's schema and extent",
-                ),
             ],
-            "the state replaced or transient override updated",
+            "the state replaced",
         ),
         op(
             "snapshot",
             "The whole world: its Kernels, its scene and local documents, and every committed state.",
-            vec![
-                may(
-                    "to",
-                    Ty::Str,
-                    "a file to write it to, where `--allow file.write` allows",
-                ),
-                may(
-                    "slot",
-                    Ty::Str,
-                    "an in-memory slot name to keep the snapshot in without disk IO",
-                ),
-                may(
-                    "clear",
-                    Ty::Bool,
-                    "when true with `slot`, removes that in-memory snapshot slot instead of saving",
-                ),
-            ],
-            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file/slot written",
+            vec![may(
+                "to",
+                Ty::Str,
+                "a file to write it to, where `--allow file.write` allows",
+            )],
+            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file written",
         ),
         op(
             "restore",
             "Puts a snapshot's world back, after a trial frame that commits nothing: the state is the snapshot's, which the next frame reads; until then `read` shows the trial frame's outputs.",
             with_context(vec![
-                may(
-                    "snapshot",
-                    Ty::Object,
-                    "as `snapshot` gave it; or `from` / `slot`",
-                ),
+                may("snapshot", Ty::Object, "as `snapshot` gave it; or `from`"),
                 may("from", Ty::Str, "a file `snapshot` wrote"),
-                may("slot", Ty::Str, "an in-memory slot `snapshot` saved"),
                 needs(
                     "laws",
                     Ty::Words(&["current", "snapshot"]),
@@ -1072,22 +1045,12 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "open",
-            "Switches the running Player window in place to another `.esn` scene, `.entc` Post-Quantum World Capsule (`ent://` / `http(s)://` / local file), `.replay`, `.ent` Kernel's scene, project folder, or read-only Creation Organ over its warm backend.",
+            "Switches the running Player window in place to another `.esn` scene, `.entc` Post-Quantum World Capsule (`ent://` / `http(s)://` / local file), `.replay`, `.ent` Kernel's scene, or project folder over its warm backend.",
             vec![
-                may(
+                needs(
                     "scene",
                     Ty::Str,
                     "path or URI to a `.esn` scene, `.entc` PQ capsule (`ent://<world_hash>`, `http(s)://...`, or file), `.replay`, `.ent`, or project folder",
-                ),
-                may(
-                    "organ",
-                    Ty::Str,
-                    "mount a read-only Creation Organ by id (from `ENTELECHY_ORGANS`), `.json` archive, or directory path over a writable in-memory overlay",
-                ),
-                may(
-                    "overlay",
-                    Ty::Bool,
-                    "mount `scene` read-only under a writable in-memory overlay so disk files stay untouched",
                 ),
                 may(
                     "fork",
@@ -1095,7 +1058,7 @@ pub fn operations() -> Vec<Operation> {
                     "for `.entc` / `ent://` capsules: omit for automatic mode (forks signed sources into a writable CoW overlay when serving, falling back to read-only bundle); pass `true` to require a live fork or `false` to open the compiled bundle read-only",
                 ),
             ],
-            "opened, scene, title, kind, loaded, refused, optional capsule provenance, and optional organ metadata (Player only; refused on headless `serve`)",
+            "opened, scene, title, kind, loaded, refused, and optional capsule provenance (Player only; refused on headless `serve`)",
         ),
         op(
             "reset",
@@ -1550,7 +1513,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "attention",
-            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, selected Graph node, pause, `@agent` mentions, online agent presence, and recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop, posts agent status/replies back into shared session memory, and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
+            "Inspects live Player viewport focus (pointer, clicks, drags, scroll, keys, preview, pause, and recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop, and places or clears a visual reticle on the Player overlay without modifying the scene.",
             vec![
                 may(
                     "since",
@@ -1570,42 +1533,12 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "watch_ms",
                     Ty::Int,
-                    "wait up to this many milliseconds (0..=30000) on an attached live Player until a new human interaction or `@agent` mention (`seq > since`) or visual frame change (`visual_seq > since_visual`) arrives, then return immediately",
-                ),
-                may(
-                    "agent",
-                    Ty::Str,
-                    "optional agent name (e.g. `\"gemini\"`, `\"claude\"`, `\"art\"`) to register live presence and attribute `intent_status` updates or `reply` messages",
-                ),
-                may(
-                    "intent_id",
-                    Ty::Int,
-                    "human `@agent` mention id to acknowledge (`intent_status`) or reply to (`reply`)",
-                ),
-                may(
-                    "intent_status",
-                    Ty::Words(&["working", "done", "failed", "cancelled"]),
-                    "update the live status badge of `intent_id` (`working`, `done`, `failed`, or `cancelled`)",
-                ),
-                may(
-                    "progress",
-                    Ty::Str,
-                    "ephemeral live stage or streaming thought status shown on `intent_id` while working (cleared automatically when `done`, `failed`, or `cancelled`)",
-                ),
-                may(
-                    "reply",
-                    Ty::Str,
-                    "post an agent reply back into world-level shared memory (links to `intent_id` when supplied and defaults its status to `done`)",
+                    "wait up to this many milliseconds (0..=30000) on an attached live Player until a new viewport interaction (`seq > since`) or visual frame change (`visual_seq > since_visual`) arrives, then return immediately",
                 ),
                 may(
                     "probe",
                     Ty::Bool,
                     "sample exact RGBA/sRGB/hex pixel color at the resolved focus point (default false)",
-                ),
-                may(
-                    "pin",
-                    Ty::Bool,
-                    "record the resolved `at`/`uv` coordinate as a live human pixel pin (advances `seq`, wakes `watch_ms` listeners, and sets the persistent pixel reticle mark)",
                 ),
                 may(
                     "target",
@@ -1615,12 +1548,12 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "at",
                     Ty::Numbers(&["x", "y"]),
-                    "explicit output pixel coordinate `[x, y]` to probe, pin, or crop",
+                    "explicit output pixel coordinate `[x, y]` to probe or crop",
                 ),
                 may(
                     "uv",
                     Ty::Numbers(&["u", "v"]),
-                    "explicit normalized viewport coordinate `[u, v]` in `[0, 1]` to probe, pin, or crop",
+                    "explicit normalized viewport coordinate `[u, v]` in `[0, 1]` to probe or crop",
                 ),
                 may(
                     "nodes",
@@ -1630,7 +1563,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "crop",
                     Ty::Int,
-                    "square magnified crop size in output pixels (32..=512) centered on the focus point with Solar-Gold targeting ticks, returned as PNG",
+                    "square magnified crop size in output pixels (32..=512) centered on the focus point with targeting ticks, returned as PNG",
                 ),
                 may(
                     "mark",
@@ -1664,10 +1597,10 @@ pub fn operations() -> Vec<Operation> {
                             ),
                         ]),
                     ]),
-                    "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
+                    "place a live visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, preview, selected_node, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, mentions, pending_mentions, agents_online, optional `reply_id`, optional `cancelled`, seq, visual_seq, visual_reason, resting, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`), and optional `frame` (`width`, `height`, `visual_seq`, `luma_mean`, `nonfinite_count`, `format`: \"png\", `data`, or `{ unchanged: true }`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, seq, visual_seq, visual_reason, resting, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`), and optional `frame` (`width`, `height`, `visual_seq`, `luma_mean`, `nonfinite_count`, `format`: \"png\", `data`, or `{ unchanged: true }`)",
         ),
         op(
             "verify",

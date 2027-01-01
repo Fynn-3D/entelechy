@@ -1,14 +1,14 @@
 //! Source-backed session operations: opening over a [`Store`], syncing `.esn`
 //! and `.ent` files, folder bindings, and read/write/delete allowances.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use entelechy_documents::store::Store;
 use entelechy_documents::{Event, inputs, kernels, scene, writes};
 use entelechy_formats::ppm;
-use entelechy_kernel::{KernelId, Runtime};
+use entelechy_kernel::Runtime;
 
 use super::{BEST, Backing, Claim, Docs, Session, TURN};
 use crate::{Limits, SessionError};
@@ -62,7 +62,6 @@ impl Session {
             bound: BTreeMap::new(),
             chosen: None,
             accepted: BTreeMap::new(),
-            organ: None,
             compose_draft: None,
         }))
     }
@@ -710,34 +709,5 @@ impl Session {
         self.store()
             .stamp(root)
             .is_some_and(|stamp| stamp.is_in_memory())
-    }
-
-    /// Attaches metadata describing the mounted read-only Creation Organ base
-    /// backing this session's editable overlay.
-    pub fn set_organ_info(&mut self, info: Option<crate::OrganInfo>) {
-        self.world.backing.docs_mut().organ = info;
-    }
-
-    /// Mounted read-only Creation Organ metadata, if this session runs over
-    /// an organ overlay.
-    pub fn organ_info(&self) -> Option<&crate::OrganInfo> {
-        self.world.backing.try_docs()?.organ.as_ref()
-    }
-
-    /// Exports a deterministic pre-linked binary IR pack containing every
-    /// cached validated IR module for this session's published non-native
-    /// Kernels. The returned bytes can be saved as `organ.ir` or embedded in a
-    /// `.json` organ archive's `ir_cache` field for instant zero-compile mounts.
-    pub fn export_ir_pack(&self) -> (Vec<u8>, usize) {
-        let ids: BTreeSet<KernelId> = self
-            .runtime
-            .kernels()
-            .filter(|v| v.native().is_none())
-            .map(|v| v.id().clone())
-            .collect();
-        if ids.is_empty() {
-            return (entelechy_documents::ir_cache::export_pack(&[]), 0);
-        }
-        entelechy_documents::ir_cache::export_pack_for_ids(Some(&ids))
     }
 }

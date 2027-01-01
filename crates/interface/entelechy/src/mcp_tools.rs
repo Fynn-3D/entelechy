@@ -1,6 +1,6 @@
-//! Self-contained project lifecycle, organ mounting, verification, and
-//! asset/deliverable pipeline tools for `entelechy mcp`: `new`, `save`,
-//! `organ`, `player`, `replay`, `import`, and `export`.
+//! Self-contained project lifecycle, verification, and asset/deliverable
+//! pipeline tools for `entelechy mcp`: `new`, `save`, `player`, `replay`,
+//! `import`, and `export`.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -49,35 +49,14 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "organ",
-            title: "Discover & Mount Creation Organ",
-            description: "Discover, mount, or unmount Creation Organs — runnable Entelechy workbenches (portable `.json` organ archives or local organ directories) mounted read-only under a writable in-memory overlay so edits never mutate the organ base on disk. Call `organ({ list: true })` to discover organs from `ENTELECHY_ORGANS`, `--organs`, or `dirs`; call `organ({ mount: \"<id-or-path>\" })` to open an organ (switching an attached live Player in place, or opening a warm local session); call `organ({ unmount: true })` to detach and clear the overlay.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "list": { "type": "boolean", "description": "List available Creation Organs discovered in `ENTELECHY_ORGANS`, `--organs`, and `dirs`." },
-                    "mount": { "type": "string", "description": "Organ id from `ENTELECHY_ORGANS`, path to a `.json` organ archive, or path to a local organ directory." },
-                    "unmount": { "type": "boolean", "description": "Unmount the active organ and return to idle mode." },
-                    "pack_ir": { "type": "string", "description": "Write a pre-linked binary IR pack (`organ.ir`) for the active local session's compiled Kernels to this path so future mounts skip IR compilation." },
-                    "dirs": { "type": "array", "items": { "type": "string" }, "description": "Optional extra directories (or `.json` archive files) to search for this call." },
-                    "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to mount into a local headless session instead of switching the Player window." },
-                    "backend": { "type": "string", "enum": ["jit", "native", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
-                    "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Optional logical window size [width, height] for a local session (defaults to the organ's declared `window` or CLI `--window`)." },
-                    "scale": { "type": "number", "description": "Display scale factor for a local session (default 1.0)." }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolSpec {
             name: "player",
             title: "Launch Live Desktop Player",
-            description: "Launch a live 60 FPS `entelechy-player --serve` desktop window and automatically attach this MCP session to it for human-AI co-creation. If already attached to a live Player, reuses it (switching its scene or mounted organ in place when `scene` or `organ` is passed) unless `new_window: true` is set.".into(),
+            description: "Launch a live 60 FPS `entelechy-player --serve` desktop window and automatically attach this MCP session to it. If already attached to a live Player, reuses it (switching its scene in place when `scene` is passed) unless `new_window: true` is set.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "scene": { "type": "string", "description": "Optional `.esn`, `.replay`, `.ent`, `.json` organ, or project folder to load (opens an empty resting stage when omitted)." },
+                    "scene": { "type": "string", "description": "Optional `.esn`, `.entc`, `.replay`, `.ent`, or project folder to load (opens an empty resting stage when omitted)." },
                     "scenes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 9, "description": "Optional list of `.esn` scenes or project folders (up to 9) to launch side-by-side on the live split-screen Multiverse Stage sharing one GPU device." },
-                    "organ": { "type": "string", "description": "Optional Creation Organ id (from `ENTELECHY_ORGANS`) or `.json`/directory path to mount read-only under a writable overlay." },
                     "window": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Initial logical window size [width, height], e.g. [1152, 648]." },
                     "backend": { "type": "string", "enum": ["gpu", "jit", "native", "cpu", "best"], "description": "Execution backend (default `best`)." },
                     "no_audio": { "type": "boolean", "description": "Leave the audio device closed." },
@@ -372,18 +351,6 @@ impl LocalMcpHost {
             .get("memory_backed")
             .and_then(Json::as_bool)
             .unwrap_or(false);
-        let organ_meta = snap.get("organ").filter(|v| v.is_object());
-        let is_organ = organ_meta.is_some();
-        let organ_archive_source = organ_meta
-            .and_then(|o| o.get("source"))
-            .and_then(Json::as_str)
-            .map(PathBuf::from)
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            });
         let docs = extract_snapshot_documents(&snap)?;
         let editable_inputs = extract_snapshot_inputs(&snap);
         let assets = extract_string_array(&snap, "assets");
@@ -401,7 +368,6 @@ impl LocalMcpHost {
             .to_path_buf();
 
         let same_disk_dir = !memory_backed
-            && !is_organ
             && match &dir_arg {
                 None => true,
                 Some(target) => paths_same_dir(&source_home, target),
@@ -453,11 +419,7 @@ impl LocalMcpHost {
 
         let Some(target_dir) = dir_arg else {
             return Err(json!({
-                "message": if is_organ {
-                    "this session runs on a read-only organ overlay; pass `dir` to save your work into a new project directory"
-                } else {
-                    "this scene lives only in memory (empty stage); pass `dir` to save it as a project on disk"
-                },
+                "message": "this scene lives only in memory (empty stage); pass `dir` to save it as a project on disk",
             }));
         };
         if !safe_relative(&root_relative) {
@@ -484,29 +446,16 @@ impl LocalMcpHost {
         std::fs::create_dir_all(&target_dir)
             .map_err(|e| json!({ "message": format!("{}: {e}", target_dir.display()) }))?;
 
-        let mut unpacked_base = 0usize;
-        let scene_subdir = if let Some(archive) = &organ_archive_source {
-            let (subdir, count) = unpack_organ_archive(archive, &target_dir)?;
-            unpacked_base = count;
-            subdir
-        } else {
-            PathBuf::new()
-        };
-        let scene_base = if scene_subdir.as_os_str().is_empty() {
-            target_dir.clone()
-        } else {
-            target_dir.join(&scene_subdir)
-        };
-        let scene_out = scene_base.join(&root_relative);
+        let scene_out = target_dir.join(&root_relative);
 
         let mut copied_assets = Vec::new();
-        if !memory_backed && organ_archive_source.is_none() {
+        if !memory_backed {
             for rel in &assets {
                 if !safe_relative(rel) {
                     continue;
                 }
                 let src = source_home.join(rel);
-                let dst = scene_base.join(rel);
+                let dst = target_dir.join(rel);
                 if src.exists() {
                     copy_path_recursive(&src, &dst)
                         .map_err(|e| json!({ "message": format!("{}: {e}", src.display()) }))?;
@@ -517,7 +466,7 @@ impl LocalMcpHost {
 
         let mut written_files = Vec::with_capacity(docs.len() + editable_inputs.len());
         for (rel, text) in docs.iter().chain(editable_inputs.iter()) {
-            let dest = scene_base.join(rel);
+            let dest = target_dir.join(rel);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| json!({ "message": format!("{}: {e}", parent.display()) }))?;
@@ -532,9 +481,7 @@ impl LocalMcpHost {
         out.insert("ok".to_owned(), json!(true));
         out.insert(
             "mode".to_owned(),
-            json!(if is_organ {
-                "materialized_from_organ"
-            } else if memory_backed {
+            json!(if memory_backed {
                 "materialized_from_memory"
             } else {
                 "saved_copy"
@@ -543,9 +490,6 @@ impl LocalMcpHost {
         out.insert("saved".to_owned(), json!(target_dir.display().to_string()));
         out.insert("scene".to_owned(), json!(scene_str));
         out.insert("files".to_owned(), json!(written_files));
-        if unpacked_base > 0 {
-            out.insert("unpacked_base_files".to_owned(), json!(unpacked_base));
-        }
         if !copied_assets.is_empty() {
             out.insert("copied_assets".to_owned(), json!(copied_assets));
         }
@@ -559,234 +503,6 @@ impl LocalMcpHost {
             let opened = self.call_open(&json!({ "scene": scene_str }))?;
             out.insert("opened".to_owned(), opened);
         }
-        Ok(Json::Object(out))
-    }
-
-    pub(crate) fn call_organ(&mut self, args: &Json) -> Result<Json, Json> {
-        let mut search_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(extra) = args.get("dirs").and_then(Json::as_array) {
-            for item in extra {
-                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Err(json!({ "message": "`dirs` entries must be non-empty strings" }));
-                };
-                search_dirs.push(PathBuf::from(s));
-            }
-        }
-        search_dirs.extend(self.organ_dirs.iter().cloned());
-
-        let unmount = args.get("unmount").and_then(Json::as_bool).unwrap_or(false);
-        let list = args.get("list").and_then(Json::as_bool).unwrap_or(false);
-        let pack_ir = args
-            .get("pack_ir")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let mount = args
-            .get("mount")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if let Some(pack_path) = pack_ir {
-            if mount.is_some() || unmount {
-                return Err(
-                    json!({ "message": "`pack_ir` cannot be combined with `mount` or `unmount`" }),
-                );
-            }
-            let Target::Local(session) = &self.target else {
-                return Err(json!({
-                    "message": "`pack_ir` requires an active local session; mount the organ with `local: true` first",
-                }));
-            };
-            let (bytes, modules) = session.export_ir_pack();
-            let out_path = PathBuf::from(pack_path);
-            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| json!({ "message": format!("{}: {e}", parent.display()) }))?;
-            }
-            std::fs::write(&out_path, &bytes)
-                .map_err(|e| json!({ "message": format!("{}: {e}", out_path.display()) }))?;
-            return Ok(json!({
-                "ok": true,
-                "path": out_path.display().to_string(),
-                "modules": modules,
-                "bytes": bytes.len(),
-            }));
-        }
-
-        if unmount {
-            if mount.is_some() {
-                return Err(json!({ "message": "`organ` takes `mount` or `unmount`, not both" }));
-            }
-            let mut detached = self.call_detach(&json!({}))?;
-            if let Some(obj) = detached.as_object_mut() {
-                obj.insert("unmounted".to_owned(), json!(true));
-            }
-            return Ok(detached);
-        }
-
-        if list || mount.is_none() {
-            let organs = entelechy_protocol::organ::discover_organs(&search_dirs);
-            return Ok(json!({
-                "ok": true,
-                "dirs": search_dirs
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>(),
-                "count": organs.len(),
-                "organs": organs.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
-            }));
-        }
-
-        let spec = mount.expect("checked above");
-        let force_local = args.get("local").and_then(Json::as_bool).unwrap_or(false);
-
-        if !force_local && let Target::Attached(remote) = &mut self.target {
-            let local_only: Vec<&str> = ["backend", "window", "scale"]
-                .into_iter()
-                .filter(|k| args.get(*k).is_some())
-                .collect();
-            if !local_only.is_empty() {
-                return Err(json!({
-                    "message": format!(
-                        "while attached to a live Player, `organ` switches that window in place and does not take {}; pass `local: true` to mount into a local headless session instead",
-                        local_only.join(", ")
-                    ),
-                }));
-            }
-            // Resolve ids against `search_dirs` (including per-call `dirs`) so
-            // the attached Player receives an unambiguous path even if it was
-            // launched without those extra `dirs`.
-            let resolved_target = if Path::new(spec).exists() {
-                spec.to_owned()
-            } else {
-                let wanted = spec.to_ascii_lowercase();
-                entelechy_protocol::organ::discover_organs(&search_dirs)
-                    .into_iter()
-                    .find(|d| d.id.to_ascii_lowercase() == wanted)
-                    .map(|d| d.source.display().to_string())
-                    .unwrap_or_else(|| spec.to_owned())
-            };
-            let addr = remote.address.clone();
-            let remote_ans = remote.send("open", &json!({ "organ": resolved_target }))?;
-            let summary = self.compact_session_summary(None)?;
-            let mut out = serde_json::Map::new();
-            out.insert("mode".to_owned(), json!("attached"));
-            out.insert("address".to_owned(), json!(addr));
-            out.insert(
-                "opened".to_owned(),
-                remote_ans
-                    .get("opened")
-                    .cloned()
-                    .unwrap_or_else(|| json!(resolved_target)),
-            );
-            if let Some(title) = remote_ans.get("title") {
-                out.insert("title".to_owned(), title.clone());
-            }
-            if let Some(kind) = remote_ans.get("kind") {
-                out.insert("kind".to_owned(), kind.clone());
-            }
-            if let Some(organ) = remote_ans.get("organ") {
-                out.insert("organ".to_owned(), organ.clone());
-            }
-            out.insert("summary".to_owned(), summary);
-            return Ok(Json::Object(out));
-        }
-
-        let mut opts = self.base_options.clone();
-        if let Some(backend) = args.get("backend").and_then(Json::as_str) {
-            validate_backend(backend).map_err(|m| json!({ "message": m }))?;
-            opts.backend = Some(backend.to_owned());
-        }
-        let scale = args
-            .get("scale")
-            .and_then(Json::as_f64)
-            .map_or(1.0f32, |s| s as f32);
-        if scale <= 0.0 {
-            return Err(json!({ "message": "`scale` must be positive" }));
-        }
-        let explicit_window = match args.get("window").and_then(Json::as_array) {
-            Some(arr) if arr.len() == 2 => {
-                let w = arr[0]
-                    .as_f64()
-                    .ok_or_else(|| json!({ "message": "`window` must be [width, height]" }))?
-                    as f32;
-                let h = arr[1]
-                    .as_f64()
-                    .ok_or_else(|| json!({ "message": "`window` must be [width, height]" }))?
-                    as f32;
-                if w <= 0.0 || h <= 0.0 {
-                    return Err(json!({ "message": "`window` dimensions must be positive" }));
-                }
-                Some(([w, h], scale))
-            }
-            Some(_) => return Err(json!({ "message": "`window` must be [width, height]" })),
-            None => None,
-        };
-
-        let cache_before = entelechy_session::ir_cache::stats();
-        let prepared = entelechy_protocol::organ::prepare_organ(spec, &search_dirs, opts.store())
-            .map_err(|m| json!({ "message": m }))?;
-        let organ_info = prepared.info.clone();
-        let organ_window = prepared.window.map(|(w, h)| ([w as f32, h as f32], scale));
-        let window = explicit_window.or(organ_window).or(self.default_window);
-
-        opts.scene = Some(prepared.scene);
-        let backend_name = opts.backend.as_deref().unwrap_or("jit");
-        let runtime = entelechy_session::Session::runtime_for(backend_name, opts.limits)
-            .map_err(|m| json!({ "message": m }))?;
-        let mut session = opts
-            .open_over_in(runtime, prepared.store)
-            .map_err(|m| json!({ "message": m }))?;
-        session.set_organ_info(Some(prepared.info));
-        session.set_window(window);
-        session
-            .restrict_reads()
-            .map_err(|m| json!({ "message": m }))?;
-        let sync_events = session.sync();
-        if session.runtime().has_device() {
-            session.set_clocked(true);
-        }
-        let cache_after = entelechy_session::ir_cache::stats();
-        let overlay_files = session.overlay_relative_paths();
-        let errors: Vec<String> = sync_events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    entelechy_session::Event::Rejected { .. }
-                        | entelechy_session::Event::SceneRejected(_)
-                )
-            })
-            .map(ToString::to_string)
-            .collect();
-        self.target = Target::Local(Box::new(session));
-        self.last_frame = None;
-        self.active_capsule = None;
-        let summary = self.compact_session_summary(None)?;
-        let mut out = serde_json::Map::new();
-        out.insert("mode".to_owned(), json!("local"));
-        out.insert(
-            "opened".to_owned(),
-            json!(organ_info.source.display().to_string()),
-        );
-        out.insert(
-            "organ".to_owned(),
-            entelechy_protocol::organ::organ_info_json(&organ_info, &overlay_files),
-        );
-        out.insert(
-            "ir_cache".to_owned(),
-            json!({
-                "memory_hits": cache_after.memory_hits.saturating_sub(cache_before.memory_hits),
-                "disk_hits": cache_after.disk_hits.saturating_sub(cache_before.disk_hits),
-                "misses": cache_after.misses.saturating_sub(cache_before.misses),
-                "pack_seeded": cache_after.pack_seeded.saturating_sub(cache_before.pack_seeded),
-            }),
-        );
-        if !errors.is_empty() {
-            out.insert("errors".to_owned(), json!(errors));
-        }
-        out.insert("summary".to_owned(), summary);
         Ok(Json::Object(out))
     }
 
@@ -989,30 +705,13 @@ impl LocalMcpHost {
             }
             None => None,
         };
-        let organ = args
-            .get("organ")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let mode_count = usize::from(scene.is_some())
-            + usize::from(scenes.is_some())
-            + usize::from(organ.is_some());
-        if mode_count > 1 {
-            return Err(
-                json!({ "message": "`player` takes at most one of `scene`, `scenes`, or `organ`" }),
-            );
+        if scene.is_some() && scenes.is_some() {
+            return Err(json!({ "message": "`player` takes at most one of `scene` or `scenes`" }));
         }
 
         // Reuse an already-attached live Player unless `new_window: true`.
         if !new_window && matches!(self.target, Target::Attached(_)) {
             if let Ok(live_status) = self.dispatch_protocol("status", &json!({})) {
-                if let Some(organ_spec) = organ {
-                    let mut switched = self.call_organ(&json!({ "mount": organ_spec }))?;
-                    if let Some(obj) = switched.as_object_mut() {
-                        obj.insert("reused".to_owned(), json!(true));
-                    }
-                    return Ok(switched);
-                }
                 if let Some(scene_list) = &scenes {
                     let mut switched = self.call_open(&json!({ "scene": scene_list[0] }))?;
                     let mut spawned = Vec::new();
@@ -1075,9 +774,7 @@ impl LocalMcpHost {
 
         let exe = find_beside("player");
         let mut cmd = Command::new(&exe);
-        if let Some(organ_spec) = organ {
-            cmd.args(["--organ", organ_spec]);
-        } else if let Some(scene_list) = &scenes {
+        if let Some(scene_list) = &scenes {
             for s in scene_list {
                 cmd.arg(s);
             }
@@ -1134,7 +831,6 @@ impl LocalMcpHost {
             cmd.arg("--show-while-building");
         }
         apply_packages_env(&mut cmd, &self.base_options.packages);
-        apply_organs_env(&mut cmd, &self.organ_dirs);
         // Never inherit MCP stdio pipes into the child Player process.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1360,25 +1056,13 @@ impl LocalMcpHost {
                     .get("memory_backed")
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
-                let organ_meta = snap.get("organ").filter(|v| v.is_object());
-                let is_organ = organ_meta.is_some();
-                let organ_archive_source = organ_meta
-                    .and_then(|o| o.get("source"))
-                    .and_then(Json::as_str)
-                    .map(PathBuf::from)
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                    });
                 folded_kernels = extract_string_array(&snap, "folded_kernels");
                 let root_str = snap
                     .get("root")
                     .and_then(Json::as_str)
                     .unwrap_or("scene.esn")
                     .to_owned();
-                if memory_backed || is_organ || !folded_kernels.is_empty() {
+                if memory_backed || !folded_kernels.is_empty() {
                     let root_relative = snap
                         .get("root_relative")
                         .and_then(Json::as_str)
@@ -1389,18 +1073,8 @@ impl LocalMcpHost {
                     let assets = extract_string_array(&snap, "assets");
                     let staging = TempStagingDir::new("export")
                         .map_err(|e| json!({ "message": format!("temp staging failed: {e}") }))?;
-                    let scene_subdir = if let Some(archive) = &organ_archive_source {
-                        let (subdir, _) = unpack_organ_archive(archive, staging.path())?;
-                        subdir
-                    } else {
-                        PathBuf::new()
-                    };
-                    let scene_base = if scene_subdir.as_os_str().is_empty() {
-                        staging.path().to_path_buf()
-                    } else {
-                        staging.path().join(&scene_subdir)
-                    };
-                    if !memory_backed && organ_archive_source.is_none() {
+                    let scene_base = staging.path().to_path_buf();
+                    if !memory_backed {
                         let source_home = Path::new(&root_str)
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty())
@@ -1431,7 +1105,7 @@ impl LocalMcpHost {
                         }
                     }
                     let scene_staged = scene_base.join(&root_relative).display().to_string();
-                    staged_from_memory = memory_backed || is_organ;
+                    staged_from_memory = memory_backed;
                     _staging = Some(staging);
                     vec![scene_staged]
                 } else {
@@ -1610,24 +1284,6 @@ fn paths_same_dir(a: &Path, b: &Path) -> bool {
     ca == cb
 }
 
-fn unpack_organ_archive(archive: &Path, dest_dir: &Path) -> Result<(PathBuf, usize), Json> {
-    let decoded = entelechy_protocol::organ::decode_archive_files(archive)
-        .map_err(|m| json!({ "message": m }))?;
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| json!({ "message": format!("{}: {e}", dest_dir.display()) }))?;
-    let count = decoded.files.len();
-    for (rel, bytes) in decoded.files {
-        let dest = dest_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| json!({ "message": format!("{}: {e}", parent.display()) }))?;
-        }
-        std::fs::write(&dest, &bytes)
-            .map_err(|e| json!({ "message": format!("{}: {e}", dest.display()) }))?;
-    }
-    Ok((decoded.scene_subdir, count))
-}
-
 fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
@@ -1686,15 +1342,6 @@ fn apply_packages_env(cmd: &mut std::process::Command, packages: &[PathBuf]) {
         && let Ok(joined) = std::env::join_paths(packages)
     {
         cmd.env("ENTELECHY_PACKAGES", joined);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn apply_organs_env(cmd: &mut std::process::Command, organ_dirs: &[PathBuf]) {
-    if !organ_dirs.is_empty()
-        && let Ok(joined) = std::env::join_paths(organ_dirs)
-    {
-        cmd.env(entelechy_protocol::organ::ORGANS_ENV, joined);
     }
 }
 

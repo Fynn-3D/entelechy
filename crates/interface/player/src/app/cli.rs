@@ -99,10 +99,7 @@ usage:
       from this machine; a page elsewhere only from an origin
       --allow-origin <origin> names (`null` for a page opened from a file).
       --fullscreen launches the window directly in borderless fullscreen
-      (toggle anytime with F11 or Alt+Enter).
-      --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
-      connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`).
-      Terminated cleanly on exit.";
+      (toggle anytime with F11 or Alt+Enter).";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExtraWorld {
@@ -118,14 +115,11 @@ pub(crate) struct Options {
     pub(crate) fullscreen: bool,
     pub(crate) serve: bool,
     pub(crate) listen: Option<String>,
-    pub(crate) agent: Option<String>,
     pub(crate) origins: Vec<String>,
     pub(crate) no_audio: bool,
     pub(crate) show_while_building: bool,
     pub(crate) replay: Option<entelechy_session::replay::Replay>,
-    pub(crate) organ: Option<String>,
     pub(crate) capsule: Option<String>,
-    pub(crate) organs: Vec<PathBuf>,
     pub(crate) pointer_mode: PointerMode,
     pub(crate) folder: Vec<String>,
     pub(crate) folder_allow: Vec<String>,
@@ -134,8 +128,6 @@ pub(crate) struct Options {
 pub(crate) enum Target {
     EmptyStage,
     Scene(PathBuf),
-    OverlayScene(PathBuf),
-    Organ(String),
     Capsule {
         spec: String,
         fork_mode: Option<entelechy_session::capsule::CapsuleForkMode>,
@@ -147,7 +139,7 @@ impl Target {
     pub(crate) fn display_title(&self) -> Option<String> {
         match self {
             Self::EmptyStage => None,
-            Self::Scene(path) | Self::OverlayScene(path) => {
+            Self::Scene(path) => {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
                 if matches!(stem, "scene" | "main")
                     && let Some(dir) = path.parent().and_then(|p| p.file_name())
@@ -155,15 +147,6 @@ impl Target {
                     return Some(dir.to_string_lossy().into_owned());
                 }
                 Some(stem.to_owned())
-            }
-            Self::Organ(spec) => {
-                let p = Path::new(spec);
-                let label = p
-                    .file_stem()
-                    .or_else(|| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(spec);
-                Some(label.to_owned())
             }
             Self::Capsule { spec, .. } => {
                 if let Some(rest) = spec.strip_prefix("ent://") {
@@ -269,9 +252,6 @@ pub(crate) fn resolve_path_target(path: &Path) -> Result<Target, String> {
     }
     if ext.eq_ignore_ascii_case("esn") {
         return Ok(Target::Scene(path.to_path_buf()));
-    }
-    if ext.eq_ignore_ascii_case("json") {
-        return Ok(Target::Organ(path.display().to_string()));
     }
     if ext.eq_ignore_ascii_case("ent") {
         let mut dir = path.parent();
@@ -440,14 +420,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         fullscreen: false,
         serve: false,
         listen: None,
-        agent: None,
         origins: Vec::new(),
         no_audio: false,
         show_while_building: false,
         replay: None,
-        organ: None,
         capsule: None,
-        organs: entelechy_protocol::organ::environment_organs(),
         pointer_mode: PointerMode::Free,
         folder: Vec::new(),
         folder_allow: Vec::new(),
@@ -468,10 +445,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--listen" => {
                 options.serve = true;
                 options.listen = Some(value("--listen")?);
-            }
-            "--agent" => {
-                options.serve = true;
-                options.agent = Some(value("--agent")?);
             }
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
@@ -494,12 +467,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
                 let path = PathBuf::from(value("--replay")?);
                 options.replay = Some(load_replay_file(&path)?);
             }
-            "--organ" => {
-                options.organ = Some(value("--organ")?);
-            }
-            "--organs" => {
-                options.organs.push(PathBuf::from(value("--organs")?));
-            }
             "--scale" => {
                 options.scale = value("--scale")?
                     .parse::<u32>()
@@ -515,7 +482,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     if options.replay.is_none()
-        && options.organ.is_none()
         && options.capsule.is_none()
         && let Some(given) = options.session.scene.clone()
         && (given
@@ -523,9 +489,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             .is_some_and(entelechy_session::capsule::transport::WorldUri::is_capsule_target)
             || given.is_dir()
             || given.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("replay")
-                    || e.eq_ignore_ascii_case("ent")
-                    || e.eq_ignore_ascii_case("json")
+                e.eq_ignore_ascii_case("replay") || e.eq_ignore_ascii_case("ent")
             }))
     {
         let resolved = given
@@ -533,13 +497,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             .map(resolve_spec_target)
             .unwrap_or_else(|| resolve_path_target(&given))?;
         match resolved {
-            Target::Scene(scene) | Target::OverlayScene(scene) => {
-                options.session.scene = Some(scene)
-            }
-            Target::Organ(spec) => {
-                options.session.scene = None;
-                options.organ = Some(spec);
-            }
+            Target::Scene(scene) => options.session.scene = Some(scene),
             Target::Capsule { spec, .. } => {
                 options.session.scene = None;
                 options.capsule = Some(spec);
@@ -552,13 +510,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     if !raw_extras.is_empty() {
-        if options.replay.is_some() || options.organ.is_some() {
-            return Err("multiple worlds cannot be combined with --replay or --organ".into());
+        if options.replay.is_some() {
+            return Err("multiple worlds cannot be combined with --replay".into());
         }
         let mut resolved_extras = Vec::with_capacity(raw_extras.len());
         for extra in &raw_extras {
             match resolve_spec_target(extra)? {
-                Target::Scene(scene) | Target::OverlayScene(scene) => {
+                Target::Scene(scene) => {
                     resolved_extras.push(ExtraWorld::Scene(scene));
                 }
                 Target::Capsule { spec, .. } => {

@@ -16,7 +16,6 @@ use entelechy_session::{Session, Warm};
 use entelechy_stage::hud::{StageCard, loading_card};
 use entelechy_stage::{Play, View};
 
-use app::agent::AgentSupervisor;
 use app::cli::{Options, Target, USAGE, parse};
 use app::dev_hooks::DevHooks;
 use app::stage::StageEnv;
@@ -45,7 +44,6 @@ struct PlayerBoot {
     card: StageCard,
     input: Option<PlayerBootInput>,
     requests: Option<Receiver<entelechy_protocol::Incoming>>,
-    agent_supervisor: Option<AgentSupervisor>,
     receiver: Option<Receiver<Result<BootedPlayer, String>>>,
 }
 
@@ -108,7 +106,6 @@ impl BootHooks<DevHooks> for PlayerBoot {
                         warm: Arc::new(warm),
                         backend_name,
                         base_options: options.session,
-                        organ_dirs: options.organs,
                         serve: options.serve,
                         listen_bound,
                         show_while_building: options.show_while_building,
@@ -193,7 +190,6 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     pending_open: None,
                     requests: self.requests.take(),
                     pending_watches: Vec::new(),
-                    agent_supervisor: self.agent_supervisor.take(),
                     deferred: VecDeque::new(),
                     answers: entelechy_protocol::Answers::new(),
                     folder: booted.folder,
@@ -218,22 +214,13 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let mut options = match parse(&args) {
+    let options = match parse(&args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("error: {message}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    if options.agent.is_none()
-        && let Ok(env_cmd) = std::env::var("ENTELECHY_AGENT_CMD")
-    {
-        let trimmed = env_cmd.trim().to_owned();
-        if !trimmed.is_empty() {
-            options.agent = Some(trimmed);
-            options.serve = true;
-        }
-    }
 
     let mut requests = None;
     let mut listen_bound = None;
@@ -254,21 +241,6 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-        } else if options.agent.is_some() {
-            match entelechy_protocol::listen("127.0.0.1:7788", sender.clone(), origins.clone())
-                .or_else(|_| entelechy_protocol::listen("127.0.0.1:0", sender.clone(), origins))
-            {
-                Ok(bound) => {
-                    if !interactive_banner {
-                        eprintln!("listening on {bound}");
-                    }
-                    listen_bound = Some(bound.to_string());
-                }
-                Err(error) => {
-                    eprintln!("error: cannot start listener for --agent: {error}");
-                    return ExitCode::FAILURE;
-                }
-            }
         }
         if let Err(error) = entelechy_protocol::stdin_into(sender) {
             eprintln!("error: cannot read standard input: {error}");
@@ -279,49 +251,22 @@ fn main() -> ExitCode {
             eprintln!("serving the creation protocol on stdin/stdout");
         }
     }
-    let agent_supervisor = if let Some(cmd) = options.agent.clone() {
-        let addr = listen_bound
-            .clone()
-            .unwrap_or_else(|| "127.0.0.1:7788".to_owned());
-        match AgentSupervisor::start(cmd.clone(), addr.clone()) {
-            Ok(sup) => {
-                let pid = sup.child.as_ref().map(std::process::Child::id).unwrap_or(0);
-                eprintln!("resident agent started (pid {pid} -> {addr}): {cmd}");
-                Some(sup)
-            }
-            Err(err) => {
-                eprintln!("warning: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
 
-    let initial_target = match (
-        &options.organ,
-        &options.capsule,
-        &options.replay,
-        &options.session.scene,
-    ) {
-        (Some(organ), _, _, _) => Target::Organ(organ.clone()),
-        (None, Some(capsule), _, _) => Target::Capsule {
+    let initial_target = match (&options.capsule, &options.replay, &options.session.scene) {
+        (Some(capsule), _, _) => Target::Capsule {
             spec: capsule.clone(),
             fork_mode: None,
         },
-        (None, None, Some(replay), _) => Target::Replay(replay.clone()),
-        (None, None, None, Some(scene)) => Target::Scene(scene.clone()),
-        (None, None, None, None) => Target::EmptyStage,
+        (None, Some(replay), _) => Target::Replay(replay.clone()),
+        (None, None, Some(scene)) => Target::Scene(scene.clone()),
+        (None, None, None) => Target::EmptyStage,
     };
     let stage_name = if !options.extra_worlds.is_empty() {
         format!("multiverse · {} worlds", options.extra_worlds.len() + 1)
     } else {
         match &initial_target {
             Target::EmptyStage => "empty stage".to_owned(),
-            Target::Scene(path) | Target::OverlayScene(path) => {
-                entelechy_session::banner::stage_label(path)
-            }
-            Target::Organ(spec) => format!("organ · {spec}"),
+            Target::Scene(path) => entelechy_session::banner::stage_label(path),
             Target::Capsule { spec, .. } => format!("pq capsule · {spec}"),
             Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
@@ -369,7 +314,6 @@ fn main() -> ExitCode {
             listen_bound,
         }),
         requests,
-        agent_supervisor,
         receiver: None,
     };
     match WindowRunner::run_booting(config, boot) {

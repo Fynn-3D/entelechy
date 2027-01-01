@@ -20,8 +20,6 @@ doctest = false
 
 [features]
 default = []
-# Optional third-party Cranelift JIT backend (`--backend cranelift`).
-cranelift = ["entelechy-session/cranelift"]
 
 [[bin]]
 name = "entelechy"
