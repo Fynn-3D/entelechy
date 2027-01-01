@@ -34,6 +34,7 @@ mod native {
     pub(crate) struct DiskPipelineCache {
         cache: wgpu::PipelineCache,
         path: PathBuf,
+        key: String,
         compiled: AtomicU64,
         flushed: AtomicU64,
         last_bytes: AtomicU64,
@@ -54,12 +55,14 @@ mod native {
             }
             let dir = cache_dir()?;
             let key = wgpu::util::pipeline_cache_key(adapter_info)?;
-            Self::open_at(device, dir.join(format!("{key}.bin")))
+            let path = dir.join(format!("{key}.bin"));
+            Self::open_at(device, path, key)
         }
 
-        /// Opens or creates a persistent pipeline cache at an explicit file path.
-        pub(crate) fn open_at(device: &wgpu::Device, path: PathBuf) -> Option<Self> {
-            let initial = read_existing(&path);
+        /// Opens or creates a persistent pipeline cache at an explicit file
+        /// path bound to `key` (the adapter pipeline cache key).
+        pub(crate) fn open_at(device: &wgpu::Device, path: PathBuf, key: String) -> Option<Self> {
+            let initial = read_existing(&path, &key);
             let initial_len = initial.as_ref().map_or(0, Vec::len) as u64;
             // SAFETY: `fallback: true` instructs `wgpu` and the underlying
             // Vulkan/driver loader to validate the embedded header/UUID and
@@ -76,6 +79,7 @@ mod native {
             Some(Self {
                 cache,
                 path,
+                key,
                 compiled: AtomicU64::new(0),
                 flushed: AtomicU64::new(0),
                 last_bytes: AtomicU64::new(initial_len),
@@ -138,7 +142,7 @@ mod native {
                 self.flushed.store(compiled_now, Ordering::Relaxed);
                 return;
             }
-            if write_atomic(&self.path, &data).is_ok() {
+            if write_atomic(&self.path, &self.key, &data).is_ok() {
                 self.last_bytes.store(len, Ordering::Relaxed);
             }
             self.flushed.store(compiled_now, Ordering::Relaxed);
@@ -162,7 +166,7 @@ mod native {
             if len == *self.last_bytes.get_mut() && self.path.is_file() {
                 return;
             }
-            let _ = write_atomic(&self.path, &data);
+            let _ = write_atomic(&self.path, &self.key, &data);
         }
     }
 
@@ -210,16 +214,21 @@ mod native {
         }
     }
 
+    /// Envelope layout: `ENTPCAC1` (8B) || `payload_len` (u64 LE, 8B) ||
+    /// `sha256(key_len_u64_le || key_bytes || payload_len_u64_le || payload)` (32B) || `payload`.
     const CACHE_MAGIC: &[u8; 8] = b"ENTPCAC1";
-    const CACHE_HEADER_LEN: usize = 8 + 32;
+    const CACHE_HEADER_LEN: usize = 8 + 8 + 32;
 
-    fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    fn envelope_digest(key: &str, payload: &[u8]) -> [u8; 32] {
         let mut h = entelechy_ir::Sha256::new();
-        h.update(bytes);
+        h.update(&(key.len() as u64).to_le_bytes());
+        h.update(key.as_bytes());
+        h.update(&(payload.len() as u64).to_le_bytes());
+        h.update(payload);
         h.finalize()
     }
 
-    fn read_existing(path: &Path) -> Option<Vec<u8>> {
+    fn read_existing(path: &Path, key: &str) -> Option<Vec<u8>> {
         let meta = std::fs::metadata(path).ok()?;
         if !meta.is_file()
             || meta.len() <= CACHE_HEADER_LEN as u64
@@ -231,21 +240,29 @@ mod native {
         if raw.len() <= CACHE_HEADER_LEN || &raw[..8] != CACHE_MAGIC {
             return None;
         }
+        let declared_len = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        if declared_len == 0 || declared_len > MAX_CACHE_BYTES {
+            return None;
+        }
         let payload = &raw[CACHE_HEADER_LEN..];
-        let digest = sha256_bytes(payload);
-        if &raw[8..CACHE_HEADER_LEN] != digest.as_slice() {
+        if payload.len() as u64 != declared_len {
+            return None;
+        }
+        let digest = envelope_digest(key, payload);
+        if &raw[16..CACHE_HEADER_LEN] != digest.as_slice() {
             return None;
         }
         Some(payload.to_vec())
     }
 
-    fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    fn write_atomic(path: &Path, key: &str, data: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let digest = sha256_bytes(data);
+        let digest = envelope_digest(key, data);
         let mut envelope = Vec::with_capacity(CACHE_HEADER_LEN + data.len());
         envelope.extend_from_slice(CACHE_MAGIC);
+        envelope.extend_from_slice(&(data.len() as u64).to_le_bytes());
         envelope.extend_from_slice(&digest);
         envelope.extend_from_slice(data);
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -286,25 +303,38 @@ mod native {
                 TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             let path = dir.join("cache.bin");
-            write_atomic(&path, b"corrupt-truncated-header").expect("initial atomic write");
+            let key = "adapter-metal-m3-v1";
+            write_atomic(&path, key, b"corrupt-truncated-header").expect("initial atomic write");
             assert_eq!(
-                read_existing(&path).as_deref(),
+                read_existing(&path, key).as_deref(),
                 Some(&b"corrupt-truncated-header"[..])
             );
-            write_atomic(&path, b"updated-payload").expect("overwrite atomic write");
+            write_atomic(&path, key, b"updated-payload").expect("overwrite atomic write");
             assert_eq!(
-                read_existing(&path).as_deref(),
+                read_existing(&path, key).as_deref(),
                 Some(&b"updated-payload"[..])
             );
-            // Tampering with even one byte or feeding an unenveloped raw blob
+            // Swapping the adapter key must fail digest verification.
+            assert_eq!(read_existing(&path, "adapter-vulkan-other-v2"), None);
+
+            // Truncating or appending trailing bytes must fail length verification.
+            let valid = std::fs::read(&path).expect("read valid envelope");
+            std::fs::write(&path, &valid[..valid.len() - 1]).expect("write truncated");
+            assert_eq!(read_existing(&path, key), None);
+            let mut extended = valid.clone();
+            extended.push(0x00);
+            std::fs::write(&path, &extended).expect("write extended");
+            assert_eq!(read_existing(&path, key), None);
+
+            // Tampering with even one payload byte or feeding an unenveloped raw blob
             // must be rejected before bytes ever reach the driver.
-            let mut tampered = std::fs::read(&path).expect("read envelope");
+            let mut tampered = valid;
             let last = tampered.len() - 1;
             tampered[last] ^= 0x01;
             std::fs::write(&path, &tampered).expect("write tampered");
-            assert_eq!(read_existing(&path), None);
+            assert_eq!(read_existing(&path, key), None);
             std::fs::write(&path, b"raw-unauthenticated-vulkan-blob").expect("write raw");
-            assert_eq!(read_existing(&path), None);
+            assert_eq!(read_existing(&path, key), None);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -322,10 +352,11 @@ mod native {
                 TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             let path = dir.join("test_adapter.bin");
+            let key = "test_adapter_key".to_owned();
             // Seed with garbage first to verify `fallback: true` never panics.
-            write_atomic(&path, b"not-a-valid-wgpu-cache").expect("seed corrupt file");
-            let cache =
-                DiskPipelineCache::open_at(backend.device(), path.clone()).expect("open cache");
+            write_atomic(&path, &key, b"not-a-valid-wgpu-cache").expect("seed corrupt file");
+            let cache = DiskPipelineCache::open_at(backend.device(), path.clone(), key.clone())
+                .expect("open cache");
             let shader = backend
                 .device()
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -349,8 +380,8 @@ mod native {
             cache.flush();
             drop(cache);
             // Reload from the freshly written file and build again.
-            let reloaded =
-                DiskPipelineCache::open_at(backend.device(), path.clone()).expect("reload cache");
+            let reloaded = DiskPipelineCache::open_at(backend.device(), path.clone(), key)
+                .expect("reload cache");
             let _pipeline2 =
                 backend
                     .device()

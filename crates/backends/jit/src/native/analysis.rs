@@ -531,8 +531,9 @@ pub(crate) fn collect_row_invariant(
 }
 
 /// Computes which SSA values are guaranteed lane-invariant (identical across all
-/// 4 horizontal lanes in a quad) so uniform `Op::At` and integer `Div`/`Rem`
-/// execute once in scalar + broadcast instead of 4× per quad.
+/// 4 horizontal lanes in a quad, including inactive lanes under predication) so
+/// uniform `Op::At`, `Op::If`/`Op::Match` scalar branches, and integer `Div`/`Rem`
+/// may safely read lane 0 and broadcast across all 4 lanes.
 pub(crate) fn collect_uniform_vals(
     body: &[Instruction],
     is_helper: bool,
@@ -543,6 +544,7 @@ pub(crate) fn collect_uniform_vals(
     fn walk(
         body: &[Instruction],
         is_helper: bool,
+        predicated: bool,
         pure_fns: &[bool],
         uniform: &mut [bool],
         coord_like: &mut [bool],
@@ -603,7 +605,11 @@ pub(crate) fn collect_uniform_vals(
                     parts.iter().all(|p| uniform[p.0 as usize])
                 }
                 Op::Call(callee, args) => {
-                    pure_fns.get(*callee as usize).copied().unwrap_or(false)
+                    // Under an active lane predicate, a helper may branch on its `Op::Arg`
+                    // (which is non-uniform inside the helper) and blend with `cur_active`,
+                    // leaving inactive lane 0 distinct from active lanes.
+                    !predicated
+                        && pure_fns.get(*callee as usize).copied().unwrap_or(false)
                         && args.iter().all(|p| uniform[p.0 as usize])
                 }
                 Op::Carried => loop_uniform.last().copied().unwrap_or(false),
@@ -616,9 +622,11 @@ pub(crate) fn collect_uniform_vals(
                     then,
                     otherwise,
                 } => {
+                    let child_pred = predicated || !uniform[condition.0 as usize];
                     walk(
                         &then.body,
                         is_helper,
+                        child_pred,
                         pure_fns,
                         uniform,
                         coord_like,
@@ -627,6 +635,7 @@ pub(crate) fn collect_uniform_vals(
                     walk(
                         &otherwise.body,
                         is_helper,
+                        child_pred,
                         pure_fns,
                         uniform,
                         coord_like,
@@ -641,11 +650,13 @@ pub(crate) fn collect_uniform_vals(
                     arms,
                     otherwise,
                 } => {
+                    let child_pred = predicated || !uniform[scrutinee.0 as usize];
                     let mut all_u = uniform[scrutinee.0 as usize];
                     for (_, arm) in arms {
                         walk(
                             &arm.body,
                             is_helper,
+                            child_pred,
                             pure_fns,
                             uniform,
                             coord_like,
@@ -656,6 +667,7 @@ pub(crate) fn collect_uniform_vals(
                     walk(
                         &otherwise.body,
                         is_helper,
+                        child_pred,
                         pure_fns,
                         uniform,
                         coord_like,
@@ -673,38 +685,14 @@ pub(crate) fn collect_uniform_vals(
                 } => {
                     let b_u = bound.is_none_or(|b| uniform[b.0 as usize]);
                     let i_u = uniform[init.0 as usize];
-                    // Speculate uniform carried if init/bound are uniform, then verify!
-                    loop_uniform.push(b_u && i_u);
-                    if let Some(ub) = until {
-                        walk(
-                            &ub.body,
-                            is_helper,
-                            pure_fns,
-                            uniform,
-                            coord_like,
-                            loop_uniform,
-                        );
-                    }
-                    walk(
-                        &body.body,
-                        is_helper,
-                        pure_fns,
-                        uniform,
-                        coord_like,
-                        loop_uniform,
-                    );
-                    let u_u = until
-                        .as_ref()
-                        .is_none_or(|ub| uniform[ub.result.0 as usize]);
-                    let body_u = uniform[body.result.0 as usize];
-                    loop_uniform.pop();
-                    if !(b_u && i_u && u_u && body_u) {
-                        // Re-walk conservatively with non-uniform carried if body diverged.
-                        loop_uniform.push(false);
+                    if !predicated && b_u && i_u {
+                        // Speculate uniform carried if unpredicated and init/bound are uniform, then verify!
+                        loop_uniform.push(true);
                         if let Some(ub) = until {
                             walk(
                                 &ub.body,
                                 is_helper,
+                                false,
                                 pure_fns,
                                 uniform,
                                 coord_like,
@@ -714,6 +702,65 @@ pub(crate) fn collect_uniform_vals(
                         walk(
                             &body.body,
                             is_helper,
+                            false,
+                            pure_fns,
+                            uniform,
+                            coord_like,
+                            loop_uniform,
+                        );
+                        let u_u = until
+                            .as_ref()
+                            .is_none_or(|ub| uniform[ub.result.0 as usize]);
+                        let body_u = uniform[body.result.0 as usize];
+                        loop_uniform.pop();
+                        if u_u && body_u {
+                            uniform[id] = true;
+                        } else {
+                            // Re-walk conservatively with non-uniform carried and active predicate since lanes diverge.
+                            loop_uniform.push(false);
+                            if let Some(ub) = until {
+                                walk(
+                                    &ub.body,
+                                    is_helper,
+                                    true,
+                                    pure_fns,
+                                    uniform,
+                                    coord_like,
+                                    loop_uniform,
+                                );
+                            }
+                            walk(
+                                &body.body,
+                                is_helper,
+                                true,
+                                pure_fns,
+                                uniform,
+                                coord_like,
+                                loop_uniform,
+                            );
+                            loop_uniform.pop();
+                            uniform[id] = false;
+                        }
+                    } else {
+                        // Either already under a lane predicate (masked loops preserve `init`
+                        // in inactive lanes such as lane 0 while active lanes iterate) or
+                        // init/bound are non-uniform.
+                        loop_uniform.push(false);
+                        if let Some(ub) = until {
+                            walk(
+                                &ub.body,
+                                is_helper,
+                                true,
+                                pure_fns,
+                                uniform,
+                                coord_like,
+                                loop_uniform,
+                            );
+                        }
+                        walk(
+                            &body.body,
+                            is_helper,
+                            true,
                             pure_fns,
                             uniform,
                             coord_like,
@@ -721,8 +768,6 @@ pub(crate) fn collect_uniform_vals(
                         );
                         loop_uniform.pop();
                         uniform[id] = false;
-                    } else {
-                        uniform[id] = true;
                     }
                 }
                 _ => {}
@@ -730,8 +775,10 @@ pub(crate) fn collect_uniform_vals(
         }
     }
     let mut loop_uniform = Vec::new();
+    // Helper functions may be invoked under any active lane mask (including lane 0 inactive).
     walk(
         body,
+        is_helper,
         is_helper,
         pure_fns,
         uniform,

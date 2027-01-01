@@ -1953,3 +1953,92 @@ fn native_unused_and_permuted_helper_args_never_alias_or_hang() {
     };
     assert_eq!(nw, cw, "unused/permuted helper args mismatch");
 }
+
+#[test]
+fn native_simd_predicated_loop_and_call_do_not_treat_inactive_lane0_as_uniform() {
+    let native = NativeJitBackend::new().expect("native jit");
+    let module = compile(
+        "kernel test.predicated_uniform@1 {
+            requires { field.write; }
+            output result: Rows<IVec4>;
+            fn digit_count(n: Int) -> Int {
+                let digits = loop 10 with k = ivec2(abs(n) / 10, 1) until k.x == 0 {
+                    ivec2(k.x / 10, k.y + 1)
+                };
+                return digits.y + int(n < 0);
+            }
+            fn digit_code(n: Int, i: Int) -> Int {
+                let count = digit_count(n);
+                if i < 0 || i >= count { return 32; }
+                let place = count - 1 - i;
+                let unit = loop place with p = 1 { p * 10 };
+                return 48 + (abs(n) / unit) % 10;
+            }
+            fn pure_branch(x: Int) -> Int {
+                if x > 0 {
+                    let a = x * 3 + 7;
+                    let b = a * 2 - 5;
+                    return b + 11;
+                }
+                return 0;
+            }
+            compute {
+                let id = element();
+                if id == 1 {
+                    let w = min(16, digit_count(4207));
+                    let c0 = if 0 < w { digit_code(4207, 0) } else { 0 };
+                    let c1 = if 1 < w { digit_code(4207, 1) } else { 0 };
+                    let c2 = if 2 < w { digit_code(4207, 2) } else { 0 };
+                    let c3 = if 3 < w { digit_code(4207, 3) } else { 0 };
+                    return ivec4(c0, c1, c2, c3);
+                }
+                if id == 2 {
+                    let p = pure_branch(5);
+                    let flag = if p > 20 { 100 } else { -1 };
+                    return ivec4(p, flag, 0, 0);
+                }
+                if id == 3 {
+                    let outer = loop 4 with acc = 0 {
+                        let inner = loop 6 with k = ivec2(4207, 0) until k.x == 0 {
+                            ivec2(k.x / 10, k.y + 1)
+                        };
+                        acc + (if inner.y >= 4 { 10 } else { 1 })
+                    };
+                    return ivec4(outer, 0, 0, 0);
+                }
+                return ivec4(0, 0, 0, 0);
+            }
+        }",
+    )
+    .expect("compile predicated uniform regression");
+    let prep = native.prepare(&module).expect("prepare");
+    let mut host = Host::new(1 << 20);
+    let inv = Invocation {
+        inputs: vec![],
+        params: vec![],
+        context: entelechy_abi::Context::default(),
+        domain: Domain::Rows(8),
+    };
+    let nw = {
+        let mut scope = Scope::new(&mut host, all());
+        let o = native
+            .execute(prep.as_ref(), &module, &inv, &mut scope)
+            .unwrap();
+        host.data(o[0]).unwrap().storage().to_vec()
+    };
+    let cw = {
+        let mut scope = Scope::new(&mut host, all());
+        let o = CpuBackend.execute(&module, &inv, &mut scope).unwrap();
+        host.data(o[0]).unwrap().storage().to_vec()
+    };
+    assert_eq!(
+        nw, cw,
+        "4-wide SIMD must not read inactive lane 0 for loops/calls inside predicated regions"
+    );
+    // Element 1 must produce ASCII '4','2','0','7' = [52, 50, 48, 55].
+    assert_eq!(&nw[4..8], &[52, 50, 48, 55]);
+    // Element 2 must produce pure_branch(5) = 50, flag = 100.
+    assert_eq!(&nw[8..10], &[50, 100]);
+    // Element 3 must produce 4 * 10 = 40.
+    assert_eq!(nw[12], 40);
+}
