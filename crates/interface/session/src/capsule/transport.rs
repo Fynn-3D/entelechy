@@ -1,6 +1,6 @@
 //! Host-side capsule transport: local verified `ent://` CAS cache (written
-//! through [`entelechy_documents::store::Disk`]), local `.entc` reading,
-//! HTTP/HTTPS fetching, and the optional external `ENTELECHY_402_HELPER` hook.
+//! through [`entelechy_documents::store::Disk`]), local `.entc` reading, and
+//! HTTP/HTTPS fetching.
 //!
 //! Pure URI and HTTP 402 parsing live in `entelechy_capsule::uri`.
 
@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Command, Stdio};
+use std::process::Command;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -189,8 +189,7 @@ pub fn pkg_cache_put(
 }
 
 /// Fetches an `.entpkg` archive from disk, the local content-addressed package
-/// cache (`entpkg://`), or a remote HTTP/HTTPS endpoint (with optional
-/// `ENTELECHY_402_HELPER`).
+/// cache (`entpkg://`), or a remote HTTP/HTTPS endpoint.
 pub fn fetch_package(uri: &PackageUri) -> Result<FetchOutcome, String> {
     match uri {
         PackageUri::Local(path) => {
@@ -206,19 +205,19 @@ pub fn fetch_package(uri: &PackageUri) -> Result<FetchOutcome, String> {
             {
                 let base = gateway.trim().trim_end_matches('/');
                 let url = format!("{base}/{hex}.entpkg");
-                return fetch_http_with_402(&url);
+                return fetch_http(&url);
             }
             Err(format!(
                 "package entpkg://{hex} is not in local cache ({}); cache it via `entelechy pack --cache` or set ENTELECHY_PKG_GATEWAY",
                 pkg_cache_dir().display()
             ))
         }
-        PackageUri::Http(url) => fetch_http_with_402(url),
+        PackageUri::Http(url) => fetch_http(url),
     }
 }
 
 /// Fetches a capsule from disk, the local content-addressed cache (`ent://`),
-/// or a remote HTTP/HTTPS endpoint (with optional `ENTELECHY_402_HELPER`).
+/// or a remote HTTP/HTTPS endpoint.
 pub fn fetch_capsule(uri: &WorldUri) -> Result<FetchOutcome, String> {
     match uri {
         WorldUri::Local(path) => {
@@ -234,99 +233,41 @@ pub fn fetch_capsule(uri: &WorldUri) -> Result<FetchOutcome, String> {
             {
                 let base = gateway.trim().trim_end_matches('/');
                 let url = format!("{base}/{hex}.entc");
-                return fetch_http_with_402(&url);
+                return fetch_http(&url);
             }
             Err(format!(
                 "world ent://{hex} is not in local cache ({}); open its .entc file or URL once, or set ENTELECHY_WORLD_GATEWAY",
                 cache_dir().display()
             ))
         }
-        WorldUri::Http(url) => fetch_http_with_402(url),
+        WorldUri::Http(url) => fetch_http(url),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn fetch_http_with_402(url: &str) -> Result<FetchOutcome, String> {
+fn fetch_http(url: &str) -> Result<FetchOutcome, String> {
     Err(format!(
         "remote HTTP/HTTPS capsule fetch (`{url}`) is not supported on wasm32/WASI targets"
     ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_http_with_402(url: &str) -> Result<FetchOutcome, String> {
-    let resp = http_get(url, None)?;
+fn fetch_http(url: &str) -> Result<FetchOutcome, String> {
+    let resp = http_get(url)?;
     if resp.status == 200 {
         return Ok(FetchOutcome::Ready(resp.body));
     }
     if resp.status == 402 {
-        let challenge = parse_http_402(url, &resp.headers, &resp.body);
-        if let Ok(helper) = std::env::var("ENTELECHY_402_HELPER")
-            && !helper.trim().is_empty()
-        {
-            let proof_header = invoke_402_helper(helper.trim(), &challenge)?;
-            let retry = http_get(url, Some(&proof_header))?;
-            if retry.status == 200 {
-                return Ok(FetchOutcome::Ready(retry.body));
-            }
-            if retry.status == 402 {
-                return Ok(FetchOutcome::PaymentRequired(parse_http_402(
-                    url,
-                    &retry.headers,
-                    &retry.body,
-                )));
-            }
-            return Err(format!(
-                "remote capsule retry at {url} returned HTTP {}",
-                retry.status
-            ));
-        }
-        return Ok(FetchOutcome::PaymentRequired(challenge));
+        return Ok(FetchOutcome::PaymentRequired(parse_http_402(
+            url,
+            &resp.headers,
+            &resp.body,
+        )));
     }
     Err(format!(
         "remote capsule {url} returned HTTP {}",
         resp.status
     ))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn invoke_402_helper(helper: &str, challenge: &PaymentChallenge) -> Result<String, String> {
-    let mut child = Command::new(helper)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn ENTELECHY_402_HELPER `{helper}`: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = format!(
-            "url: {}\nheader-name: {}\nheader-value: {}\nbody: {}\n",
-            challenge.url, challenge.header_name, challenge.raw_header, challenge.body
-        );
-        let _ = stdin.write_all(payload.as_bytes());
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("ENTELECHY_402_HELPER failed: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ENTELECHY_402_HELPER exited with {}: {}",
-            output.status,
-            err.trim()
-        ));
-    }
-    let token = String::from_utf8(output.stdout)
-        .map_err(|_| "ENTELECHY_402_HELPER returned non-UTF-8 token".to_owned())?
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if token.is_empty() || token.contains('\r') || token.contains('\n') {
-        return Err(
-            "ENTELECHY_402_HELPER returned an empty or invalid payment header token".into(),
-        );
-    }
-    Ok(token)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -337,18 +278,18 @@ struct HttpResponse {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn http_get(url: &str, payment_signature: Option<&str>) -> Result<HttpResponse, String> {
+fn http_get(url: &str) -> Result<HttpResponse, String> {
     if url.starts_with("http://") {
-        return http_get_plain(url, payment_signature);
+        return http_get_plain(url);
     }
     if url.starts_with("https://") {
-        return http_get_curl(url, payment_signature);
+        return http_get_curl(url);
     }
     Err(format!("unsupported capsule URL scheme `{url}`"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn http_get_plain(url: &str, payment_signature: Option<&str>) -> Result<HttpResponse, String> {
+fn http_get_plain(url: &str) -> Result<HttpResponse, String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("invalid http URL `{url}`"))?;
@@ -369,13 +310,9 @@ fn http_get_plain(url: &str, payment_signature: Option<&str>) -> Result<HttpResp
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: entelechy-pq-ewp/1\r\nConnection: close\r\n"
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: entelechy-pq-ewp/1\r\nConnection: close\r\n\r\n"
     );
-    if let Some(sig) = payment_signature {
-        req.push_str(&format!("PAYMENT-SIGNATURE: {sig}\r\n"));
-    }
-    req.push_str("\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("HTTP request write failed: {e}"))?;
@@ -473,7 +410,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn http_get_curl(url: &str, payment_signature: Option<&str>) -> Result<HttpResponse, String> {
+fn http_get_curl(url: &str) -> Result<HttpResponse, String> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -486,9 +423,6 @@ fn http_get_curl(url: &str, payment_signature: Option<&str>) -> Result<HttpRespo
         "-A",
         "entelechy-pq-ewp/1",
     ]);
-    if let Some(sig) = payment_signature {
-        cmd.args(["-H", &format!("PAYMENT-SIGNATURE: {sig}")]);
-    }
     cmd.arg("--").arg(url);
     let output = cmd
         .output()

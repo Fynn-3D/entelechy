@@ -155,8 +155,7 @@ pub struct PaymentChallenge {
 }
 
 impl PaymentChallenge {
-    /// Concise human-readable status message explaining the 402 gate and how
-    /// an external helper may be configured.
+    /// Concise human-readable status message describing the HTTP 402 gate.
     pub fn summary(&self) -> String {
         let hdr = if self.raw_header.is_empty() {
             "none".to_owned()
@@ -168,10 +167,7 @@ impl PaymentChallenge {
             }
             format!("{}: {s}", self.header_name)
         };
-        format!(
-            "HTTP 402 Payment Required at {} ({hdr}); set ENTELECHY_402_HELPER to resolve externally",
-            self.url
-        )
+        format!("HTTP 402 Payment Required at {} ({hdr})", self.url)
     }
 }
 
@@ -180,7 +176,7 @@ impl PaymentChallenge {
 pub enum FetchOutcome {
     /// Raw `.entc` capsule bytes ready for [`crate::Capsule::verify`].
     Ready(Vec<u8>),
-    /// Remote server returned HTTP 402 and no external helper resolved it.
+    /// Remote server returned HTTP 402 Payment Required.
     PaymentRequired(PaymentChallenge),
 }
 

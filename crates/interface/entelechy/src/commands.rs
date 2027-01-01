@@ -810,7 +810,7 @@ re-executes the replay to confirm a bit-identical final state hash.",
             summary: "Verify and install a Capability Package into the local mounted shelf.",
             doc: "\
 Fetch a single-file `.entpkg` capability package (local file, `entpkg://<pkg_hash>`,
-or `http(s)://` URL, supporting HTTP 402 challenges via `ENTELECHY_402_HELPER`),
+or `http(s)://` URL),
 verify its canonical `pkg_hash`, capability manifest, and optional NIST
 Post-Quantum signature, and install it atomically into the local `entpkg://`
 content-addressed cache and mounted shelf (`$HOME/.cache/entelechy/packages/shelf`,

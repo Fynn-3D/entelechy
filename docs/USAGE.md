@@ -270,9 +270,9 @@ Passing a `.entc` capsule or `ent://<hash>` directly to `entelechy mcp` (or the
 MCP `open` tool) verifies it under zero-trust bounds and auto-forks signed
 sources into an in-memory Copy-on-Write overlay for live editing, `frame`
 capture, and atomic child re-signing via the MCP `capsule` tool (`pack` /
-`unfold` / `keygen`). Remote `http(s)://` capsule fetches support a
-protocol-agnostic HTTP 402 hook via `ENTELECHY_402_HELPER` without embedding
-wallets or payment SDKs.
+`unfold` / `keygen`). Remote `http(s)://` capsule fetches surface HTTP 402
+challenges as structured errors without embedding wallets, payment SDKs, or
+spawning external payment helpers.
 
 ## Replay tests
 
