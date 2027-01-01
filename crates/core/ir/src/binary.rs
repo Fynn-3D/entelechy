@@ -1,5 +1,4 @@
-//! Compact, versioned binary codec for validated Entelechy IR [`Module`]s and
-//! content-addressed IR cache packs.
+//! Compact, versioned binary codec for validated Entelechy IR [`Module`]s.
 //!
 //! Decoded modules are always re-checked by [`crate::validate`], so stale,
 //! truncated, or tampered cache payloads can never enter a runtime unchecked.
@@ -17,7 +16,6 @@ use crate::{
 };
 
 const MAGIC: &[u8; 12] = b"ENTELECHYIR\0";
-const PACK_MAGIC: &[u8; 12] = b"ENTELECHYPK\0";
 const FORMAT_VERSION: u32 = 2;
 const MAX_ITEMS: usize = 1 << 20;
 const MAX_NESTING: usize = MAX_TYPE_DEPTH + 8;
@@ -233,37 +231,6 @@ pub fn decode_module(bytes: &[u8]) -> Result<Validated, String> {
         return Err("trailing bytes in IR cache entry".to_owned());
     }
     Ok(module)
-}
-
-/// Encodes a batch of content-addressed `(digest, module)` entries into one
-/// compact binary pack sharing a single interned string table (used for
-/// pre-linked Creation Organ IR snapshots).
-pub fn encode_pack(entries: &[([u8; 32], &Validated)]) -> Vec<u8> {
-    let mut w = Writer::default();
-    w.u32(entries.len() as u32);
-    for (digest, module) in entries {
-        w.body.extend_from_slice(digest);
-        w.module(module);
-    }
-    w.finish(PACK_MAGIC)
-}
-
-/// Decodes and validates a binary pack written by [`encode_pack`].
-pub fn decode_pack(bytes: &[u8]) -> Result<Vec<([u8; 32], Validated)>, String> {
-    let mut r = Reader::open(bytes, PACK_MAGIC)?;
-    let count = r.len(MAX_ITEMS)?;
-    let mut out = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let raw = r.bytes(32)?;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(raw);
-        let module = r.module()?;
-        out.push((digest, module));
-    }
-    if !r.rest.is_empty() {
-        return Err("trailing bytes in IR cache pack".to_owned());
-    }
-    Ok(out)
 }
 
 #[derive(Default)]
@@ -1245,19 +1212,12 @@ mod tests {
     }
 
     #[test]
-    fn module_and_pack_round_trip() {
+    fn module_round_trip() {
         let m = sample_module();
         let bytes = encode_module(&m);
         let decoded = decode_module(&bytes).unwrap();
         assert_eq!(*decoded, *m);
         assert_eq!(decoded.entry.bindings, m.entry.bindings);
-
-        let digest = [0x42u8; 32];
-        let pack = encode_pack(&[(digest, &m)]);
-        let entries = decode_pack(&pack).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, digest);
-        assert_eq!(*entries[0].1, *m);
     }
 
     #[test]
