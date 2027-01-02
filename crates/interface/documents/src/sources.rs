@@ -1174,21 +1174,25 @@ pub(crate) fn trim_and_key(store: &dyn Store, kernel: &Kernel) -> (Kernel, Strin
     (trimmed, key)
 }
 
-/// Path-independent hash of the declarations `kernel` reaches (omitting
-/// filesystem `Origin` paths) so persistent IR caches stay portable across
-/// working directories and machines.
-pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> String {
+/// Path-independent hash of any slice of declarations (omitting filesystem
+/// `Origin` paths) so persistent IR and function-check verdict caches stay
+/// portable across working directories and machines.
+pub(crate) fn portable_decls_slice_key(
+    store: &dyn Store,
+    structs: &[&entelechy_language::StructDecl],
+    types: &[&entelechy_language::TypeAlias],
+    functions: &[&entelechy_language::FnDecl],
+) -> String {
     use std::fmt::Write;
-    let reached = kernel.reached();
     let mut key = Twice::default();
     let _ = write!(
         key,
         "S{}:T{}:F{}:",
-        reached.structs.len(),
-        reached.types.len(),
-        reached.functions.len()
+        structs.len(),
+        types.len(),
+        functions.len()
     );
-    for s in &reached.structs {
+    for s in structs {
         let _ = write!(
             key,
             "s{}:{}:{}:",
@@ -1207,7 +1211,7 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
             );
         }
     }
-    for t in &reached.types {
+    for t in types {
         let _ = write!(
             key,
             "t{}:{}={}:{};",
@@ -1217,7 +1221,7 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
             t.target.value
         );
     }
-    for function in &reached.functions {
+    for function in functions {
         let entelechy_language::FnDecl {
             name,
             generics,
@@ -1264,6 +1268,14 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
         );
     }
     format!("{:032x}", key.finish())
+}
+
+/// Path-independent hash of the declarations `kernel` reaches (omitting
+/// filesystem `Origin` paths) so persistent IR caches stay portable across
+/// working directories and machines.
+pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> String {
+    let reached = kernel.reached();
+    portable_decls_slice_key(store, &reached.structs, &reached.types, &reached.functions)
 }
 
 fn hashed(
@@ -1648,6 +1660,162 @@ pub(crate) type Unpublished = (
     KernelId,
     Option<(String, crate::Fix)>,
 );
+
+/// Maximum static file asset size (32 MiB) hashed into a persistent verdict
+/// key; larger assets skip verdict caching and fall back to live execution.
+const MAX_CLOSURE_ASSET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Complete static file closure of a scene (and optional extra kernel library)
+/// for content-addressed persistent verdict keys.
+///
+/// Returns `None` whenever the scene uses dynamic directory, device, async, or
+/// write inputs, or when any referenced file is missing/unreadable or exceeds
+/// [`MAX_CLOSURE_ASSET_BYTES`], ensuring callers fail closed to live runs.
+#[derive(Debug)]
+pub struct SceneClosure {
+    /// Canonical sorted `(path_label, bytes)` of every reached `.esn`, `.ent`,
+    /// placed graph, and package manifest.
+    pub documents: Vec<(String, Vec<u8>)>,
+    /// Canonical sorted `(path_label, bytes)` of every static file asset and font.
+    pub assets: Vec<(String, Vec<u8>)>,
+}
+
+/// Collects the complete static byte closure of `scene` (and optional
+/// `extra_library` directory or `.ent` file) through `store`.
+pub fn scene_closure(
+    store: &dyn Store,
+    scene: &Path,
+    extra_library: Option<&Path>,
+) -> Option<SceneClosure> {
+    let canonical = |p: &Path| store.canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    let (scene_text, document) = store.document_with_text(scene).ok()?;
+    let name = scene
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene");
+    let base = scene.parent().unwrap_or_else(|| Path::new("."));
+    let naming = Naming::new(store);
+
+    let mut placed_graphs: Vec<PathBuf> = Vec::new();
+    let mut loader = |p: &Path| {
+        let res = locate_document(store, p);
+        if let Ok((ref resolved, _)) = res {
+            placed_graphs.push(canonical(resolved));
+        }
+        res
+    };
+    let mut declare =
+        |dir: &Path, uses: &[entelechy_language::Use], own: entelechy_language::Own<'_>| {
+            naming.declare(dir, uses, own)
+        };
+    let mut lowered = entelechy_scene::load_with(
+        &document,
+        &scene_text,
+        name,
+        base,
+        &mut loader,
+        &mut declare,
+    )
+    .ok()?;
+    placed_reads(store, &mut lowered.files);
+
+    // Fail closed if the scene uses async nodes or any dynamic/device/write IO.
+    if lowered.graph.nodes.iter().any(|n| n.is_async) {
+        return None;
+    }
+    let entelechy_scene::Files {
+        assets,
+        sequences,
+        checks,
+        files,
+        outlines,
+        feeds,
+        writes,
+        presented,
+        fonts,
+        file_nodes,
+        field_nodes,
+    } = &lowered.files;
+    let impure_present = presented
+        .iter()
+        .any(|p| !crate::devices::named(&p.device).is_ok_and(|d| d.every_frame));
+    if !sequences.is_empty()
+        || !checks.is_empty()
+        || !files.is_empty()
+        || !outlines.is_empty()
+        || !feeds.is_empty()
+        || !writes.is_empty()
+        || impure_present
+        || !file_nodes.is_empty()
+        || !field_nodes.is_empty()
+    {
+        return None;
+    }
+
+    let mut doc_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    doc_paths.insert(canonical(scene));
+    for used in used_documents(store, base, &document.uses).ok()? {
+        doc_paths.insert(canonical(&used));
+    }
+    for used in Expanded::of(store, lowered.uses.clone()).files {
+        doc_paths.insert(canonical(&used));
+    }
+    for placed in placed_graphs {
+        doc_paths.insert(placed.clone());
+        if let Ok(parsed) = store.document(&placed) {
+            let pdir = placed.parent().unwrap_or_else(|| Path::new("."));
+            for used in used_documents(store, pdir, &parsed.uses).ok()? {
+                doc_paths.insert(canonical(&used));
+            }
+        }
+    }
+    if let Some(lib) = extra_library {
+        let lib_files = expand_use(store, lib, store.is_dir(lib)).ok()?;
+        for lf in lib_files {
+            let c = canonical(&lf);
+            doc_paths.insert(c.clone());
+            if let Ok(parsed) = store.document(&c) {
+                let ldir = c.parent().unwrap_or_else(|| Path::new("."));
+                for used in used_documents(store, ldir, &parsed.uses).ok()? {
+                    doc_paths.insert(canonical(&used));
+                }
+            }
+        }
+    }
+    // Include every enclosing package manifest (`package.esn`) for reached docs.
+    let pkg_manifests: Vec<PathBuf> = doc_paths
+        .iter()
+        .filter_map(|p| package_holding(store, p).map(|dir| canonical(&dir.join("package.esn"))))
+        .collect();
+    doc_paths.extend(pkg_manifests);
+
+    let mut documents = Vec::with_capacity(doc_paths.len());
+    for p in doc_paths {
+        let bytes = store.read(&file_at(store, &p)).ok()?;
+        documents.push((slash(&p), bytes));
+    }
+
+    let mut asset_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for asset in assets {
+        asset_paths.insert(canonical(&asset.path));
+    }
+    for font in fonts {
+        asset_paths.insert(canonical(&font.path));
+    }
+    let mut asset_entries = Vec::with_capacity(asset_paths.len());
+    for p in asset_paths {
+        let bytes = store.read(&file_at(store, &p)).ok()?;
+        if bytes.len() > MAX_CLOSURE_ASSET_BYTES {
+            return None;
+        }
+        asset_entries.push((slash(&p), bytes));
+    }
+
+    Some(SceneClosure {
+        documents,
+        assets: asset_entries,
+    })
+}
 
 /// The nodes of `graph` binding a Kernel nothing the scene publishes: not
 /// its own (`own`, its document's and its inline ones), not a native

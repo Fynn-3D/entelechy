@@ -35,6 +35,8 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "memory_hits": cache.memory_hits,
             "disk_hits": cache.disk_hits,
             "misses": cache.misses,
+            "fn_check_hits": cache.fn_check_hits,
+            "replay_hits": cache.replay_hits,
         },
         "prepared_cache": {
             "hits": prepared.hits,

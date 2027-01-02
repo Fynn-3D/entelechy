@@ -775,6 +775,31 @@ fn pure_mcp_zero_to_delivery_new_compose_audio_wav_replay_and_export() {
     assert_eq!(replayed["structuredContent"]["failed"], 0);
     assert_eq!(replayed["structuredContent"]["total_checks"], 3);
 
+    // 5b. Re-running the unchanged `.replay` suite through MCP hits the
+    // persistent replay verdict store without re-opening a backend.
+    let replayed_cached = mcp.call_tool(
+        "replay",
+        json!({
+            "paths": [r1.to_str().unwrap(), r2.to_str().unwrap()],
+            "backend": "cpu",
+        }),
+    );
+    assert!(
+        replayed_cached.get("isError").is_none(),
+        "cached replay failed: {replayed_cached}"
+    );
+    assert_eq!(replayed_cached["structuredContent"]["ok"], true);
+    assert_eq!(replayed_cached["structuredContent"]["passed"], 2);
+    assert_eq!(replayed_cached["structuredContent"]["total_checks"], 3);
+    assert_eq!(
+        replayed_cached["structuredContent"]["results"][0]["cached"],
+        true
+    );
+    assert_eq!(
+        replayed_cached["structuredContent"]["results"][1]["cached"],
+        true
+    );
+
     // 6. Export standalone `.bundle` defaulting to the active scene when sibling
     // `entelechy-export` is built beside `entelechy`.
     let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_entelechy"))

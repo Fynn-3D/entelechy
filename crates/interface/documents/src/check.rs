@@ -1692,6 +1692,9 @@ fn functions_checked(
         &[entelechy_language::FnDecl],
     ),
 ) -> Vec<entelechy_compiler::CompileError> {
+    if document.functions.is_empty() {
+        return Vec::new();
+    }
     let key = store
         .stamp(path)
         .zip(reach)
@@ -1709,7 +1712,35 @@ fn functions_checked(
     {
         return errors;
     }
+    // Persistent cross-process content-addressed clean-verdict lookup:
+    // keyed strictly by portable (path-independent) AST definitions so
+    // editing one file skips re-checking functions in unchanged imports.
+    let own_s: Vec<&_> = document.structs.iter().collect();
+    let own_t: Vec<&_> = document.types.iter().collect();
+    let own_f: Vec<&_> = document.functions.iter().collect();
+    let inh_s: Vec<&_> = inherited.0.iter().collect();
+    let inh_t: Vec<&_> = inherited.1.iter().collect();
+    let inh_f: Vec<&_> = inherited.2.iter().collect();
+    let own_key = crate::sources::portable_decls_slice_key(store, &own_s, &own_t, &own_f);
+    let inh_key = crate::sources::portable_decls_slice_key(store, &inh_s, &inh_t, &inh_f);
+    let digest = crate::ir_cache::fn_check_key(&own_key, &inh_key);
+    if crate::ir_cache::fn_check_hit(&digest) {
+        if let (Some(parsed), Some(key)) = (store.parsed(), key) {
+            let mut checked = parsed
+                .functions_checked
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if checked.len() >= 4096 {
+                checked.clear();
+            }
+            checked.insert(key, Vec::new());
+        }
+        return Vec::new();
+    }
     let errors = entelechy_compiler::check_functions_each(document, inherited);
+    if errors.is_empty() {
+        crate::ir_cache::fn_check_put(digest);
+    }
     if let (Some(parsed), Some(key)) = (store.parsed(), key) {
         let mut checked = parsed
             .functions_checked

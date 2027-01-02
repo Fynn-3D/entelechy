@@ -1,0 +1,175 @@
+// Unbounded 2D & 3D collision-free spatial hash tables and dynamic
+// variable-length jagged CSR builders/slice helpers over Typed Fields.
+//
+// Each live coordinate (`IVec2` or `IVec3`, arbitrary signed 32-bit range)
+// hashes into one of `B = 2^(bits - 1)` power-of-two buckets; dead slots map
+// to bucket `B`. Sorting indices by bucket key (`bits` radix passes via
+// `sort.esn`) packs every bucket's live items contiguously in `order[lo..hi)`
+// where `lo = ends[b] - counts[b]` and `hi = ends[b]`.
+//
+// Both unique sparse maps (`sparse_lookup_2d`, `sparse_lookup_3d`) and
+// multi-entity neighborhood iteration (`sparse_bucket_2d`, `sparse_bucket_3d`)
+// probe only the target bucket's contiguous run (O(1) average, zero dropped
+// hash collisions, 100% bit-identical across CPU, JIT, and GPU).
+
+fn sparse_mix(x: Int) -> Int {
+    let a = mul_wrap(x ^ (x >>> 16), 668265263);
+    let b = mul_wrap(a ^ (a >>> 15), 374761393);
+    return b ^ (b >>> 16);
+}
+
+/// Deterministic power-of-two bucket hash for an unbounded 2D integer coordinate.
+fn sparse_hash_2d(coord: IVec2, mask: Int) -> Int {
+    let h = add_wrap(mul_wrap(coord.x, 73856093), mul_wrap(coord.y, 19349663));
+    return sparse_mix(h) & mask;
+}
+
+/// Deterministic power-of-two bucket hash for an unbounded 3D integer coordinate.
+fn sparse_hash_3d(coord: IVec3, mask: Int) -> Int {
+    let h0 = add_wrap(mul_wrap(coord.x, 73856093), mul_wrap(coord.y, 19349663));
+    let h1 = add_wrap(h0, mul_wrap(coord.z, 83492791));
+    return sparse_mix(h1) & mask;
+}
+
+/// Half-open `[start, end)` range in a packed CSR / jagged row built by
+/// `runs.esn` or `jagged.esn` for `owner_id`.
+fn jagged_range(owner_id: Int, counts: Rows<Int>, ends: Rows<Int>) -> IVec2 {
+    let c = at(counts, owner_id);
+    let hi = at(ends, owner_id);
+    return ivec2(hi - c, hi);
+}
+
+/// Half-open `[start, end)` slice in `order` covering every live entry that
+/// hashes to `coord`'s 2D bucket — iterate `loop (r.y - r.x)` checking
+/// `at(keys, id) == coord` for multi-entity broadphase, boids, or fluids.
+fn sparse_bucket_2d(coord: IVec2, counts: Rows<Int>, ends: Rows<Int>) -> IVec2 {
+    let b = sparse_hash_2d(coord, count(counts) - 1);
+    return jagged_range(b, counts, ends);
+}
+
+/// Half-open `[start, end)` slice in `order` covering every live entry that
+/// hashes to `coord`'s 3D bucket — iterate `loop (r.y - r.x)` checking
+/// `at(keys, id) == coord` for multi-entity 3D broadphase or SPH neighborhoods.
+fn sparse_bucket_3d(coord: IVec3, counts: Rows<Int>, ends: Rows<Int>) -> IVec2 {
+    let b = sparse_hash_3d(coord, count(counts) - 1);
+    return jagged_range(b, counts, ends);
+}
+
+/// Exact collision-free lookup of `coord` inside a 2D sparse spatial hash
+/// built by `sparse_2d.esn`. Returns the matching slot index or `-1` if absent.
+fn sparse_lookup_2d(
+    coord: IVec2,
+    keys: Rows<IVec2>,
+    order: Rows<Int>,
+    counts: Rows<Int>,
+    ends: Rows<Int>
+) -> Int {
+    let r = sparse_bucket_2d(coord, counts, ends);
+    let n = r.y - r.x;
+    if n <= 0 {
+        return -1;
+    }
+    return loop n with hit = -1 until hit >= 0 {
+        let id = at(order, r.x + index());
+        if at(keys, id) == coord { id } else { -1 }
+    };
+}
+
+/// Exact collision-free lookup of `coord` inside a 3D sparse spatial hash
+/// built by `sparse_3d.esn`. Returns the matching slot index or `-1` if absent.
+fn sparse_lookup_3d(
+    coord: IVec3,
+    keys: Rows<IVec3>,
+    order: Rows<Int>,
+    counts: Rows<Int>,
+    ends: Rows<Int>
+) -> Int {
+    let r = sparse_bucket_3d(coord, counts, ends);
+    let n = r.y - r.x;
+    if n <= 0 {
+        return -1;
+    }
+    return loop n with hit = -1 until hit >= 0 {
+        let id = at(order, r.x + index());
+        if at(keys, id) == coord { id } else { -1 }
+    };
+}
+
+/// Zero-filled bucket/owner count row sized to `1 << (bits - 1)` by the preset graph.
+kernel parallel.sparse_zero@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
+/// Maps each slot's 2D coordinate to its hash bucket (`0..buckets-1`), or
+/// `buckets` when `alive[i] == 0` so dead slots sort cleanly past live runs.
+kernel parallel.sparse_keys_2d@1 {
+    requires { field.read; field.write; }
+    input keys: Rows<IVec2>;
+    input alive: Rows<Int>;
+    input zeros: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        let buckets = count(zeros);
+        return if at(alive, i) != 0 {
+            sparse_hash_2d(at(keys, i), buckets - 1)
+        } else {
+            buckets
+        };
+    }
+}
+
+/// Maps each slot's 3D coordinate to its hash bucket (`0..buckets-1`), or
+/// `buckets` when `alive[i] == 0` so dead slots sort cleanly past live runs.
+kernel parallel.sparse_keys_3d@1 {
+    requires { field.read; field.write; }
+    input keys: Rows<IVec3>;
+    input alive: Rows<Int>;
+    input zeros: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        let buckets = count(zeros);
+        return if at(alive, i) != 0 {
+            sparse_hash_3d(at(keys, i), buckets - 1)
+        } else {
+            buckets
+        };
+    }
+}
+
+/// Maps each slot's dynamic owner ID into `0..cap-1` when alive and in range,
+/// or `cap` (`count(zeros)`) when dead/unowned so inactive items sort past all
+/// live owner CSR slices.
+kernel parallel.jagged_keys@1 {
+    requires { field.read; field.write; }
+    input owners: Rows<Int>;
+    input alive: Rows<Int>;
+    input zeros: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        let cap = count(zeros);
+        let o = at(owners, i);
+        return if at(alive, i) != 0 && o >= 0 && o < cap { o } else { cap };
+    }
+}
+
+/// Counts how many live slots landed in each bucket/owner (dead slots carry
+/// `b == count(zeros)` and are dropped cleanly by scatter bounds).
+kernel parallel.sparse_count_buckets@1 {
+    requires { field.read; field.write; }
+    input bucket_keys: Rows<Int>;
+    input zeros: Rows<Int>;
+    output result: Rows<Int>;
+    struct Hit { slot: Int; delta: Int; }
+    scatter over bucket_keys into zeros with sum {
+        let b = sample(bucket_keys);
+        return Hit {
+            slot: if b < count(zeros) { b } else { -1 },
+            delta: 1,
+        };
+    }
+}

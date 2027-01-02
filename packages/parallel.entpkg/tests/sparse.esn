@@ -1,0 +1,289 @@
+// End-to-end verification of Entelechy's sparse and dynamic Typed Field
+// primitives: parallel generational slot pool (`pool_step.esn`, `pool_handle`,
+// `pool_is_live` ABA protection, recycling, saturation, drain), GPU indirect
+// sparse-only updates, unbounded 2D & 3D collision-free spatial hash lookups
+// AND multi-entity bucket iteration (`sparse_2d.esn`, `sparse_3d.esn`,
+// `sparse_bucket_2d`, `sparse_bucket_3d`), and dynamic variable-length jagged
+// CSR building (`jagged.esn`, `jagged_range`).
+use "../kernels/pool.ent";
+use "../kernels/sparse.ent";
+
+// ---- 1. Dynamic Generational Slot Pool (capacity 8) ----
+
+node step_init: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 1;
+    compute { return 0; }
+}
+
+node step: kernel {
+    requires { field.read; field.write; }
+    input prev: Rows<Int> <~ step.result from step_init.result;
+    output result: Rows<Int>;
+    domain = 1;
+    compute { return at(prev, 0) + 1; }
+}
+
+node alive_init: Rows<Int> { domain = 8; }
+node gen_init: Rows<Int> { domain = 8; }
+
+// Frame 1 (step=1): free none, spawn 4 -> claims [0, 1, 2, 3], gen = [1, 1, 1, 1, 0, 0, 0, 0]
+// Frame 2 (step=2): free [1, 2], spawn 1 -> recycles [1] (gen[1]=2!), leaves [2] free -> active [0, 1, 3]
+// Frame 3 (step=3): free none, request 20 -> saturates [2, 4, 5, 6, 7] (gen[2]=2!) -> all 8 active
+// Frame 4 (step=4): free all 8, spawn 0 -> drains pool cleanly -> active_count = 0
+node free_flags: kernel {
+    requires { field.read; field.write; }
+    input step: Rows<Int> <- step.result;
+    output result: Rows<Int>;
+    domain = 8;
+    compute {
+        let s = at(step, 0);
+        let i = element();
+        return int((s == 2 && (i == 1 || i == 2)) || s == 4);
+    }
+}
+
+node spawn_req: kernel {
+    requires { field.read; field.write; }
+    input step: Rows<Int> <- step.result;
+    output result: Rows<Int>;
+    domain = 1;
+    compute {
+        let s = at(step, 0);
+        return if s == 1 { 4 } else if s == 2 { 1 } else if s == 3 { 20 } else { 0 };
+    }
+}
+
+node pool: graph "../graphs/pool_step.esn" {
+    alive <~ pool.alive from alive_init.result;
+    gen <~ pool.gen from gen_init.result;
+    free_flags <- free_flags.result;
+    spawn_req <- spawn_req.result;
+}
+
+// ABA handle validation probes:
+// [0] handle (1, 1) -> live on F1, STALE on F2+ (slot 1 recycled to gen=2!)
+// [1] handle (1, 2) -> false on F1, LIVE on F2 & F3, false on F4 (freed)
+// [2] handle (2, 1) -> live on F1, false on F2 (freed), STILL STALE on F3 (gen=2!)
+// [3] handle (2, 2) -> false on F1-F2, LIVE on F3, false on F4
+// [4] fresh `pool_handle(1, pool.gen)` packed handle (returns `gen` in y)
+node aba_checks: kernel {
+    requires { field.read; field.write; }
+    input alive: Rows<Int> <- pool.alive;
+    input gen: Rows<Int> <- pool.gen;
+    output result: Rows<Int>;
+    domain = 5;
+    compute {
+        return match element() {
+            0 => int(pool_is_live(ivec2(1, 1), alive, gen)),
+            1 => int(pool_is_live(ivec2(1, 2), alive, gen)),
+            2 => int(pool_is_live(ivec2(2, 1), alive, gen)),
+            3 => int(pool_is_live(ivec2(2, 2), alive, gen)),
+            _ => pool_handle(1, gen).y
+        };
+    }
+}
+
+// Sparse-only indirect GPU update: writes `slot * 10 + step` ONLY into live
+// slots via `domain = min(max(value(active_count), 1), count(active_ids))`.
+node data_init: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 8;
+    compute { return -1; }
+}
+
+node sparse_update: kernel {
+    requires { field.read; field.write; }
+    input active_ids: Rows<Int> <- pool.active_ids;
+    input active_count: Rows<Int> <- pool.active_count;
+    input step: Rows<Int> <- step.result;
+    input prev_data: Rows<Int> <~ sparse_update.result from data_init.result;
+    output result: Rows<Int>;
+    struct Write { slot: Int; value: Int; }
+    domain = min(max(value(active_count), 1), count(active_ids));
+    scatter over active_ids into prev_data with last {
+        let i = element();
+        let live = at(active_count, 0);
+        let id = if i < live { at(active_ids, i) } else { -1 };
+        return Write { slot: id, value: id * 10 + at(step, 0) };
+    }
+}
+
+// ---- 2. Unbounded 2D Spatial Hash (unique keys + co-located multi-entity cell) ----
+
+node keys_2d: kernel {
+    requires { field.write; }
+    output result: Rows<IVec2>;
+    domain = 10;
+    compute {
+        return match element() {
+            0 => ivec2(-1000000, 420000),
+            1 => ivec2(999999, -888888),
+            2 => ivec2(0, 0),
+            3 => ivec2(7, -3),
+            4 => ivec2(7, -3),
+            5 => ivec2(7, -3),
+            6 => ivec2(-55555, -66666),
+            // Dead slots intentionally reuse live coordinates to verify dead isolation.
+            7 => ivec2(0, 0),
+            8 => ivec2(7, -3),
+            _ => ivec2(-1000000, 420000)
+        };
+    }
+}
+
+node alive_2d: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 10;
+    compute { return int(element() < 7); }
+}
+
+node hash_2d: graph "../graphs/sparse_2d.esn" {
+    keys <- keys_2d.result;
+    alive <- alive_2d.result;
+    bits = 3;
+}
+
+node probes_2d: kernel {
+    requires { field.read; field.write; }
+    input keys: Rows<IVec2> <- keys_2d.result;
+    input order: Rows<Int> <- hash_2d.order;
+    input counts: Rows<Int> <- hash_2d.counts;
+    input ends: Rows<Int> <- hash_2d.ends;
+    output result: Rows<Int>;
+    domain = 8;
+    compute {
+        let i = element();
+        // Slots 0..5: exact unique lookups and misses.
+        if i < 6 {
+            let q = match i {
+                0 => ivec2(-1000000, 420000),
+                1 => ivec2(999999, -888888),
+                2 => ivec2(0, 0),
+                3 => ivec2(-55555, -66666),
+                4 => ivec2(1, 2),
+                _ => ivec2(-999999, 999999)
+            };
+            return sparse_lookup_2d(q, keys, order, counts, ends);
+        }
+        // Slots 6..7: multi-entity `sparse_bucket_2d` traversal over `(7, -3)`:
+        // slot 6 = exact match count (expect 3: ids 3, 4, 5; dead id 8 excluded)
+        // slot 7 = sum of matching entity IDs (expect 3 + 4 + 5 = 12)
+        let target = ivec2(7, -3);
+        let r = sparse_bucket_2d(target, counts, ends);
+        let n = r.y - r.x;
+        let acc = loop n with s = ivec2(0, 0) {
+            let id = at(order, r.x + index());
+            if at(keys, id) == target { s + ivec2(1, id) } else { s }
+        };
+        return if i == 6 { acc.x } else { acc.y };
+    }
+}
+
+// ---- 3. Unbounded 3D Spatial Hash (unique keys + co-located multi-entity cell) ----
+
+node keys_3d: kernel {
+    requires { field.write; }
+    output result: Rows<IVec3>;
+    domain = 7;
+    compute {
+        return match element() {
+            0 => ivec3(-500000, 123456, -789012),
+            1 => ivec3(42, -99, 1000000),
+            2 => ivec3(0, 0, 0),
+            3 => ivec3(4, 5, 6),
+            4 => ivec3(4, 5, 6),
+            5 => ivec3(-1, -1, -1),
+            _ => ivec3(4, 5, 6)
+        };
+    }
+}
+
+node alive_3d: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 7;
+    compute { return int(element() < 6); }
+}
+
+node hash_3d: graph "../graphs/sparse_3d.esn" {
+    keys <- keys_3d.result;
+    alive <- alive_3d.result;
+    bits = 3;
+}
+
+node probes_3d: kernel {
+    requires { field.read; field.write; }
+    input keys: Rows<IVec3> <- keys_3d.result;
+    input order: Rows<Int> <- hash_3d.order;
+    input counts: Rows<Int> <- hash_3d.counts;
+    input ends: Rows<Int> <- hash_3d.ends;
+    output result: Rows<Int>;
+    domain = 7;
+    compute {
+        let i = element();
+        if i < 5 {
+            let q = match i {
+                0 => ivec3(-500000, 123456, -789012),
+                1 => ivec3(42, -99, 1000000),
+                2 => ivec3(0, 0, 0),
+                3 => ivec3(-1, -1, -1),
+                _ => ivec3(100, 200, 300)
+            };
+            return sparse_lookup_3d(q, keys, order, counts, ends);
+        }
+        // Multi-entity `sparse_bucket_3d` over `(4, 5, 6)`:
+        // slot 5 = count (expect 2: ids 3, 4; dead id 6 excluded)
+        // slot 6 = ID sum (expect 3 + 4 = 7)
+        let target = ivec3(4, 5, 6);
+        let r = sparse_bucket_3d(target, counts, ends);
+        let n = r.y - r.x;
+        let acc = loop n with s = ivec2(0, 0) {
+            let id = at(order, r.x + index());
+            if at(keys, id) == target { s + ivec2(1, id) } else { s }
+        };
+        return if i == 5 { acc.x } else { acc.y };
+    }
+}
+
+// ---- 4. Dynamic Jagged CSR Builder (`jagged.esn` + `jagged_range`) ----
+// 8 dynamic items with owners [2, 0, 2, 3, 0, 2, 0, 99] and alive [1,1,1,0,1,1,0,1]:
+// - owner 0 -> live items [1, 4]        -> range [0, 2)
+// - owner 1 -> empty                    -> range [2, 2)
+// - owner 2 -> live items [0, 2, 5]     -> range [2, 5)
+// - owner 3 -> empty (item 3 is dead)   -> range [5, 5)
+// - item 7 (owner 99 >= 4) filtered out cleanly.
+
+node item_owners: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 8;
+    compute { return [2, 0, 2, 3, 0, 2, 0, 99][element()]; }
+}
+
+node item_alive: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 8;
+    compute { return [1, 1, 1, 0, 1, 1, 0, 1][element()]; }
+}
+
+node dyn_jagged: graph "../graphs/jagged.esn" {
+    owners <- item_owners.result;
+    alive <- item_alive.result;
+    bits = 3;
+}
+
+node jagged_ranges: kernel {
+    requires { field.read; field.write; }
+    input counts: Rows<Int> <- dyn_jagged.counts;
+    input ends: Rows<Int> <- dyn_jagged.ends;
+    output result: Rows<IVec2>;
+    domain = 4;
+    compute { return jagged_range(element(), counts, ends); }
+}
+
+output result <- sparse_update.result;

@@ -1,0 +1,49 @@
+//! Parallel dynamic generational slot pool step: frees slots marked by
+//! `free_flags`, batch-allocates up to `spawn_req[0]` lowest-index free slots
+//! in one deterministic pass, bumps `gen` on newly claimed slots (preventing
+//! ABA dangling handles via `pool_handle` / `pool_is_live`), and compacts both
+//! live slots and newly allocated slots. Place it with
+//!   node alive_init: Rows<Int> { domain = N; }
+//!   node gen_init: Rows<Int> { domain = N; }
+//!   node pool: graph "parallel.entpkg/graphs/pool_step.esn" {
+//!       alive <~ pool.alive from alive_init.result;
+//!       gen <~ pool.gen from gen_init.result;
+//!       free_flags <- to_free.result;
+//!       spawn_req <- to_spawn.result;
+//!   }
+//! and update only active entries without GPU readback using an indirect scatter:
+//!   domain = min(max(value(active_count), 1), count(active_ids));
+use "../kernels/pool.ent";
+
+input alive: Rows<Int>;
+input gen: Rows<Int>;
+input free_flags: Rows<Int>;
+input spawn_req: Rows<Int>;
+
+node survivors: parallel.pool_survivors@1 {
+    alive <- alive;
+    free_flags <- free_flags;
+}
+node free_rank: parallel.pool_free_rank@1 {
+    survivors <- survivors.result;
+}
+node next: parallel.pool_alloc@1 {
+    survivors <- survivors.result;
+    free_rank <- free_rank.result;
+    spawn_req <- spawn_req;
+    prev_gen <- gen;
+}
+node active: graph "compact.esn" {
+    flags <- next.alive;
+}
+node spawned: graph "compact.esn" {
+    flags <- next.spawned;
+}
+
+output alive <- next.alive;
+output gen <- next.gen;
+output spawned_mask <- next.spawned;
+output spawned_slots <- spawned.indices;
+output spawned_count <- spawned.count;
+output active_ids <- active.indices;
+output active_count <- active.count;

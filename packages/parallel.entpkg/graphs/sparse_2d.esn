@@ -1,0 +1,43 @@
+//! Unbounded 2D collision-free spatial hash index over live `IVec2` keys.
+//! Allocates `1 << (bits - 1)` power-of-two hash buckets (`bits` in `2..=20`),
+//! sorts slot indices by bucket key in `bits` radix passes, and exposes
+//! `(order, counts, ends)` for O(1) average `sparse_lookup_2d` inside any
+//! downstream Kernel. Place it with
+//!   node index: graph "parallel.entpkg/graphs/sparse_2d.esn" {
+//!       keys <- chunk_coords.result;
+//!       alive <- pool.alive;
+//!       bits = 11;
+//!   }
+use "../kernels/sparse.ent";
+use "../kernels/runs.ent";
+
+input keys: Rows<IVec2>;
+input alive: Rows<Int>;
+param bits: Int = 11;
+
+require min_bits: bits >= 2;
+require max_bits: bits <= 20;
+
+node zeros: parallel.sparse_zero@1 {
+    domain = 1 << (bits - 1);
+}
+node bucket_keys: parallel.sparse_keys_2d@1 {
+    keys <- keys;
+    alive <- alive;
+    zeros <- zeros.result;
+}
+node order: graph "sort.esn" {
+    keys <- bucket_keys.result;
+    bits = bits;
+}
+node counts: parallel.sparse_count_buckets@1 {
+    bucket_keys <- bucket_keys.result;
+    zeros <- zeros.result;
+}
+node ends: parallel.runs_ends@1 {
+    counts <- counts.result;
+}
+
+output order <- order.result;
+output counts <- counts.result;
+output ends <- ends.result;

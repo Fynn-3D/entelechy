@@ -609,12 +609,13 @@ impl LocalMcpHost {
             let base = read_path.parent().unwrap_or_else(|| Path::new("."));
             let rep = crate::replay::parse(&text, base)
                 .map_err(|e| json!({ "message": format!("{path_str}: {e}") }))?;
-            parsed.push((path_str.clone(), rep));
+            parsed.push((path_str.clone(), text, rep));
         }
 
-        let warm = entelechy_session::Warm::open(&backend, self.base_options.limits)
-            .map_err(|m| json!({ "message": m }))?;
-        let mut resident = crate::replay::Resident::new(warm, store, fusion);
+        // Open the warm backend lazily on first verdict-cache miss so unchanged
+        // MCP replay suites skip device/GPU initialization just like CLI replay.
+        let can_cache = save_dir.is_none();
+        let mut resident: Option<crate::replay::Resident> = None;
 
         let mut passed = 0usize;
         let mut failed = 0usize;
@@ -622,12 +623,63 @@ impl LocalMcpHost {
         let mut total_checks = 0usize;
         let mut results = Vec::with_capacity(parsed.len());
 
-        for (path_str, rep) in &parsed {
-            match resident.play_saving(None, rep, None, save_dir.as_deref()) {
+        for (path_str, text, rep) in &parsed {
+            let verdict_digest = if can_cache {
+                crate::replay::verdict_key(
+                    store.as_ref(),
+                    text,
+                    rep,
+                    &backend,
+                    fusion,
+                    self.base_options.limits,
+                    48_000,
+                )
+            } else {
+                None
+            };
+            if let Some(digest) = verdict_digest
+                && let Some(cached) = entelechy_session::ir_cache::replay_verdict_get(&digest)
+            {
+                passed += 1;
+                total_frames += cached.frames;
+                total_checks += cached.checks;
+                results.push(json!({
+                    "path": path_str,
+                    "ok": true,
+                    "frames": cached.frames,
+                    "checks": cached.checks,
+                    "cached": true,
+                }));
+                continue;
+            }
+            if resident.is_none() {
+                let warm = entelechy_session::Warm::open(&backend, self.base_options.limits)
+                    .map_err(|m| json!({ "message": m }))?;
+                resident = Some(crate::replay::Resident::new(
+                    warm,
+                    Arc::clone(&store),
+                    fusion,
+                ));
+            }
+            let res = resident.as_mut().expect("resident initialized");
+            match res.play_saving(None, rep, None, save_dir.as_deref()) {
                 Ok(outcome) => {
                     let ok = outcome.failures.is_empty();
                     if ok {
                         passed += 1;
+                        if let Some(digest) = verdict_digest
+                            && outcome.refused.is_empty()
+                            && outcome.shown.is_empty()
+                            && outcome.saved.is_empty()
+                        {
+                            entelechy_session::ir_cache::replay_verdict_put(
+                                digest,
+                                entelechy_session::ir_cache::ReplayVerdict {
+                                    frames: outcome.frames,
+                                    checks: outcome.checks,
+                                },
+                            );
+                        }
                     } else {
                         failed += 1;
                     }

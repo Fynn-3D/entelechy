@@ -577,3 +577,143 @@ fn install_and_verify_cache_mount_signed_entpkg_on_shelf() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Persistent content-addressed function-check and replay verdicts populate
+/// `ENTELECHY_IR_CACHE`, hit across processes on unchanged scenes, fail closed
+/// immediately when any transitive `.ent` source changes, and respect `=0`.
+#[test]
+fn replay_verdict_and_fn_check_persistent_cache() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-cli-verdict-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_dir = dir.join("ir-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let helper_path = dir.join("helper.ent");
+    std::fs::write(&helper_path, "fn bias() -> Int { return 7; }\n").unwrap();
+    let kernel_path = dir.join("calc.ent");
+    std::fs::write(
+        &kernel_path,
+        "use \"helper.ent\";
+kernel cache_test.add@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return element() + bias(); }
+}
+",
+    )
+    .unwrap();
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        "use \"calc.ent\";
+node n: cache_test.add@1 { domain = 4; }
+output result <- n.result;
+",
+    )
+    .unwrap();
+    let replay_path = dir.join("test.replay");
+    std::fs::write(
+        &replay_path,
+        "scene scene.esn
+frame 0.0
+expect n.result[0] = 7
+expect n.result[3] = 10
+",
+    )
+    .unwrap();
+
+    fn count_ext(root: &std::path::Path, ext: &str) -> usize {
+        let mut n = 0usize;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    n += count_ext(&p, ext);
+                } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    // 1. `check` writes both compiled `.entir` and clean `fn/<shard>/*.ok` verdicts.
+    let check_out = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["check", scene_path.to_str().unwrap()])
+        .env("ENTELECHY_IR_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("check runs");
+    assert!(check_out.status.success(), "stderr: {}", stderr(&check_out));
+    assert!(
+        count_ext(&cache_dir.join("fn"), "ok") >= 1,
+        "expected persisted fn/*.ok function-check verdict in {}",
+        cache_dir.display()
+    );
+    assert!(
+        count_ext(&cache_dir, "entir") >= 1,
+        "expected persisted .entir IR module in {}",
+        cache_dir.display()
+    );
+
+    // 2. Cold `replay` passes and writes a `replay/<shard>/*.ok` replay verdict.
+    let replay1 = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["replay", "--backend", "jit", replay_path.to_str().unwrap()])
+        .env("ENTELECHY_IR_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("replay 1 runs");
+    assert!(replay1.status.success(), "stderr: {}", stderr(&replay1));
+    let out1 = String::from_utf8_lossy(&replay1.stdout);
+    assert!(out1.contains("ok (1 frames, 2 checks)"), "stdout: {out1}");
+    assert_eq!(
+        count_ext(&cache_dir.join("replay"), "ok"),
+        1,
+        "expected 1 persisted replay/*.ok verdict"
+    );
+
+    // 3. Warm `replay` hits the persisted verdict and prints identical output.
+    let replay2 = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["replay", "--backend", "jit", replay_path.to_str().unwrap()])
+        .env("ENTELECHY_IR_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("replay 2 runs");
+    assert!(replay2.status.success(), "stderr: {}", stderr(&replay2));
+    assert_eq!(
+        String::from_utf8_lossy(&replay2.stdout),
+        out1,
+        "cached replay output must match fresh run"
+    );
+    assert_eq!(count_ext(&cache_dir.join("replay"), "ok"), 1);
+
+    // 4. Editing transitive `helper.ent` immediately invalidates the verdict and fails.
+    std::fs::write(&helper_path, "fn bias() -> Int { return 99; }\n").unwrap();
+    let replay3 = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["replay", "--backend", "jit", replay_path.to_str().unwrap()])
+        .env("ENTELECHY_IR_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("replay 3 runs");
+    assert!(
+        !replay3.status.success(),
+        "editing transitive helper.ent must invalidate cached replay verdict"
+    );
+    // Failing replays must never be cached.
+    assert_eq!(count_ext(&cache_dir.join("replay"), "ok"), 1);
+
+    // 5. Restoring `helper.ent` and disabling cache with `=0` succeeds cleanly.
+    std::fs::write(&helper_path, "fn bias() -> Int { return 7; }\n").unwrap();
+    let replay4 = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["replay", "--backend", "jit", replay_path.to_str().unwrap()])
+        .env("ENTELECHY_IR_CACHE", "0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("replay 4 runs");
+    assert!(replay4.status.success(), "stderr: {}", stderr(&replay4));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

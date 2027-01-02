@@ -13,7 +13,7 @@
 //! [`entelechy_ir::binary::decode_module`] before entering a runtime, so stale
 //! or corrupt bytes safely fall back to fresh compilation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -26,14 +26,43 @@ pub const IR_CACHE_ENV: &str = "ENTELECHY_IR_CACHE";
 /// raising `IR_VERSION` or `ABI_VERSION`.
 const CACHE_SALT: &[u8] = b"entelechy-ir-cache-v3";
 
+/// Domain separator for persistent function-check clean verdicts.
+const FN_CHECK_SALT: &[u8] = b"entelechy-fn-check-v1";
+
+/// Domain separator for persistent passing replay verdicts.
+const REPLAY_VERDICT_SALT: &[u8] = b"entelechy-replay-verdict-v1";
+
+/// Binary magic header for persisted clean function-check verdicts.
+#[cfg(not(target_arch = "wasm32"))]
+const FN_CHECK_MAGIC: &[u8; 8] = b"ENTFNOK1";
+
+/// Binary magic header for persisted passing replay verdicts.
+#[cfg(not(target_arch = "wasm32"))]
+const REPLAY_VERDICT_MAGIC: &[u8; 8] = b"ENTRP001";
+
 /// Maximum in-process cached modules before eviction keeps RAM bounded.
 const MAX_MEMORY_ENTRIES: usize = 8192;
+
+/// Maximum in-process cached clean function-check and replay verdicts.
+const MAX_VERDICT_MEMORY_ENTRIES: usize = 16384;
 
 /// Maximum on-disk entry size accepted (16 MiB) to bound startup reads.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Process-wide IR cache telemetry snapshot.
+/// Soft ceiling on total disk cache bytes before periodic oldest-first pruning.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Target byte watermark after periodic disk cache pruning.
+#[cfg(not(target_arch = "wasm32"))]
+const PRUNE_TARGET_BYTES: u64 = 192 * 1024 * 1024;
+
+/// Run bounded disk pruning once every N persistent cache writes.
+#[cfg(not(target_arch = "wasm32"))]
+const PRUNE_EVERY_WRITES: u64 = 256;
+
+/// Process-wide incremental cache telemetry snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IrCacheStats {
     /// Lookups satisfied directly from the shared in-process memory table.
@@ -42,23 +71,125 @@ pub struct IrCacheStats {
     pub disk_hits: u64,
     /// Lookups that missed both tiers and ran full compilation.
     pub misses: u64,
+    /// Clean document function-check verdicts satisfied from memory or disk.
+    pub fn_check_hits: u64,
+    /// Passing replay verdicts satisfied from the persistent verdict store.
+    pub replay_hits: u64,
+}
+
+/// Persisted passing replay summary verified by canonical content digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayVerdict {
+    /// Number of frames executed in the passing replay.
+    pub frames: usize,
+    /// Number of `expect` assertions checked in the passing replay.
+    pub checks: usize,
 }
 
 static MEMORY_HITS: AtomicU64 = AtomicU64::new(0);
 static DISK_HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static FN_CHECK_HITS: AtomicU64 = AtomicU64::new(0);
+static REPLAY_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
+static DISK_WRITES: AtomicU64 = AtomicU64::new(0);
 
 fn memory_store() -> &'static RwLock<HashMap<[u8; 32], Validated>> {
     static STORE: OnceLock<RwLock<HashMap<[u8; 32], Validated>>> = OnceLock::new();
     STORE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Returns a snapshot of process-wide IR cache telemetry.
+fn fn_check_memory_store() -> &'static RwLock<HashSet<[u8; 32]>> {
+    static STORE: OnceLock<RwLock<HashSet<[u8; 32]>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn replay_memory_store() -> &'static RwLock<HashMap<[u8; 32], ReplayVerdict>> {
+    static STORE: OnceLock<RwLock<HashMap<[u8; 32], ReplayVerdict>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Returns a snapshot of process-wide IR and verdict cache telemetry.
 pub fn stats() -> IrCacheStats {
     IrCacheStats {
         memory_hits: MEMORY_HITS.load(Ordering::Relaxed),
         disk_hits: DISK_HITS.load(Ordering::Relaxed),
         misses: MISSES.load(Ordering::Relaxed),
+        fn_check_hits: FN_CHECK_HITS.load(Ordering::Relaxed),
+        replay_hits: REPLAY_HITS.load(Ordering::Relaxed),
+    }
+}
+
+/// Length-framed, domain-separated FIPS 180-4 SHA-256 digest builder shared
+/// across Entelechy's persistent incremental store tiers (zero external deps).
+pub struct DigestBuilder(Sha256);
+
+impl DigestBuilder {
+    /// Begins a new digest scoped to `domain` and the active compiler/IR/ABI versions.
+    pub fn new(domain: &[u8]) -> Self {
+        let mut h = Sha256::new();
+        h.update(&(domain.len() as u64).to_le_bytes());
+        h.update(domain);
+        let ver = env!("CARGO_PKG_VERSION").as_bytes();
+        h.update(&(ver.len() as u64).to_le_bytes());
+        h.update(ver);
+        h.update(&IR_VERSION.to_le_bytes());
+        h.update(&ABI_VERSION.to_le_bytes());
+        h.update(&entelechy_language::LANGUAGE_VERSION.to_le_bytes());
+        Self(h)
+    }
+
+    /// Feeds raw fixed-width bytes into the digest.
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Feeds length-framed bytes into the digest.
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    /// Feeds a length-framed UTF-8 string into the digest.
+    pub fn str(&mut self, text: &str) {
+        self.bytes(text.as_bytes());
+    }
+
+    /// Feeds a `u64` in little-endian order.
+    pub fn u64(&mut self, value: u64) {
+        self.0.update(&value.to_le_bytes());
+    }
+
+    /// Feeds a `u32` in little-endian order.
+    pub fn u32(&mut self, value: u32) {
+        self.0.update(&value.to_le_bytes());
+    }
+
+    /// Feeds a `bool` as `0u8` or `1u8`.
+    pub fn bool(&mut self, value: bool) {
+        self.0.update(&[u8::from(value)]);
+    }
+
+    /// Finalizes and returns the 256-bit digest.
+    pub fn finish(self) -> [u8; 32] {
+        self.0.finalize()
+    }
+}
+
+/// Begins a canonical digest builder for a replay verdict key.
+pub fn replay_digest_builder() -> DigestBuilder {
+    DigestBuilder::new(REPLAY_VERDICT_SALT)
+}
+
+/// Whether persistent on-disk caching is enabled in the current environment.
+pub fn disk_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        disk_cache_dir().is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
     }
 }
 
@@ -101,6 +232,104 @@ pub fn get(digest: &[u8; 32]) -> Option<Validated> {
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     None
+}
+
+/// Computes the deterministic, path-independent SHA-256 key for a clean
+/// document function-check verdict.
+pub fn fn_check_key(own_decls: &str, inherited_decls: &str) -> [u8; 32] {
+    let mut h = DigestBuilder::new(FN_CHECK_SALT);
+    h.str(own_decls);
+    h.str(inherited_decls);
+    h.finish()
+}
+
+/// Returns `true` if a clean (zero-error) function-check verdict for `digest`
+/// is cached in memory or verified on disk.
+pub fn fn_check_hit(digest: &[u8; 32]) -> bool {
+    {
+        let set = fn_check_memory_store()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.contains(digest) {
+            FN_CHECK_HITS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if read_fn_check_disk(digest) {
+        FN_CHECK_HITS.fetch_add(1, Ordering::Relaxed);
+        insert_fn_check_memory(*digest);
+        return true;
+    }
+    false
+}
+
+/// Records a clean (zero-error) function-check verdict in L1 memory and
+/// persists it atomically to L2 disk when enabled.
+pub fn fn_check_put(digest: [u8; 32]) {
+    insert_fn_check_memory(digest);
+    #[cfg(not(target_arch = "wasm32"))]
+    write_fn_check_disk(&digest);
+}
+
+fn insert_fn_check_memory(digest: [u8; 32]) {
+    let mut set = fn_check_memory_store()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if set.len() >= MAX_VERDICT_MEMORY_ENTRIES {
+        set.clear();
+    }
+    set.insert(digest);
+}
+
+/// Looks up a previously verified passing replay verdict in L1 memory or L2
+/// persistent disk storage.
+pub fn replay_verdict_get(digest: &[u8; 32]) -> Option<ReplayVerdict> {
+    {
+        let map = replay_memory_store()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&verdict) = map.get(digest) {
+            REPLAY_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(verdict);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(verdict) = read_replay_verdict_disk(digest) {
+        REPLAY_HITS.fetch_add(1, Ordering::Relaxed);
+        insert_replay_memory(*digest, verdict);
+        return Some(verdict);
+    }
+    None
+}
+
+/// Records a passing replay verdict in L1 memory and persists a checksummed
+/// envelope atomically to L2 disk when enabled.
+pub fn replay_verdict_put(digest: [u8; 32], verdict: ReplayVerdict) {
+    insert_replay_memory(digest, verdict);
+    #[cfg(not(target_arch = "wasm32"))]
+    write_replay_verdict_disk(&digest, verdict);
+}
+
+fn insert_replay_memory(digest: [u8; 32], verdict: ReplayVerdict) {
+    let mut map = replay_memory_store()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= MAX_VERDICT_MEMORY_ENTRIES {
+        map.clear();
+    }
+    map.insert(digest, verdict);
+}
+
+/// Evicts oldest persisted entries in the active disk cache directory until
+/// total cached bytes sit at or below `max_bytes`; returns how many files were
+/// removed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prune_disk(max_bytes: u64) -> usize {
+    let Some(dir) = disk_cache_dir() else {
+        return 0;
+    };
+    prune_disk_in(&dir, max_bytes)
 }
 
 /// Stores a newly compiled validated IR module in L1 memory and persists it
@@ -238,6 +467,171 @@ fn write_disk(digest: &[u8; 32], module: &Validated) {
         return;
     };
     write_disk_in(&dir, digest, module);
+    note_disk_write(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_fn_check_disk_in(dir: &std::path::Path, digest: &[u8; 32]) -> bool {
+    let hex = hex_digest(digest);
+    let path = dir.join("fn").join(&hex[..2]).join(format!("{hex}.ok"));
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    bytes.len() == 40 && &bytes[..8] == FN_CHECK_MAGIC && &bytes[8..40] == digest
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_fn_check_disk(digest: &[u8; 32]) -> bool {
+    let Some(dir) = disk_cache_dir() else {
+        return false;
+    };
+    read_fn_check_disk_in(&dir, digest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_fn_check_disk_in(dir: &std::path::Path, digest: &[u8; 32]) {
+    use crate::store::{Disk, Store};
+
+    let hex = hex_digest(digest);
+    let path = dir.join("fn").join(&hex[..2]).join(format!("{hex}.ok"));
+    let mut payload = [0u8; 40];
+    payload[..8].copy_from_slice(FN_CHECK_MAGIC);
+    payload[8..40].copy_from_slice(digest);
+    let _ = Disk::default().write(&path, &payload);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_fn_check_disk(digest: &[u8; 32]) {
+    let Some(dir) = disk_cache_dir() else {
+        return;
+    };
+    write_fn_check_disk_in(&dir, digest);
+    note_disk_write(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_replay_verdict(digest: &[u8; 32], verdict: ReplayVerdict) -> [u8; 88] {
+    let mut buf = [0u8; 88];
+    buf[..8].copy_from_slice(REPLAY_VERDICT_MAGIC);
+    buf[8..40].copy_from_slice(digest);
+    buf[40..48].copy_from_slice(&(verdict.frames as u64).to_le_bytes());
+    buf[48..56].copy_from_slice(&(verdict.checks as u64).to_le_bytes());
+    let mut h = Sha256::new();
+    h.update(&buf[..56]);
+    buf[56..88].copy_from_slice(&h.finalize());
+    buf
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_replay_verdict(digest: &[u8; 32], bytes: &[u8]) -> Option<ReplayVerdict> {
+    if bytes.len() != 88 || &bytes[..8] != REPLAY_VERDICT_MAGIC || &bytes[8..40] != digest {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(&bytes[..56]);
+    if h.finalize() != bytes[56..88] {
+        return None;
+    }
+    let frames = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
+    let checks = u64::from_le_bytes(bytes[48..56].try_into().ok()?);
+    Some(ReplayVerdict {
+        frames: usize::try_from(frames).ok()?,
+        checks: usize::try_from(checks).ok()?,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_replay_verdict_disk_in(dir: &std::path::Path, digest: &[u8; 32]) -> Option<ReplayVerdict> {
+    let hex = hex_digest(digest);
+    let path = dir.join("replay").join(&hex[..2]).join(format!("{hex}.ok"));
+    let bytes = std::fs::read(&path).ok()?;
+    decode_replay_verdict(digest, &bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_replay_verdict_disk(digest: &[u8; 32]) -> Option<ReplayVerdict> {
+    let dir = disk_cache_dir()?;
+    read_replay_verdict_disk_in(&dir, digest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_replay_verdict_disk_in(dir: &std::path::Path, digest: &[u8; 32], verdict: ReplayVerdict) {
+    use crate::store::{Disk, Store};
+
+    let hex = hex_digest(digest);
+    let path = dir.join("replay").join(&hex[..2]).join(format!("{hex}.ok"));
+    let payload = encode_replay_verdict(digest, verdict);
+    let _ = Disk::default().write(&path, &payload);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_replay_verdict_disk(digest: &[u8; 32], verdict: ReplayVerdict) {
+    let Some(dir) = disk_cache_dir() else {
+        return;
+    };
+    write_replay_verdict_disk_in(&dir, digest, verdict);
+    note_disk_write(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_disk_write(dir: &std::path::Path) {
+    let count = DISK_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_multiple_of(PRUNE_EVERY_WRITES) {
+        let _ = prune_disk_over(dir, MAX_DISK_CACHE_BYTES, PRUNE_TARGET_BYTES);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_cache_files(
+    dir: &std::path::Path,
+    out: &mut Vec<(std::path::PathBuf, u64, std::time::SystemTime)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_cache_files(&path, out);
+        } else if path.is_file()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(ext, "entir" | "ok")
+            && let Ok(meta) = entry.metadata()
+        {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            out.push((path, meta.len(), mtime));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prune_disk_over(dir: &std::path::Path, trigger_bytes: u64, target_bytes: u64) -> usize {
+    use crate::store::{Disk, Store};
+
+    let mut files = Vec::new();
+    collect_cache_files(dir, &mut files);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= trigger_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let disk = Disk::default();
+    let mut removed = 0usize;
+    for (path, len, _) in files {
+        if total <= target_bytes {
+            break;
+        }
+        if disk.remove(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prune_disk_in(dir: &std::path::Path, max_bytes: u64) -> usize {
+    prune_disk_over(dir, max_bytes, max_bytes)
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 hasher (zero external dependencies).
@@ -501,6 +895,59 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".writing"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fn_check_and_replay_verdict_disk_roundtrip_tamper_and_prune() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-verdict-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Clean function-check verdict roundtrip + corruption rejection.
+        let fk1 = fn_check_key("fn a() -> Int { return 1; }", "S0:T0:F0:");
+        let fk2 = fn_check_key("fn a() -> Int { return 2; }", "S0:T0:F0:");
+        assert_ne!(fk1, fk2);
+        assert!(!read_fn_check_disk_in(&dir, &fk1));
+        write_fn_check_disk_in(&dir, &fk1);
+        assert!(read_fn_check_disk_in(&dir, &fk1));
+        assert!(!read_fn_check_disk_in(&dir, &fk2));
+        let fhex = hex_digest(&fk1);
+        let fpath = dir.join("fn").join(&fhex[..2]).join(format!("{fhex}.ok"));
+        std::fs::write(&fpath, b"BAD_HEADER").unwrap();
+        assert!(!read_fn_check_disk_in(&dir, &fk1));
+        write_fn_check_disk_in(&dir, &fk1);
+        assert!(read_fn_check_disk_in(&dir, &fk1));
+
+        // 2. Passing replay verdict envelope roundtrip + tamper checksum rejection.
+        let mut rb = replay_digest_builder();
+        rb.str("jit");
+        rb.str("scene ../scene.esn\nframe 0.0\n");
+        let rk = rb.finish();
+        let want = ReplayVerdict {
+            frames: 38,
+            checks: 77,
+        };
+        assert_eq!(read_replay_verdict_disk_in(&dir, &rk), None);
+        write_replay_verdict_disk_in(&dir, &rk, want);
+        assert_eq!(read_replay_verdict_disk_in(&dir, &rk), Some(want));
+        let rhex = hex_digest(&rk);
+        let rpath = dir
+            .join("replay")
+            .join(&rhex[..2])
+            .join(format!("{rhex}.ok"));
+        let mut tampered = std::fs::read(&rpath).unwrap();
+        tampered[40] ^= 0xff; // flip frames low byte without updating checksum
+        std::fs::write(&rpath, &tampered).unwrap();
+        assert_eq!(read_replay_verdict_disk_in(&dir, &rk), None);
+        write_replay_verdict_disk_in(&dir, &rk, want);
+        assert_eq!(read_replay_verdict_disk_in(&dir, &rk), Some(want));
+
+        // 3. Bounded disk pruning evicts files down to target budget.
+        let removed = prune_disk_in(&dir, 64);
+        assert!(removed >= 1, "expected prune_disk_in to evict entries");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

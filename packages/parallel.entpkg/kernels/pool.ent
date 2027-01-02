@@ -1,0 +1,75 @@
+// Parallel dynamic generational slot pool (free-list allocator) over a
+// fixed-capacity Field of liveness flags (`0` free, non-zero alive) and
+// per-slot generation counters (incremented on every spawn to prevent ABA
+// dangling-handle bugs).
+//
+// In one deterministic data-parallel pass (zero host loops, zero atomic
+// CAS races), any number of slots are freed and any batch of `K` new slots
+// are allocated from the lowest-indexed free slots via `prefix with sum`.
+// Paired with `compact.esn`, downstream Kernels run strictly over the
+// `active_count` live slots using `domain = min(max(value(active_count), 1), count(active_ids))`.
+
+/// Packs `(slot, generation)` into a generational entity handle `IVec2`.
+fn pool_handle(slot: Int, gen: Rows<Int>) -> IVec2 {
+    let g = if slot >= 0 && slot < count(gen) { at(gen, slot) } else { 0 };
+    return ivec2(slot, g);
+}
+
+/// True iff `handle` (`ivec2(slot, gen)`) still points to the same live
+/// entity (returns `false` once freed or after the slot is recycled with a
+/// newer generation).
+fn pool_is_live(handle: IVec2, alive: Rows<Int>, gen: Rows<Int>) -> Bool {
+    let slot = handle.x;
+    if slot < 0 || slot >= count(alive) || slot >= count(gen) {
+        return false;
+    }
+    return at(alive, slot) != 0 && at(gen, slot) == handle.y;
+}
+
+/// Slots that remain alive after applying `free_flags` (non-zero frees a slot).
+kernel parallel.pool_survivors@1 {
+    requires { field.read; field.write; }
+    input alive: Rows<Int>;
+    input free_flags: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let i = element();
+        return int(at(alive, i) != 0 && at(free_flags, i) == 0);
+    }
+}
+
+/// 1-based rank of each free slot among all currently free slots: the first
+/// `K` free slots have `rank <= K` and are claimed by a batch spawn of `K`.
+kernel parallel.pool_free_rank@1 {
+    requires { field.read; field.write; }
+    input survivors: Rows<Int>;
+    output result: Rows<Int>;
+    prefix over survivors with sum {
+        return int(sample(survivors) == 0);
+    }
+}
+
+/// Claims up to `spawn_req[0]` free slots in parallel, producing updated
+/// liveness (`alive`), bumped per-slot generation counters (`gen`), and the
+/// newly allocated mask (`spawned`).
+kernel parallel.pool_alloc@1 {
+    requires { field.read; field.write; }
+    input survivors: Rows<Int>;
+    input free_rank: Rows<Int>;
+    input spawn_req: Rows<Int>;
+    input prev_gen: Rows<Int>;
+    output alive: Rows<Int>;
+    output gen: Rows<Int>;
+    output spawned: Rows<Int>;
+    compute {
+        let i = element();
+        let s = at(survivors, i);
+        let want = max(at(spawn_req, 0), 0);
+        let take = int(s == 0 && at(free_rank, i) <= want);
+        return {
+            alive: int(s != 0 || take != 0),
+            gen: add_wrap(at(prev_gen, i), take),
+            spawned: take,
+        };
+    }
+}

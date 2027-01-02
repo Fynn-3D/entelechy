@@ -814,6 +814,59 @@ impl Outcome {
     }
 }
 
+/// Computes a canonical, fail-closed 256-bit SHA-256 verdict key for a pure
+/// pass/fail replay run.
+///
+/// Returns `None` when persistent disk caching is disabled, when the replay
+/// prints (`show`), writes files (`save`), grants file allowances (`allow`),
+/// or when the scene uses dynamic directory/device/async/write IO.
+pub fn verdict_key(
+    store: &dyn crate::Store,
+    replay_text: &str,
+    replay: &Replay,
+    backend: &str,
+    fusion: bool,
+    limits: crate::Limits,
+    sound_rate: u32,
+) -> Option<[u8; 32]> {
+    if !crate::ir_cache::disk_enabled() || !replay.allowed.is_empty() {
+        return None;
+    }
+    if replay
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Show { .. } | Step::Save { .. }))
+    {
+        return None;
+    }
+    let closure = entelechy_documents::sources::scene_closure(
+        store,
+        &replay.scene,
+        replay.kernels.as_deref(),
+    )?;
+    let mut h = crate::ir_cache::replay_digest_builder();
+    h.str(std::env::consts::OS);
+    h.str(std::env::consts::ARCH);
+    h.str(backend);
+    h.bool(fusion);
+    h.u64(limits.words as u64);
+    h.u64(limits.work);
+    h.u64(limits.small);
+    h.u32(sound_rate);
+    h.str(replay_text);
+    h.u64(closure.documents.len() as u64);
+    for (path, bytes) in &closure.documents {
+        h.str(path);
+        h.bytes(bytes);
+    }
+    h.u64(closure.assets.len() as u64);
+    for (path, bytes) in &closure.assets {
+        h.str(path);
+        h.bytes(bytes);
+    }
+    Some(h.finish())
+}
+
 /// Runs a replay on a fresh session over `runtime`, each frame
 /// evaluating only what its expectations need.
 pub fn run(replay: &Replay, runtime: Runtime) -> Result<Outcome, String> {

@@ -1210,17 +1210,28 @@ fn replay(args: &[String]) -> Result<(), String> {
         entelechy_session::environment_packages(),
     ));
     // Many replays in one run share their backends, each Kernel prepared
-    // once.
-    // And each scene's replays share one session, started over for each.
-    let mut resident = if out.is_some() || !saves.is_empty() {
-        None
-    } else {
-        Some(entelechy::replay::Resident::new(
-            entelechy_session::Warm::open(&backend, limits)?,
-            std::sync::Arc::clone(&store) as std::sync::Arc<dyn entelechy_session::Store>,
-            fusion,
-        ))
-    };
+    // once. Open lazily on first verdict-cache miss so unchanged replay
+    // suites skip backend/GPU startup completely.
+    let use_resident = out.is_none() && saves.is_empty();
+    let plain_verdict_mode =
+        !apart && !profile && !watch && out.is_none() && saves.is_empty() && save_dir.is_none();
+    let mut resident: Option<entelechy::replay::Resident> = None;
+    fn ensure_resident<'a>(
+        slot: &'a mut Option<entelechy::replay::Resident>,
+        backend: &str,
+        limits: entelechy_session::Limits,
+        store: &std::sync::Arc<entelechy_session::Disk>,
+        fusion: bool,
+    ) -> Result<&'a mut entelechy::replay::Resident, String> {
+        if slot.is_none() {
+            *slot = Some(entelechy::replay::Resident::new(
+                entelechy_session::Warm::open(backend, limits)?,
+                std::sync::Arc::clone(store) as std::sync::Arc<dyn entelechy_session::Store>,
+                fusion,
+            ));
+        }
+        Ok(slot.as_mut().expect("resident initialized"))
+    }
     let mut failed = 0;
     let mut played: Vec<PlayedReplay> = Vec::new();
     for file in &files {
@@ -1236,8 +1247,33 @@ fn replay(args: &[String]) -> Result<(), String> {
             );
             continue;
         }
-        let ran = if let (true, Some(resident)) = (apart, &mut resident) {
-            rounded_apart(&replay, resident)
+        let verdict_digest = if plain_verdict_mode {
+            entelechy::replay::verdict_key(
+                store.as_ref(),
+                &text,
+                &replay,
+                &backend,
+                fusion,
+                limits,
+                sound_rate,
+            )
+        } else {
+            None
+        };
+        if let Some(digest) = verdict_digest
+            && let Some(cached) = entelechy_session::ir_cache::replay_verdict_get(&digest)
+        {
+            let outcome = entelechy::replay::Outcome {
+                frames: cached.frames,
+                checks: cached.checks,
+                ..entelechy::replay::Outcome::default()
+            };
+            let _ = said_outcome(file, Ok(outcome));
+            continue;
+        }
+        let ran = if apart && use_resident {
+            let res = ensure_resident(&mut resident, &backend, limits, &store, fusion)?;
+            rounded_apart(&replay, res)
         } else if profile {
             // Every frame evaluates the scene's outputs, each node timed
             // alone after the first frame, which compiles and allocates.
@@ -1305,8 +1341,9 @@ fn replay(args: &[String]) -> Result<(), String> {
                 &saves,
                 None,
             )
-        } else if let Some(resident) = &mut resident {
-            resident.play_saving(
+        } else if use_resident {
+            let res = ensure_resident(&mut resident, &backend, limits, &store, fusion)?;
+            res.play_saving(
                 Some(&file.display().to_string()),
                 &replay,
                 None,
@@ -1316,6 +1353,20 @@ fn replay(args: &[String]) -> Result<(), String> {
             let runtime = Session::runtime_for(&backend, limits)?;
             entelechy::replay::run_fused(&replay, store, runtime, fusion)
         };
+        if let (Some(digest), Ok(outcome)) = (verdict_digest, &ran)
+            && outcome.failures.is_empty()
+            && outcome.refused.is_empty()
+            && outcome.shown.is_empty()
+            && outcome.saved.is_empty()
+        {
+            entelechy_session::ir_cache::replay_verdict_put(
+                digest,
+                entelechy_session::ir_cache::ReplayVerdict {
+                    frames: outcome.frames,
+                    checks: outcome.checks,
+                },
+            );
+        }
         let (touched, touched_inputs) = ran
             .as_ref()
             .map(|outcome| (outcome.touched.clone(), outcome.touched_inputs.clone()))
@@ -1332,8 +1383,16 @@ fn replay(args: &[String]) -> Result<(), String> {
             failed: !passed,
         });
     }
-    if watch && let Some(resident) = resident {
-        return watch_replays(resident, played, save_dir.as_deref());
+    if watch {
+        let res = match resident {
+            Some(r) => r,
+            None => entelechy::replay::Resident::new(
+                entelechy_session::Warm::open(&backend, limits)?,
+                std::sync::Arc::clone(&store) as std::sync::Arc<dyn entelechy_session::Store>,
+                fusion,
+            ),
+        };
+        return watch_replays(res, played, save_dir.as_deref());
     }
     if failed > 0 {
         Err(format!("{failed} replay(s) failed"))
