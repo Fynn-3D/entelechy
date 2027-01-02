@@ -43,6 +43,7 @@ pub(crate) struct DevHooks {
     pub(crate) answers: entelechy_protocol::Answers,
     pub(crate) folder: Vec<String>,
     pub(crate) folder_allow: Vec<String>,
+    pub(crate) pending_record: Option<PathBuf>,
 }
 
 fn attention_is_mutating(req: &Json) -> bool {
@@ -120,6 +121,16 @@ impl DevHooks {
         runner.hooks.answers = entelechy_protocol::Answers::new();
 
         runner.after_scene_switch();
+        if let Some(record_path) = runner.hooks.pending_record.take() {
+            if let Err(err) = runner
+                .play
+                .start_recording(&mut runner.session, record_path)
+            {
+                runner.play.say(format!("cannot start recording: {err}"));
+            }
+            runner.say();
+            runner.update_title();
+        }
         if let Some((width, height)) = loaded.initial_size {
             runner.last_size = (width, height);
             if loaded.from_cli {

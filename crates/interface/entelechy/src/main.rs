@@ -51,6 +51,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("replay") => replay(&args[1..]),
         Some("serve") => serve(&args[1..]),
+        Some("lsp") => entelechy::lsp::run(&args[1..]),
         Some("mcp") => mcp_cmd(&args[1..]),
         Some("new") => new_scene(&args[1..]),
         Some("bench") => measure(&args[1..]),

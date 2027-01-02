@@ -22,7 +22,7 @@ usage:
   entelechy-player [<scene.esn|world.entc>]... [--library <dir|file>] [--input <name>=<path>]...
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
-              [--replay <file.replay>] [--show-while-building]
+              [--replay <file.replay>] [--record <out.replay>] [--show-while-building]
               [--window <w>x<h>] [--fullscreen]
               [--backend gpu|cpu|jit|best] [--memory <MB>] [--work <M>]
               [--allow file.read|file.write|file.delete=<dir>]...
@@ -45,7 +45,9 @@ usage:
       and keys reach Kernels that declare `input.read`, and so do the
       window's size in pixels and its scale factor, which a node's `domain`
       may take as `window()`; --window opens the window at that logical size
-      instead of the output's size times --scale. F5 resets state;
+      instead of the output's size times --scale. F4 toggles live .replay
+      recording (resets to frame 0 on start, saves on stop or window close);
+      F10 stamps a pixel `expect` check while recording; F5 resets state;
       F6 cycles the preview through the graph's nodes and back to the output;
       F8 holds the scene's time still or lets it run on; F9 steps it a
       frame (1/60 s) on, F7 a frame back. Frames go on while it is held,
@@ -98,6 +100,8 @@ usage:
       its evaluate observes that person's input. A browser's page connects
       from this machine; a page elsewhere only from an origin
       --allow-origin <origin> names (`null` for a page opened from a file).
+      --record <out.replay> starts live .replay recording automatically from
+      frame 0 and saves to <out.replay> on F4 or when the window closes.
       --fullscreen launches the window directly in borderless fullscreen
       (toggle anytime with F11 or Alt+Enter).";
 
@@ -119,6 +123,7 @@ pub(crate) struct Options {
     pub(crate) no_audio: bool,
     pub(crate) show_while_building: bool,
     pub(crate) replay: Option<entelechy_session::replay::Replay>,
+    pub(crate) record: Option<PathBuf>,
     pub(crate) capsule: Option<String>,
     pub(crate) pointer_mode: PointerMode,
     pub(crate) folder: Vec<String>,
@@ -424,6 +429,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         no_audio: false,
         show_while_building: false,
         replay: None,
+        record: None,
         capsule: None,
         pointer_mode: PointerMode::Free,
         folder: Vec::new(),
@@ -466,6 +472,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             "--replay" => {
                 let path = PathBuf::from(value("--replay")?);
                 options.replay = Some(load_replay_file(&path)?);
+            }
+            "--record" => {
+                options.record = Some(PathBuf::from(value("--record")?));
             }
             "--scale" => {
                 options.scale = value("--scale")?

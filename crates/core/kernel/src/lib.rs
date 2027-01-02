@@ -1261,7 +1261,7 @@ impl Runtime {
                     let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
                     self.placer.note_device_reads(&key, invocation);
                     self.placer.record_fresh(&outputs);
-                    self.placer.made_by(key, &outputs);
+                    self.placer.made_by(key, invocation, &outputs, &self.host);
                     return Ok(outputs);
                 }
             }
@@ -1388,7 +1388,7 @@ impl Runtime {
         if let Ok(ref handles) = result {
             self.placer.note_device_reads(&key, invocation);
             self.placer.record_fresh(handles);
-            self.placer.made_by(key, handles);
+            self.placer.made_by(key, invocation, handles, &self.host);
         }
         Some(result)
     }
@@ -1494,7 +1494,11 @@ impl Runtime {
                 let host_forced = prefer_host
                     || matches!(
                         off.as_ref().map(|(_, _, why)| why),
-                        Some(Why::Declined { .. } | Why::Building { .. })
+                        Some(
+                            Why::Declined { .. }
+                                | Why::Building { .. }
+                                | Why::Few { long: true, .. }
+                        )
                     );
                 if off.is_some() {
                     // The ordered backend reads Host memory, so resident
@@ -1566,7 +1570,7 @@ impl Runtime {
                     self.placer
                         .record_ordered(&key, invocation, &outputs, &self.host);
                 }
-                self.placer.made_by(key, &outputs);
+                self.placer.made_by(key, invocation, &outputs, &self.host);
                 Ok(outputs)
             }
             Body::Native(op) => {

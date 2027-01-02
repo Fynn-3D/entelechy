@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod help;
 pub mod inspect;
+pub mod lsp;
 pub mod mcp;
 mod mcp_capsule;
 mod mcp_surface;

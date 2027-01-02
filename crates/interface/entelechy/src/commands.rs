@@ -631,6 +631,19 @@ docs/PROTOCOL.md.",
             passes: false,
         },
         Command {
+            name: "lsp",
+            args: "",
+            summary: "Serve the native Language Server Protocol (LSP) over stdio.",
+            doc: "\
+Speak Language Server Protocol (JSON-RPC 2.0, Content-Length framed) over
+stdin and stdout for `.ent` and `.esn` editing in VS Code, Zed, Cursor, and
+Neovim: live multi-file diagnostics over unsaved buffers, quick-fix code
+actions, hover signatures and `///` doc comments, go-to-definition across
+`use` files and `.entpkg` packages, document symbols, and completion.",
+            flags: vec![],
+            passes: false,
+        },
+        Command {
             name: "mcp",
             args: "[<scene.esn>]",
             summary: "Serve the native Model Context Protocol (MCP) over stdio.",

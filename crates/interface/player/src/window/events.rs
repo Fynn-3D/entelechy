@@ -53,6 +53,13 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                #[cfg(feature = "documents")]
+                if self.play.recording() {
+                    if let Err(err) = self.play.stop_recording(&self.session) {
+                        eprintln!("record save failed: {err}");
+                    }
+                    self.say();
+                }
                 let _ = self.confirm();
                 event_loop.exit();
             }
@@ -302,7 +309,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.release_all();
                     return;
                 }
+                let was_recording = self.play.recording();
                 self.play.key(&mut self.session, &name, down);
+                if self.play.recording() != was_recording {
+                    self.update_title();
+                }
                 self.sync_audio_pause();
                 self.say();
             }
@@ -336,6 +347,13 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "documents")]
+        if self.play.recording() {
+            if let Err(err) = self.play.stop_recording(&self.session) {
+                eprintln!("record save failed: {err}");
+            }
+            self.say();
+        }
         self.stop_sound_worker();
         self.confirm();
     }

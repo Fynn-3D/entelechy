@@ -10,6 +10,8 @@
 pub mod attention;
 pub mod hud;
 pub mod pad;
+#[cfg(feature = "documents")]
+pub mod record;
 
 use entelechy_graph::{NodeId, Report};
 use entelechy_ir::{Shape, Type};
@@ -438,6 +440,9 @@ pub struct Play {
     /// A replay and when its first frame was shown.
     #[cfg(feature = "documents")]
     replaying: Option<(Replayer, Option<f64>)>,
+    /// Active live `.replay` recorder (`F4` / `--record`), if recording.
+    #[cfg(feature = "documents")]
+    recorder: Option<record::Recorder>,
     status: String,
     /// Lines for the device to print or show.
     said: Vec<String>,
@@ -521,6 +526,8 @@ impl Play {
             reported: Reporting::default(),
             #[cfg(feature = "documents")]
             replaying: None,
+            #[cfg(feature = "documents")]
+            recorder: None,
             status: "starting".into(),
             said: Vec::new(),
             synced: None,
@@ -608,6 +615,110 @@ impl Play {
         {
             false
         }
+    }
+
+    /// Whether live `.replay` recording is active.
+    pub fn recording(&self) -> bool {
+        #[cfg(feature = "documents")]
+        {
+            self.recorder.is_some()
+        }
+        #[cfg(not(feature = "documents"))]
+        {
+            false
+        }
+    }
+
+    /// Starts recording live inputs and frames to `output_path` from a clean
+    /// reset state at `t = 0.0` so the saved `.replay` is self-contained.
+    #[cfg(feature = "documents")]
+    pub fn start_recording(
+        &mut self,
+        session: &mut Session,
+        output_path: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, String> {
+        if self.replaying() {
+            return Err("cannot record while a replay is playing".into());
+        }
+        let scene_path = session.root().to_path_buf();
+        if scene_path.as_os_str().is_empty() {
+            return Err("cannot record without a disk-backed .esn scene".into());
+        }
+        session.allow_write_to(&output_path)?;
+        session.reset_state();
+        self.began = (self.clock)();
+        self.held = None;
+        self.step_pending = false;
+        self.resting = false;
+        let recorder = record::Recorder::start(scene_path, output_path.clone(), session.params());
+        self.recorder = Some(recorder);
+        self.said.push(format!(
+            "recording replay -> {} (F4 save, F10 add pixel expect)",
+            output_path.display()
+        ));
+        Ok(output_path)
+    }
+
+    /// Stops an active live `.replay` recording and writes it through `session`'s store.
+    #[cfg(feature = "documents")]
+    pub fn stop_recording(
+        &mut self,
+        session: &Session,
+    ) -> Result<Option<record::RecordSummary>, String> {
+        let Some(recorder) = self.recorder.take() else {
+            return Ok(None);
+        };
+        let (summary, text) = recorder.finish();
+        session.write_file(&summary.path, text.as_bytes())?;
+        self.said.push(format!(
+            "saved replay: {} ({} frames, {} checks) — verify with: entelechy replay {}",
+            summary.path.display(),
+            summary.frames,
+            summary.checks,
+            summary.path.display()
+        ));
+        Ok(Some(summary))
+    }
+
+    /// Samples the latest rendered frame at the pointer (or center when outside)
+    /// and appends a pixel `expect` check to the active `.replay` recording.
+    #[cfg(feature = "documents")]
+    pub fn record_expect(&mut self, session: &mut Session) -> Result<String, String> {
+        let Some(handle) = self.last_eval_picture else {
+            return Err("no rendered frame available yet".into());
+        };
+        if self.recorder.is_none() {
+            return Err("not currently recording (press F4 first)".into());
+        }
+        let image = session
+            .picture(handle)
+            .map_err(|e| format!("cannot sample frame pixel: {e}"))?;
+        let (w, h) = (image.width(), image.height());
+        if w == 0 || h == 0 {
+            return Err("output image is empty".into());
+        }
+        let pt = self.attention_point();
+        let (px, py) = if pt.inside {
+            (
+                (pt.x.round().max(0.0) as u32).min(w - 1),
+                (pt.y.round().max(0.0) as u32).min(h - 1),
+            )
+        } else {
+            (w / 2, h / 2)
+        };
+        let pixel = image.pixels()[(py as usize) * (w as usize) + (px as usize)];
+        let rgb = [pixel[0], pixel[1], pixel[2]];
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record_expect_pixel(px, py, rgb, 0.02);
+        }
+        let msg = format!(
+            "recorded expect {px} {py} = {:.3} {:.3} {:.3} 0.02",
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0)
+        );
+        self.said.push(msg.clone());
+        Ok(msg)
     }
 
     /// The scene's time: seconds since the play began, less the time it
@@ -801,10 +912,39 @@ impl Play {
             _ => {}
         }
         match name {
+            "F4" =>
+            {
+                #[cfg(feature = "documents")]
+                if down && !self.replaying() {
+                    if self.recording() {
+                        if let Err(err) = self.stop_recording(session) {
+                            self.said.push(format!("record save failed: {err}"));
+                        }
+                    } else {
+                        let out = record::default_replay_path(session.root());
+                        if let Err(err) = self.start_recording(session, out) {
+                            self.said.push(format!("cannot start recording: {err}"));
+                        }
+                    }
+                }
+            }
+            "F10" => {
+                #[cfg(feature = "documents")]
+                if down
+                    && self.recording()
+                    && let Err(err) = self.record_expect(session)
+                {
+                    self.said.push(format!("record expect failed: {err}"));
+                }
+            }
             "F5" => {
                 if down {
                     self.resting = false;
                     session.reset_state();
+                    #[cfg(feature = "documents")]
+                    if let Some(recorder) = &mut self.recorder {
+                        recorder.record_reset();
+                    }
                     self.said.push("state reset".into());
                 }
             }
@@ -1315,6 +1455,12 @@ impl Play {
         });
         match evaluated {
             Ok(report) => {
+                #[cfg(feature = "documents")]
+                if replayed.is_none()
+                    && let Some(recorder) = &mut self.recorder
+                {
+                    recorder.record_frame(&context);
+                }
                 #[cfg(feature = "documents")]
                 if replayed.is_some()
                     && let Some((replayer, _)) = &mut self.replaying

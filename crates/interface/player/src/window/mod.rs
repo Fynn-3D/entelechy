@@ -337,7 +337,12 @@ impl<H: WindowHooks> WindowRunner<H> {
     /// Refreshes the window's title from [`WindowHooks::title`].
     pub fn update_title(&self) {
         if let Some(window) = &self.window {
-            window.set_title(&self.hooks.title(&self.session));
+            let base = self.hooks.title(&self.session);
+            if self.play.recording() {
+                window.set_title(&format!("[REC] {base}"));
+            } else {
+                window.set_title(&base);
+            }
         }
     }
 

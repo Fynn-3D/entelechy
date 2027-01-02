@@ -1309,3 +1309,205 @@ fn device_consumed_multi_hop_chain_promotes_all_hops_in_one_frame() {
         runtime.host_mut().release(h).unwrap();
     }
 }
+
+#[test]
+fn long_few_feedback_reader_transitively_vetoes_small_chain_gpu_promotion() {
+    // Models a hybrid interactive scene (`pkf (256 elems, 4 KiB)` -> `meta (32 elems)` ->
+    // `gpu_view (10_000 elems)` AND `<~ state (1 elem, work > FEW_LONG_WORK)`):
+    // once the long `<= FEW_ELEMENTS` feedback reader consumes `meta` from the
+    // previous frame, both `meta` and its small upstream producer `pkf` stay on
+    // `"processor"` permanently (even on frames where `state` is cached),
+    // preventing mid-frame GPU->CPU flush/download stalls.
+    let long_state_mod = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.long_state@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldRead, Capability::FieldWrite]
+                .into_iter()
+                .collect(),
+            inputs: vec![Port {
+                name: "prev_meta".into(),
+                ty: PortType::image(),
+            }],
+            params: vec![entelechy_ir::Param {
+                name: "which".into(),
+                ty: Type::Int,
+                default: Value::Int(0),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4([1.0, 0.0, 0.0, 1.0])),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Vec4,
+                    op: Op::Loop {
+                        count: 60_000,
+                        bound: None,
+                        init: ValueId(0),
+                        until: None,
+                        body: entelechy_ir::Block {
+                            body: vec![Instruction {
+                                id: ValueId(2),
+                                ty: Type::Vec4,
+                                op: Op::Carried,
+                            }],
+                            result: ValueId(2),
+                        },
+                    },
+                },
+            ],
+            results: vec![ValueId(1)],
+            bindings: vec![],
+        },
+        init: None,
+        merge: None,
+    })
+    .unwrap();
+    assert!(2 * long_state_mod.typical_work() > entelechy_kernel::FEW_LONG_WORK);
+
+    struct AnyDev;
+    impl Backend for AnyDev {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([0.0; 4])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![0u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_resident(
+                port.ty.schema.clone(),
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn download(
+            &self,
+            device: &(dyn Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            let words = device.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(words[..byte_len / 4].to_vec())
+        }
+    }
+
+    struct AnyProc;
+    impl Backend for AnyProc {
+        fn name(&self) -> &'static str {
+            "processor"
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([0.0; 4])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![0u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_storage(
+                port.ty.schema.clone(),
+                invocation.domain,
+                words,
+            )?])
+        }
+    }
+
+    let mut runtime = Runtime::with_backends(1 << 20, Box::new(AnyDev), Some(Box::new(AnyProc)));
+    let typical = constant("test.pkf@1", 0).typical_work().max(1);
+    runtime.set_small(4_096 * typical);
+    let pkf_k = runtime.load(constant("test.pkf@1", 0), "").unwrap();
+    let meta_k = runtime.load(constant("test.meta@1", 1), "").unwrap();
+    let gpu_k = runtime.load(constant("test.view@1", 1), "").unwrap();
+    let state_k = runtime.load(long_state_mod, "").unwrap();
+
+    // Frame 1: `pkf` (512 elems = 8 KiB) -> `meta` (32 elems) -> `gpu_view`.
+    // `gpu_view` promotes `pkf` to GPU before `state` sees `meta` via `<~`.
+    runtime.begin_evaluation();
+    let pkf1 = runtime
+        .execute(&pkf_k, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let meta1 = runtime
+        .execute(&meta_k, &invocation(vec![pkf1], 32, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let view1 = runtime
+        .execute(&gpu_k, &invocation(vec![meta1], 10_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    // Frame 2: `state` (`Why::Few { long: true }`) reads `meta1` via `<~`,
+    // transitively vetoing `meta` and `pkf` from GPU promotion.
+    runtime.begin_evaluation();
+    let st2 = runtime
+        .execute(&state_k, &invocation(vec![meta1], 2, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let pkf2 = runtime
+        .execute(&pkf_k, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "processor",
+        "transitive host veto must keep pkf on processor"
+    );
+    let meta2 = runtime
+        .execute(&meta_k, &invocation(vec![pkf2], 32, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let view2 = runtime
+        .execute(&gpu_k, &invocation(vec![meta2], 10_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    // Frame 3: even when `state` is cached (does not run), `host_vetoed`
+    // remembers the veto so `pkf` and `meta` never oscillate back to GPU!
+    runtime.begin_evaluation();
+    let pkf3 = runtime
+        .execute(&pkf_k, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let meta3 = runtime
+        .execute(&meta_k, &invocation(vec![pkf3], 32, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let view3 = runtime
+        .execute(&gpu_k, &invocation(vec![meta3], 10_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    for h in [
+        pkf1, meta1, view1, st2, pkf2, meta2, view2, pkf3, meta3, view3,
+    ] {
+        runtime.host_mut().release(h).unwrap();
+    }
+}

@@ -29,6 +29,7 @@ struct BootedPlayer {
     loading: Option<app::stage::PendingLoad>,
     folder: Vec<String>,
     folder_allow: Vec<String>,
+    pending_record: Option<std::path::PathBuf>,
     banner_shown: bool,
 }
 
@@ -149,6 +150,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                         loading,
                         folder: options.folder,
                         folder_allow: options.folder_allow,
+                        pending_record: options.record,
                         banner_shown,
                     })
                 })();
@@ -194,6 +196,7 @@ impl BootHooks<DevHooks> for PlayerBoot {
                     answers: entelechy_protocol::Answers::new(),
                     folder: booted.folder,
                     folder_allow: booted.folder_allow,
+                    pending_record: booted.pending_record,
                 };
                 Ok(Some(ReadyWindow {
                     session: booted.session,
