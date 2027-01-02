@@ -12158,3 +12158,426 @@ fn linear_and_repeat_nonfinite_coords_match_cpu() {
         );
     }
 }
+
+#[test]
+fn in_place_consumable_join_patches_slab_and_bc7_array_safely() {
+    use entelechy_abi::{
+        BlockFormat, CompressedBlocks, Encoding, FieldData, Handle, Scalar, Schema,
+    };
+    use entelechy_kernel::Runtime;
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut runtime = Runtime::with_backend(32 << 20, Box::new(gpu));
+    let schema = Schema::new(vec![Scalar::Int]);
+
+    // 1. Rows GPU slab: 16 chunks x 64 ints = 1024 ints, uploaded & joined on GPU.
+    let chunk_len = 64usize;
+    let num_chunks = 16usize;
+    let mut init_words = Vec::with_capacity(num_chunks * chunk_len);
+    for c in 0..num_chunks {
+        for i in 0..chunk_len {
+            init_words.push((c * 1000 + i) as u32);
+        }
+    }
+    let slab = runtime
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(
+                schema.clone(),
+                Domain::Rows((num_chunks * chunk_len) as u32),
+                init_words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(runtime.upload(slab).unwrap());
+    runtime.host_mut().let_go_of_copy(slab).unwrap();
+
+    // Patch chunk 7 in place (sole owner -> `consumable = Some(slab)`).
+    let patch_words: Vec<u32> = (0..chunk_len).map(|i| 99_000 + i as u32).collect();
+    let patch = runtime
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(
+                schema.clone(),
+                Domain::Rows(chunk_len as u32),
+                patch_words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(runtime.upload(patch).unwrap());
+    runtime.host_mut().let_go_of_copy(patch).unwrap();
+
+    let mut parts = Vec::new();
+    for c in 0..num_chunks {
+        if c == 7 {
+            parts.push((patch, 0..chunk_len));
+        } else {
+            parts.push((slab, c * chunk_len..(c + 1) * chunk_len));
+        }
+    }
+    let patched = runtime
+        .join_consumable(&parts, &schema, Some(slab))
+        .unwrap();
+    runtime.host_mut().release(slab).unwrap();
+    runtime.host_mut().release(patch).unwrap();
+
+    // Verify patched slab values bit-for-bit.
+    runtime.materialize(patched).unwrap();
+    let got = runtime.host().data(patched).unwrap().storage().to_vec();
+    let mut expected = init_words.clone();
+    expected[7 * chunk_len..8 * chunk_len].copy_from_slice(&patch_words);
+    assert_eq!(got, expected);
+
+    // 2. Aliased safety: retain an extra reference so `patched` is NOT unique;
+    // patching slot 3 MUST allocate a fresh copy and leave `patched` untouched!
+    runtime.host_mut().let_go_of_copy(patched).unwrap();
+    runtime.host_mut().retain(patched).unwrap();
+    let patch2_words: Vec<u32> = (0..chunk_len).map(|i| 55_000 + i as u32).collect();
+    let patch2 = runtime
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(
+                schema.clone(),
+                Domain::Rows(chunk_len as u32),
+                patch2_words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(runtime.upload(patch2).unwrap());
+    runtime.host_mut().let_go_of_copy(patch2).unwrap();
+    let mut parts2 = Vec::new();
+    for c in 0..num_chunks {
+        if c == 3 {
+            parts2.push((patch2, 0..chunk_len));
+        } else {
+            parts2.push((patched, c * chunk_len..(c + 1) * chunk_len));
+        }
+    }
+    let patched2 = runtime
+        .join_consumable(&parts2, &schema, Some(patched))
+        .unwrap();
+    runtime.materialize(patched).unwrap();
+    runtime.materialize(patched2).unwrap();
+    assert_eq!(
+        runtime.host().data(patched).unwrap().storage(),
+        expected.as_slice(),
+        "aliased base slab must remain immutable"
+    );
+    let mut expected2 = expected;
+    expected2[3 * chunk_len..4 * chunk_len].copy_from_slice(&patch2_words);
+    assert_eq!(
+        runtime.host().data(patched2).unwrap().storage(),
+        expected2.as_slice()
+    );
+
+    runtime.host_mut().release(patch2).unwrap();
+    runtime.host_mut().release(patched2).unwrap();
+    runtime.host_mut().release(patched).unwrap();
+    runtime.host_mut().release(patched).unwrap();
+
+    // 3. BC7 compressed Texture2DArray in-place layer patch (8 layers of 8x8).
+    let bc_schema = Schema::encoded(vec![Scalar::Float; 4], vec![Encoding::Unorm8; 4]).unwrap();
+    let make_bc7_layer = |r: u8, g: u8, b: u8| -> FieldData {
+        let mut pixels = vec![0u8; 8 * 8 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[r, g, b, 255]);
+        }
+        let blocks =
+            CompressedBlocks::encode_unorm8(BlockFormat::Bc7RgbaUnorm, Domain::Grid(8, 8), &pixels)
+                .unwrap();
+        FieldData::from_blocks(Domain::Grid(8, 8), blocks).unwrap()
+    };
+    let mut layer_handles = Vec::new();
+    for l in 0..8u8 {
+        let h = runtime
+            .host_mut()
+            .adopt(make_bc7_layer(20 + l * 25, 40, 200))
+            .unwrap();
+        let _ = runtime.upload(h).unwrap();
+        let _ = runtime.host_mut().let_go_of_copy(h);
+        layer_handles.push(h);
+    }
+    let init_parts: Vec<(Handle, std::ops::Range<usize>)> =
+        layer_handles.iter().map(|&h| (h, 0..64)).collect();
+    let arr = runtime
+        .join_domain(&init_parts, &bc_schema, Domain::Volume(8, 8, 8))
+        .unwrap();
+    for h in layer_handles {
+        runtime.host_mut().release(h).unwrap();
+    }
+
+    // Patch layer 3 in place (`consumable = Some(arr)`).
+    let dirty = runtime
+        .host_mut()
+        .adopt(make_bc7_layer(10, 240, 30))
+        .unwrap();
+    let _ = runtime.upload(dirty).unwrap();
+    let _ = runtime.host_mut().let_go_of_copy(dirty);
+    let mut arr_parts = Vec::new();
+    for l in 0..8usize {
+        if l == 3 {
+            arr_parts.push((dirty, 0..64));
+        } else {
+            arr_parts.push((arr, l * 64..(l + 1) * 64));
+        }
+    }
+    let arr_patched = runtime
+        .join_domain_consumable(&arr_parts, &bc_schema, Domain::Volume(8, 8, 8), Some(arr))
+        .unwrap();
+    runtime.host_mut().release(arr).unwrap();
+    runtime.host_mut().release(dirty).unwrap();
+    runtime.materialize(arr_patched).unwrap();
+    let unpacked_words = runtime.host().data(arr_patched).unwrap().storage().to_vec();
+    assert_eq!(unpacked_words.len(), 8 * 8 * 8);
+    // Layer 3 should now decode to ~(10, 240, 30, 255), while layer 2 stays ~(70, 40, 200, 255).
+    let l3_px = unpacked_words[3 * 64].to_le_bytes();
+    let l2_px = unpacked_words[2 * 64].to_le_bytes();
+    assert!(
+        l3_px[1] > 220 && l3_px[0] < 30,
+        "layer 3 patched pixel = {l3_px:?}"
+    );
+    assert!(
+        l2_px[2] > 180 && l2_px[1] < 60,
+        "layer 2 unchanged pixel = {l2_px:?}"
+    );
+    runtime.host_mut().release(arr_patched).unwrap();
+}
+
+#[test]
+fn rasterizer_parallel_two_level_scan_and_dead_pool_slots_match_reference() {
+    use entelechy_abi::FieldData;
+    use entelechy_kernel::Runtime;
+    use entelechy_rules::raster::{SURFACE_WORDS, rasterize_words, triangle_schema, vertex_schema};
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let mut runtime = Runtime::with_backend(64 << 20, Box::new(gpu));
+    let (width, height) = (64u32, 64u32);
+
+    // 9 vertices forming 3 distinct visible triangles (2 macro + 1 tiny micro-triangle).
+    let vertices: Vec<f32> = vec![
+        // Tri A (macro, z = 0.50)
+        -0.8, -0.8, 0.50, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.8, -0.8, 0.50, 1.0, 0.0, 0.0, 1.0, 1.0,
+        0.0, 0.0, 0.8, 0.50, 1.0, 0.0, 0.0, 1.0, 0.5, 1.0,
+        // Tri B (overlapping closer macro, z = 0.30; slightly offset from exact .5 pixel edges)
+        -0.413, -0.413, 0.30, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.517, -0.413, 0.30, 1.0, 0.0, 1.0, 0.0,
+        1.0, 0.0, 0.013, 0.517, 0.30, 1.0, 0.0, 1.0, 0.0, 0.5, 1.0,
+        // Tri C (tiny 2x2 pixel micro-triangle near top-left, z = 0.20)
+        -0.90, 0.90, 0.20, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.82, 0.90, 0.20, 1.0, 1.0, 0.0, 0.0, 1.0,
+        0.0, -0.86, 0.82, 0.20, 1.0, 1.0, 0.0, 0.0, 0.5, 1.0,
+    ];
+    // 300,000-slot triangle pool (`block_count = 1,172 > PARALLEL_SCAN_BLOCKS = 1,024`)
+    // dominated by degenerate `(-1, -1, -1)` dead pool slots + empty blocks, with
+    // live triangles placed across early, middle, and late chunks!
+    let tri_count = 300_000usize;
+    let mut triangles = vec![-1i32; tri_count * 3];
+    for &(slot, base_v) in &[(5usize, 0i32), (140_000, 3), (299_950, 6)] {
+        triangles[slot * 3] = base_v;
+        triangles[slot * 3 + 1] = base_v + 1;
+        triangles[slot * 3 + 2] = base_v + 2;
+    }
+
+    let v_words: Vec<u32> = vertices.iter().map(|f| f.to_bits()).collect();
+    let t_words: Vec<u32> = triangles.iter().map(|&i| i as u32).collect();
+    let vh = runtime
+        .host_mut()
+        .adopt(FieldData::from_storage(vertex_schema(), Domain::Rows(9), v_words.clone()).unwrap())
+        .unwrap();
+    let th = runtime
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(
+                triangle_schema(),
+                Domain::Rows(tri_count as u32),
+                t_words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let raster = runtime
+        .kernel(&"native.rasterize@1".parse().unwrap())
+        .expect("native.rasterize@1 published");
+    let inv = Invocation {
+        inputs: vec![vh, th],
+        params: vec![],
+        domain: Domain::Grid(width, height),
+        context: Context::default(),
+    };
+    let out = runtime.execute(&raster, &inv).unwrap()[0];
+    runtime.materialize(out).unwrap();
+    let got = runtime.host().data(out).unwrap().storage().to_vec();
+    let reference = rasterize_words(&v_words, &t_words, width, height);
+    assert_eq!(got.len(), (width * height) as usize * SURFACE_WORDS);
+
+    // Check all pixels match the reference depth & triangle row (slot 5, 140_000, or 299_950).
+    let mut hit_a = 0usize;
+    let mut hit_b = 0usize;
+    let mut hit_c = 0usize;
+    for px in 0..(width * height) as usize {
+        let g = &got[px * SURFACE_WORDS..(px + 1) * SURFACE_WORDS];
+        let r = &reference[px * SURFACE_WORDS..(px + 1) * SURFACE_WORDS];
+        let g_row = g[6] as i32;
+        let r_row = r[6] as i32;
+        assert_eq!(
+            g_row, r_row,
+            "pixel {px} triangle row mismatch: gpu={g_row} ref={r_row}"
+        );
+        if g_row == 5 {
+            hit_a += 1;
+        } else if g_row == 140_000 {
+            hit_b += 1;
+        } else if g_row == 299_950 {
+            hit_c += 1;
+        }
+        if g_row >= 0 {
+            let gz = f32::from_bits(g[0]);
+            let rz = f32::from_bits(r[0]);
+            assert!(
+                (gz - rz).abs() < 1e-4,
+                "pixel {px} depth mismatch: gpu={gz} ref={rz}"
+            );
+        }
+    }
+    assert!(
+        hit_a > 50 && hit_b > 50 && hit_c >= 1,
+        "hits: A={hit_a} B={hit_b} C={hit_c}"
+    );
+}
+
+#[test]
+fn indirect_sorted_float_scatter_matches_cpu_with_zero_readback() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    use entelechy_kernel::Runtime;
+
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let source = r#"
+kernel test.indirect_float_sum@1 {
+    requires { field.read; field.write; }
+    input active_count: Rows<Int>;
+    input base: Rows<Float>;
+    output result: Rows<Float>;
+    struct Pair { at: Int; value: Float; }
+    scatter over active_count into base with sum {
+        let i = element();
+        let target = i % 8;
+        let val = float(i + 1) * 0.25;
+        return Pair { at: target, value: val };
+    }
+}
+"#;
+    let module = compile(source).unwrap();
+
+    // GPU execution using `execute_indirect_scatter` with GPU-resident count = 19, max_val = 64.
+    let mut gpu_rt = Runtime::with_backend(16 << 20, Box::new(gpu));
+    let ver = gpu_rt.load(module.clone(), source).unwrap();
+    assert!(
+        gpu_rt.supports_indirect_scatter(&ver, true),
+        "bounded ScatterPlan::Sorted must support zero-readback GPU indirect dispatch"
+    );
+    let base_vals = vec![1.0f32.to_bits(); 8];
+    let gpu_cnt = gpu_rt
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(Schema::new(vec![Scalar::Int]), Domain::Rows(1), vec![19u32])
+                .unwrap(),
+        )
+        .unwrap();
+    let gpu_base = gpu_rt
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(
+                Schema::new(vec![Scalar::Float]),
+                Domain::Rows(8),
+                base_vals.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(gpu_rt.upload(gpu_cnt).unwrap());
+    gpu_rt.host_mut().let_go_of_copy(gpu_cnt).unwrap();
+    assert!(gpu_rt.upload(gpu_base).unwrap());
+    gpu_rt.host_mut().let_go_of_copy(gpu_base).unwrap();
+
+    let inv_gpu = Invocation {
+        inputs: vec![gpu_cnt, gpu_base],
+        params: vec![],
+        domain: Domain::Rows(64),
+        context: Context::default(),
+    };
+    let ic = entelechy_kernel::IndirectCount {
+        slot: 0,
+        index: 0,
+        scale: 1,
+        offset: 0,
+        min_val: 1,
+        max_val: 64,
+    };
+    let out_gpu = gpu_rt
+        .execute_indirect_scatter(&ver, &inv_gpu, ic)
+        .expect("GPU must handle bounded sorted indirect scatter directly")
+        .unwrap()[0];
+    assert_eq!(
+        gpu_rt.take_moved().downloaded,
+        0,
+        "indirect sorted float scatter must incur 0 bytes GPU->CPU download"
+    );
+    gpu_rt.materialize(out_gpu).unwrap();
+    let got: Vec<f32> = gpu_rt
+        .host()
+        .data(out_gpu)
+        .unwrap()
+        .storage()
+        .iter()
+        .map(|&w| f32::from_bits(w))
+        .collect();
+
+    // CPU reference with exact domain = Rows(19).
+    let mut cpu_rt = Runtime::with_backend(16 << 20, Box::new(CpuBackend));
+    let cpu_ver = cpu_rt.load(module, source).unwrap();
+    let cpu_cnt = cpu_rt
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(Schema::new(vec![Scalar::Int]), Domain::Rows(1), vec![19u32])
+                .unwrap(),
+        )
+        .unwrap();
+    let cpu_base = cpu_rt
+        .host_mut()
+        .adopt(
+            FieldData::from_storage(Schema::new(vec![Scalar::Float]), Domain::Rows(8), base_vals)
+                .unwrap(),
+        )
+        .unwrap();
+    let out_cpu = cpu_rt
+        .execute(
+            &cpu_ver,
+            &Invocation {
+                inputs: vec![cpu_cnt, cpu_base],
+                params: vec![],
+                domain: Domain::Rows(19),
+                context: Context::default(),
+            },
+        )
+        .unwrap()[0];
+    let expected: Vec<f32> = cpu_rt
+        .host()
+        .data(out_cpu)
+        .unwrap()
+        .storage()
+        .iter()
+        .map(|&w| f32::from_bits(w))
+        .collect();
+
+    assert_eq!(
+        got, expected,
+        "GPU indirect sorted float scatter must match CPU bit-for-bit"
+    );
+}

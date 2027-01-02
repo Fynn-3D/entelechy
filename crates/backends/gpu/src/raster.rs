@@ -286,9 +286,19 @@ fn is_occ(twice_area: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
 // - Phase 3 / single-pass (`occ_only == 0`): 0 culled, 1 hardware draw,
 //   2 cutout micro-triangle, 3 opaque micro-triangle.
 fn sort(t: u32) -> u32 {
-    let ia = corner(t, 0u);
-    let ib = corner(t, 1u);
-    let ic = corner(t, 2u);
+    let raw0 = bitcast<i32>(triangles[t * 3u]);
+    let raw1 = bitcast<i32>(triangles[t * 3u + 1u]);
+    let raw2 = bitcast<i32>(triangles[t * 3u + 2u]);
+    if raw0 == raw1 || raw1 == raw2 || raw0 == raw2 {
+        return 0u;
+    }
+    let last_v = i32(setup.vertex_count) - 1i;
+    let ia = u32(clamp(raw0, 0i, last_v));
+    let ib = u32(clamp(raw1, 0i, last_v));
+    let ic = u32(clamp(raw2, 0i, last_v));
+    if ia == ib || ib == ic || ia == ic {
+        return 0u;
+    }
     let wa = clip_words_of(ia);
     let wb = clip_words_of(ib);
     let wc = clip_words_of(ic);
@@ -415,6 +425,11 @@ fn place(@builtin(local_invocation_index) local: u32, @builtin(workgroup_id) gro
     if block >= setup.block_count || t >= setup.triangle_count {
         return;
     }
+    if (place_marks[0u] | place_marks[1u] | place_marks[2u] | place_marks[3u]
+        | place_marks[4u] | place_marks[5u] | place_marks[6u] | place_marks[7u]) == 0u
+    {
+        return;
+    }
     let word = place_marks[local / 32u];
     let bit = local % 32u;
     if ((word >> bit) & 1u) == 0u {
@@ -429,6 +444,84 @@ fn place(@builtin(local_invocation_index) local: u32, @builtin(workgroup_id) gro
     indices[at * 3u + 1u] = corner(t, 1u);
     indices[at * 3u + 2u] = corner(t, 2u);
     rows[at] = t;
+}
+
+var<workgroup> chunk_scan: array<u32, 256>;
+
+// 2-level parallel prefix scan over `offsets[0..block_count]` for > 256K-triangle
+// open-world scenes, using `offsets[block_count..block_count + num_chunks]` as
+// the chunk spine with zero extra storage buffer bindings.
+@compute @workgroup_size(256)
+fn sum_blocks(
+    @builtin(local_invocation_index) local: u32,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    let chunk = group.x;
+    let idx = chunk * 256u + local;
+    let val = select(0u, offsets[idx], idx < setup.block_count);
+    chunk_scan[local] = val;
+    workgroupBarrier();
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        var before = 0u;
+        if local >= d {
+            before = chunk_scan[local - d];
+        }
+        workgroupBarrier();
+        chunk_scan[local] += before;
+        workgroupBarrier();
+    }
+    let incl = chunk_scan[local];
+    if idx < setup.block_count {
+        offsets[idx] = incl - val;
+    }
+    if local == 255u {
+        offsets[setup.block_count + chunk] = incl;
+    }
+}
+
+@compute @workgroup_size(256)
+fn sum_chunks(@builtin(local_invocation_index) local: u32) {
+    let base = setup.block_count;
+    let num_chunks = (base + 255u) / 256u;
+    let per = (num_chunks + 255u) / 256u;
+    let first = min(local * per, num_chunks);
+    let last = min(first + per, num_chunks);
+    var own = 0u;
+    for (var i = first; i < last; i++) {
+        own += offsets[base + i];
+    }
+    chunk_scan[local] = own;
+    workgroupBarrier();
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        var before = 0u;
+        if local >= d {
+            before = chunk_scan[local - d];
+        }
+        workgroupBarrier();
+        chunk_scan[local] += before;
+        workgroupBarrier();
+    }
+    var at = chunk_scan[local] - own;
+    for (var i = first; i < last; i++) {
+        let count = offsets[base + i];
+        offsets[base + i] = at;
+        at += count;
+    }
+    if local == 255u {
+        write_indirect_args(chunk_scan[255u]);
+    }
+}
+
+@compute @workgroup_size(256)
+fn add_chunks(
+    @builtin(local_invocation_index) local: u32,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    let chunk = group.x;
+    let idx = chunk * 256u + local;
+    if idx < setup.block_count {
+        offsets[idx] += offsets[setup.block_count + chunk];
+    }
 }
 ";
 
@@ -1197,11 +1290,18 @@ const BLOCK: u32 = 256;
 /// The most workgroups a dispatch takes along one axis.
 const MOST_GROUPS: u32 = 65_535;
 
+/// Above this block count (`> 262,144` triangles), switch from single-workgroup
+/// `sum` to the 2-level multi-workgroup parallel prefix scan across all GPU SMs.
+const PARALLEL_SCAN_BLOCKS: u32 = 1_024;
+
 /// The pipelines, built once per backend.
 pub(crate) struct RasterPipelines {
     keep_layout: wgpu::BindGroupLayout,
     mark: wgpu::ComputePipeline,
     sum: wgpu::ComputePipeline,
+    sum_blocks: wgpu::ComputePipeline,
+    sum_chunks: wgpu::ComputePipeline,
+    add_chunks: wgpu::ComputePipeline,
     place: wgpu::ComputePipeline,
     draw_small_layout: Option<wgpu::BindGroupLayout>,
     draw_small: Option<wgpu::ComputePipeline>,
@@ -1354,6 +1454,24 @@ fn build(
         &keep_pipeline_layout,
         &keep_module,
         "sum",
+    );
+    let sum_blocks = compute(
+        "entelechy rasterize sum_blocks",
+        &keep_pipeline_layout,
+        &keep_module,
+        "sum_blocks",
+    );
+    let sum_chunks = compute(
+        "entelechy rasterize sum_chunks",
+        &keep_pipeline_layout,
+        &keep_module,
+        "sum_chunks",
+    );
+    let add_chunks = compute(
+        "entelechy rasterize add_chunks",
+        &keep_pipeline_layout,
+        &keep_module,
+        "add_chunks",
     );
     let place = compute(
         "entelechy rasterize place",
@@ -1581,6 +1699,9 @@ fn build(
         keep_layout,
         mark,
         sum,
+        sum_blocks,
+        sum_chunks,
+        add_chunks,
         place,
         draw_small_layout,
         draw_small,
@@ -1867,7 +1988,15 @@ pub(crate) fn rasterize(
         u64::from(block_count) * if use_hiz { 16 } else { 8 },
         wgpu::BufferUsages::empty(),
     );
-    let offsets = scratch(u64::from(block_count), wgpu::BufferUsages::empty());
+    let scan_chunks = if block_count > PARALLEL_SCAN_BLOCKS {
+        block_count.div_ceil(256)
+    } else {
+        0
+    };
+    let offsets = scratch(
+        u64::from(block_count) + u64::from(scan_chunks),
+        wgpu::BufferUsages::empty(),
+    );
     let indices = scratch(u64::from(triangle_count) * 3, wgpu::BufferUsages::INDEX);
     let rows = scratch(u64::from(triangle_count), wgpu::BufferUsages::empty());
     let args = scratch(
@@ -2138,8 +2267,17 @@ pub(crate) fn rasterize(
             pass.set_bind_group(0, occ_keep_group.as_ref().expect("occ keep"), &[]);
             pass.set_pipeline(&pipelines.mark);
             pass.dispatch_workgroups(blocks_x, blocks_y, 1);
-            pass.set_pipeline(&pipelines.sum);
-            pass.dispatch_workgroups(1, 1, 1);
+            if scan_chunks > 0 {
+                pass.set_pipeline(&pipelines.sum_blocks);
+                pass.dispatch_workgroups(scan_chunks, 1, 1);
+                pass.set_pipeline(&pipelines.sum_chunks);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(&pipelines.add_chunks);
+                pass.dispatch_workgroups(scan_chunks, 1, 1);
+            } else {
+                pass.set_pipeline(&pipelines.sum);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
             pass.set_pipeline(&pipelines.place);
             pass.dispatch_workgroups(blocks_x, blocks_y, 1);
         }
@@ -2205,8 +2343,17 @@ pub(crate) fn rasterize(
         pass.set_bind_group(0, &keep_group, &[]);
         pass.set_pipeline(&pipelines.mark);
         pass.dispatch_workgroups(blocks_x, blocks_y, 1);
-        pass.set_pipeline(&pipelines.sum);
-        pass.dispatch_workgroups(1, 1, 1);
+        if scan_chunks > 0 {
+            pass.set_pipeline(&pipelines.sum_blocks);
+            pass.dispatch_workgroups(scan_chunks, 1, 1);
+            pass.set_pipeline(&pipelines.sum_chunks);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(&pipelines.add_chunks);
+            pass.dispatch_workgroups(scan_chunks, 1, 1);
+        } else {
+            pass.set_pipeline(&pipelines.sum);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         pass.set_pipeline(&pipelines.place);
         pass.dispatch_workgroups(blocks_x, blocks_y, 1);
         if let (Some(ds_pipe), Some(ds_group)) = (&pipelines.draw_small, &draw_small_group) {

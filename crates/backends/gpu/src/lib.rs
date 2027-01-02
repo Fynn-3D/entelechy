@@ -1288,6 +1288,11 @@ impl Backend for WgpuBackend {
     /// When joining whole layers of hardware block-compressed textures into a
     /// `Volume` (2D texture array), copies compressed blocks GPU-to-GPU via
     /// `copy_texture_to_texture` with zero decompression.
+    ///
+    /// Coalesces adjacent contiguous slices from the same source handle into a
+    /// single copy command, and when an authorized sole-owner handle in `parts`
+    /// already holds the exact target extent with no shifted self-reads,
+    /// patches only the dirty slice(s) in place with zero GPU buffer allocation.
     fn join(
         &self,
         parts: &[(Handle, std::ops::Range<usize>)],
@@ -1305,14 +1310,27 @@ impl Backend for WgpuBackend {
         if !schema.element_bytes().is_multiple_of(4) {
             return Ok(None);
         }
-        let element = schema.element_bytes() as u64;
-        let mut pieces = Vec::with_capacity(parts.len());
+        // Coalesce adjacent contiguous ranges from the same handle to cut GPU
+        // copy command overhead on multi-chunk open-world slabs.
+        let mut coalesced: Vec<(Handle, std::ops::Range<usize>)> = Vec::with_capacity(parts.len());
         for (part, range) in parts {
-            let from = range.start as u64 * element;
-            let bytes = range.len() as u64 * element;
-            pieces.push((self.bind_input(scope, *part)?, from, bytes));
+            if range.is_empty() {
+                continue;
+            }
+            if let Some((prev_h, prev_r)) = coalesced.last_mut()
+                && *prev_h == *part
+                && prev_r.end == range.start
+            {
+                prev_r.end = range.end;
+            } else {
+                coalesced.push((*part, range.clone()));
+            }
         }
-        let total: u64 = pieces.iter().map(|(_, _, bytes)| bytes).sum();
+        let element = schema.element_bytes() as u64;
+        let total: u64 = coalesced
+            .iter()
+            .map(|(_, range)| range.len() as u64 * element)
+            .sum();
         if total != schema.storage_words(domain.count()) as u64 * 4 {
             return Err(ExecutionError::Device(format!(
                 "the parts joined hold {total} bytes, where {} over {domain} takes {}",
@@ -1324,34 +1342,113 @@ impl Backend for WgpuBackend {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        let buffer = self
-            .spare
-            .take(&self.device, total.max(4).div_ceil(16) * 16, usage);
-        let batched = self.batch.can_batch(self.measured(), &self.frames);
-        if !batched {
-            self.batch.flush()?;
-        }
-        let mut encoder = if batched {
-            self.batch.take_or_open()
-        } else {
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("joined"),
-                })
+
+        // Check for a sole-owner in-place patch candidate: a handle in `parts`
+        // whose resident GPU buffer already has the target size and where every
+        // reference to it sits at its own destination offset (no shifted alias).
+        // Defer `scope.consume_resident` until every dirty source buffer is
+        // bound cleanly so errors never leave `base_h` half-moved.
+        let in_place_candidate = {
+            let mut candidate: Option<(Handle, wgpu::Buffer)> = None;
+            let mut dst_elem = 0usize;
+            for (part, range) in &coalesced {
+                if range.start == dst_elem
+                    && scope.size(*part).ok() == Some(domain)
+                    && candidate.is_none()
+                    && let Ok(Some(dev)) = scope.resident(*part)
+                    && let Some(image) = self.resident_image(dev)
+                    && image.compressed.is_none()
+                    && image.holds.is_none()
+                    && !image.moved.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some(buf) = image.buffer.as_ref()
+                    && buf.usage().contains(usage)
+                    && buf.size() >= total
+                {
+                    candidate = Some((*part, buf.clone()));
+                }
+                dst_elem += range.len();
+            }
+            candidate.filter(|(base_h, _)| {
+                let mut offset = 0usize;
+                for (part, range) in &coalesced {
+                    if *part == *base_h && range.start != offset {
+                        return false;
+                    }
+                    offset += range.len();
+                }
+                true
+            })
         };
-        let mut at = 0;
-        for (piece, from, bytes) in &pieces {
-            if *bytes > 0 {
-                encoder.copy_buffer_to_buffer(piece, *from, &buffer, at, *bytes);
+
+        let mut bound_parts: Vec<(Handle, wgpu::Buffer, u64, u64, u64)> =
+            Vec::with_capacity(coalesced.len());
+        let mut at = 0u64;
+        for (part, range) in &coalesced {
+            let bytes = range.len() as u64 * element;
+            if bytes > 0 {
+                let from = range.start as u64 * element;
+                let buf = match &in_place_candidate {
+                    Some((base_h, base_buf)) if *part == *base_h => base_buf.clone(),
+                    _ => self.bind_input(scope, *part)?,
+                };
+                bound_parts.push((*part, buf, from, at, bytes));
             }
             at += bytes;
         }
-        if batched {
-            self.frames.note_batched_run();
-            self.batch
-                .finish_node(encoder, 0, Vec::new(), Vec::new(), None)?;
-        } else {
-            self.submit(encoder.finish());
+        let in_place_base = in_place_candidate.and_then(|(base_h, buf)| {
+            if !scope.consume_resident(base_h) {
+                return None;
+            }
+            if let Some(image) = scope
+                .resident(base_h)
+                .ok()
+                .flatten()
+                .and_then(|dev| self.resident_image(dev))
+            {
+                image
+                    .moved
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Some((base_h, buf))
+        });
+        let pieces: Vec<(wgpu::Buffer, u64, u64, u64)> = bound_parts
+            .into_iter()
+            .filter(|(part, ..)| {
+                in_place_base
+                    .as_ref()
+                    .is_none_or(|(base_h, _)| *part != *base_h)
+            })
+            .map(|(_, buf, from, dst_at, bytes)| (buf, from, dst_at, bytes))
+            .collect();
+        let buffer = match in_place_base {
+            Some((_, buf)) => buf,
+            None => self
+                .spare
+                .take(&self.device, total.max(4).div_ceil(16) * 16, usage),
+        };
+        if !pieces.is_empty() {
+            let batched = self.batch.can_batch(self.measured(), &self.frames);
+            if !batched {
+                self.batch.flush()?;
+            }
+            let mut encoder = if batched {
+                self.batch.take_or_open()
+            } else {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("joined"),
+                    })
+            };
+            for (piece, from, dst_at, bytes) in &pieces {
+                encoder.copy_buffer_to_buffer(piece, *from, &buffer, *dst_at, *bytes);
+            }
+            if batched {
+                self.frames.note_batched_run();
+                self.batch
+                    .finish_node(encoder, 0, Vec::new(), Vec::new(), None)?;
+            } else {
+                self.submit(encoder.finish());
+            }
         }
         let device = Box::new(DeviceImage::new(
             self.device_id,

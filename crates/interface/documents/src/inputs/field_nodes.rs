@@ -370,10 +370,12 @@ fn made_in(
         let (w, h) = target_dims.expect("non-empty volume parts set target_dims");
         let layers = u32::try_from(start).unwrap_or(u32::MAX);
         runtime
-            .join_domain(&parts, &schema, Domain::Volume(w, h, layers))
+            .join_domain_consumable(&parts, &schema, Domain::Volume(w, h, layers), node.joined)
             .map_err(|e| e.to_string())
     } else {
-        runtime.join(&parts, &schema).map_err(|e| e.to_string())
+        runtime
+            .join_consumable(&parts, &schema, node.joined)
+            .map_err(|e| e.to_string())
     };
     if let Ok(result) = result {
         for (path, start, count) in placed {

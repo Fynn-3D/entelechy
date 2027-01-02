@@ -1006,6 +1006,7 @@ impl WgpuBackend {
             mip_count,
             bytes: total_bc_bytes,
             pool: self.mirrors.clone(),
+            moved: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

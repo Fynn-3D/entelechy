@@ -315,7 +315,6 @@ impl WgpuBackend {
         bounded: bool,
     ) -> bool {
         matches!(module.manifest.mode, entelechy_ir::Mode::Scatter { .. })
-            && wgsl::scatter_plan(module) != wgsl::ScatterPlan::Sorted
             && (!wgsl::emitted_pairs(module).is_empty() || bounded)
     }
 

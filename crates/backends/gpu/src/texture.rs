@@ -117,11 +117,14 @@ pub(crate) struct CompressedTexture {
     pub(crate) mip_count: u32,
     pub(crate) bytes: u64,
     pub(crate) pool: SpareMirrors,
+    pub(crate) moved: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for CompressedTexture {
     fn drop(&mut self) {
-        self.pool.retire(self.texture.clone());
+        if !self.moved.load(std::sync::atomic::Ordering::Acquire) {
+            self.pool.retire(self.texture.clone());
+        }
     }
 }
 
@@ -1120,6 +1123,7 @@ impl WgpuBackend {
             mip_count,
             bytes: total_bytes,
             pool: self.mirrors.clone(),
+            moved: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1206,102 +1210,200 @@ impl WgpuBackend {
         };
         let total_bytes = total_bytes_usize as u64;
 
-        let mut copies: Vec<(wgpu::Texture, u32, u32)> = Vec::with_capacity(parts.len());
+        // Coalesce adjacent whole-layer slices from the same handle so large
+        // BC7 Texture2DArray joins emit 1 copy per contiguous run per mip.
+        let mut coalesced: Vec<(entelechy_abi::Handle, u32, u32)> = Vec::with_capacity(parts.len());
         for (handle, range) in parts {
-            let _ = self.upload_compressed(scope, *handle)?;
-            let texture = scope
-                .resident(*handle)?
-                .and_then(|dev| self.resident_image(dev))
-                .and_then(|img| img.compressed.as_ref())
-                .map(|ct| ct.texture.clone())
-                .ok_or_else(|| {
-                    ExecutionError::Device(
-                        "compressed layer failed to become resident on this GPU device".to_owned(),
-                    )
-                })?;
             let src_layer = (range.start / layer_elems) as u32;
             let layer_count = (range.len() / layer_elems) as u32;
-            copies.push((texture, src_layer, layer_count));
-        }
-
-        let wgpu_format = wgpu_block_format(format);
-        let dst = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("entelechy compressed array"),
-            size: wgpu::Extent3d {
-                width: tex_w,
-                height: tex_h,
-                depth_or_array_layers: total_layers,
-            },
-            mip_level_count: common_mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-
-        let batched = self.batch.can_batch(self.measured(), &self.frames);
-        if !batched {
-            self.batch.flush()?;
-        }
-        let mut encoder = if batched {
-            self.batch.take_or_open()
-        } else {
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("entelechy compressed join"),
-                })
-        };
-        for mip in 0..common_mips {
-            let md = entelechy_abi::block::mip_domain(domain, mip);
-            let mw = md.width().div_ceil(4) * 4;
-            let mh = md.height().div_ceil(4) * 4;
-            let mut dst_layer = 0u32;
-            for (src_tex, src_layer, layer_count) in &copies {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: src_tex,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: *src_layer,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &dst,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: dst_layer,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: mw,
-                        height: mh,
-                        depth_or_array_layers: *layer_count,
-                    },
-                );
-                dst_layer += *layer_count;
+            if layer_count == 0 {
+                continue;
+            }
+            if let Some((prev_h, prev_src, prev_cnt)) = coalesced.last_mut()
+                && *prev_h == *handle
+                && *prev_src + *prev_cnt == src_layer
+            {
+                *prev_cnt += layer_count;
+            } else {
+                coalesced.push((*handle, src_layer, layer_count));
             }
         }
-        if batched {
-            self.frames.note_batched_run();
-            self.batch
-                .finish_node(encoder, 0, Vec::new(), Vec::new(), None)?;
-        } else {
-            self.submit(encoder.finish());
+
+        // Check for a sole-owner in-place Texture2DArray patch candidate:
+        // defer `scope.consume_resident` until every dirty source layer is
+        // uploaded cleanly so errors never leave `base_h` half-moved.
+        let in_place_candidate = {
+            let mut candidate: Option<(entelechy_abi::Handle, wgpu::Texture, wgpu::TextureView)> =
+                None;
+            let mut dst_layer = 0u32;
+            for &(handle, src_layer, layer_count) in &coalesced {
+                if src_layer == dst_layer
+                    && candidate.is_none()
+                    && let Ok(Some(dev)) = scope.resident(handle)
+                    && let Some(image) = self.resident_image(dev)
+                    && !image.moved.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some(ct) = image.compressed.as_ref()
+                    && !ct.moved.load(std::sync::atomic::Ordering::Acquire)
+                    && ct.view_dim == wgpu::TextureViewDimension::D2Array
+                    && ct.domain == domain
+                    && ct.format == format
+                    && ct.mip_count == common_mips
+                {
+                    candidate = Some((handle, ct.texture.clone(), ct.view.clone()));
+                }
+                dst_layer += layer_count;
+            }
+            candidate.filter(|(base_h, _, _)| {
+                let mut offset = 0u32;
+                for &(handle, src_layer, layer_count) in &coalesced {
+                    if handle == *base_h && src_layer != offset {
+                        return false;
+                    }
+                    offset += layer_count;
+                }
+                true
+            })
+        };
+
+        let mut uploaded_runs: Vec<(entelechy_abi::Handle, wgpu::Texture, u32, u32, u32)> =
+            Vec::with_capacity(coalesced.len());
+        let mut dst_layer_acc = 0u32;
+        for &(handle, src_layer, layer_count) in &coalesced {
+            let texture = match &in_place_candidate {
+                Some((base_h, base_tex, _)) if handle == *base_h => base_tex.clone(),
+                _ => {
+                    let _ = self.upload_compressed(scope, handle)?;
+                    scope
+                        .resident(handle)?
+                        .and_then(|dev| self.resident_image(dev))
+                        .and_then(|img| img.compressed.as_ref())
+                        .map(|ct| ct.texture.clone())
+                        .ok_or_else(|| {
+                            ExecutionError::Device(
+                                "compressed layer failed to become resident on this GPU device"
+                                    .to_owned(),
+                            )
+                        })?
+                }
+            };
+            uploaded_runs.push((handle, texture, src_layer, dst_layer_acc, layer_count));
+            dst_layer_acc += layer_count;
+        }
+        let in_place_base = in_place_candidate.and_then(|(base_h, tex, view)| {
+            if !scope.consume_resident(base_h) {
+                return None;
+            }
+            if let Some(image) = scope
+                .resident(base_h)
+                .ok()
+                .flatten()
+                .and_then(|dev| self.resident_image(dev))
+            {
+                image
+                    .moved
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(ct) = image.compressed.as_ref() {
+                    ct.moved.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            Some((base_h, tex, view))
+        });
+        let copies: Vec<(wgpu::Texture, u32, u32, u32)> = uploaded_runs
+            .into_iter()
+            .filter(|(handle, ..)| {
+                in_place_base
+                    .as_ref()
+                    .is_none_or(|(base_h, _, _)| *handle != *base_h)
+            })
+            .map(|(_, tex, src_layer, dst_layer, layer_count)| {
+                (tex, src_layer, dst_layer, layer_count)
+            })
+            .collect();
+
+        let wgpu_format = wgpu_block_format(format);
+        let (dst, view) = match in_place_base {
+            Some((_, tex, view)) => (tex, view),
+            None => {
+                let dst = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("entelechy compressed array"),
+                    size: wgpu::Extent3d {
+                        width: tex_w,
+                        height: tex_h,
+                        depth_or_array_layers: total_layers,
+                    },
+                    mip_level_count: common_mips,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu_format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = dst.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                (dst, view)
+            }
+        };
+
+        if !copies.is_empty() {
+            let batched = self.batch.can_batch(self.measured(), &self.frames);
+            if !batched {
+                self.batch.flush()?;
+            }
+            let mut encoder = if batched {
+                self.batch.take_or_open()
+            } else {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("entelechy compressed join"),
+                    })
+            };
+            for mip in 0..common_mips {
+                let md = entelechy_abi::block::mip_domain(domain, mip);
+                let mw = md.width().div_ceil(4) * 4;
+                let mh = md.height().div_ceil(4) * 4;
+                for (src_tex, src_layer, dst_layer, layer_count) in &copies {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src_tex,
+                            mip_level: mip,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: *src_layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dst,
+                            mip_level: mip,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: *dst_layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: mw,
+                            height: mh,
+                            depth_or_array_layers: *layer_count,
+                        },
+                    );
+                }
+            }
+            if batched {
+                self.frames.note_batched_run();
+                self.batch
+                    .finish_node(encoder, 0, Vec::new(), Vec::new(), None)?;
+            } else {
+                self.submit(encoder.finish());
+            }
         }
 
-        let view = dst.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
         let ct = CompressedTexture {
             texture: dst,
             view,
@@ -1311,6 +1413,7 @@ impl WgpuBackend {
             mip_count: common_mips,
             bytes: total_bytes,
             pool: self.mirrors.clone(),
+            moved: std::sync::atomic::AtomicBool::new(false),
         };
         let handle = scope.adopt_resident_bytes(
             schema.clone(),

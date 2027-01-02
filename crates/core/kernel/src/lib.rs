@@ -455,10 +455,21 @@ impl Runtime {
         parts: &[(Handle, std::ops::Range<usize>)],
         schema: &Schema,
     ) -> Result<Handle, ExecutionError> {
+        self.join_consumable(parts, schema, None)
+    }
+
+    /// Like [`Runtime::join`], authorizing `consumable` for zero-allocation
+    /// in-place GPU slab patching when uniquely owned and unaliased.
+    pub fn join_consumable(
+        &mut self,
+        parts: &[(Handle, std::ops::Range<usize>)],
+        schema: &Schema,
+        consumable: Option<Handle>,
+    ) -> Result<Handle, ExecutionError> {
         let count: usize = parts.iter().map(|(_, range)| range.len()).sum();
         // More rows than a `Rows` counts are more than any budget holds.
         let domain = Domain::Rows(u32::try_from(count).unwrap_or(u32::MAX));
-        self.join_domain(parts, schema, domain)
+        self.join_domain_consumable(parts, schema, domain, consumable)
     }
 
     /// Like [`Runtime::join`], joining `parts` into a Field over an explicit
@@ -473,6 +484,20 @@ impl Runtime {
         parts: &[(Handle, std::ops::Range<usize>)],
         schema: &Schema,
         domain: Domain,
+    ) -> Result<Handle, ExecutionError> {
+        self.join_domain_consumable(parts, schema, domain, None)
+    }
+
+    /// Like [`Runtime::join_domain`], authorizing `consumable` (when uniquely
+    /// owned and purely device-resident) for zero-allocation in-place GPU
+    /// buffer or `Texture2DArray` layer patching so streaming single chunks
+    /// copies only the dirty slices instead of the entire slab.
+    pub fn join_domain_consumable(
+        &mut self,
+        parts: &[(Handle, std::ops::Range<usize>)],
+        schema: &Schema,
+        domain: Domain,
+        consumable: Option<Handle>,
     ) -> Result<Handle, ExecutionError> {
         let abi = |e: HostError| ExecutionError::Abi(e.into());
         let mut count = 0usize;
@@ -510,7 +535,7 @@ impl Runtime {
                 parts,
                 schema,
                 domain,
-                &mut Scope::new(&mut self.host, granted),
+                &mut Scope::with_consumable(&mut self.host, granted, consumable),
             );
             self.telemetry.carried(backend.as_ref(), before);
             if let Some(handle) = joined? {
