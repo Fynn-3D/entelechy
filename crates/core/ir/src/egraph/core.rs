@@ -913,12 +913,20 @@ fn eval_intrinsic_const(intr: Intrinsic, args: &[ConstVal]) -> Option<ConstVal> 
             let v = f32::from_bits(*b);
             (v >= 0.0).then(|| finite_f32(v.sqrt())).flatten()
         }
-        (Intrinsic::Sin, [ConstVal::Float(b)]) => finite_f32(f32::from_bits(*b).sin()),
-        (Intrinsic::Cos, [ConstVal::Float(b)]) => finite_f32(f32::from_bits(*b).cos()),
-        (Intrinsic::Exp, [ConstVal::Float(b)]) => finite_f32(f32::from_bits(*b).exp()),
+        (Intrinsic::Sin, [ConstVal::Float(b)]) => {
+            finite_f32(crate::math::sin_f32(f32::from_bits(*b)))
+        }
+        (Intrinsic::Cos, [ConstVal::Float(b)]) => {
+            finite_f32(crate::math::cos_f32(f32::from_bits(*b)))
+        }
+        (Intrinsic::Exp, [ConstVal::Float(b)]) => {
+            finite_f32(crate::math::exp_f32(f32::from_bits(*b)))
+        }
         (Intrinsic::Log, [ConstVal::Float(b)]) => {
             let v = f32::from_bits(*b);
-            (v > 0.0).then(|| finite_f32(v.ln())).flatten()
+            (v > 0.0)
+                .then(|| finite_f32(crate::math::log_f32(v)))
+                .flatten()
         }
         (Intrinsic::Min, [ConstVal::Float(a), ConstVal::Float(b)]) => {
             let x = f32::from_bits(*a);

@@ -170,7 +170,10 @@ fn encode_module(module: &Validated, allow_simd: bool) -> Result<Encoded, String
     functions.push((ty, body));
     let mut has_simd = false;
     if allow_simd
-        && module.manifest.mode == Mode::Map
+        && matches!(
+            module.manifest.mode,
+            Mode::Map | Mode::Reduce | Mode::Prefix { .. } | Mode::Scatter { .. }
+        )
         && let Some((simd_funcs, simd_entry_idx)) = simd::try_compile(
             module,
             &safety,

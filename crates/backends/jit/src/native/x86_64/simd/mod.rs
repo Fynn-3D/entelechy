@@ -241,6 +241,21 @@ fn compile_simd_with_mode(
             Ok(m) => m,
             Err((loss, why)) => return (None, NativeSimdOutcome::declined(avx2, loss, why)),
         };
+    if module
+        .entry
+        .results
+        .iter()
+        .any(|r| holds_wide(module, entry_meta.types[r.0 as usize]))
+    {
+        return (
+            None,
+            NativeSimdOutcome::declined(
+                avx2,
+                "simd_wide_result",
+                "64-bit entry result uses scalar path",
+            ),
+        );
+    }
     any_trap |= entry_meta.has_trap || (module.counts_work() && !called_fns.is_empty());
 
     let entry_row_inv = collect_row_invariant(

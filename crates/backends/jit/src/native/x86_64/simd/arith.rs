@@ -5,7 +5,7 @@ use entelechy_ir::{BinaryOp, Intrinsic, ValueId};
 
 use super::{Sfx, VLoc};
 use crate::native::analysis::{SignedDivMagic, signed_div_magic};
-use crate::native::simd_common::{scalar_unary_addr, unary4_addr};
+use crate::native::simd_common::{scalar_unary_addr, unary4_addr, unary8_addr};
 use crate::native::x86_64::asm::{Cc, Reg, Xmm, cmp_ps, round_mode};
 
 impl Sfx<'_> {
@@ -1054,7 +1054,8 @@ impl Sfx<'_> {
                     }
                     return;
                 }
-                let addr = unary4_addr(intrinsic);
+                let addr8 = self.avx2.then(|| unary8_addr(intrinsic)).flatten();
+                let addr4 = unary4_addr(intrinsic);
                 let a0 = if self.target.win64 {
                     Reg::RCX
                 } else {
@@ -1065,10 +1066,14 @@ impl Sfx<'_> {
                     self.v_store_m(Reg::RSP, self.math_a_off, va);
                     self.save_ext_xmms(id.0);
                     self.asm.lea(a0, Reg::RSP, self.math_a_off);
-                    self.asm.call_abs(addr, Reg::R11);
-                    if self.avx2 {
-                        self.asm.lea(a0, Reg::RSP, self.math_a_off + 16);
-                        self.asm.call_abs(addr, Reg::R11);
+                    if let Some(a8) = addr8 {
+                        self.asm.call_abs(a8, Reg::R11);
+                    } else {
+                        self.asm.call_abs(addr4, Reg::R11);
+                        if self.avx2 {
+                            self.asm.lea(a0, Reg::RSP, self.math_a_off + 16);
+                            self.asm.call_abs(addr4, Reg::R11);
+                        }
                     }
                     self.restore_ext_xmms(id.0);
                     let vd = Self::dst_v(d, Xmm::XMM14);

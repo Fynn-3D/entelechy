@@ -419,8 +419,12 @@ pub(crate) fn compile_module_raw(module: &Validated, aot: bool) -> Result<RawNat
         return Err(reason);
     }
 
-    // 6. Optional 4-wide NEON SIMD entry for eligible `Mode::Map` kernels.
-    let (entry_simd_off, simd_outcome) = if module.manifest.mode == Mode::Map {
+    // 6. Optional 4-wide NEON SIMD entry for eligible data-parallel modes
+    //    (`Map`, `Reduce`, `Prefix`, and non-`emit` `Scatter`).
+    let (entry_simd_off, simd_outcome) = if matches!(
+        module.manifest.mode,
+        Mode::Map | Mode::Reduce | Mode::Prefix { .. } | Mode::Scatter { .. }
+    ) {
         simd::compile_simd_into(&mut asm, module, &safety)
     } else {
         (None, simd::NativeSimdOutcome::not_map())

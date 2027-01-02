@@ -222,7 +222,10 @@ pub(crate) fn try_compile(
     helpers: &HashMap<&'static str, u32>,
     first_func_idx: u32,
 ) -> Option<(Vec<(u32, Body)>, u32)> {
-    if module.manifest.mode != Mode::Map {
+    if !matches!(
+        module.manifest.mode,
+        Mode::Map | Mode::Reduce | Mode::Prefix { .. } | Mode::Scatter { .. }
+    ) {
         return None;
     }
     for port in module
@@ -266,6 +269,14 @@ pub(crate) fn try_compile(
     }
 
     let mut entry_meta = analyze_function(module, &module.entry, &safety.entry, &pure_fns, true)?;
+    if module
+        .entry
+        .results
+        .iter()
+        .any(|r| holds_wide(module, entry_meta.types[r.0 as usize]))
+    {
+        return None;
+    }
     any_trap |= entry_meta.has_trap;
 
     // Row-invariant LICM analysis for entry point.

@@ -497,6 +497,7 @@ impl Backend for AotBackend {
                         })?;
                         run_reduce(
                             entry.entry,
+                            entry.entry_simd,
                             merge,
                             module,
                             mipmapped_inputs,
@@ -506,6 +507,7 @@ impl Backend for AotBackend {
                     }
                     Mode::Prefix { combine } => run_prefix(
                         entry.entry,
+                        entry.entry_simd,
                         module,
                         mipmapped_inputs,
                         invocation,
@@ -514,6 +516,7 @@ impl Backend for AotBackend {
                     ),
                     Mode::Scatter { base, combine } => run_scatter(
                         entry.entry,
+                        entry.entry_simd,
                         module,
                         mipmapped_inputs,
                         invocation,

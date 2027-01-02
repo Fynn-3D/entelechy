@@ -655,23 +655,30 @@ impl<'p, 's> Machine<'p, 's> {
                     .to_bits();
                 }
                 Op::FSin1 { dst, src } => {
-                    frame[dst as usize] = f(frame[src as usize]).sin().to_bits();
+                    frame[dst as usize] =
+                        entelechy_ir::math::sin_f32(f(frame[src as usize])).to_bits();
                 }
                 Op::FCos1 { dst, src } => {
-                    frame[dst as usize] = f(frame[src as usize]).cos().to_bits();
+                    frame[dst as usize] =
+                        entelechy_ir::math::cos_f32(f(frame[src as usize])).to_bits();
                 }
                 Op::FExp1 { dst, src } => {
-                    frame[dst as usize] = f(frame[src as usize]).exp().to_bits();
+                    frame[dst as usize] =
+                        entelechy_ir::math::exp_f32(f(frame[src as usize])).to_bits();
                 }
                 Op::FLog1 { dst, src } => {
-                    frame[dst as usize] = f(frame[src as usize]).ln().to_bits();
+                    frame[dst as usize] =
+                        entelechy_ir::math::log_f32(f(frame[src as usize])).to_bits();
                 }
                 Op::FPow1 { dst, a, b } => {
-                    frame[dst as usize] = f(frame[a as usize]).powf(f(frame[b as usize])).to_bits();
+                    frame[dst as usize] =
+                        entelechy_ir::math::pow_f32(f(frame[a as usize]), f(frame[b as usize]))
+                            .to_bits();
                 }
                 Op::FAtan2 { dst, y, x } => {
                     frame[dst as usize] =
-                        f(frame[y as usize]).atan2(f(frame[x as usize])).to_bits();
+                        entelechy_ir::math::atan2_f32(f(frame[y as usize]), f(frame[x as usize]))
+                            .to_bits();
                 }
 
                 // --- Unrolled Vec2 / Vec3 / Vec4 float ops ---

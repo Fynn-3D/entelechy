@@ -31,6 +31,7 @@ pub mod native;
 mod pool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 mod tier2;
+mod vmath;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -606,6 +607,7 @@ impl Backend for JitBackend {
                 let merge = compiled.merge.expect("a reduction compiles its merge");
                 run_reduce(
                     compiled.entry,
+                    compiled.entry_simd,
                     merge,
                     #[cfg(target_arch = "wasm32")]
                     compiled.scratch_bytes,
@@ -617,6 +619,7 @@ impl Backend for JitBackend {
             }
             Mode::Prefix { combine } => run_prefix(
                 compiled.entry,
+                compiled.entry_simd,
                 #[cfg(target_arch = "wasm32")]
                 compiled.scratch_bytes,
                 module,
@@ -627,6 +630,7 @@ impl Backend for JitBackend {
             ),
             Mode::Scatter { base, combine } => run_scatter(
                 compiled.entry,
+                compiled.entry_simd,
                 #[cfg(target_arch = "wasm32")]
                 compiled.scratch_bytes,
                 module,

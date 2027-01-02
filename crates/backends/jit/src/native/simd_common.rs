@@ -700,6 +700,21 @@ pub(crate) fn unary4_addr(intrinsic: Intrinsic) -> usize {
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_arch = "x86_64", feature = "aot-compile")
+))]
+pub(crate) fn unary8_addr(intrinsic: Intrinsic) -> Option<usize> {
+    match intrinsic {
+        Intrinsic::Sin => Some(crate::entelechy_jit_sin8f as *const () as usize),
+        Intrinsic::Cos => Some(crate::entelechy_jit_cos8f as *const () as usize),
+        Intrinsic::Exp => Some(crate::entelechy_jit_exp8f as *const () as usize),
+        Intrinsic::Exp2 => Some(crate::entelechy_jit_exp2_8f as *const () as usize),
+        Intrinsic::Log => Some(crate::entelechy_jit_log8f as *const () as usize),
+        _ => None,
+    }
+}
+
 pub(crate) fn scalar_unary_addr(intrinsic: Intrinsic) -> usize {
     match intrinsic {
         Intrinsic::Sin => crate::entelechy_jit_sinf as *const () as usize,

@@ -458,10 +458,15 @@ impl Backend for NativeJitBackend {
         };
         let mipmapped = &p.mipmapped_inputs;
         check_invocation(module, invocation, scope)?;
-        let compiled = if module.manifest.mode == Mode::Map {
-            p.select_for_map(&invocation.params, invocation.domain.count())?
-        } else {
-            p.built()?
+        let compiled = match module.manifest.mode {
+            Mode::Map | Mode::Scatter { .. } => {
+                p.select_for_map(&invocation.params, invocation.domain.count())?
+            }
+            Mode::Reduce | Mode::Prefix { .. } => {
+                let count = scope.size(invocation.inputs[0])?.count();
+                p.select_for_map(&invocation.params, count)?
+            }
+            Mode::Group { .. } | Mode::Scan => p.built()?,
         };
         match module.manifest.mode {
             Mode::Map => run(
@@ -488,10 +493,19 @@ impl Backend for NativeJitBackend {
             }
             Mode::Reduce => {
                 let merge = compiled.merge.expect("a reduction compiles its merge");
-                run_reduce(compiled.entry, merge, module, mipmapped, invocation, scope)
+                run_reduce(
+                    compiled.entry,
+                    compiled.entry_simd,
+                    merge,
+                    module,
+                    mipmapped,
+                    invocation,
+                    scope,
+                )
             }
             Mode::Prefix { combine } => run_prefix(
                 compiled.entry,
+                compiled.entry_simd,
                 module,
                 mipmapped,
                 invocation,
@@ -500,6 +514,7 @@ impl Backend for NativeJitBackend {
             ),
             Mode::Scatter { base, combine } => run_scatter(
                 compiled.entry,
+                compiled.entry_simd,
                 module,
                 mipmapped,
                 invocation,

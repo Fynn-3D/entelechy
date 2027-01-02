@@ -701,19 +701,29 @@ impl Sfx<'_> {
                 }
                 let addr = unary4_addr(intrinsic);
                 for (&d, &s) in dst.iter().zip(&w[0]) {
-                    let va = self.read_v(s, VReg::V28);
-                    self.asm.str_q(va, Reg::SP, self.math_a_off);
-                    self.asm.add_signed_imm(
-                        true,
-                        Reg::X0,
-                        Reg::SP,
-                        i64::from(self.math_a_off),
-                        Reg::X16,
-                    );
-                    self.call_ext(id.0, addr);
-                    let vd = Self::dst_v(d, VReg::V28);
-                    self.asm.ldr_q(vd, Reg::SP, self.math_a_off);
-                    self.commit_v(d, vd);
+                    match intrinsic {
+                        Intrinsic::Exp => self.emit_inline_exp4(id.0, s, d, addr),
+                        Intrinsic::Exp2 => self.emit_inline_exp2_4(id.0, s, d, addr),
+                        Intrinsic::Log => self.emit_inline_log4(id.0, s, d, addr),
+                        Intrinsic::Log2 => self.emit_inline_log2_4(id.0, s, d, addr),
+                        Intrinsic::Sin => self.emit_inline_sincos4(id.0, s, d, addr, false),
+                        Intrinsic::Cos => self.emit_inline_sincos4(id.0, s, d, addr, true),
+                        _ => {
+                            let va = self.read_v(s, VReg::V28);
+                            self.asm.str_q(va, Reg::SP, self.math_a_off);
+                            self.asm.add_signed_imm(
+                                true,
+                                Reg::X0,
+                                Reg::SP,
+                                i64::from(self.math_a_off),
+                                Reg::X16,
+                            );
+                            self.call_ext(id.0, addr);
+                            let vd = Self::dst_v(d, VReg::V28);
+                            self.asm.ldr_q(vd, Reg::SP, self.math_a_off);
+                            self.commit_v(d, vd);
+                        }
+                    }
                 }
             }
             Intrinsic::Pow | Intrinsic::Atan2 => {
@@ -778,5 +788,331 @@ impl Sfx<'_> {
             }
             _ => unreachable!("ineligible intrinsic"),
         }
+    }
+
+    fn emit_math_slow_fallback(&mut self, inst_id: u32, addr: usize) {
+        self.asm.str_q(VReg::V28, Reg::SP, self.math_a_off);
+        self.asm
+            .add_signed_imm(true, Reg::X0, Reg::SP, i64::from(self.math_a_off), Reg::X16);
+        self.call_ext(inst_id, addr);
+        self.asm.ldr_q(VReg::V28, Reg::SP, self.math_a_off);
+    }
+
+    /// Zero-spill inline 4-wide NEON `exp(x)` (bit-exact with `entelechy_ir::math::exp_f32`).
+    fn emit_inline_exp4(&mut self, inst_id: u32, src: VLoc, dst: VLoc, slow_addr: usize) {
+        use entelechy_ir::math as m;
+        self.load_v(VReg::V28, src);
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+
+        self.splat_u32(VReg::V29, (-87.336_54_f32).to_bits());
+        self.asm.vfcmge_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V29, 88.0_f32.to_bits());
+        self.asm.vfcmge_4s(VReg::V31, VReg::V29, VReg::V28);
+        self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V31);
+        self.asm.vuminv_4s(VReg::V30, VReg::V30);
+        self.asm.vumov_w_s(Reg::X0, VReg::V30, 0);
+        self.asm.cbz(false, Reg::X0, slow_lbl);
+
+        self.splat_u32(VReg::V29, m::INV_LN2_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V30, 0.5_f32.to_bits());
+        self.asm.vfadd_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vfrintm_4s(VReg::V29, VReg::V29);
+
+        self.splat_u32(VReg::V30, m::LN2_HI_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V30, VReg::V29, VReg::V30);
+        self.asm.vfsub_4s(VReg::V28, VReg::V28, VReg::V30);
+        self.splat_u32(VReg::V30, m::LN2_LO_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V30, VReg::V29, VReg::V30);
+        self.asm.vfsub_4s(VReg::V28, VReg::V28, VReg::V30);
+
+        self.asm.vfcvtzs_4s(VReg::V29, VReg::V29);
+        self.splat_u32(VReg::V30, 127);
+        self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vshl_imm_4s(VReg::V29, VReg::V29, 23);
+
+        self.splat_u32(VReg::V30, m::EXP_C7.to_bits());
+        for c in [
+            m::EXP_C6,
+            m::EXP_C5,
+            m::EXP_C4,
+            m::EXP_C3,
+            m::EXP_C2,
+            1.0_f32,
+            1.0_f32,
+        ] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V28);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        self.asm.vfmul_4s(VReg::V28, VReg::V30, VReg::V29);
+        self.asm.b(done_lbl);
+
+        self.asm.bind(slow_lbl);
+        self.emit_math_slow_fallback(inst_id, slow_addr);
+        self.asm.bind(done_lbl);
+        self.commit_v(dst, VReg::V28);
+    }
+
+    /// Zero-spill inline 4-wide NEON `exp2(x)` (bit-exact with `entelechy_ir::math::exp2_f32`).
+    fn emit_inline_exp2_4(&mut self, inst_id: u32, src: VLoc, dst: VLoc, slow_addr: usize) {
+        use entelechy_ir::math as m;
+        self.load_v(VReg::V28, src);
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+
+        self.splat_u32(VReg::V29, (-126.0_f32).to_bits());
+        self.asm.vfcmge_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V29, 127.0_f32.to_bits());
+        self.asm.vfcmge_4s(VReg::V31, VReg::V29, VReg::V28);
+        self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V31);
+        self.asm.vuminv_4s(VReg::V30, VReg::V30);
+        self.asm.vumov_w_s(Reg::X0, VReg::V30, 0);
+        self.asm.cbz(false, Reg::X0, slow_lbl);
+
+        self.splat_u32(VReg::V30, 0.5_f32.to_bits());
+        self.asm.vfadd_4s(VReg::V29, VReg::V28, VReg::V30);
+        self.asm.vfrintm_4s(VReg::V29, VReg::V29);
+        self.asm.vfsub_4s(VReg::V28, VReg::V28, VReg::V29);
+
+        self.asm.vfcvtzs_4s(VReg::V29, VReg::V29);
+        self.splat_u32(VReg::V30, 127);
+        self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vshl_imm_4s(VReg::V29, VReg::V29, 23);
+
+        self.splat_u32(VReg::V30, m::EXP2_C6.to_bits());
+        for c in [
+            m::EXP2_C5,
+            m::EXP2_C4,
+            m::EXP2_C3,
+            m::EXP2_C2,
+            m::EXP2_C1,
+            1.0_f32,
+        ] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V28);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        self.asm.vfmul_4s(VReg::V28, VReg::V30, VReg::V29);
+        self.asm.b(done_lbl);
+
+        self.asm.bind(slow_lbl);
+        self.emit_math_slow_fallback(inst_id, slow_addr);
+        self.asm.bind(done_lbl);
+        self.commit_v(dst, VReg::V28);
+    }
+
+    /// Zero-spill inline 4-wide NEON `log(x)` (bit-exact with `entelechy_ir::math::log_f32`).
+    fn emit_inline_log4(&mut self, inst_id: u32, src: VLoc, dst: VLoc, slow_addr: usize) {
+        use entelechy_ir::math as m;
+        self.load_v(VReg::V28, src);
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+
+        self.splat_u32(VReg::V29, 0x007f_ffff);
+        self.asm.vcmhi_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V29, 0x7f80_0000);
+        self.asm.vcmhi_4s(VReg::V31, VReg::V29, VReg::V28);
+        self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V31);
+        self.asm.vuminv_4s(VReg::V30, VReg::V30);
+        self.asm.vumov_w_s(Reg::X0, VReg::V30, 0);
+        self.asm.cbz(false, Reg::X0, slow_lbl);
+
+        self.splat_u32(VReg::V29, 0x3f35_04f3);
+        self.asm.vsub_4s(VReg::V28, VReg::V28, VReg::V29);
+        self.asm.vsshr_imm_4s(VReg::V30, VReg::V28, 23);
+        self.asm.vscvtf_4s(VReg::V30, VReg::V30);
+        self.asm.str_q(VReg::V30, Reg::SP, self.math_a_off);
+
+        self.splat_u32(VReg::V30, 0x007f_ffff);
+        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V30);
+        self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+
+        self.splat_u32(VReg::V29, 1.0_f32.to_bits());
+        self.asm.vfsub_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.asm.vfadd_4s(VReg::V31, VReg::V28, VReg::V29);
+        self.asm.vfdiv_4s(VReg::V28, VReg::V30, VReg::V31);
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V28);
+
+        self.splat_u32(VReg::V30, m::LOG_C9.to_bits());
+        for c in [m::LOG_C7, m::LOG_C5, m::LOG_C3] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V29);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        self.asm.vfadd_4s(VReg::V28, VReg::V28, VReg::V28);
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V29);
+        self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vfadd_4s(VReg::V28, VReg::V28, VReg::V29);
+
+        self.asm.ldr_q(VReg::V29, Reg::SP, self.math_a_off);
+        self.splat_u32(VReg::V30, m::LN2_LO_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V30, VReg::V29, VReg::V30);
+        self.asm.vfadd_4s(VReg::V28, VReg::V28, VReg::V30);
+        self.splat_u32(VReg::V30, m::LN2_HI_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vfadd_4s(VReg::V28, VReg::V29, VReg::V28);
+        self.asm.b(done_lbl);
+
+        self.asm.bind(slow_lbl);
+        self.emit_math_slow_fallback(inst_id, slow_addr);
+        self.asm.bind(done_lbl);
+        self.commit_v(dst, VReg::V28);
+    }
+
+    /// Zero-spill inline 4-wide NEON `log2(x)` (bit-exact with `entelechy_ir::math::log2_f32`).
+    fn emit_inline_log2_4(&mut self, inst_id: u32, src: VLoc, dst: VLoc, slow_addr: usize) {
+        use entelechy_ir::math as m;
+        self.load_v(VReg::V28, src);
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+
+        self.splat_u32(VReg::V29, 0x007f_ffff);
+        self.asm.vcmhi_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V29, 0x7f80_0000);
+        self.asm.vcmhi_4s(VReg::V31, VReg::V29, VReg::V28);
+        self.asm.vand_16b(VReg::V30, VReg::V30, VReg::V31);
+        self.asm.vuminv_4s(VReg::V30, VReg::V30);
+        self.asm.vumov_w_s(Reg::X0, VReg::V30, 0);
+        self.asm.cbz(false, Reg::X0, slow_lbl);
+
+        self.splat_u32(VReg::V29, 0x3f35_04f3);
+        self.asm.vsub_4s(VReg::V28, VReg::V28, VReg::V29);
+        self.asm.vsshr_imm_4s(VReg::V30, VReg::V28, 23);
+        self.asm.vscvtf_4s(VReg::V30, VReg::V30);
+        self.asm.str_q(VReg::V30, Reg::SP, self.math_a_off);
+
+        self.splat_u32(VReg::V30, 0x007f_ffff);
+        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V30);
+        self.asm.vadd_4s(VReg::V28, VReg::V28, VReg::V29);
+
+        self.splat_u32(VReg::V29, 1.0_f32.to_bits());
+        self.asm.vfsub_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.asm.vfadd_4s(VReg::V31, VReg::V28, VReg::V29);
+        self.asm.vfdiv_4s(VReg::V28, VReg::V30, VReg::V31);
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V28);
+
+        self.splat_u32(VReg::V30, m::LOG_C9.to_bits());
+        for c in [m::LOG_C7, m::LOG_C5, m::LOG_C3] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V29);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        // `u2` in V28, `s` in V29, `poly` in V30.
+        self.asm.vfadd_4s(VReg::V28, VReg::V28, VReg::V28);
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V29);
+        self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.splat_u32(VReg::V30, m::INV_LN2_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V30); // `((u2*s)*poly)*INV_LN2`
+        self.asm.str_q(VReg::V29, Reg::SP, self.math_b_off);
+
+        // Split `u2` into 12-bit hi (`V29`) + residual lo (`V30`).
+        self.splat_u32(VReg::V31, 0xffff_f000);
+        self.asm.vand_16b(VReg::V29, VReg::V28, VReg::V31);
+        self.asm.vfsub_4s(VReg::V30, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V31, m::INV_LN2_HI_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V29, VReg::V29, VReg::V31); // `hi_prod` in V29
+        self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V31); // `u2_lo * inv_hi` in V30
+        self.splat_u32(VReg::V31, m::INV_LN2_LO_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V28, VReg::V28, VReg::V31); // `u2 * inv_lo` in V28
+        self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V28);
+        self.asm.ldr_q(VReg::V28, Reg::SP, self.math_b_off);
+        self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V28); // `lo_prod` in V30
+        self.asm.vfadd_4s(VReg::V28, VReg::V29, VReg::V30);
+        self.asm.ldr_q(VReg::V29, Reg::SP, self.math_a_off); // `e`
+        self.asm.vfadd_4s(VReg::V28, VReg::V29, VReg::V28);
+        self.asm.b(done_lbl);
+
+        self.asm.bind(slow_lbl);
+        self.emit_math_slow_fallback(inst_id, slow_addr);
+        self.asm.bind(done_lbl);
+        self.commit_v(dst, VReg::V28);
+    }
+
+    /// Zero-spill inline 4-wide NEON `sin(x)` / `cos(x)` (bit-exact with `entelechy_ir::math`).
+    fn emit_inline_sincos4(
+        &mut self,
+        inst_id: u32,
+        src: VLoc,
+        dst: VLoc,
+        slow_addr: usize,
+        is_cos: bool,
+    ) {
+        use entelechy_ir::math as m;
+        self.load_v(VReg::V28, src);
+        let slow_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+
+        self.asm.vfabs_4s(VReg::V29, VReg::V28);
+        self.splat_u32(VReg::V30, m::TRIG_FAST_LIMIT.to_bits());
+        self.asm.vfcmgt_4s(VReg::V29, VReg::V30, VReg::V29);
+        if !is_cos {
+            self.splat_u32(VReg::V31, 0x8000_0000);
+            self.asm.vcmeq_4s(VReg::V31, VReg::V28, VReg::V31);
+            self.asm.vbic_16b(VReg::V29, VReg::V29, VReg::V31);
+        }
+        self.asm.vuminv_4s(VReg::V29, VReg::V29);
+        self.asm.vumov_w_s(Reg::X0, VReg::V29, 0);
+        self.asm.cbz(false, Reg::X0, slow_lbl);
+
+        self.splat_u32(VReg::V29, m::INV_PIO2_F32.to_bits());
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V29);
+        self.splat_u32(VReg::V30, 0.5_f32.to_bits());
+        self.asm.vfadd_4s(VReg::V29, VReg::V29, VReg::V30);
+        self.asm.vfrintm_4s(VReg::V29, VReg::V29);
+
+        for pio2 in [m::PIO2_1_F32, m::PIO2_2_F32, m::PIO2_3_F32, m::PIO2_4_F32] {
+            self.splat_u32(VReg::V30, pio2.to_bits());
+            self.asm.vfmul_4s(VReg::V30, VReg::V29, VReg::V30);
+            self.asm.vfsub_4s(VReg::V28, VReg::V28, VReg::V30);
+        }
+
+        self.asm.vfcvtzs_4s(VReg::V29, VReg::V29);
+        if is_cos {
+            self.splat_u32(VReg::V30, 1);
+            self.asm.vadd_4s(VReg::V29, VReg::V29, VReg::V30);
+        }
+        self.asm.str_q(VReg::V29, Reg::SP, self.math_a_off); // `q`
+
+        self.asm.vfmul_4s(VReg::V29, VReg::V28, VReg::V28); // `r2`
+        self.splat_u32(VReg::V30, m::SIN_C9.to_bits());
+        for c in [m::SIN_C7, m::SIN_C5, m::SIN_C3] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V29);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        self.asm.vfmul_4s(VReg::V31, VReg::V28, VReg::V29);
+        self.asm.vfmul_4s(VReg::V30, VReg::V31, VReg::V30);
+        self.asm.vfadd_4s(VReg::V30, VReg::V28, VReg::V30);
+        self.asm.str_q(VReg::V30, Reg::SP, self.math_b_off); // `s`
+
+        self.splat_u32(VReg::V30, m::COS_C8.to_bits());
+        for c in [m::COS_C6, m::COS_C4, m::COS_C2] {
+            self.asm.vfmul_4s(VReg::V30, VReg::V30, VReg::V29);
+            self.splat_u32(VReg::V31, c.to_bits());
+            self.asm.vfadd_4s(VReg::V30, VReg::V30, VReg::V31);
+        }
+        self.asm.vfmul_4s(VReg::V30, VReg::V29, VReg::V30);
+        self.splat_u32(VReg::V31, 1.0_f32.to_bits());
+        self.asm.vfadd_4s(VReg::V30, VReg::V31, VReg::V30); // `c` in V30
+
+        self.asm.ldr_q(VReg::V28, Reg::SP, self.math_a_off); // `q`
+        self.asm.ldr_q(VReg::V29, Reg::SP, self.math_b_off); // `s`
+        // Odd quadrant mask: `(q << 31) >> 31` -> all-1s when odd (select `c`), 0 when even (`s`).
+        self.asm.vshl_imm_4s(VReg::V31, VReg::V28, 31);
+        self.asm.vsshr_imm_4s(VReg::V31, VReg::V31, 31);
+        self.asm.vbsl_16b(VReg::V31, VReg::V30, VReg::V29);
+        // Sign bit: `(q & 2) << 30`.
+        self.splat_u32(VReg::V29, 2);
+        self.asm.vand_16b(VReg::V28, VReg::V28, VReg::V29);
+        self.asm.vshl_imm_4s(VReg::V28, VReg::V28, 30);
+        self.asm.veor_16b(VReg::V28, VReg::V31, VReg::V28);
+        self.asm.b(done_lbl);
+
+        self.asm.bind(slow_lbl);
+        self.emit_math_slow_fallback(inst_id, slow_addr);
+        self.asm.bind(done_lbl);
+        self.commit_v(dst, VReg::V28);
     }
 }

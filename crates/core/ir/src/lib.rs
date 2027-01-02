@@ -21,6 +21,7 @@ mod fuse;
 mod group;
 pub mod hash;
 mod lanes;
+pub mod math;
 mod optimize;
 pub mod proof;
 mod size;

@@ -227,7 +227,12 @@ impl<C: Send + Sync + 'static> Tier2State<C> {
         F: FnOnce(&Validated, Option<&Validated>) -> Option<Arc<C>> + Send + 'static,
     {
         let mode = tier2_mode();
-        if mode == Tier2Mode::Off || source.manifest.mode != Mode::Map {
+        if mode == Tier2Mode::Off
+            || !matches!(
+                source.manifest.mode,
+                Mode::Map | Mode::Reduce | Mode::Prefix { .. } | Mode::Scatter { .. }
+            )
+        {
             return None;
         }
         let has_params = !source.manifest.params.is_empty();

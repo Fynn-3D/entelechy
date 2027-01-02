@@ -459,12 +459,13 @@ fn compute(
 /// order.
 fn compute_emitting(
     entry: Entry,
+    entry_simd: Option<SimdEntry>,
     shared: &Shared,
     domain: Domain,
     stride: usize,
 ) -> Result<(Vec<u32>, Vec<Emitted>), ExecutionError> {
     let mut results = vec![0u32; domain.count() * stride];
-    let emitted = compute_into(entry, None, shared, domain, stride, &mut results)?;
+    let emitted = compute_into(entry, entry_simd, shared, domain, stride, &mut results)?;
     Ok((results, emitted))
 }
 
@@ -904,8 +905,10 @@ pub(crate) fn run(
 /// A reduction: the entry over the first input's domain, then a
 /// pairwise fold with `merge` in the CPU's fixed tree, so the result is
 /// thread-count independent. One `Rows` element.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_reduce(
     entry: usize,
+    entry_simd: Option<usize>,
     merge: usize,
     #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
@@ -914,6 +917,8 @@ pub(crate) fn run_reduce(
     scope: &mut Scope<'_>,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
+    let entry_simd: Option<SimdEntry> =
+        entry_simd.map(|addr| unsafe { std::mem::transmute::<usize, SimdEntry>(addr) });
     let merge: Merge = unsafe { std::mem::transmute::<usize, Merge>(merge) };
     let domain = scope.size(invocation.inputs[0])?;
     let shared = shared(
@@ -934,13 +939,19 @@ pub(crate) fn run_reduce(
     {
         return Err(shared.held.over());
     }
-    let mut level = compute(entry, None, &shared, domain, stride)?;
+    let mut level = compute(entry, entry_simd, &shared, domain, stride)?;
     let mut count = count;
+    // Reuse one ping-pong buffer across tree levels instead of allocating per level.
+    let mut next = if count > 1 {
+        vec![0u32; count.div_ceil(2) * stride]
+    } else {
+        Vec::new()
+    };
     // The tree is fixed, level by level; a level's pairs are split among
     // workers, and the reported failure is the earliest pair's.
     while count > 1 {
         let pairs = count / 2;
-        let mut next = vec![0u32; count.div_ceil(2) * stride];
+        let next_count = count.div_ceil(2);
         let per = pairs.div_ceil(entelechy_rules::workers(pairs)).max(1);
         let merge_run = |first: usize, outs: &mut [u32]| -> Result<(), (usize, ExecutionError)> {
             let mut ctx = shared.fresh_ctx();
@@ -978,14 +989,15 @@ pub(crate) fn run_reduce(
             return Err(error);
         }
         if count % 2 == 1 {
-            next[pairs * stride..].copy_from_slice(&level[(count - 1) * stride..count * stride]);
+            next[pairs * stride..next_count * stride]
+                .copy_from_slice(&level[(count - 1) * stride..count * stride]);
         }
-        level = next;
-        count = count.div_ceil(2);
+        std::mem::swap(&mut level, &mut next);
+        count = next_count;
     }
     shared.run.outcome()?;
     let output = scope.create(port.ty.schema.clone(), Domain::Rows(1))?;
-    if let Err(error) = scope.write_values(output, &level) {
+    if let Err(error) = scope.write_values(output, &level[..stride]) {
         let _ = scope.release(output);
         return Err(error.into());
     }
@@ -995,8 +1007,10 @@ pub(crate) fn run_reduce(
 /// A prefix: the entry over every element of the first input, then
 /// each element folded with all before it, by the CPU's rule. The rule
 /// is associative, so any grouping gives the reference's words.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_prefix(
     entry: usize,
+    entry_simd: Option<usize>,
     #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
@@ -1005,6 +1019,8 @@ pub(crate) fn run_prefix(
     combine: Combine,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
+    let entry_simd: Option<SimdEntry> =
+        entry_simd.map(|addr| unsafe { std::mem::transmute::<usize, SimdEntry>(addr) });
     let domain = scope.size(invocation.inputs[0])?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
@@ -1023,28 +1039,15 @@ pub(crate) fn run_prefix(
     {
         return Err(shared.held.over());
     }
-    let mut values = compute(entry, None, &shared, domain, stride)?;
+    let mut values = compute(entry, entry_simd, &shared, domain, stride)?;
     shared.run.outcome()?;
     drop(shared);
     let scalars = port.ty.schema.scalars();
-    // One `Int` an element folds on the words directly, anything else by
-    // the CPU's rule; both are the same arithmetic, overflow included.
-    let int = |f: fn(i32, i32) -> Option<i32>| {
-        move |running: &mut [u32], value: &[u32]| -> Result<(), ArithmeticError> {
-            let folded = f(running[0] as i32, value[0] as i32).ok_or(ArithmeticError::Overflow)?;
-            running[0] = folded as u32;
-            Ok(())
-        }
-    };
+    // Single-`Int` prefix runs hardware SIMD intra-register scan (NEON / SSE4.1)
+    // with exact checked overflow parity; anything else uses the shared rule.
     let folded = match (scalars, combine) {
-        ([entelechy_abi::Scalar::Int], Combine::Sum) => {
-            fold_prefix(&mut values, stride, int(i32::checked_add))
-        }
-        ([entelechy_abi::Scalar::Int], Combine::Min) => {
-            fold_prefix(&mut values, stride, int(|a, b| Some(a.min(b))))
-        }
-        ([entelechy_abi::Scalar::Int], Combine::Max) => {
-            fold_prefix(&mut values, stride, int(|a, b| Some(a.max(b))))
+        ([entelechy_abi::Scalar::Int], Combine::Sum | Combine::Min | Combine::Max) => {
+            fold_prefix_int(&mut values, combine)
         }
         _ => fold_prefix(&mut values, stride, |running, value| {
             entelechy_rules::combine_words(combine, scalars, running, value)
@@ -1055,12 +1058,488 @@ pub(crate) fn run_prefix(
         y: 0,
         error,
     })?;
-    let output = scope.create(port.ty.schema.clone(), domain)?;
+    let schema = port.ty.schema.clone();
+    if schema.is_wide() {
+        return Ok(vec![scope.adopt_storage(schema, domain, values)?]);
+    }
+    let output = scope.create(schema, domain)?;
     if let Err(error) = scope.write_values(output, &values) {
         let _ = scope.release(output);
         return Err(error.into());
     }
     Ok(vec![output])
+}
+
+/// Hardware-accelerated parallel inclusive prefix scan for single-`Int` rows
+/// (`Combine::Sum`, `Combine::Min`, `Combine::Max`) with bit-identical signed
+/// 32-bit overflow semantics and exact earliest-failure element reporting.
+fn fold_prefix_int(values: &mut [u32], combine: Combine) -> Result<(), (usize, ArithmeticError)> {
+    let count = values.len();
+    if count <= 1 {
+        return Ok(());
+    }
+    let prefix_threads = pool::jit_workers(count, 1024);
+    let per = count.div_ceil(prefix_threads).max(1);
+    if per >= count {
+        return scan_int_chunk(values, None, 0, combine);
+    }
+
+    match combine {
+        Combine::Sum => {
+            // Pass 1: exact i64 chunk totals (never overflows intermediate sums).
+            let totals: Vec<i64> =
+                pool::parallel_chunks(values, per, prefix_threads, |_, run| total_sum_i64(run));
+            let mut starts: Vec<i32> = Vec::with_capacity(totals.len());
+            let mut acc: i64 = 0;
+            for t in totals {
+                acc = acc.saturating_add(t);
+                if acc < i64::from(i32::MIN) || acc > i64::from(i32::MAX) {
+                    // At least one prefix sum overflows i32: fall back to exact
+                    // sequential walk to locate the exact earliest failing index.
+                    return scan_int_chunk(values, None, 0, Combine::Sum);
+                }
+                starts.push(acc as i32);
+            }
+            // Pass 2: parallel exact checked inclusive scan from each chunk's carry.
+            let outcomes: Vec<Result<(), (usize, ArithmeticError)>> =
+                pool::parallel_chunks_mut(values, per, prefix_threads, |run, slice| {
+                    let start = run.checked_sub(1).map(|before| starts[before]);
+                    scan_int_chunk(slice, start, run * per, Combine::Sum)
+                });
+            match outcomes
+                .into_iter()
+                .filter_map(Result::err)
+                .min_by_key(|(element, _)| *element)
+            {
+                Some(failure) => Err(failure),
+                None => Ok(()),
+            }
+        }
+        Combine::Min | Combine::Max => {
+            let is_min = combine == Combine::Min;
+            let totals: Vec<i32> = pool::parallel_chunks(values, per, prefix_threads, |_, run| {
+                total_minmax_i32(run, is_min)
+            });
+            let mut starts: Vec<i32> = Vec::with_capacity(totals.len());
+            let mut acc = totals[0];
+            starts.push(acc);
+            for &t in &totals[1..] {
+                acc = if is_min { acc.min(t) } else { acc.max(t) };
+                starts.push(acc);
+            }
+            let _ = pool::parallel_chunks_mut(values, per, prefix_threads, |run, slice| {
+                let start = run.checked_sub(1).map(|before| starts[before]);
+                let _ = scan_int_chunk(slice, start, run * per, combine);
+            });
+            Ok(())
+        }
+        Combine::Last => unreachable!("prefix only supports sum/min/max"),
+    }
+}
+
+fn total_sum_i64(slice: &[u32]) -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { total_sum_i64_neon(slice) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return unsafe { total_sum_i64_sse41(slice) };
+        }
+    }
+    #[allow(unreachable_code)]
+    slice.iter().map(|&w| i64::from(w as i32)).sum()
+}
+
+fn total_minmax_i32(slice: &[u32], is_min: bool) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { total_minmax_i32_neon(slice, is_min) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return unsafe { total_minmax_i32_sse41(slice, is_min) };
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut acc = slice[0] as i32;
+        if is_min {
+            for &w in &slice[1..] {
+                acc = acc.min(w as i32);
+            }
+        } else {
+            for &w in &slice[1..] {
+                acc = acc.max(w as i32);
+            }
+        }
+        acc
+    }
+}
+
+fn scan_int_chunk(
+    slice: &mut [u32],
+    start: Option<i32>,
+    first: usize,
+    combine: Combine,
+) -> Result<(), (usize, ArithmeticError)> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { scan_int_chunk_neon(slice, start, first, combine) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return unsafe { scan_int_chunk_sse41(slice, start, first, combine) };
+        }
+    }
+    #[allow(unreachable_code)]
+    scan_int_chunk_scalar(slice, start, first, combine)
+}
+
+fn scan_int_chunk_scalar(
+    slice: &mut [u32],
+    start: Option<i32>,
+    first: usize,
+    combine: Combine,
+) -> Result<(), (usize, ArithmeticError)> {
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let (mut running, skip) = match start {
+        Some(s) => (s, 0usize),
+        None => (slice[0] as i32, 1usize),
+    };
+    match combine {
+        Combine::Sum => {
+            for (k, slot) in slice.iter_mut().enumerate().skip(skip) {
+                running = running
+                    .checked_add(*slot as i32)
+                    .ok_or((first + k, ArithmeticError::Overflow))?;
+                *slot = running as u32;
+            }
+        }
+        Combine::Min => {
+            for slot in slice.iter_mut().skip(skip) {
+                running = running.min(*slot as i32);
+                *slot = running as u32;
+            }
+        }
+        Combine::Max => {
+            for slot in slice.iter_mut().skip(skip) {
+                running = running.max(*slot as i32);
+                *slot = running as u32;
+            }
+        }
+        Combine::Last => unreachable!("prefix only supports sum/min/max"),
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn total_sum_i64_neon(slice: &[u32]) -> i64 {
+    use std::arch::aarch64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr().cast::<i32>();
+    let mut acc = vdupq_n_s64(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = unsafe { vld1q_s32(ptr.add(i)) };
+        acc = vpadalq_s32(acc, v);
+        i += 4;
+    }
+    let mut sum = vgetq_lane_s64::<0>(acc) + vgetq_lane_s64::<1>(acc);
+    while i < n {
+        sum += i64::from(slice[i] as i32);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn total_minmax_i32_neon(slice: &[u32], is_min: bool) -> i32 {
+    use std::arch::aarch64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr().cast::<i32>();
+    let mut i = 0usize;
+    let mut acc = if is_min {
+        vdupq_n_s32(i32::MAX)
+    } else {
+        vdupq_n_s32(i32::MIN)
+    };
+    while i + 4 <= n {
+        let v = unsafe { vld1q_s32(ptr.add(i)) };
+        acc = if is_min {
+            vminq_s32(acc, v)
+        } else {
+            vmaxq_s32(acc, v)
+        };
+        i += 4;
+    }
+    let mut best = if is_min {
+        vminvq_s32(acc)
+    } else {
+        vmaxvq_s32(acc)
+    };
+    while i < n {
+        let x = slice[i] as i32;
+        best = if is_min { best.min(x) } else { best.max(x) };
+        i += 1;
+    }
+    best
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scan_int_chunk_neon(
+    slice: &mut [u32],
+    start: Option<i32>,
+    first: usize,
+    combine: Combine,
+) -> Result<(), (usize, ArithmeticError)> {
+    use std::arch::aarch64::*;
+    let n = slice.len();
+    if n < 4 {
+        return scan_int_chunk_scalar(slice, start, first, combine);
+    }
+    let ptr = slice.as_mut_ptr().cast::<i32>();
+    let mut i = 0usize;
+    match combine {
+        Combine::Sum => {
+            let mut carry: i64 = i64::from(start.unwrap_or(0));
+            let zero64 = vdupq_n_s64(0);
+            while i + 4 <= n {
+                let v = unsafe { vld1q_s32(ptr.add(i)) };
+                let lo = vmovl_s32(vget_low_s32(v));
+                let hi = vmovl_s32(vget_high_s32(v));
+                let lo_pre = vaddq_s64(lo, vextq_s64::<1>(zero64, lo));
+                let lo_scan = vaddq_s64(lo_pre, vdupq_n_s64(carry));
+                let hi_pre = vaddq_s64(hi, vextq_s64::<1>(zero64, hi));
+                let hi_scan = vaddq_s64(hi_pre, vdupq_laneq_s64::<1>(lo_scan));
+                let raw = vcombine_s32(vmovn_s64(lo_scan), vmovn_s64(hi_scan));
+                let sat = vcombine_s32(vqmovn_s64(lo_scan), vqmovn_s64(hi_scan));
+                let diff = veorq_u32(vreinterpretq_u32_s32(raw), vreinterpretq_u32_s32(sat));
+                if vmaxvq_u32(diff) != 0 {
+                    let scalar_start = if i == 0 { start } else { Some(carry as i32) };
+                    return scan_int_chunk_scalar(
+                        &mut slice[i..],
+                        scalar_start,
+                        first + i,
+                        Combine::Sum,
+                    );
+                }
+                unsafe { vst1q_s32(ptr.add(i), raw) };
+                carry = vgetq_lane_s64::<1>(hi_scan);
+                i += 4;
+            }
+            if i < n {
+                let scalar_start = if i == 0 { start } else { Some(carry as i32) };
+                scan_int_chunk_scalar(&mut slice[i..], scalar_start, first + i, Combine::Sum)?;
+            }
+            Ok(())
+        }
+        Combine::Min | Combine::Max => {
+            let is_min = combine == Combine::Min;
+            let ident_val = if is_min { i32::MAX } else { i32::MIN };
+            let ident = vdupq_n_s32(ident_val);
+            let mut carry_vec = vdupq_n_s32(start.unwrap_or(ident_val));
+            while i + 4 <= n {
+                let mut v = unsafe { vld1q_s32(ptr.add(i)) };
+                let s1 = vextq_s32::<3>(ident, v);
+                v = if is_min {
+                    vminq_s32(v, s1)
+                } else {
+                    vmaxq_s32(v, s1)
+                };
+                let s2 = vextq_s32::<2>(ident, v);
+                v = if is_min {
+                    vminq_s32(v, s2)
+                } else {
+                    vmaxq_s32(v, s2)
+                };
+                v = if is_min {
+                    vminq_s32(v, carry_vec)
+                } else {
+                    vmaxq_s32(v, carry_vec)
+                };
+                unsafe { vst1q_s32(ptr.add(i), v) };
+                carry_vec = vdupq_laneq_s32::<3>(v);
+                i += 4;
+            }
+            if i < n {
+                let tail_start = Some(vgetq_lane_s32::<0>(carry_vec));
+                scan_int_chunk_scalar(&mut slice[i..], tail_start, first + i, combine)?;
+            }
+            Ok(())
+        }
+        Combine::Last => unreachable!("prefix only supports sum/min/max"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn total_sum_i64_sse41(slice: &[u32]) -> i64 {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr().cast::<__m128i>();
+    let mut acc = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i / 4)) };
+        let lo = _mm_cvtepi32_epi64(v);
+        let hi = _mm_cvtepi32_epi64(_mm_srli_si128::<8>(v));
+        acc = _mm_add_epi64(acc, _mm_add_epi64(lo, hi));
+        i += 4;
+    }
+    let mut lanes = [0i64; 2];
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc) };
+    let mut sum = lanes[0] + lanes[1];
+    while i < n {
+        sum += i64::from(slice[i] as i32);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn total_minmax_i32_sse41(slice: &[u32], is_min: bool) -> i32 {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr().cast::<__m128i>();
+    let mut acc = _mm_set1_epi32(if is_min { i32::MAX } else { i32::MIN });
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i / 4)) };
+        acc = if is_min {
+            _mm_min_epi32(acc, v)
+        } else {
+            _mm_max_epi32(acc, v)
+        };
+        i += 4;
+    }
+    let mut lanes = [0i32; 4];
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc) };
+    let mut best = lanes[0];
+    for &x in &lanes[1..] {
+        best = if is_min { best.min(x) } else { best.max(x) };
+    }
+    while i < n {
+        let x = slice[i] as i32;
+        best = if is_min { best.min(x) } else { best.max(x) };
+        i += 1;
+    }
+    best
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn scan_int_chunk_sse41(
+    slice: &mut [u32],
+    start: Option<i32>,
+    first: usize,
+    combine: Combine,
+) -> Result<(), (usize, ArithmeticError)> {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    if n < 4 {
+        return scan_int_chunk_scalar(slice, start, first, combine);
+    }
+    let mut i = 0usize;
+    match combine {
+        Combine::Sum => {
+            let mut carry: i64 = i64::from(start.unwrap_or(0));
+            let min32 = i64::from(i32::MIN);
+            let max32 = i64::from(i32::MAX);
+            while i + 4 <= n {
+                let ptr = unsafe { slice.as_mut_ptr().add(i).cast::<__m128i>() };
+                let v = unsafe { _mm_loadu_si128(ptr) };
+                let lo = _mm_cvtepi32_epi64(v);
+                let hi = _mm_cvtepi32_epi64(_mm_srli_si128::<8>(v));
+                let lo_pre = _mm_add_epi64(lo, _mm_slli_si128::<8>(lo));
+                let lo_scan = _mm_add_epi64(lo_pre, _mm_set1_epi64x(carry));
+                let hi_pre = _mm_add_epi64(hi, _mm_slli_si128::<8>(hi));
+                let mid = _mm_unpackhi_epi64(lo_scan, lo_scan);
+                let hi_scan = _mm_add_epi64(hi_pre, mid);
+                let mut l = [0i64; 2];
+                let mut h = [0i64; 2];
+                unsafe {
+                    _mm_storeu_si128(l.as_mut_ptr().cast::<__m128i>(), lo_scan);
+                    _mm_storeu_si128(h.as_mut_ptr().cast::<__m128i>(), hi_scan);
+                }
+                if l[0] < min32
+                    || l[0] > max32
+                    || l[1] < min32
+                    || l[1] > max32
+                    || h[0] < min32
+                    || h[0] > max32
+                    || h[1] < min32
+                    || h[1] > max32
+                {
+                    let scalar_start = if i == 0 { start } else { Some(carry as i32) };
+                    return scan_int_chunk_scalar(
+                        &mut slice[i..],
+                        scalar_start,
+                        first + i,
+                        Combine::Sum,
+                    );
+                }
+                slice[i] = (l[0] as i32) as u32;
+                slice[i + 1] = (l[1] as i32) as u32;
+                slice[i + 2] = (h[0] as i32) as u32;
+                slice[i + 3] = (h[1] as i32) as u32;
+                carry = h[1];
+                i += 4;
+            }
+            if i < n {
+                let scalar_start = if i == 0 { start } else { Some(carry as i32) };
+                scan_int_chunk_scalar(&mut slice[i..], scalar_start, first + i, Combine::Sum)?;
+            }
+            Ok(())
+        }
+        Combine::Min | Combine::Max => {
+            let is_min = combine == Combine::Min;
+            let ident_val = if is_min { i32::MAX } else { i32::MIN };
+            let mut carry_vec = _mm_set1_epi32(start.unwrap_or(ident_val));
+            while i + 4 <= n {
+                let ptr = unsafe { slice.as_mut_ptr().add(i).cast::<__m128i>() };
+                let mut v = unsafe { _mm_loadu_si128(ptr) };
+                let s1 = _mm_insert_epi32::<0>(_mm_slli_si128::<4>(v), ident_val);
+                v = if is_min {
+                    _mm_min_epi32(v, s1)
+                } else {
+                    _mm_max_epi32(v, s1)
+                };
+                let s2 = _mm_insert_epi32::<1>(
+                    _mm_insert_epi32::<0>(_mm_slli_si128::<8>(v), ident_val),
+                    ident_val,
+                );
+                v = if is_min {
+                    _mm_min_epi32(v, s2)
+                } else {
+                    _mm_max_epi32(v, s2)
+                };
+                v = if is_min {
+                    _mm_min_epi32(v, carry_vec)
+                } else {
+                    _mm_max_epi32(v, carry_vec)
+                };
+                unsafe { _mm_storeu_si128(ptr, v) };
+                carry_vec = _mm_shuffle_epi32::<0xFF>(v);
+                i += 4;
+            }
+            if i < n {
+                let tail_start = Some(_mm_cvtsi128_si32(carry_vec));
+                scan_int_chunk_scalar(&mut slice[i..], tail_start, first + i, combine)?;
+            }
+            Ok(())
+        }
+        Combine::Last => unreachable!("prefix only supports sum/min/max"),
+    }
 }
 
 /// Folds each element of `values` (`stride` words each) with all
@@ -1140,6 +1619,7 @@ fn fold_prefix<E: Send>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_scatter(
     entry: usize,
+    entry_simd: Option<usize>,
     #[cfg(target_arch = "wasm32")] scratch_bytes: usize,
     module: &Validated,
     mipmapped_inputs: &[bool],
@@ -1149,6 +1629,8 @@ pub(crate) fn run_scatter(
     combine: Combine,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
+    let entry_simd: Option<SimdEntry> =
+        entry_simd.map(|addr| unsafe { std::mem::transmute::<usize, SimdEntry>(addr) });
     let target = entelechy_rules::check_scatter(invocation, scope, base)?;
     let sources = invocation.domain;
     let address = entelechy_rules::address_words(target);
@@ -1170,7 +1652,7 @@ pub(crate) fn run_scatter(
     if !shared.held.take(sources.count() * pair_words) {
         return Err(shared.held.over());
     }
-    let (pairs, runs) = compute_emitting(entry, &shared, sources, pair_words)?;
+    let (pairs, runs) = compute_emitting(entry, entry_simd, &shared, sources, pair_words)?;
     shared.run.outcome()?;
     let mut words = scope.values(invocation.inputs[base])?.into_owned();
     let scalars = port.ty.schema.scalars();
@@ -1465,4 +1947,99 @@ pub(crate) fn run_scan(
         }
     }
     Ok(outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_prefix_int(
+        input: &[i32],
+        combine: Combine,
+    ) -> Result<Vec<i32>, (usize, ArithmeticError)> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(input.len());
+        let mut acc = input[0];
+        out.push(acc);
+        for (i, &x) in input.iter().enumerate().skip(1) {
+            acc = match combine {
+                Combine::Sum => acc.checked_add(x).ok_or((i, ArithmeticError::Overflow))?,
+                Combine::Min => acc.min(x),
+                Combine::Max => acc.max(x),
+                Combine::Last => unreachable!(),
+            };
+            out.push(acc);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn fold_prefix_int_matches_scalar_reference_across_sizes_and_overflow_edges() {
+        // Test every SIMD/tail/multi-thread boundary size.
+        for n in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 1023, 1024, 1025, 4097,
+        ] {
+            let input: Vec<i32> = (0..n)
+                .map(|i| {
+                    let v = ((i as i32).wrapping_mul(37).wrapping_add(13)) % 200 - 100;
+                    if i == 0 && n > 10 { i32::MIN / 4 } else { v }
+                })
+                .collect();
+            for combine in [Combine::Sum, Combine::Min, Combine::Max] {
+                let mut words: Vec<u32> = input.iter().map(|&v| v as u32).collect();
+                let got = fold_prefix_int(&mut words, combine);
+                let want = ref_prefix_int(&input, combine);
+                assert_eq!(got.is_ok(), want.is_ok(), "n={n} combine={combine:?}");
+                if let Ok(expected) = want {
+                    let got_i32: Vec<i32> = words.into_iter().map(|w| w as i32).collect();
+                    assert_eq!(got_i32, expected, "n={n} combine={combine:?}");
+                }
+            }
+        }
+
+        // Exact earliest-index overflow cases, including chunk-0 internal overflow whose
+        // chunk total returns into i32 range, per-lane overflows, tail overflow, underflow,
+        // and multi-chunk simultaneous overflow.
+        let mut hidden_chunk0 = vec![0i32; 4097];
+        hidden_chunk0[5] = i32::MAX;
+        hidden_chunk0[6] = 1;
+        hidden_chunk0[7] = -100;
+        hidden_chunk0[3000] = i32::MAX;
+        hidden_chunk0[3001] = 10;
+
+        let mut multi_chunk_both = vec![0i32; 4097];
+        multi_chunk_both[1500] = i32::MAX;
+        multi_chunk_both[1501] = 1;
+        multi_chunk_both[1502] = -50;
+        multi_chunk_both[3500] = i32::MAX;
+        multi_chunk_both[3501] = 1;
+
+        let mut underflow_tail = vec![0i32; 9];
+        underflow_tail[7] = i32::MIN;
+        underflow_tail[8] = -1;
+
+        let mut carry_overflow = vec![0i32; 4097];
+        carry_overflow[0] = 1_500_000_000;
+        carry_overflow[2048] = 1_500_000_000;
+
+        let overflow_cases: Vec<Vec<i32>> = vec![
+            vec![i32::MAX, 1, 0, 0],
+            vec![0, i32::MAX, 1, 0],
+            vec![0, 0, i32::MAX, 1],
+            vec![0, 0, 0, i32::MAX, 1],
+            hidden_chunk0,
+            multi_chunk_both,
+            underflow_tail,
+            carry_overflow,
+        ];
+
+        for (idx, input) in overflow_cases.iter().enumerate() {
+            let mut words: Vec<u32> = input.iter().map(|&v| v as u32).collect();
+            let got = fold_prefix_int(&mut words, Combine::Sum);
+            let want = ref_prefix_int(input, Combine::Sum);
+            assert_eq!(got, want.map(|_| ()), "overflow case {idx}");
+        }
+    }
 }

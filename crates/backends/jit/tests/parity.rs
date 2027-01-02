@@ -2277,3 +2277,248 @@ fn linear_and_repeat_nonfinite_and_boundary_coords_match_cpu_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn inline_simd_transcendentals_and_modes_match_cpu_bit_for_bit() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+
+    let jit = JitBackend::new().unwrap();
+
+    // 1) Mixed normal + edge-case lanes (`-0.0`, `+0.0`, subnormal, negative,
+    //    large angles, `+-inf`, `NaN`) exercising BOTH inline NEON fast path AND
+    //    cold `call_ext` fallback with live vector registers held across calls.
+    let math_src = r#"
+        kernel test.math_edges@1 {
+            requires { field.read; field.write; }
+            input xs: Rows<Float>;
+            input ys: Rows<Float>;
+            output r0: Rows<Vec4>;
+            output r1: Rows<Vec4>;
+            output r2: Rows<Vec4>;
+            compute {
+                let x = sample(xs);
+                let y = sample(ys);
+                let keep = x * 0.5 + 1.25;
+                let a = vec4(sin(x), cos(x), exp(x), exp2(x));
+                let b = vec4(log(x), log2(x), tan(x), tanh(x));
+                let c = vec4(atan2(y, x), pow(x, y), keep, sinh(x));
+                return { r0: a, r1: b, r2: c };
+            }
+        }
+    "#;
+    let xs_vals: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.25,
+        -0.75,
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        -87.336_54,
+        -87.5,
+        88.0,
+        89.0,
+        -126.0,
+        -127.0,
+        127.0,
+        128.0,
+        16_383.5,
+        16_384.5,
+        -1.0e12,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.5,
+        -0.0, // intentional single -0.0 in a normal quad + tail!
+    ];
+    let ys_vals: Vec<f32> = (0..xs_vals.len())
+        .map(|i| match i % 5 {
+            0 => 0.0,
+            1 => -0.0,
+            2 => 2.0,
+            3 => -3.0,
+            _ => 0.5,
+        })
+        .collect();
+    let float_schema = Schema::new(vec![Scalar::Float]);
+    let xs_field = FieldData::from_values(
+        float_schema.clone(),
+        Domain::Rows(xs_vals.len() as u32),
+        &xs_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let ys_field = FieldData::from_values(
+        float_schema,
+        Domain::Rows(ys_vals.len() as u32),
+        &ys_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let math_mod = compile(math_src).unwrap();
+    let math_prep = jit.prepare(&math_mod).unwrap();
+    let run_math = |on_jit: bool| -> Vec<Vec<u32>> {
+        let mut host = Host::new(4 << 20);
+        let inv = Invocation {
+            inputs: vec![
+                host.adopt(xs_field.clone()).unwrap(),
+                host.adopt(ys_field.clone()).unwrap(),
+            ],
+            params: vec![],
+            domain: Domain::Rows(xs_vals.len() as u32),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let outs = if on_jit {
+            jit.execute(math_prep.as_ref(), &math_mod, &inv, &mut scope)
+                .unwrap()
+        } else {
+            CpuBackend.execute(&math_mod, &inv, &mut scope).unwrap()
+        };
+        outs.into_iter()
+            .map(|h| host.data(h).unwrap().storage().to_vec())
+            .collect()
+    };
+    let cpu_math = run_math(false);
+    let jit_math = run_math(true);
+    for (port, (c, j)) in cpu_math.iter().zip(&jit_math).enumerate() {
+        assert_eq!(c.len(), j.len());
+        for (i, (&cw, &jw)) in c.iter().zip(j).enumerate() {
+            let cf = f32::from_bits(cw);
+            let jf = f32::from_bits(jw);
+            if cf.is_nan() {
+                assert!(jf.is_nan(), "port {port} word {i}: expected NaN, got {jf}");
+            } else {
+                assert_eq!(
+                    cw, jw,
+                    "port {port} word {i}: cpu={cf} ({cw:#010x}) != jit={jf} ({jw:#010x})"
+                );
+            }
+        }
+    }
+    // Verify `-0.0` sign bit survives inline NEON `sin` (index 1 & 24, component 0 of r0)
+    // and `tan` (component 2 of r1).
+    assert_eq!(jit_math[0][4], 0x8000_0000, "sin(-0.0) at lane 1");
+    assert_eq!(
+        jit_math[0][24 * 4],
+        0x8000_0000,
+        "sin(-0.0) at tail lane 24"
+    );
+    assert_eq!(jit_math[1][4 + 2], 0x8000_0000, "tan(-0.0) at lane 1");
+
+    // 2) SIMD Reduce, Prefix (sum/min/max + overflow), and 1D/2D Scatter on
+    //    odd & multi-chunk lengths (`1`, `5`, `2053`).
+    let int_schema = Schema::new(vec![Scalar::Int]);
+    let reduce_mod = compile(
+        "kernel test.simd_reduce@1 { requires { field.read; field.write; }
+         input xs: Rows<Int>; output out: Rows<Int>;
+         compute over xs { return sample(xs) * 3 - 1; }
+         merge(a, b) { return a + b; } }",
+    )
+    .unwrap();
+    let reduce_prep = jit.prepare(&reduce_mod).unwrap();
+
+    let prefix_sum_mod = compile(
+        "kernel test.simd_prefix_sum@1 { requires { field.read; field.write; }
+         input xs: Rows<Int>; output out: Rows<Int>;
+         prefix over xs with sum { return sample(xs) * 2 + 1; } }",
+    )
+    .unwrap();
+    let prefix_sum_prep = jit.prepare(&prefix_sum_mod).unwrap();
+
+    let prefix_min_mod = compile(
+        "kernel test.simd_prefix_min@1 { requires { field.read; field.write; }
+         input xs: Rows<Int>; output out: Rows<Int>;
+         prefix over xs with min { return sample(xs); } }",
+    )
+    .unwrap();
+    let prefix_min_prep = jit.prepare(&prefix_min_mod).unwrap();
+
+    let scatter_2d_mod = compile(
+        "kernel test.simd_scatter_2d@1 { requires { field.read; field.write; }
+         input xs: Rows<Int>; input base: Grid<Int>; output out: Grid<Int>;
+         struct Pair { at: IVec2; value: Int; }
+         scatter over xs into base with sum {
+             let i = element();
+             let v = sample(xs);
+             let gx = if i % 7 == 0 { -1 } else { i % 4 };
+             let gy = (i / 4) % 4;
+             return Pair { at: ivec2(gx, gy), value: v };
+         } }",
+    )
+    .unwrap();
+    let scatter_2d_prep = jit.prepare(&scatter_2d_mod).unwrap();
+
+    for n in [1u32, 5, 2053] {
+        let data: Vec<u32> = (0..n)
+            .map(|i| ((i as i32 * 17 + 5) % 61 - 30) as u32)
+            .collect();
+        let xs = FieldData::from_values(int_schema.clone(), Domain::Rows(n), &data).unwrap();
+        let base_grid =
+            FieldData::from_values(int_schema.clone(), Domain::Grid(4, 4), &[7u32; 16]).unwrap();
+
+        for (m, prep, two_inputs, is_reduce) in [
+            (&reduce_mod, &reduce_prep, false, true),
+            (&prefix_sum_mod, &prefix_sum_prep, false, false),
+            (&prefix_min_mod, &prefix_min_prep, false, false),
+            (&scatter_2d_mod, &scatter_2d_prep, true, false),
+        ] {
+            let mut host = Host::new(4 << 20);
+            let inputs = if two_inputs {
+                vec![
+                    host.adopt(xs.clone()).unwrap(),
+                    host.adopt(base_grid.clone()).unwrap(),
+                ]
+            } else {
+                vec![host.adopt(xs.clone()).unwrap()]
+            };
+            let inv = Invocation {
+                inputs,
+                params: vec![],
+                domain: if is_reduce {
+                    Domain::Rows(1)
+                } else {
+                    Domain::Rows(n)
+                },
+                context: Context::default(),
+            };
+            let cpu = {
+                let mut scope = Scope::new(&mut host, all());
+                let h = CpuBackend.execute(m, &inv, &mut scope).unwrap()[0];
+                host.data(h).unwrap().storage().to_vec()
+            };
+            let jit_res = {
+                let mut scope = Scope::new(&mut host, all());
+                let h = jit.execute(prep.as_ref(), m, &inv, &mut scope).unwrap()[0];
+                host.data(h).unwrap().storage().to_vec()
+            };
+            assert_eq!(cpu, jit_res, "mode mismatch at n={n}");
+        }
+    }
+
+    // 3) SIMD Prefix integer overflow must name the exact same earliest failing element as CPU.
+    let mut ovf_data = vec![0u32; 2053];
+    ovf_data[13] = (i32::MAX / 2) as u32;
+    ovf_data[14] = (i32::MAX / 2) as u32;
+    ovf_data[15] = (-500i32) as u32;
+    let ovf_xs = FieldData::from_values(int_schema, Domain::Rows(2053), &ovf_data).unwrap();
+    let mut host = Host::new(4 << 20);
+    let inv = Invocation {
+        inputs: vec![host.adopt(ovf_xs).unwrap()],
+        params: vec![],
+        domain: Domain::Rows(2053),
+        context: Context::default(),
+    };
+    let cpu_err = {
+        let mut scope = Scope::new(&mut host, all());
+        CpuBackend
+            .execute(&prefix_sum_mod, &inv, &mut scope)
+            .unwrap_err()
+    };
+    let jit_err = {
+        let mut scope = Scope::new(&mut host, all());
+        jit.execute(prefix_sum_prep.as_ref(), &prefix_sum_mod, &inv, &mut scope)
+            .unwrap_err()
+    };
+    assert_eq!(cpu_err, jit_err, "prefix overflow error mismatch");
+}

@@ -388,32 +388,33 @@ pub unsafe extern "C" fn entelechy_jit_fail(ctx: *mut Ctx, code: u32) {
 }
 
 macro_rules! unary_math {
-    ($($name:ident => $method:ident),* $(,)?) => {
+    ($($name:ident => $func:ident),* $(,)?) => {
         $(
-            /// Rust's `f32` math, so the JIT rounds as the interpreter does.
+            /// Deterministic cross-platform `f32` math matching `entelechy-cpu`
+            /// bit-for-bit without OS `libm` divergence.
             #[doc(hidden)]
             #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
             pub extern "C" fn $name(x: f32) -> f32 {
-                x.$method()
+                entelechy_ir::math::$func(x)
             }
         )*
     };
 }
 
 unary_math! {
-    entelechy_jit_sinf => sin,
-    entelechy_jit_cosf => cos,
-    entelechy_jit_tanf => tan,
-    entelechy_jit_asinf => asin,
-    entelechy_jit_acosf => acos,
-    entelechy_jit_atanf => atan,
-    entelechy_jit_expf => exp,
-    entelechy_jit_logf => ln,
-    entelechy_jit_exp2f => exp2,
-    entelechy_jit_log2f => log2,
-    entelechy_jit_sinhf => sinh,
-    entelechy_jit_coshf => cosh,
-    entelechy_jit_tanhf => tanh,
+    entelechy_jit_sinf => sin_f32,
+    entelechy_jit_cosf => cos_f32,
+    entelechy_jit_tanf => tan_f32,
+    entelechy_jit_asinf => asin_f32,
+    entelechy_jit_acosf => acos_f32,
+    entelechy_jit_atanf => atan_f32,
+    entelechy_jit_expf => exp_f32,
+    entelechy_jit_logf => log_f32,
+    entelechy_jit_exp2f => exp2_f32,
+    entelechy_jit_log2f => log2_f32,
+    entelechy_jit_sinhf => sinh_f32,
+    entelechy_jit_coshf => cosh_f32,
+    entelechy_jit_tanhf => tanh_f32,
 }
 
 macro_rules! unary_math64 {
@@ -470,14 +471,14 @@ pub extern "C" fn entelechy_jit_fmod(a: f64, b: f64) -> f64 {
 #[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub extern "C" fn entelechy_jit_powf(x: f32, y: f32) -> f32 {
-    x.powf(y)
+    entelechy_ir::math::pow_f32(x, y)
 }
 
 /// `atan2` on floats.
 #[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub extern "C" fn entelechy_jit_atan2f(y: f32, x: f32) -> f32 {
-    y.atan2(x)
+    entelechy_ir::math::atan2_f32(y, x)
 }
 
 /// `%` on floats: the remainder, truncated.
@@ -511,61 +512,77 @@ pub extern "C" fn entelechy_jit_half(h: u32) -> u32 {
 }
 
 macro_rules! unary_math4 {
-    ($($name:ident => $method:ident),* $(,)?) => {
+    ($($name:ident => $vfunc:ident),* $(,)?) => {
         $(
-            /// Direct in-place 4-lane `f32` math matching `entelechy-cpu`
-            /// bit-for-bit with one pointer argument and zero tag dispatch.
+            /// Hardware-vectorized 4-lane `f32` math (NEON / SSE4.1) matching
+            /// `entelechy-cpu` bit-for-bit across all platforms.
             #[doc(hidden)]
             #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
             pub unsafe extern "C" fn $name(lanes: *mut f32) {
                 let v = unsafe { &mut *(lanes as *mut [f32; 4]) };
-                v[0] = v[0].$method();
-                v[1] = v[1].$method();
-                v[2] = v[2].$method();
-                v[3] = v[3].$method();
+                crate::vmath::$vfunc(v);
             }
         )*
     };
 }
 
 unary_math4! {
-    entelechy_jit_sin4f => sin,
-    entelechy_jit_cos4f => cos,
-    entelechy_jit_tan4f => tan,
-    entelechy_jit_asin4f => asin,
-    entelechy_jit_acos4f => acos,
-    entelechy_jit_atan4f => atan,
-    entelechy_jit_exp4f => exp,
-    entelechy_jit_log4f => ln,
-    entelechy_jit_exp2_4f => exp2,
-    entelechy_jit_log2_4f => log2,
-    entelechy_jit_sinh4f => sinh,
-    entelechy_jit_cosh4f => cosh,
-    entelechy_jit_tanh4f => tanh,
+    entelechy_jit_sin4f => sin4,
+    entelechy_jit_cos4f => cos4,
+    entelechy_jit_tan4f => tan4,
+    entelechy_jit_asin4f => asin4,
+    entelechy_jit_acos4f => acos4,
+    entelechy_jit_atan4f => atan4,
+    entelechy_jit_exp4f => exp4,
+    entelechy_jit_log4f => log4,
+    entelechy_jit_exp2_4f => exp2_4,
+    entelechy_jit_log2_4f => log2_4,
+    entelechy_jit_sinh4f => sinh4,
+    entelechy_jit_cosh4f => cosh4,
+    entelechy_jit_tanh4f => tanh4,
 }
 
-/// Direct in-place 4-lane `powf` matching `entelechy-cpu` bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! unary_math8 {
+    ($($name:ident => $vfunc:ident),* $(,)?) => {
+        $(
+            /// Hardware-vectorized 8-lane `f32` math (AVX2 256-bit YMM)
+            /// matching `entelechy-cpu` bit-for-bit across all platforms.
+            #[doc(hidden)]
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $name(lanes: *mut f32) {
+                let v = unsafe { &mut *(lanes as *mut [f32; 8]) };
+                crate::vmath::$vfunc(v);
+            }
+        )*
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unary_math8! {
+    entelechy_jit_sin8f => sin8,
+    entelechy_jit_cos8f => cos8,
+    entelechy_jit_exp8f => exp8,
+    entelechy_jit_exp2_8f => exp2_8,
+    entelechy_jit_log8f => log8,
+}
+
+/// Hardware-vectorized 4-lane `powf` matching `entelechy-cpu` bit-for-bit.
 #[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub unsafe extern "C" fn entelechy_jit_pow4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
-    va[0] = va[0].powf(vb[0]);
-    va[1] = va[1].powf(vb[1]);
-    va[2] = va[2].powf(vb[2]);
-    va[3] = va[3].powf(vb[3]);
+    crate::vmath::pow4(va, vb);
 }
 
-/// Direct in-place 4-lane `atan2f` matching `entelechy-cpu` bit-for-bit.
+/// Hardware-vectorized 4-lane `atan2f` matching `entelechy-cpu` bit-for-bit.
 #[doc(hidden)]
 #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
 pub unsafe extern "C" fn entelechy_jit_atan2_4f(a: *mut f32, b: *const f32) {
     let va = unsafe { &mut *(a as *mut [f32; 4]) };
     let vb = unsafe { &*(b as *const [f32; 4]) };
-    va[0] = va[0].atan2(vb[0]);
-    va[1] = va[1].atan2(vb[1]);
-    va[2] = va[2].atan2(vb[2]);
-    va[3] = va[3].atan2(vb[3]);
+    crate::vmath::atan2_4(va, vb);
 }
 
 /// Direct in-place 4-lane float remainder matching `entelechy-cpu` bit-for-bit.
@@ -640,7 +657,7 @@ pub(crate) fn anchor_runtime_helpers() {
         entelechy_jit_log as *const u8,
         entelechy_jit_pow as *const u8,
     ];
-    let fns2: [*const u8; 9] = [
+    let fns2: [*const u8; 14] = [
         entelechy_jit_exp2 as *const u8,
         entelechy_jit_log2 as *const u8,
         entelechy_jit_sinh as *const u8,
@@ -650,6 +667,11 @@ pub(crate) fn anchor_runtime_helpers() {
         entelechy_jit_fmod as *const u8,
         entelechy_jit_fmaf as *const u8,
         entelechy_jit_fma as *const u8,
+        entelechy_jit_sin8f as *const u8,
+        entelechy_jit_cos8f as *const u8,
+        entelechy_jit_exp8f as *const u8,
+        entelechy_jit_exp2_8f as *const u8,
+        entelechy_jit_log8f as *const u8,
     ];
     std::hint::black_box((fns, fns2));
 }
@@ -728,6 +750,16 @@ pub(crate) fn symbols() -> Vec<(&'static str, *const u8)> {
             entelechy_jit_atan2_4f as *const u8,
         ),
         ("entelechy_jit_fmod4f", entelechy_jit_fmod4f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_sin8f", entelechy_jit_sin8f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_cos8f", entelechy_jit_cos8f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_exp8f", entelechy_jit_exp8f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_exp2_8f", entelechy_jit_exp2_8f as *const u8),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("entelechy_jit_log8f", entelechy_jit_log8f as *const u8),
         ("entelechy_jit_sin", entelechy_jit_sin as *const u8),
         ("entelechy_jit_cos", entelechy_jit_cos as *const u8),
         ("entelechy_jit_tan", entelechy_jit_tan as *const u8),
