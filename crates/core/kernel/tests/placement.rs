@@ -1511,3 +1511,113 @@ fn long_few_feedback_reader_transitively_vetoes_small_chain_gpu_promotion() {
         runtime.host_mut().release(h).unwrap();
     }
 }
+
+#[test]
+fn large_gpu_buffer_is_not_vetoed_by_host_probe_and_veto_recovers_after_removal() {
+    let mut runtime = Runtime::with_backends(
+        1 << 22,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.big_buf@1", 0).typical_work().max(1);
+    // High `small` threshold so both large (128 KiB) and small (8 KiB) producers
+    // start on processor and rely on `device_wanted` for GPU promotion.
+    runtime.set_small(20_000 * typical);
+
+    let big_k = runtime.load(constant("test.big_buf@1", 0), "").unwrap();
+    let small_k = runtime.load(constant("test.small_buf@1", 0), "").unwrap();
+    let gpu_k = runtime.load(constant("test.gpu_use@1", 1), "").unwrap();
+    let host_k = runtime.load(constant("test.host_probe@1", 1), "").unwrap();
+
+    // Part 1: A large producer (`8_192` Vec4 = 128 KiB > GPU_BATCH_FRESH_BYTES)
+    // read by BOTH a GPU consumer and a `prefer_host` probe must NOT be vetoed
+    // onto CPU — it promotes onto GPU on the next frame.
+    runtime.begin_evaluation();
+    let big1 = runtime
+        .execute(&big_k, &invocation(vec![], 8_192, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let g1 = runtime
+        .execute(&gpu_k, &invocation(vec![big1], 30_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    let h1 = runtime
+        .execute_for_host(&host_k, &invocation(vec![big1], 4, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+
+    runtime.begin_evaluation();
+    let big2 = runtime
+        .execute(&big_k, &invocation(vec![], 8_192, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "device",
+        "large >64 KiB GPU-consumed buffer must not be vetoed onto CPU by a Host probe"
+    );
+    for h in [big1, g1, h1, big2] {
+        runtime.host_mut().release(h).unwrap();
+    }
+
+    // Part 2: A small producer (`512` Vec4 = 8 KiB <= GPU_BATCH_FRESH_BYTES)
+    // IS vetoed while the Host probe runs, stays vetoed across idle/cached frames,
+    // and recovers onto GPU once the Host probe is removed (hot-reload topology edit).
+    runtime.begin_evaluation();
+    let s0 = runtime
+        .execute(&small_k, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    let hs0 = runtime
+        .execute_for_host(&host_k, &invocation(vec![s0], 4, 0))
+        .unwrap()[0];
+    let gs0 = runtime
+        .execute(&gpu_k, &invocation(vec![s0], 30_000, 0))
+        .unwrap()[0];
+    for h in [s0, hs0, gs0] {
+        runtime.host_mut().release(h).unwrap();
+    }
+
+    // Idle evaluations where `small_k` is cached (does not execute) must NOT decay TTL.
+    for _ in 0..5 {
+        runtime.begin_evaluation();
+    }
+
+    // Next active frame without Host probe: still vetoed (grace TTL = 2 -> 1).
+    runtime.begin_evaluation();
+    let s1 = runtime
+        .execute(&small_k, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let gs1 = runtime
+        .execute(&gpu_k, &invocation(vec![s1], 30_000, 0))
+        .unwrap()[0];
+    runtime.host_mut().release(gs1).unwrap();
+    runtime.host_mut().release(s1).unwrap();
+
+    // After Host reader stays absent across active GPU-consumed frames, veto expires
+    // and `small_k` cleanly promotes onto GPU without restarting the runtime.
+    let mut recovered_on_device = false;
+    for _ in 0..5 {
+        runtime.begin_evaluation();
+        let s = runtime
+            .execute(&small_k, &invocation(vec![], 512, 0))
+            .unwrap()[0];
+        if runtime.last_placement().unwrap().backend == "device" {
+            recovered_on_device = true;
+        }
+        let g = runtime
+            .execute(&gpu_k, &invocation(vec![s], 30_000, 0))
+            .unwrap()[0];
+        runtime.host_mut().release(g).unwrap();
+        runtime.host_mut().release(s).unwrap();
+        if recovered_on_device {
+            break;
+        }
+    }
+    assert!(
+        recovered_on_device,
+        "small producer should automatically recover onto GPU after Host reader is removed"
+    );
+}

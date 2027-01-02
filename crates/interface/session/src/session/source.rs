@@ -710,4 +710,11 @@ impl Session {
             .stamp(root)
             .is_some_and(|stamp| stamp.is_in_memory())
     }
+
+    /// What stands at `path` in this session's store (`File` or `Dir`), or
+    /// `None` when absent or when running a bundled/capsule session.
+    pub fn store_kind(&self, path: &Path) -> Option<crate::store::Kind> {
+        self.world.backing.try_docs()?;
+        self.store().kind(path)
+    }
 }

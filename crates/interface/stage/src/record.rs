@@ -279,25 +279,31 @@ impl Recorder {
 }
 
 /// Picks a non-clobbering default `.replay` output path next to `scene_path`
-/// (preferring `<scene_dir>/tests/recorded.replay` when `tests/` exists).
-pub fn default_replay_path(scene_path: &Path) -> PathBuf {
+/// (preferring `<scene_dir>/tests/recorded.replay` when `tests/` exists),
+/// querying path state solely through `is_dir` and `exists` (e.g. `Session`'s
+/// store) so recording stays hardware- and filesystem-independent.
+pub fn default_replay_path_with(
+    scene_path: &Path,
+    is_dir: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let scene_dir = scene_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let tests_dir = scene_dir.join("tests");
-    let target_dir = if tests_dir.is_dir() {
+    let target_dir = if is_dir(&tests_dir) {
         tests_dir
     } else {
         scene_dir.to_path_buf()
     };
     let first = target_dir.join("recorded.replay");
-    if !first.exists() {
+    if !exists(&first) {
         return first;
     }
     for n in 2..=9999 {
         let candidate = target_dir.join(format!("recorded_{n}.replay"));
-        if !candidate.exists() {
+        if !exists(&candidate) {
             return candidate;
         }
     }
@@ -388,6 +394,10 @@ fn escape_replay_text(text: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            // Strip CR and other control characters so recorded `type "..."`
+            // directives never split lines or emit unparseable bytes.
+            '\r' => {}
+            other if other.is_control() => {}
             other => out.push(other),
         }
     }
@@ -475,6 +485,21 @@ mod tests {
             ),
             "../../b/c/scene.esn"
         );
+    }
+
+    #[test]
+    fn default_replay_path_and_escape_handle_virtual_stores_and_control_chars() {
+        let p = default_replay_path_with(
+            Path::new("/proj/scene.esn"),
+            |d| d == Path::new("/proj/tests"),
+            |f| f == Path::new("/proj/tests/recorded.replay"),
+        );
+        assert_eq!(p, PathBuf::from("/proj/tests/recorded_2.replay"));
+
+        let escaped = escape_replay_text("a\r\nb\tc\"\\🎨\x1b\x07中");
+        assert_eq!(escaped, "a\\nb\\tc\\\"\\\\🎨中");
+        assert!(!escaped.contains('\r'));
+        assert!(!escaped.contains('\x1b'));
     }
 
     #[cfg(feature = "documents")]

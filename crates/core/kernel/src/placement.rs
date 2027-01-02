@@ -80,6 +80,12 @@ pub const GPU_BATCH_FRESH_BYTES: u64 = 64 * 1024;
 /// it forgets them all ([`crate::Runtime::begin_evaluation`]).
 const MAX_SPARED: usize = 1 << 14;
 
+/// Active evaluations a small upstream producer stays vetoed from GPU
+/// promotion after its last Host-forced reader fired; keeps `<~` 1-frame
+/// feedback chains vetoed without oscillation while letting hot-reloaded
+/// graphs whose Host reader was removed recover onto GPU automatically.
+const HOST_VETO_TTL: u8 = 2;
+
 /// Shared Kernel identity for placement keys: copies share the allocation,
 /// and equal copies match by pointer before comparing text.
 #[derive(Clone, Eq)]
@@ -194,11 +200,13 @@ pub(crate) struct Placer {
     /// potentially in flight under 2-frame device overlap.
     prev_fresh: hash::QuickSet<Handle>,
     /// The run that made each Field of this evaluation, wherever it ran,
-    /// and whether a run of this evaluation read it.
-    made: hash::QuickMap<Handle, (RunKey, bool)>,
-    /// The run that made each Field of the previous evaluation, so `<~`
-    /// feedback readers can attribute Host demand across frame boundaries.
-    prev_made: hash::QuickMap<Handle, RunKey>,
+    /// whether a run of this evaluation read it, and whether all outputs of
+    /// that run were `<= GPU_BATCH_FRESH_BYTES`.
+    made: hash::QuickMap<Handle, (RunKey, bool, bool)>,
+    /// The run that made each Field of the previous evaluation and whether
+    /// its outputs were small, so `<~` feedback readers can attribute Host
+    /// demand across frame boundaries without vetoing large GPU buffers.
+    prev_made: hash::QuickMap<Handle, (RunKey, bool)>,
     /// Upstream small-Field producers (`<= GPU_BATCH_FRESH_BYTES`) read by
     /// each small-output run in this evaluation, allowing Host-forced readers
     /// to transitively veto GPU promotion of small control chains.
@@ -232,10 +240,13 @@ pub(crate) struct Placer {
     /// Ordered producers whose `>= DEVICE_PROMOTE_BYTES` outputs were read by
     /// a main-backend (GPU) run in this evaluation.
     device_wants: hash::QuickSet<RunKey>,
-    /// Producers whose outputs are required on the Host (`prefer_host`,
-    /// declined, building, or `Why::Few { long: true }`); remembered across
-    /// evaluations so cached Host readers never allow oscillation onto GPU.
-    host_vetoed: hash::QuickSet<RunKey>,
+    /// Small producers whose outputs are required on the Host (`prefer_host`,
+    /// declined, building, or `Why::Few { long: true }`), mapped to a grace
+    /// TTL (in active read evaluations) so idle/cached frames never oscillate
+    /// while hot-reloaded scenes whose Host reader was removed recover cleanly.
+    host_vetoed: hash::QuickMap<RunKey, u8>,
+    /// Keys whose Host veto was refreshed during the current evaluation.
+    host_veto_refreshed: hash::QuickSet<RunKey>,
     /// Settled set of `> FEW_ELEMENTS` runs promoted onto the GPU because a
     /// GPU consumer reads their outputs directly (avoiding per-frame uploads).
     device_wanted: hash::QuickSet<RunKey>,
@@ -266,7 +277,8 @@ impl Default for Placer {
             ordered_deps: hash::QuickMap::default(),
             prev_ordered_deps: hash::QuickMap::default(),
             device_wants: hash::QuickSet::default(),
-            host_vetoed: hash::QuickSet::default(),
+            host_vetoed: hash::QuickMap::default(),
+            host_veto_refreshed: hash::QuickSet::default(),
             device_wanted: hash::QuickSet::default(),
             last_placement: None,
             shown_while_building: BTreeSet::new(),
@@ -316,15 +328,12 @@ impl Placer {
         std::mem::swap(&mut self.prev_made_deps, &mut self.made_deps);
         self.made_deps.clear();
         for key in self.device_wants.drain() {
-            if !self.host_vetoed.contains(&key) {
+            if !self.host_vetoed.contains_key(&key) {
                 self.device_wanted.insert(key);
             }
         }
         if self.device_wanted.len() > MAX_SPARED {
             self.device_wanted.clear();
-        }
-        if self.host_vetoed.len() > MAX_SPARED {
-            self.host_vetoed.clear();
         }
         // What the last evaluation's readers spared each run it made. A
         // run none of whose readers ran keeps what they spared it before:
@@ -334,12 +343,21 @@ impl Placer {
         // then back, turn and turn about.
         self.made_scratch.clear();
         self.prev_made.clear();
-        for (handle, (key, read)) in self.made.drain() {
-            self.prev_made.insert(handle, key.clone());
+        for (handle, (key, read, small_out)) in self.made.drain() {
+            self.prev_made.insert(handle, (key.clone(), small_out));
             *self.made_scratch.entry(key).or_default() |= read;
         }
         let max_spared = self.small.saturating_mul(MAX_SPARED_MULTIPLE);
         for (key, read) in self.made_scratch.drain() {
+            if read
+                && !self.host_veto_refreshed.contains(&key)
+                && let Some(ttl) = self.host_vetoed.get_mut(&key)
+            {
+                *ttl = ttl.saturating_sub(1);
+                if *ttl == 0 {
+                    self.host_vetoed.remove(&key);
+                }
+            }
             match self.sparing.remove(&key) {
                 Some(spare) => {
                     self.spared.insert(key, spare.min(max_spared));
@@ -350,6 +368,10 @@ impl Placer {
                 }
                 None => {}
             }
+        }
+        self.host_veto_refreshed.clear();
+        if self.host_vetoed.len() > MAX_SPARED {
+            self.host_vetoed.clear();
         }
         self.sparing.clear();
         // Runs of versions since replaced are not kept for ever.
@@ -607,7 +629,7 @@ impl Placer {
     pub(crate) fn spare(&mut self, own: &RunKey, invocation: &Invocation, spare: Option<u64>) {
         self.spare_targets.clear();
         for input in &invocation.inputs {
-            if let Some((key, read)) = self.made.get_mut(input)
+            if let Some((key, read, _)) = self.made.get_mut(input)
                 && key != own
             {
                 *read = true;
@@ -659,10 +681,12 @@ impl Placer {
                 let up = self
                     .made
                     .get(input)
-                    .map(|(k, _)| k)
-                    .or_else(|| self.prev_made.get(input))
-                    .or_else(|| self.made_on_ordered.get(input).map(|(k, _)| k))
-                    .or_else(|| self.prev_made_on_ordered.get(input).map(|(k, _)| k));
+                    .and_then(|(k, _, is_small)| is_small.then_some(k))
+                    .or_else(|| {
+                        self.prev_made
+                            .get(input)
+                            .and_then(|(k, is_small)| is_small.then_some(k))
+                    });
                 if let Some(up) = up
                     && up != &key
                     && !deps.contains(up)
@@ -684,9 +708,9 @@ impl Placer {
             return;
         };
         for output in iter {
-            self.made.insert(output, (key.clone(), false));
+            self.made.insert(output, (key.clone(), false, small_out));
         }
-        self.made.insert(first, (key, false));
+        self.made.insert(first, (key, false, small_out));
     }
 
     /// Records `outputs` made on the ordered (CPU/JIT) backend together with
@@ -750,13 +774,13 @@ impl Placer {
             if let Some((key, bytes)) = producer
                 && *bytes >= DEVICE_PROMOTE_BYTES
                 && key != own
-                && !self.host_vetoed.contains(key)
+                && !self.host_vetoed.contains_key(key)
             {
                 worklist.push(key.clone());
             }
         }
         while let Some(cur) = worklist.pop() {
-            if self.host_vetoed.contains(&cur) || !self.device_wants.insert(cur.clone()) {
+            if self.host_vetoed.contains_key(&cur) || !self.device_wants.insert(cur.clone()) {
                 continue;
             }
             for deps in [
@@ -768,7 +792,7 @@ impl Placer {
             {
                 for up in deps {
                     if up != own
-                        && !self.host_vetoed.contains(up)
+                        && !self.host_vetoed.contains_key(up)
                         && !self.device_wants.contains(up)
                     {
                         worklist.push(up.clone());
@@ -780,20 +804,25 @@ impl Placer {
 
     /// Notes that a Host-bound run (`prefer_host`, declined, building, or
     /// `Why::Few { long: true }`) requires `invocation.inputs` in Host memory,
-    /// transitively vetoing GPU promotion of their small upstream producers so
-    /// control/ECS chains never bounce across PCIe or trigger mid-frame GPU stalls.
+    /// transitively vetoing GPU promotion of their small (`<= GPU_BATCH_FRESH_BYTES`)
+    /// upstream producers so control/ECS chains never bounce across PCIe or
+    /// trigger mid-frame GPU stalls without trapping large GPU buffers on CPU.
     pub(crate) fn note_host_needs(&mut self, own: &RunKey, invocation: &Invocation) {
         let mut worklist: Vec<RunKey> = Vec::new();
+        let mut visited: hash::QuickSet<RunKey> = hash::QuickSet::default();
         for input in &invocation.inputs {
             let key = self
                 .made
                 .get(input)
-                .map(|(k, _)| k)
-                .or_else(|| self.prev_made.get(input))
-                .or_else(|| self.made_on_ordered.get(input).map(|(k, _)| k))
-                .or_else(|| self.prev_made_on_ordered.get(input).map(|(k, _)| k));
+                .and_then(|(k, _, small)| small.then_some(k))
+                .or_else(|| {
+                    self.prev_made
+                        .get(input)
+                        .and_then(|(k, small)| small.then_some(k))
+                });
             if let Some(key) = key
                 && key != own
+                && visited.insert(key.clone())
             {
                 worklist.push(key.clone());
             }
@@ -801,20 +830,14 @@ impl Placer {
         while let Some(cur) = worklist.pop() {
             self.device_wants.remove(&cur);
             self.device_wanted.remove(&cur);
-            if !self.host_vetoed.insert(cur.clone()) {
-                continue;
-            }
-            for deps in [
-                self.made_deps.get(&cur),
-                self.prev_made_deps.get(&cur),
-                self.ordered_deps.get(&cur),
-                self.prev_ordered_deps.get(&cur),
-            ]
-            .into_iter()
-            .flatten()
+            self.host_vetoed.insert(cur.clone(), HOST_VETO_TTL);
+            self.host_veto_refreshed.insert(cur.clone());
+            for deps in [self.made_deps.get(&cur), self.prev_made_deps.get(&cur)]
+                .into_iter()
+                .flatten()
             {
                 for up in deps {
-                    if up != own && !self.host_vetoed.contains(up) {
+                    if up != own && visited.insert(up.clone()) {
                         worklist.push(up.clone());
                     }
                 }

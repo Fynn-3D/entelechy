@@ -13,6 +13,7 @@
 //! - Hierarchical document symbols (`textDocument/documentSymbol`)
 //! - Context-aware completion (`textDocument/completion`)
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -20,13 +21,20 @@ use std::sync::Arc;
 
 use entelechy_compiler::help::{Builtin, builtins as compiler_builtins, forms as compiler_forms};
 use entelechy_language::doc::doc_above;
-use entelechy_language::{
-    Document, FnDecl, Kernel, NodeKind, Span, StructDecl, TypeAlias, parse_document,
-};
+use entelechy_language::{Document, FnDecl, Kernel, NodeKind, Span, StructDecl, TypeAlias};
 use entelechy_session::{
     Disk, Fix, Kept, Store, check_document_with, environment_packages, overrides::Overrides,
 };
 use serde_json::{Value as Json, json};
+
+/// Maximum accepted LSP message body size (16 MiB) to guard against malformed headers.
+const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum header lines per LSP frame.
+const MAX_LSP_HEADER_LINES: usize = 64;
+/// Maximum directory recursion depth when scanning local/package `.ent`/`.esn` files.
+const MAX_SCAN_DEPTH: usize = 6;
+/// Maximum total `.ent`/`.esn` files collected in a single directory scan.
+const MAX_SCAN_DOCS: usize = 256;
 
 /// Runs the native `entelechy lsp` stdio Language Server until `exit` or EOF.
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -62,17 +70,32 @@ pub fn serve<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Stateful Entelechy LSP server holding open unsaved document overlays and
-/// cached diagnostics/quick-fixes.
+type UseTargets = Vec<(PathBuf, Option<String>)>;
+
+/// Stateful Entelechy LSP server holding a persistent [`Disk`] store (keeping
+/// parsed AST, compiled Kernel, `fn`-check, and mounted `.entpkg` caches hot),
+/// an incremental [`Kept`] overlay for unsaved editor buffers, per-stamp symbol
+/// caches, and cached diagnostics/quick-fixes.
 pub struct LspServer {
     packages: Vec<PathBuf>,
+    base: Arc<dyn Store>,
+    overlay: Arc<Kept>,
     open_docs: HashMap<PathBuf, String>,
     fixes: HashMap<PathBuf, Vec<(u32, String, Fix)>>,
     unbound_kernels: HashMap<PathBuf, Vec<(u32, String)>>,
     published_related: HashMap<PathBuf, Vec<String>>,
+    symbol_cache: RefCell<HashMap<PathBuf, CachedDocSymbols>>,
+    use_cache: RefCell<HashMap<(PathBuf, String), UseTargets>>,
     builtins: Vec<Builtin>,
     shutdown_requested: bool,
     should_exit: bool,
+}
+
+struct CachedDocSymbols {
+    stamp: entelechy_session::store::Stamp,
+    pkg: Option<String>,
+    symbols: Vec<SymbolInfo>,
+    uses: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -114,16 +137,40 @@ impl SymbolRole {
 impl LspServer {
     /// Creates a new LSP server configured with `packages` search paths.
     pub fn new(packages: Vec<PathBuf>) -> Self {
+        let base: Arc<dyn Store> = Arc::new(Disk::with_packages(packages.clone()));
+        let overlay = Arc::new(Kept::new(Arc::clone(&base)));
         Self {
             packages,
+            base,
+            overlay,
             open_docs: HashMap::new(),
             fixes: HashMap::new(),
             unbound_kernels: HashMap::new(),
             published_related: HashMap::new(),
+            symbol_cache: RefCell::new(HashMap::new()),
+            use_cache: RefCell::new(HashMap::new()),
             builtins: compiler_builtins(),
             shutdown_requested: false,
             should_exit: false,
         }
+    }
+
+    fn set_open_doc(&mut self, path: PathBuf, text: String) {
+        let _ = self.overlay.write(&path, text.as_bytes());
+        self.open_docs.insert(path, text);
+    }
+
+    fn rebuild_overlay(&mut self) {
+        let kept = Kept::new(Arc::clone(&self.base));
+        for (path, text) in &self.open_docs {
+            let _ = kept.write(path, text.as_bytes());
+        }
+        self.overlay = Arc::new(kept);
+        self.use_cache.borrow_mut().clear();
+    }
+
+    fn store(&self) -> &dyn Store {
+        self.overlay.as_ref()
     }
 
     /// Processes one incoming LSP JSON-RPC message and returns zero or more
@@ -177,7 +224,7 @@ impl LspServer {
                     .and_then(Json::as_str)
                     .map(str::to_owned)
                 {
-                    self.open_docs.insert(path.clone(), text);
+                    self.set_open_doc(path.clone(), text);
                 }
                 self.publish_diagnostics(&uri, &path)
             }
@@ -189,7 +236,7 @@ impl LspServer {
                     && let Some(last) = changes.last()
                     && let Some(text) = last.get("text").and_then(Json::as_str)
                 {
-                    self.open_docs.insert(path.clone(), text.to_owned());
+                    self.set_open_doc(path.clone(), text.to_owned());
                 }
                 self.publish_diagnostics(&uri, &path)
             }
@@ -197,8 +244,9 @@ impl LspServer {
                 let Some((uri, path)) = extract_uri(&params, &["textDocument", "uri"]) else {
                     return Vec::new();
                 };
+                self.use_cache.borrow_mut().clear();
                 if let Some(text) = params.get("text").and_then(Json::as_str) {
-                    self.open_docs.insert(path.clone(), text.to_owned());
+                    self.set_open_doc(path.clone(), text.to_owned());
                 }
                 self.publish_diagnostics(&uri, &path)
             }
@@ -207,16 +255,30 @@ impl LspServer {
                     return Vec::new();
                 };
                 self.open_docs.remove(&path);
+                self.rebuild_overlay();
                 self.fixes.remove(&path);
                 self.unbound_kernels.remove(&path);
-                vec![json!({
+                let mut out = vec![json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
                     "params": {
                         "uri": uri,
                         "diagnostics": []
                     }
-                })]
+                })];
+                if let Some(stale) = self.published_related.remove(&path) {
+                    for stale_uri in stale {
+                        out.push(json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": stale_uri,
+                                "diagnostics": []
+                            }
+                        }));
+                    }
+                }
+                out
             }
             "textDocument/documentSymbol" => {
                 let result = extract_uri(&params, &["textDocument", "uri"])
@@ -265,15 +327,6 @@ impl LspServer {
         }
     }
 
-    fn build_store(&self) -> Kept {
-        let base: Arc<dyn Store> = Arc::new(Disk::with_packages(self.packages.clone()));
-        let kept = Kept::new(base);
-        for (path, text) in &self.open_docs {
-            let _ = kept.write(path, text.as_bytes());
-        }
-        kept
-    }
-
     fn read_text(&self, store: &dyn Store, path: &Path) -> Option<String> {
         if let Some(text) = self.open_docs.get(path) {
             return Some(text.clone());
@@ -283,8 +336,8 @@ impl LspServer {
     }
 
     fn publish_diagnostics(&mut self, uri: &str, path: &Path) -> Vec<Json> {
-        let store = self.build_store();
-        let checked = check_document_with(&store, path, false, &Overrides::default());
+        let store = self.store();
+        let checked = check_document_with(store, path, false, &Overrides::default());
         let canon_self = store.canonical(path).ok();
 
         let mut by_file: BTreeMap<PathBuf, Vec<Json>> = BTreeMap::new();
@@ -300,7 +353,7 @@ impl LspServer {
 
         for (is_problem, raw_line) in &checked.lines {
             let (mut target_path, line_1, col_1, message) =
-                parse_diagnostic_line(&store, path, raw_line);
+                parse_diagnostic_line(store, path, raw_line);
             if !*is_problem && !message.contains("warning:") && !message.contains("carries ") {
                 continue;
             }
@@ -382,7 +435,8 @@ impl LspServer {
     }
 
     fn code_actions(&self, uri: &str, path: &Path, params: &Json) -> Json {
-        let store = self.build_store();
+        let store = self.store();
+        let _sync = SyncGuard::begin(store);
         let canon_self = store.canonical(path).ok();
         let start_line = params
             .pointer("/range/start/line")
@@ -441,7 +495,7 @@ impl LspServer {
                     continue;
                 };
                 if let Some(kernel_id) = extract_unbound_kernel_id(msg) {
-                    for use_item in self.find_kernel_use_candidates(&store, path, kernel_id) {
+                    for use_item in self.find_kernel_use_candidates(store, path, kernel_id) {
                         let stmt = format!("use \"{use_item}\";");
                         let title = format!("Add `{stmt}`");
                         if !seen_titles.insert(title.clone()) {
@@ -475,7 +529,7 @@ impl LspServer {
                 if *diag_line + 1 < start_line || *diag_line > end_line + 1 {
                     continue;
                 }
-                for use_item in self.find_kernel_use_candidates(&store, path, kernel_id) {
+                for use_item in self.find_kernel_use_candidates(store, path, kernel_id) {
                     let stmt = format!("use \"{use_item}\";");
                     let title = format!("Add `{stmt}`");
                     if !seen_titles.insert(title.clone()) {
@@ -515,14 +569,14 @@ impl LspServer {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        // 1. Local sibling `.ent` files and `kernels/` directory.
+        // 1. Local sibling `.ent` files and `kernels/` directory (bounded).
         let mut local_docs = Vec::new();
         collect_dir_docs(store, base_dir, None, &mut local_docs);
         for (file, _) in local_docs {
             if file == doc_path {
                 continue;
             }
-            if doc_declares_kernel(self, store, &file, kernel_id)
+            if doc_declares_kernel(store, &file, kernel_id)
                 && let Ok(rel) = file.strip_prefix(base_dir)
             {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -549,7 +603,7 @@ impl LspServer {
                 collect_dir_docs(store, &pkg_dir, None, &mut pkg_docs);
                 if pkg_docs
                     .iter()
-                    .any(|(f, _)| doc_declares_kernel(self, store, f, kernel_id))
+                    .any(|(f, _)| doc_declares_kernel(store, f, kernel_id))
                     && !results.iter().any(|r| r == name)
                 {
                     results.push(name.to_owned());
@@ -560,16 +614,15 @@ impl LspServer {
     }
 
     fn document_symbols(&self, path: &Path) -> Json {
-        let store = self.build_store();
-        let Some(text) = self.read_text(&store, path) else {
-            return json!([]);
-        };
-        let Ok(doc) = parse_document(&text) else {
+        let store = self.store();
+        let _sync = SyncGuard::begin(store);
+        let Ok((text, doc)) = store.document_with_text(path) else {
             return json!([]);
         };
         let mut symbols = Vec::new();
         for s in &doc.structs {
             symbols.push(make_doc_symbol(
+                &text,
                 &s.name.value,
                 23,
                 s.name.span,
@@ -579,6 +632,7 @@ impl LspServer {
         }
         for t in &doc.types {
             symbols.push(make_doc_symbol(
+                &text,
                 &t.name.value,
                 26,
                 t.name.span,
@@ -588,6 +642,7 @@ impl LspServer {
         }
         for f in &doc.functions {
             symbols.push(make_doc_symbol(
+                &text,
                 &f.name.value,
                 12,
                 f.name.span,
@@ -605,6 +660,7 @@ impl LspServer {
             let mut children = Vec::new();
             for inp in &k.inputs {
                 children.push(make_doc_symbol(
+                    &text,
                     &inp.name.value,
                     8,
                     inp.name.span,
@@ -614,6 +670,7 @@ impl LspServer {
             }
             for p in &k.params {
                 children.push(make_doc_symbol(
+                    &text,
                     &p.name.value,
                     14,
                     p.name.span,
@@ -623,6 +680,7 @@ impl LspServer {
             }
             for out in &k.outputs {
                 children.push(make_doc_symbol(
+                    &text,
                     &out.name.value,
                     8,
                     out.name.span,
@@ -632,6 +690,7 @@ impl LspServer {
             }
             for f in &k.functions {
                 children.push(make_doc_symbol(
+                    &text,
                     &f.name.value,
                     12,
                     f.name.span,
@@ -640,6 +699,7 @@ impl LspServer {
                 ));
             }
             symbols.push(make_doc_symbol(
+                &text,
                 &name,
                 2,
                 span,
@@ -649,6 +709,7 @@ impl LspServer {
         }
         for inp in &doc.inputs {
             symbols.push(make_doc_symbol(
+                &text,
                 &inp.name.value,
                 8,
                 inp.name.span,
@@ -658,6 +719,7 @@ impl LspServer {
         }
         for p in &doc.params {
             symbols.push(make_doc_symbol(
+                &text,
                 &p.name.value,
                 14,
                 p.name.span,
@@ -672,6 +734,7 @@ impl LspServer {
                 _ => "node".to_owned(),
             };
             symbols.push(make_doc_symbol(
+                &text,
                 &n.name.value,
                 13,
                 n.name.span,
@@ -681,6 +744,7 @@ impl LspServer {
         }
         for (out_name, _) in &doc.outputs {
             symbols.push(make_doc_symbol(
+                &text,
                 &out_name.value,
                 14,
                 out_name.span,
@@ -689,6 +753,25 @@ impl LspServer {
             ));
         }
         json!(symbols)
+    }
+
+    fn resolve_use_cached(
+        &self,
+        store: &dyn Store,
+        base_dir: &Path,
+        use_path: &str,
+    ) -> Vec<(PathBuf, Option<String>)> {
+        let key = (base_dir.to_path_buf(), use_path.to_owned());
+        if let Some(hit) = self.use_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let resolved = resolve_use_paths(store, base_dir, use_path);
+        let mut cache = self.use_cache.borrow_mut();
+        if cache.len() > 1024 {
+            cache.clear();
+        }
+        cache.insert(key, resolved.clone());
+        resolved
     }
 
     fn collect_visible_symbols(&self, store: &dyn Store, entry_path: &Path) -> Vec<SymbolInfo> {
@@ -701,42 +784,101 @@ impl LspServer {
             if !visited.insert(canon.clone()) {
                 continue;
             }
-            let Some(text) = self.read_text(store, &cur_path) else {
-                continue;
-            };
-            let Ok(doc) = parse_document(&text) else {
-                continue;
-            };
-            let cur_pkg = pkg_name.or_else(|| {
-                doc.package.as_ref().map(|p| {
-                    p.id.value
-                        .split('@')
-                        .next()
-                        .unwrap_or(&p.id.value)
-                        .to_owned()
-                })
-            });
-
-            collect_doc_symbols(&cur_path, &text, &doc, cur_pkg.as_deref(), &mut out);
-
             let base_dir = cur_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            for u in &doc.uses {
-                for (target, child_pkg) in resolve_use_paths(store, base_dir, &u.path.value) {
-                    queue.push((target, child_pkg.or_else(|| cur_pkg.clone())));
+
+            let stamp = store.stamp(&cur_path);
+            if let Some(stamp) = stamp
+                && let Some(cached) = self.symbol_cache.borrow().get(&canon)
+                && cached.stamp == stamp
+            {
+                let cur_pkg = pkg_name.or_else(|| cached.pkg.clone());
+                if cur_pkg == cached.pkg {
+                    out.extend(cached.symbols.iter().cloned());
+                } else {
+                    for sym in &cached.symbols {
+                        let mut s = sym.clone();
+                        if s.package.is_none() {
+                            s.package.clone_from(&cur_pkg);
+                        }
+                        out.push(s);
+                    }
                 }
+                for u in &cached.uses {
+                    for (target, child_pkg) in self.resolve_use_cached(store, base_dir, u) {
+                        queue.push((target, child_pkg.or_else(|| cur_pkg.clone())));
+                    }
+                }
+                continue;
+            }
+
+            match store.document_with_text(&cur_path) {
+                Ok((text, doc)) => {
+                    let cur_pkg = pkg_name.or_else(|| {
+                        doc.package.as_ref().map(|p| {
+                            p.id.value
+                                .split('@')
+                                .next()
+                                .unwrap_or(&p.id.value)
+                                .to_owned()
+                        })
+                    });
+
+                    let mut doc_syms = Vec::new();
+                    collect_doc_symbols(&cur_path, &text, &doc, cur_pkg.as_deref(), &mut doc_syms);
+                    let uses: Vec<String> = doc.uses.iter().map(|u| u.path.value.clone()).collect();
+                    out.extend(doc_syms.iter().cloned());
+
+                    if let Some(stamp) = stamp {
+                        let mut cache = self.symbol_cache.borrow_mut();
+                        if cache.len() > 2048 {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            canon,
+                            CachedDocSymbols {
+                                stamp,
+                                pkg: cur_pkg.clone(),
+                                symbols: doc_syms,
+                                uses: uses.clone(),
+                            },
+                        );
+                    }
+
+                    for u in &uses {
+                        for (target, child_pkg) in self.resolve_use_cached(store, base_dir, u) {
+                            queue.push((target, child_pkg.or_else(|| cur_pkg.clone())));
+                        }
+                    }
+                }
+                Err(_) if cur_path == entry_path => {
+                    // When the active buffer has a mid-edit syntax error, still
+                    // follow its `use "..."` lines so completion & hover keep
+                    // working for imported Kernels, functions, and packages.
+                    if let Some(text) = self.read_text(store, &cur_path) {
+                        for use_path in scan_use_paths(&text) {
+                            for (target, child_pkg) in
+                                self.resolve_use_cached(store, base_dir, use_path)
+                            {
+                                queue.push((target, child_pkg.or_else(|| pkg_name.clone())));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
             }
         }
         out
     }
 
     fn hover(&self, path: &Path, line_0: u32, ch_0: u32) -> Option<Json> {
-        let store = self.build_store();
-        let text = self.read_text(&store, path)?;
+        let store = self.store();
+        let _sync = SyncGuard::begin(store);
+        let text = self.read_text(store, path)?;
         let token = word_at(&text, line_0, ch_0)?;
-        let symbols = self.collect_visible_symbols(&store, path);
+        let symbols = self.collect_visible_symbols(store, path);
 
         // 1. Exact symbol match (including kernel IDs `a.b@1` and qualified `pkg::fn`).
         if let Some(sym) = find_symbol(&symbols, &token, path) {
@@ -786,8 +928,9 @@ impl LspServer {
     }
 
     fn definition(&self, path: &Path, line_0: u32, ch_0: u32) -> Option<Json> {
-        let store = self.build_store();
-        let text = self.read_text(&store, path)?;
+        let store = self.store();
+        let _sync = SyncGuard::begin(store);
+        let text = self.read_text(store, path)?;
 
         // If cursor is inside a quoted `use "..."` string, jump straight to that file.
         if let Some(quoted_str) = quoted_string_at(&text, line_0, ch_0) {
@@ -795,7 +938,7 @@ impl LspServer {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            if let Some((target, _)) = resolve_use_paths(&store, base_dir, &quoted_str)
+            if let Some((target, _)) = resolve_use_paths(store, base_dir, &quoted_str)
                 .into_iter()
                 .next()
             {
@@ -810,24 +953,28 @@ impl LspServer {
         }
 
         let token = word_at(&text, line_0, ch_0)?;
-        let symbols = self.collect_visible_symbols(&store, path);
+        let symbols = self.collect_visible_symbols(store, path);
         let sym = find_symbol(&symbols, &token, path)?;
         let line = sym.span.line.saturating_sub(1);
-        let col = sym.span.column.saturating_sub(1);
+        let col = self
+            .read_text(store, &sym.path)
+            .and_then(|t| line_at(&t, line).map(|l| char_col_to_utf16(l, sym.span.column)))
+            .unwrap_or_else(|| sym.span.column.saturating_sub(1));
         Some(json!({
             "uri": path_to_uri(&sym.path),
             "range": {
                 "start": { "line": line, "character": col },
-                "end": { "line": line, "character": col + sym.name.len() as u32 }
+                "end": { "line": line, "character": col + utf16_len(&sym.name) }
             }
         }))
     }
 
     fn completion(&self, path: &Path, line_0: u32, ch_0: u32) -> Json {
-        let store = self.build_store();
-        let text = self.read_text(&store, path).unwrap_or_default();
+        let store = self.store();
+        let _sync = SyncGuard::begin(store);
+        let text = self.read_text(store, path).unwrap_or_default();
         let prefix = word_prefix_at(&text, line_0, ch_0);
-        let symbols = self.collect_visible_symbols(&store, path);
+        let symbols = self.collect_visible_symbols(store, path);
 
         let mut items: Vec<Json> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -904,22 +1051,44 @@ impl LspServer {
     }
 }
 
+struct SyncGuard<'a>(&'a dyn Store);
+
+impl<'a> SyncGuard<'a> {
+    fn begin(store: &'a dyn Store) -> Self {
+        store.sync_begins();
+        Self(store)
+    }
+}
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sync_ends();
+    }
+}
+
+fn scan_use_paths(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("use ")
+            && let Some(after_q) = rest.trim_start().strip_prefix('"')
+            && let Some((path, _)) = after_q.split_once('"')
+            && !path.is_empty()
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
 fn extract_unbound_kernel_id(message: &str) -> Option<&str> {
     let rest = message.split_once("binds `")?.1;
     let id = rest.split_once('`')?.0;
     id.contains('@').then_some(id)
 }
 
-fn doc_declares_kernel(
-    server: &LspServer,
-    store: &dyn Store,
-    file: &Path,
-    kernel_id: &str,
-) -> bool {
-    let Some(text) = server.read_text(store, file) else {
-        return false;
-    };
-    let Ok(doc) = parse_document(&text) else {
+fn doc_declares_kernel(store: &dyn Store, file: &Path, kernel_id: &str) -> bool {
+    let Ok((_, doc)) = store.document_with_text(file) else {
         return false;
     };
     doc.kernels
@@ -1148,16 +1317,47 @@ fn collect_dir_docs(
     pkg: Option<&str>,
     out: &mut Vec<(PathBuf, Option<String>)>,
 ) {
+    collect_dir_docs_bounded(store, dir, pkg, 0, out);
+}
+
+fn is_ignored_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "tests" | "target" | "node_modules" | "build" | "dist" | "out" | "__pycache__"
+        )
+}
+
+fn collect_dir_docs_bounded(
+    store: &dyn Store,
+    dir: &Path,
+    pkg: Option<&str>,
+    depth: usize,
+    out: &mut Vec<(PathBuf, Option<String>)>,
+) {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_DOCS {
+        return;
+    }
     let Ok(entries) = store.list(dir) else {
         return;
     };
-    for name in entries {
-        let path = dir.join(&name);
+    for entry in entries {
+        if out.len() >= MAX_SCAN_DOCS {
+            return;
+        }
+        let path = if entry.is_absolute() {
+            entry
+        } else {
+            dir.join(&entry)
+        };
         match store.kind(&path) {
             Some(entelechy_session::store::Kind::Dir) => {
-                let s = name.to_string_lossy();
-                if s != "tests" && !s.starts_with('.') {
-                    collect_dir_docs(store, &path, pkg, out);
+                let dir_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default();
+                if !is_ignored_scan_dir(&dir_name) {
+                    collect_dir_docs_bounded(store, &path, pkg, depth + 1, out);
                 }
             }
             Some(entelechy_session::store::Kind::File) => {
@@ -1256,12 +1456,21 @@ fn format_kernel_hover(k: &Kernel) -> String {
     lines.join("\n")
 }
 
-fn make_doc_symbol(name: &str, kind: u32, span: Span, detail: String, children: Vec<Json>) -> Json {
+fn make_doc_symbol(
+    text: &str,
+    name: &str,
+    kind: u32,
+    span: Span,
+    detail: String,
+    children: Vec<Json>,
+) -> Json {
     let line = span.line.saturating_sub(1);
-    let col = span.column.saturating_sub(1);
+    let col = line_at(text, line)
+        .map(|l| char_col_to_utf16(l, span.column))
+        .unwrap_or_else(|| span.column.saturating_sub(1));
     let range = json!({
         "start": { "line": line, "character": col },
-        "end": { "line": line, "character": col + name.len() as u32 }
+        "end": { "line": line, "character": col + utf16_len(name) }
     });
     json!({
         "name": name,
@@ -1445,13 +1654,41 @@ fn line_at(text: &str, line_0: u32) -> Option<&str> {
     text.lines().nth(line_0 as usize)
 }
 
+fn utf16_len(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+/// Converts a 1-based Unicode scalar column (from [`Span::column`]) to a 0-based
+/// LSP UTF-16 code-unit offset on `line`.
+fn char_col_to_utf16(line: &str, col_1: u32) -> u32 {
+    let target = col_1.saturating_sub(1) as usize;
+    line.chars()
+        .take(target)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+/// Converts a 0-based LSP UTF-16 code-unit offset on `line` to a char index in
+/// `chars = line.char_indices().collect()`.
+fn utf16_col_to_char_idx(chars: &[(usize, char)], utf16_col: u32) -> usize {
+    let mut seen = 0u32;
+    for (idx, &(_, ch)) in chars.iter().enumerate() {
+        let w = ch.len_utf16() as u32;
+        if seen + w > utf16_col {
+            return idx;
+        }
+        seen += w;
+    }
+    chars.len()
+}
+
 fn word_at(text: &str, line_0: u32, ch_0: u32) -> Option<String> {
     let line = line_at(text, line_0)?;
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     if chars.is_empty() {
         return None;
     }
-    let idx = (ch_0 as usize).min(chars.len().saturating_sub(1));
+    let idx = utf16_col_to_char_idx(&chars, ch_0).min(chars.len().saturating_sub(1));
     let mut start = idx;
     if !is_token_char(chars[start].1) {
         if start > 0 && is_token_char(chars[start - 1].1) {
@@ -1482,7 +1719,7 @@ fn word_prefix_at(text: &str, line_0: u32, ch_0: u32) -> String {
         return String::new();
     };
     let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let end = (ch_0 as usize).min(chars.len());
+    let end = utf16_col_to_char_idx(&chars, ch_0).min(chars.len());
     let mut start = end;
     while start > 0 && is_token_char(chars[start - 1].1) {
         start -= 1;
@@ -1501,10 +1738,9 @@ fn word_prefix_at(text: &str, line_0: u32, ch_0: u32) -> String {
 
 fn quoted_string_at(text: &str, line_0: u32, ch_0: u32) -> Option<String> {
     let line = line_at(text, line_0)?;
-    let byte_pos = line
-        .char_indices()
-        .nth(ch_0 as usize)
-        .map_or(line.len(), |(i, _)| i);
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let char_idx = utf16_col_to_char_idx(&chars, ch_0);
+    let byte_pos = chars.get(char_idx).map_or(line.len(), |(i, _)| *i);
     let left = line[..byte_pos].rfind('"')?;
     let right_rel = line[left + 1..].find('"')?;
     let right = left + 1 + right_rel;
@@ -1515,11 +1751,19 @@ fn quoted_string_at(text: &str, line_0: u32, ch_0: u32) -> Option<String> {
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Json>> {
     let mut content_length: Option<usize> = None;
     let mut header = String::new();
+    let mut header_lines = 0usize;
     loop {
         header.clear();
         let n = reader.read_line(&mut header)?;
         if n == 0 {
             return Ok(None);
+        }
+        header_lines += 1;
+        if header_lines > MAX_LSP_HEADER_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many LSP header lines",
+            ));
         }
         let trimmed = header.trim();
         if trimmed.is_empty() {
@@ -1542,6 +1786,12 @@ pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Json>> 
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LSP message exceeds limit ({len} > {MAX_LSP_MESSAGE_BYTES} bytes)"),
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     serde_json::from_slice(&body)
@@ -1872,6 +2122,80 @@ output result <- img.result;
                         .is_some_and(|t| t.contains("kernels/ops.ent"))
             }),
             "expected quickfix for missing use; got {action_arr:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_enforces_frame_cap_utf16_columns_ignored_dirs_and_broken_line_completion() {
+        // 1. Oversized Content-Length is refused before allocation.
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1);
+        let err = read_lsp_message(&mut io::Cursor::new(huge.as_bytes())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. UTF-16 positions handle non-BMP emoji (2 UTF-16 code units per char).
+        // `// 🎨 demo.tint@1`:
+        //  0:'/', 1:'/', 2:' ', 3..5:'🎨', 5:' ', 6..17:'demo.tint@1'
+        let line = "// 🎨 demo.tint@1";
+        assert_eq!(word_at(line, 0, 8).as_deref(), Some("demo.tint@1"));
+        assert_eq!(word_prefix_at(line, 0, 10), "demo");
+
+        // 3. `collect_dir_docs` skips `target/` and mid-edit broken syntax still
+        // completes symbols from `use "..."` files.
+        let dir =
+            std::env::temp_dir().join(format!("entelechy_lsp_bounds_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kernels")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(
+            dir.join("kernels/ops.ent"),
+            "kernel demo.tint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(1.0); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("target/debug/ignored.ent"),
+            "kernel demo.ignored@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.0); }\n}\n",
+        )
+        .unwrap();
+
+        let scene_path = dir.join("scene.esn");
+        let broken_typing = "use \"kernels/ops.ent\";\nnode x: demo.ti\n";
+        std::fs::write(&scene_path, broken_typing).unwrap();
+
+        let mut server = LspServer::new(Vec::new());
+        let mut scanned = Vec::new();
+        collect_dir_docs(server.store(), &dir, None, &mut scanned);
+        assert!(
+            !scanned
+                .iter()
+                .any(|(p, _)| p.to_string_lossy().contains("ignored.ent")),
+            "target/ should be skipped during dir scan: {scanned:?}"
+        );
+
+        let scene_uri = path_to_uri(&scene_path);
+        let _ = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": scene_uri,
+                    "languageId": "entelechy",
+                    "version": 1,
+                    "text": broken_typing
+                }
+            }
+        }));
+        let comp = server.completion(&scene_path, 1, 15);
+        let labels: Vec<&str> = comp
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(
+            labels.contains(&"demo.tint@1"),
+            "mid-edit broken buffer should still complete imported kernels: {labels:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

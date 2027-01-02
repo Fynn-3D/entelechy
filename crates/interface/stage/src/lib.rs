@@ -921,7 +921,11 @@ impl Play {
                             self.said.push(format!("record save failed: {err}"));
                         }
                     } else {
-                        let out = record::default_replay_path(session.root());
+                        let out = record::default_replay_path_with(
+                            session.root(),
+                            |p| session.store_kind(p) == Some(entelechy_session::store::Kind::Dir),
+                            |p| session.store_kind(p).is_some(),
+                        );
                         if let Err(err) = self.start_recording(session, out) {
                             self.said.push(format!("cannot start recording: {err}"));
                         }
